@@ -22,7 +22,7 @@ const NEW_FIRST: u16 = 0x104;
 const NEW_SECOND: u16 = 0x105;
 
 /// A Direct Server that answers a finished request with the same bytes.
-fn echo(tag: u16, allowed: &[u16]) -> ServerBuilder {
+pub(super) fn echo(tag: u16, allowed: &[u16]) -> ServerBuilder {
     let allow = AllowList::new(allowed.iter().map(|&tag| key(tag))).expect("a list");
     Server::builder(identity(tag))
         .allow(allow)
@@ -36,7 +36,7 @@ fn echo(tag: u16, allowed: &[u16]) -> ServerBuilder {
         })
 }
 
-async fn started(builder: ServerBuilder) -> RunningServer {
+pub(super) async fn started(builder: ServerBuilder) -> RunningServer {
     let server = builder.build().expect("the Server builds");
     timeout(WAIT, server.start())
         .await
@@ -44,7 +44,7 @@ async fn started(builder: ServerBuilder) -> RunningServer {
         .expect("the Server starts")
 }
 
-async fn contact(tag: u16) -> Peer {
+pub(super) async fn contact(tag: u16) -> Peer {
     let server = echo(tag, &[]).build().expect("the Server builds");
     timeout(WAIT, Peer::start(server))
         .await
@@ -60,7 +60,7 @@ fn at(server: &RunningServer) -> PeerTarget {
 }
 
 /// Whether `peer` gets a data stream of `server` and its bytes back.
-async fn served(peer: &Peer, server: &RunningServer) -> bool {
+pub(super) async fn served(peer: &Peer, server: &RunningServer) -> bool {
     // The key may name a lane of an earlier start.
     peer.forget(server.address()).await.expect("forgotten");
     let opened = timeout(WAIT * 4, peer.connect(at(server)))
@@ -80,7 +80,7 @@ async fn served(peer: &Peer, server: &RunningServer) -> bool {
     reply == b"ping"
 }
 
-fn host_server(server: &RunningServer) -> TargetServer {
+pub(super) fn host_server(server: &RunningServer) -> TargetServer {
     TargetServer {
         key: server.address(),
         control: server.control(),
@@ -88,7 +88,7 @@ fn host_server(server: &RunningServer) -> TargetServer {
 }
 
 /// Asks `home` and accepts: the move of `peer` to `target`.
-async fn moves(peer: &Peer, home: &RunningServer, target: &RunningServer) {
+pub(super) async fn moves(peer: &Peer, home: &RunningServer, target: &RunningServer) {
     let notice = timeout(WAIT * 4, peer.ask_rotation(at(home)))
         .await
         .expect("asking resolves in time")
@@ -106,7 +106,7 @@ async fn moves(peer: &Peer, home: &RunningServer, target: &RunningServer) {
     .expect("accepted");
 }
 
-async fn stop(server: RunningServer) {
+pub(super) async fn stop(server: RunningServer) {
     timeout(WAIT, server.shutdown())
         .await
         .expect("the Server stops in time")

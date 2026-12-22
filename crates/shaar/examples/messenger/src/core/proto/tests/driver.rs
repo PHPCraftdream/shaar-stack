@@ -134,6 +134,7 @@ async fn full_duplex_drivers_finish_a_full_outbox_over_a_tiny_duplex_buffer() {
                         }
                         ConversationEvent::Read(_) => panic!("unexpected Read"),
                         ConversationEvent::PeerBye => panic!("unexpected PeerBye"),
+                        ConversationEvent::KeyChange => panic!("unexpected KeyChange"),
                         ConversationEvent::NotQueued { .. } => panic!("unexpected NotQueued"),
                     }
                 }
@@ -166,6 +167,7 @@ async fn full_duplex_drivers_finish_a_full_outbox_over_a_tiny_duplex_buffer() {
                         }
                         ConversationEvent::Read(_) => panic!("unexpected Read"),
                         ConversationEvent::PeerBye => panic!("unexpected PeerBye"),
+                        ConversationEvent::KeyChange => panic!("unexpected KeyChange"),
                         ConversationEvent::NotQueued { .. } => panic!("unexpected NotQueued"),
                     }
                 }

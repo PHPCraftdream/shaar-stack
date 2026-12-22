@@ -3,7 +3,8 @@
 use shaar::network::NetworkError;
 use shaar::startup::StartupError;
 use shaar::{
-    AccessError, AddressError, AllowListError, ControlError, PlanError, SdkError, ShareCodeError,
+    AccessError, AddressError, AllowListError, ControlError, PlanError, RotatorError, SdkError,
+    ShareCodeError,
 };
 
 use super::data::{HistoryError, StoreError};
@@ -16,6 +17,7 @@ impl From<&ModelError> for ErrorCode {
         match error {
             ModelError::TooManyAddresses
             | ModelError::TooManyContacts
+            | ModelError::TooManyCutMarks
             | ModelError::TooManyKeys => Self::LimitExceeded,
             ModelError::UnknownAddress(_) => Self::UnknownAddress,
             ModelError::UnknownContact(_) | ModelError::ContactNotOnAddress { .. } => {
@@ -78,6 +80,18 @@ impl From<&PlanError> for ErrorCode {
     }
 }
 
+/// A rotation that the journal did not record.
+impl From<&RotatorError> for ErrorCode {
+    fn from(error: &RotatorError) -> Self {
+        match error {
+            RotatorError::Limit => Self::LimitExceeded,
+            RotatorError::ContactBusy { .. } => Self::ContactBusy,
+            RotatorError::File(_) | RotatorError::Content | RotatorError::Closed => Self::Internal,
+            _ => Self::RotationRefused,
+        }
+    }
+}
+
 /// A refused change of the keys a running host admits.
 impl From<&AccessError> for ErrorCode {
     fn from(error: &AccessError) -> Self {
@@ -133,6 +147,7 @@ mod tests {
             (ModelError::TooManyAddresses, ErrorCode::LimitExceeded),
             (ModelError::TooManyContacts, ErrorCode::LimitExceeded),
             (ModelError::TooManyKeys, ErrorCode::LimitExceeded),
+            (ModelError::TooManyCutMarks, ErrorCode::LimitExceeded),
             (
                 ModelError::UnknownAddress(address),
                 ErrorCode::UnknownAddress,
@@ -196,6 +211,22 @@ mod tests {
             (PictureError::SeveralCodes, ErrorCode::SeveralAddresses),
             (not_ours, ErrorCode::InvalidShareCode),
             (PictureError::NotDrawn, ErrorCode::Internal),
+        ] {
+            assert_eq!(ErrorCode::from(&error), code, "{error}");
+        }
+    }
+
+    #[test]
+    fn journal_refusals_have_their_codes() {
+        for (error, code) in [
+            (RotatorError::Limit, ErrorCode::LimitExceeded),
+            (
+                RotatorError::ContactBusy { position: 0 },
+                ErrorCode::ContactBusy,
+            ),
+            (RotatorError::Closed, ErrorCode::Internal),
+            (RotatorError::Content, ErrorCode::Internal),
+            (RotatorError::Window, ErrorCode::RotationRefused),
         ] {
             assert_eq!(ErrorCode::from(&error), code, "{error}");
         }

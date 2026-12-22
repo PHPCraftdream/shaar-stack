@@ -1,17 +1,23 @@
 //! The contact's side of a rotation (FLEX-L4c): ask the trusted old key whether
 //! it moved, check its proof, and send the signed acceptance only after the
 //! target admitted us. Every request goes over the control channel, so it takes
-//! no data session slot and touches no lane. Nothing is stored here.
+//! no data session slot and touches no lane. Nothing is stored here. Where direct
+//! is blocked, a key-only request goes over the Yggdrasil standby (PDN-6).
 
+mod route;
 #[cfg(test)]
 mod tests;
 
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::pin::pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use tokio::sync::Notify;
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 
+use self::route::Route;
 use super::super::Domain;
 use super::desk::{MAX_PROOF_VALIDITY, acceptance_message, unix_now};
 use super::{KeyRotationProof, RotationError};
@@ -20,7 +26,6 @@ use crate::network::{
     Acceptance, Allowlist, Answer, Endpoint, FailureKind, Limits, NetworkError, Request,
     RotationOffer,
 };
-use crate::startup::facade::server::peer::Route;
 use crate::startup::facade::{Peer, PeerError, PeerTarget, SdkError};
 
 /// Most attempts of one request that [`refused_for_now`] lets through again.
@@ -32,6 +37,9 @@ const BACKOFF: Duration = Duration::from_millis(200);
 const EXCHANGE_BOUND: Duration = Duration::from_secs(20);
 /// The bound of one candidate address of a key-only destination.
 const CANDIDATE_BOUND: Duration = Duration::from_secs(10);
+/// With a standby: how long the native path, its lookup included, runs alone before the
+/// standby starts beside it.
+const NATIVE_SHARE: Duration = Duration::from_secs(10);
 /// The longest wait for the drain of a direct request's own socket: more than the 3 s
 /// that iroh grants a closing endpoint, which a shorter wait would cut and log as an error.
 const CLOSE_BOUND: Duration = Duration::from_secs(5);
@@ -152,12 +160,24 @@ impl Peer {
     /// [`Peer::connect`] does. A failed check is `SdkError::Rotation`; a failure to ask
     /// is `SdkError::Network`, `Peer` or `Closed`.
     ///
+    /// Where the Server runs Yggdrasil in `standby` and does not refuse the key, a key-only
+    /// request also goes over Yggdrasil once the native path has failed or has had 10 s
+    /// (written, not yet run). The native path goes on as before, and the first answer or
+    /// denial wins. The key need not be allowed: its binding is held for this request alone
+    /// and admits no data and nothing inbound. The answering Server must have a binding for
+    /// this Peer's key, or the standby times out. When both fail, the error is the lookup's
+    /// (`SdkError::Peer`) if it gave no candidate and Yggdrasil did not reach the
+    /// destination, `SdkError::Closed` after a stop, else that of Yggdrasil.
+    ///
     /// Bounds: the lookup of a key-only destination 30 s, the request 20 s, a Direct
-    /// socket 20 s to bind and 5 s to close. The request is attempted up to four times,
-    /// and again only after the Server's capacity close (it holds one control connection
-    /// per contact and four in all) or a connection that closed under it. At most four
-    /// rotation requests of one Peer run at once; a further one waits for its turn, and
-    /// that wait is outside these bounds.
+    /// socket 20 s to bind and 5 s to close. Yggdrasil ends 20 s after the request began,
+    /// beside the lookup where that one is still running. Native candidates that met a
+    /// capacity close beside it and all failed are walked once more after it has failed,
+    /// within another 20 s. The request is attempted up to four times, and again only after
+    /// the Server's capacity close (it holds one control connection per contact and four in
+    /// all) or a connection that closed under it. At most four rotation requests of one Peer
+    /// run at once; a further one waits for its turn, and that wait is outside these bounds.
+    /// With a standby the lookup is part of the request and of its turn.
     /// cancel-safe: a dropped call changes nothing and leaves nothing running; the old
     /// address may keep this contact's control slot for a few seconds.
     pub async fn ask_rotation(&self, old: PeerTarget) -> Result<RotationNotice, SdkError> {
@@ -179,9 +199,10 @@ impl Peer {
     ///
     /// The first step shows that `target` answers under the offered key and admits this
     /// Peer to its control channel; it takes no data session and reaches no application
-    /// handler. It does not show data admission: the target may have no free session
-    /// slot, or still hold this contact as moved. To move back to such an address, its
-    /// owner must first remove the contact's key there and allow it again.
+    /// handler. The offered key need not be allowed first, over the standby either. The step
+    /// does not show data admission: the target may have no free session slot, or still hold
+    /// this contact as moved. To move back to such an address, its owner must first remove
+    /// the contact's key there and allow it again.
     ///
     /// Record `offer.target()` before this call, and try it if `old` later refuses
     /// data: the answer can be lost after the move was recorded, and `Refused` after a
@@ -190,8 +211,10 @@ impl Peer {
     /// `old` and `target` must name the keys of the offer, and the offer must have
     /// been verified by a Peer with this key (`RotationFailure::OtherKeys`). After an
     /// error that is no `RotationFailure` the acceptance may or may not have been
-    /// recorded; calling again with the same offer is safe. The old address decides
-    /// about the window: a repeat of a recorded acceptance succeeds after it.
+    /// recorded; calling again with the same offer is safe. It learns the outcome only if
+    /// the old address still answers and, over the standby, still holds a binding for this
+    /// Peer. The old address decides about the window: a repeat of a recorded acceptance
+    /// succeeds after it.
     ///
     /// Bounds: as for [`Peer::ask_rotation`], once for `target` and once for `old`.
     /// cancel-safe: NO — a dropped call leaves nothing running, but an acceptance
@@ -206,7 +229,7 @@ impl Peer {
         if offer.contact != own || offer.old != old.key() || offer.target != target.key() {
             return Err(RotationFailure::OtherKeys.into());
         }
-        // Both routes are known before anything is asked of either.
+        // A route without a standby is known before anything is asked of either key.
         let old_route = self.route(old).await?;
         let target_route = self.route(target).await.map_err(target_failure)?;
         // An answer on the control channel means that the target admits this key.
@@ -255,6 +278,16 @@ impl Peer {
                     persist(move || dial.control_exchange(peer, address, request))
                 })
                 .await
+            }
+            Route::StandBy(dial, ygg) => {
+                let lookup = self.resolve_addresses(peer, false);
+                let send = |address: SocketAddr| {
+                    persist(move || dial.control_exchange(peer, address, request))
+                };
+                let rival = Rival::default();
+                let native = found_then_walked(lookup, send, &rival);
+                let standby = || persist(move || ygg.control_exchange(peer, request));
+                return or_stand_by(native, standby, &rival, || self.stop_asked()).await;
             }
         };
         answer.map_err(SdkError::Network)
@@ -344,6 +377,116 @@ where
         }
     }
     Err(failure)
+}
+
+/// What the native path knows of the standby beside it.
+#[derive(Default)]
+struct Rival {
+    started: AtomicBool,
+    failed: Notify,
+}
+
+/// The record candidates of `lookup`, then the [`walk`] over them. A capacity close met
+/// once the standby runs may mean that the standby holds the one control connection of this
+/// contact, so a walk that fails after one runs once more when the standby has failed.
+async fn found_then_walked<F, Fut>(
+    lookup: impl Future<Output = Result<Vec<SocketAddr>, SdkError>>,
+    send: F,
+    rival: &Rival,
+) -> Result<Answer, SdkError>
+where
+    F: Fn(SocketAddr) -> Fut,
+    Fut: Future<Output = Result<Answer, NetworkError>>,
+{
+    let addresses = lookup.await?;
+    let crowded = AtomicBool::new(false);
+    let watched = |address| {
+        let (sent, crowded) = (send(address), &crowded);
+        async move {
+            let outcome = sent.await;
+            let closed = matches!(&outcome, Err(error) if refused_for_now(*error));
+            if closed && rival.started.load(Ordering::Relaxed) {
+                crowded.store(true, Ordering::Relaxed);
+            }
+            outcome
+        }
+    };
+    let first = walk(&addresses, watched).await;
+    let denied = matches!(&first, Err(NetworkError::AccessDenied));
+    if first.is_ok() || denied || !crowded.load(Ordering::Relaxed) {
+        return first.map_err(SdkError::Network);
+    }
+    rival.failed.notified().await;
+    walk(&addresses, send).await.map_err(SdkError::Network)
+}
+
+/// `native` runs to its own end, as it would alone. `standby` starts beside it once `native`
+/// has failed or [`NATIVE_SHARE`] has passed, and ends [`EXCHANGE_BOUND`] after the call.
+/// The first answer or denial wins. When both fail, [`both_failed`] names the failure,
+/// unless `stopped` says that a stop overtook the request.
+async fn or_stand_by<F>(
+    native: impl Future<Output = Result<Answer, SdkError>>,
+    standby: impl FnOnce() -> F,
+    rival: &Rival,
+    stopped: impl FnOnce() -> bool,
+) -> Result<Answer, SdkError>
+where
+    F: Future<Output = Result<Answer, NetworkError>>,
+{
+    let denied = |error: &SdkError| matches!(error, SdkError::Network(NetworkError::AccessDenied));
+    let deadline = Instant::now() + EXCHANGE_BOUND;
+    let mut native = pin!(native);
+    let mut lost = match timeout(NATIVE_SHARE, native.as_mut()).await {
+        Ok(Err(error)) if !denied(&error) => Some(error),
+        Ok(decided) => return decided,
+        Err(_) => None,
+    };
+    rival.started.store(true, Ordering::Relaxed);
+    let mut beside = pin!(timeout_at(deadline, standby()));
+    let failure = loop {
+        tokio::select! {
+            outcome = &mut native, if lost.is_none() => match outcome {
+                Err(error) if !denied(&error) => lost = Some(error),
+                decided => return decided,
+            },
+            outcome = &mut beside => match outcome.unwrap_or(Err(NetworkError::Deadline)) {
+                Ok(answer) => return Ok(answer),
+                Err(NetworkError::AccessDenied) => {
+                    return Err(SdkError::Network(NetworkError::AccessDenied));
+                }
+                Err(error) => {
+                    rival.failed.notify_one();
+                    break error;
+                }
+            },
+        }
+    };
+    let lost = match lost {
+        Some(error) => error,
+        None => match native.await {
+            Err(error) if !denied(&error) => error,
+            decided => return decided,
+        },
+    };
+    Err(if stopped() {
+        SdkError::Closed
+    } else {
+        both_failed(lost, failure)
+    })
+}
+
+/// What a request that failed both ways reports: the lookup's miss where the standby only
+/// did not reach the destination, else the standby's failure, a local one included.
+fn both_failed(native: SdkError, standby: NetworkError) -> SdkError {
+    let unreached = matches!(
+        standby,
+        NetworkError::Deadline | NetworkError::Connect { .. } | NetworkError::Handshake { .. }
+    );
+    match native {
+        SdkError::Peer(miss) if unreached => SdkError::Peer(miss),
+        SdkError::Closed => SdkError::Closed,
+        _ => SdkError::Network(standby),
+    }
 }
 
 /// The exchange `send` makes, again after a pause while [`refused_for_now`]. Every

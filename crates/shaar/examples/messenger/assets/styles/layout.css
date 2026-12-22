@@ -100,3 +100,16 @@
   .screen { padding: 0.65rem; }
   .topbar { padding-inline: 0.6rem; }
 }
+.notices { display: flex; flex-direction: column; }
+.notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space);
+  padding-block: 0.5rem;
+  padding-inline: 0.9rem;
+  background: var(--info-bg);
+  color: var(--info-text);
+  border-block-end: 1px solid var(--border);
+  overflow-wrap: anywhere;
+}

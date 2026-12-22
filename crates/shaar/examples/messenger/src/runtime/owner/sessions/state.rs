@@ -11,6 +11,7 @@ use super::confirm::Unconfirmed;
 use super::limits::{MAX_LANES, MAX_WALKS};
 use crate::core::contacts::ContactId;
 use crate::core::proto::{Conversation, DEDUP_WINDOW, DriverCommand, MessageId};
+use crate::core::rotation::RotationId;
 use crate::core::state::AddressId;
 use crate::runtime::data::Revision;
 use crate::runtime::link::Note;
@@ -27,6 +28,8 @@ pub(super) struct Wired<S> {
 /// The task that runs a stream, as the owner sees it.
 pub(super) struct Session {
     pub(super) epoch: u64,
+    /// The address whose stream it runs; its contact may have moved since.
+    pub(super) address: AddressId,
     pub(super) commands: mpsc::Sender<DriverCommand>,
     /// Dropped to end the session at once.
     pub(super) cut: Option<oneshot::Sender<()>>,
@@ -105,6 +108,8 @@ pub(super) struct Talk<S> {
     pub(super) again: bool,
     /// The contact was removed: the entry goes once nothing runs for it.
     pub(super) gone: bool,
+    /// The current key opened and never greeted: the offered one is tried once idle.
+    pub(super) untried: bool,
 }
 
 impl<S> Talk<S> {
@@ -126,6 +131,7 @@ impl<S> Talk<S> {
             confirms: VecDeque::new(),
             again: false,
             gone: false,
+            untried: false,
         }
     }
 
@@ -145,6 +151,7 @@ impl<S> Talk<S> {
 
     /// The next trigger dials at once.
     pub(super) fn forget_attempts(&mut self) {
+        self.untried = false;
         self.again = false;
         self.asked = false;
         self.wanted = false;
@@ -183,6 +190,8 @@ pub(in crate::runtime::owner) struct SessionsState<S: Wire> {
     pub(super) dues: BTreeSet<(Instant, ContactId)>,
     /// Received texts whose records are not yet durable.
     pub(super) unconfirmed: Unconfirmed,
+    /// The session and rotation each contact was last told an offer of.
+    pub(super) signalled: HashMap<ContactId, (u64, RotationId)>,
     /// `true` while the sessions are to pass no event on.
     hold: watch::Sender<bool>,
     /// Sessions started so far.
@@ -201,6 +210,7 @@ impl<S: Wire> SessionsState<S> {
             running: HashMap::new(),
             dues: BTreeSet::new(),
             unconfirmed: Unconfirmed::default(),
+            signalled: HashMap::new(),
             hold: watch::Sender::new(false),
             started: 0,
             stopped: false,
@@ -364,10 +374,10 @@ impl<S: Wire> SessionsState<S> {
     /// Whether a lane of the address is on its way to being freed.
     pub(super) fn freeing(&self, address: AddressId) -> bool {
         self.talks.values().any(|talk| {
-            let leaving = |session: &Session| session.dialed && session.ending;
-            talk.address == address
-                && (matches!(talk.dial, Dial::Releasing)
-                    || talk.session.as_ref().is_some_and(leaving))
+            let leaving =
+                |session: &Session| session.address == address && session.dialed && session.ending;
+            (talk.address == address && matches!(talk.dial, Dial::Releasing))
+                || talk.session.as_ref().is_some_and(leaving)
         })
     }
 

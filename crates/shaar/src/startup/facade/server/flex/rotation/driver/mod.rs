@@ -34,12 +34,13 @@ use self::host::{HostEffects, JournalLock};
 use self::view::Board;
 use super::desk::{Clock, unix_now};
 use super::run::{
-    EffectError, FileError, JournalError, JournalHandle, QUEUE, RunError, SystemDisk,
+    EffectError, FileError, JournalAt, JournalError, JournalHandle, QUEUE, RunError, SystemDisk,
 };
 use crate::identity::PeerKey;
 use crate::network::RotationOfferError;
 use crate::{AccessError, RotationPlan, ServerBuilder, SessionClose};
 
+pub use super::run::JournalSeal;
 pub use host::{RotationHost, TargetFailure, TargetRequest, TargetServer};
 pub use view::{
     ContactProgress, GroupFailure, GroupStatus, RotationStage, RotationStatus, RotationView,
@@ -195,29 +196,49 @@ impl fmt::Debug for Rotator {
 
 impl Rotator {
     /// Opens the journal at `path`, creating none until the first change, for the
-    /// Servers of `host`. An invalid file is refused and left as it is.
+    /// Servers of `host`. An invalid file, a sealed one included, is refused and
+    /// left as it is.
     /// cancel-safe: YES — a dropped call releases the file.
     pub async fn open(
         path: impl Into<PathBuf>,
         host: impl RotationHost,
     ) -> Result<Self, RotatorError> {
-        Self::with_clock(path.into(), Arc::new(host), Arc::new(unix_now)).await
+        let path: PathBuf = path.into();
+        Self::with_clock(path, Arc::new(host), Arc::new(unix_now)).await
+    }
+
+    /// [`Rotator::open`] for a journal that is sealed on disk: the file and the
+    /// staged `<file>.new` hold only what `seal` made, so no key can be read there
+    /// without it. A plain journal, one of another seal and a damaged file are
+    /// [`RotatorError::Content`] and left as they are; nothing converts a plain
+    /// journal. A seal that fails is a failed write: [`RotatorError::File`].
+    /// cancel-safe: YES — a dropped call releases the file.
+    pub async fn open_sealed(
+        path: impl Into<PathBuf>,
+        host: impl RotationHost,
+        seal: impl JournalSeal,
+    ) -> Result<Self, RotatorError> {
+        let at = JournalAt {
+            path: path.into(),
+            seal: Some(Arc::new(seal)),
+        };
+        Self::with_clock(at, Arc::new(host), Arc::new(unix_now)).await
     }
 
     async fn with_clock(
-        path: PathBuf,
+        at: impl Into<JournalAt>,
         host: Arc<dyn RotationHost>,
         clock: Clock,
     ) -> Result<Self, RotatorError> {
-        let locked = path.clone();
+        let at: JournalAt = at.into();
+        let locked = at.path.clone();
         let lock = tokio::task::spawn_blocking(move || JournalLock::take(&locked))
             .await
             .map_err(|_| RotatorError::File(io::ErrorKind::Other))??;
         let board = Arc::new(Board::new(host, Arc::clone(&clock)));
         let effects = HostEffects::new(Arc::clone(&board), lock);
         let (handle, task) =
-            JournalHandle::start(path, Arc::new(SystemDisk), Box::new(effects), clock, QUEUE)
-                .await?;
+            JournalHandle::start(at, Arc::new(SystemDisk), Box::new(effects), clock, QUEUE).await?;
         board.written(&handle.snapshot().await?);
         Ok(Self {
             handle,
@@ -230,8 +251,10 @@ impl Rotator {
     /// the journal (it replaces `rotation_confirm`), restores the offered and moved
     /// contacts that are in its allow list, and keeps the hard-cut ones out of that
     /// list. Call it for every start of a source, just before the start: it reads
-    /// the journal as it is now. A `rotation_confirm` after it would lose the
-    /// recorded consent, so the build of such a builder is refused.
+    /// the journal as it is now, and a later [`Rotator::lift_cut`] or
+    /// [`Rotator::forget`] gives no key back to the builder's list. A
+    /// `rotation_confirm` after it would lose the recorded consent, so the build of
+    /// such a builder is refused.
     ///
     /// The open offers are restored without the publish gate of
     /// [`Rotator::advance`]. That is harmless, because a contact asks the target
@@ -292,8 +315,8 @@ impl Rotator {
 
     /// The hard cut of an offered or moved contact from the old key: records it and
     /// removes the key from the source, which [`Rotator::attach`] repeats at every
-    /// later start. It concerns the old key only: a contact that had moved stays a
-    /// contact of its target.
+    /// later start, until [`Rotator::lift_cut`]. It concerns the old key only: a
+    /// contact that had moved stays a contact of its target.
     /// cancel-safe: NO — see [`Rotator::cancel`].
     pub async fn cut(
         &self,
@@ -302,6 +325,37 @@ impl Rotator {
         close: SessionClose,
     ) -> Result<(), RotatorError> {
         Ok(self.handle.cut(id, contact, close).await?)
+    }
+
+    /// Lifts the hard cut of a contact that was only offered: its entry becomes
+    /// cancelled, so [`Rotator::attach`] keeps its key in the list again and
+    /// [`Rotator::begin`] takes it. Nobody is admitted and nothing is offered: a
+    /// running source that left the key out needs `ServerControl::allow_key`. A
+    /// contact that is not cut stays as it is. The cut of a moved contact is final:
+    /// `ContactNotActive`.
+    /// cancel-safe: NO — it may be recorded; repeat the call.
+    pub async fn lift_cut(&self, id: [u8; 16], contact: PeerKey) -> Result<(), RotatorError> {
+        Ok(self.handle.lift_cut(id, contact).await?)
+    }
+
+    /// Gives the running Server of `source` what the journal records of `contacts`:
+    /// the open offer or the move, also the move of a contact that was cut from the
+    /// old key afterwards. A Server drops the rotation of a key that leaves its allow
+    /// list, and [`Rotator::attach`] restores the listed keys only, so call this after
+    /// `ServerControl::allow_key`. The two steps are not one: until this call takes
+    /// effect the contact's key can open a data session on the old address, also one
+    /// that had moved, and the mark does not close that session.
+    ///
+    /// The journal is only read, and nobody is admitted. A contact without a recorded
+    /// offer or move changes nothing, as does a rotation the Server holds, except that
+    /// a recorded move marks an offer of the same rotation and target. A source that
+    /// does not run is `Ok`. An offered or moved contact that the Server does not
+    /// admit is `Offer(NotActive)`, and the others are still done; a cut one that is
+    /// not admitted is no error. Pass all contacts in one call: it is one command of
+    /// the journal, whose queue is bounded, and a full queue is `Busy`.
+    /// cancel-safe: NO — it may still be applied; repeat the call.
+    pub async fn reapply(&self, source: PeerKey, contacts: &[PeerKey]) -> Result<(), RotatorError> {
+        Ok(self.handle.reapply(source, contacts.to_vec()).await?)
     }
 
     /// Drops a finished rotation from the journal. Its moved contacts are no longer

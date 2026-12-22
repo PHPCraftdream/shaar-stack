@@ -6,7 +6,6 @@
 
 use std::fmt;
 use std::io;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use tokio::sync::mpsc::error::TrySendError;
@@ -14,10 +13,10 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use super::super::desk::Clock;
-use super::file::{Disk, FileError, JournalFile, Step};
+use super::file::{Disk, FileError, JournalAt, JournalFile, Step};
 use super::record::{Journal, JournalError, MemberState, RotationId};
 use crate::identity::PeerKey;
-use crate::network::{RotationOffer, RotationOfferError};
+use crate::network::{RotationOffer, RotationOfferError, RotationPhase};
 use crate::{AccessError, RotationConfirm, RotationPlan, SessionClose};
 
 /// How many commands may wait for the owner.
@@ -48,6 +47,16 @@ pub(crate) trait Effects: Send + 'static {
         contact: PeerKey,
         close: SessionClose,
     ) -> Result<(), AccessError>;
+
+    /// Puts the recorded offer or move of `contact` back into the live table of a
+    /// Server that lost it.
+    fn reapply(
+        &self,
+        source: PeerKey,
+        contact: PeerKey,
+        offer: RotationOffer,
+        phase: RotationPhase,
+    ) -> Result<(), RotationOfferError>;
 
     /// The record says durably that `contact` moved: the live Server is told, so a
     /// lost answer of the hook strands nobody.
@@ -139,6 +148,16 @@ enum Command {
         id: RotationId,
         reply: Reply,
     },
+    LiftCut {
+        id: RotationId,
+        contact: PeerKey,
+        reply: Reply,
+    },
+    Reapply {
+        source: PeerKey,
+        contacts: Vec<PeerKey>,
+        reply: Reply,
+    },
     Snapshot {
         reply: oneshot::Sender<Arc<Journal>>,
     },
@@ -159,13 +178,14 @@ impl JournalHandle {
     /// queue of `queue` commands, at least 1. The task ends once every handle and
     /// hook is dropped.
     pub(crate) async fn start(
-        path: PathBuf,
+        at: impl Into<JournalAt>,
         disk: Arc<dyn Disk>,
         effects: Box<dyn Effects>,
         clock: Clock,
         queue: usize,
     ) -> Result<(Self, JoinHandle<()>), FileError> {
-        let opened = tokio::task::spawn_blocking(move || JournalFile::open(path, disk)).await;
+        let at: JournalAt = at.into();
+        let opened = tokio::task::spawn_blocking(move || JournalFile::open(at, disk)).await;
         let (file, journal) =
             opened.map_err(|_| FileError::Io(Step::Read, io::ErrorKind::Other))??;
         let (commands, received) = mpsc::channel(queue);
@@ -241,6 +261,27 @@ impl JournalHandle {
     /// must have dropped them from its own contact list before.
     pub(crate) async fn forget(&self, id: RotationId) -> Result<(), RunError> {
         self.call(|reply| Command::Forget { id, reply }).await?
+    }
+
+    /// Records that the cut of an offered `contact` is lifted; no effect follows.
+    pub(crate) async fn lift_cut(&self, id: RotationId, contact: PeerKey) -> Result<(), RunError> {
+        self.call(|reply| Command::LiftCut { id, contact, reply })
+            .await?
+    }
+
+    /// Puts what the record holds of `contacts` back on the Server of `source`;
+    /// nothing is written. One command, however many contacts.
+    pub(crate) async fn reapply(
+        &self,
+        source: PeerKey,
+        contacts: Vec<PeerKey>,
+    ) -> Result<(), RunError> {
+        self.call(|reply| Command::Reapply {
+            source,
+            contacts,
+            reply,
+        })
+        .await?
     }
 
     /// The record as last written.
@@ -390,6 +431,17 @@ impl Owner {
                 let next = self.journal.forget(id, (self.clock)());
                 let _ = reply.send(self.commit(next).await);
             }
+            Command::LiftCut { id, contact, reply } => {
+                let next = self.journal.lift_cut(id, contact);
+                let _ = reply.send(self.commit(next).await);
+            }
+            Command::Reapply {
+                source,
+                contacts,
+                reply,
+            } => {
+                let _ = reply.send(self.reapply(source, contacts));
+            }
             Command::Snapshot { reply } => {
                 let _ = reply.send(Arc::clone(&self.journal));
             }
@@ -454,6 +506,29 @@ impl Owner {
         for (contact, offer) in self.journal.offers(source, (self.clock)()) {
             if offer.rotation_id == id {
                 done = done.and(rotated(self.effects.offer(source, contact, offer)));
+            }
+        }
+        done
+    }
+
+    /// Reapplies the recorded ones of `contacts`: the offered and the moved, and as
+    /// moved those cut after they moved, which have not moved back. The first failure
+    /// is the answer, and the others are still done; a cut one that is not admitted
+    /// is as its cut left it.
+    fn reapply(&self, source: PeerKey, mut contacts: Vec<PeerKey>) -> Result<(), RunError> {
+        contacts.sort_unstable();
+        let mut done = Ok(());
+        for (contact, offer, state) in self.journal.recorded(source) {
+            if contacts.binary_search(&contact).is_err() {
+                continue;
+            }
+            let phase = match state {
+                MemberState::Offered => RotationPhase::Offered,
+                _ => RotationPhase::Moved,
+            };
+            match self.effects.reapply(source, contact, offer, phase) {
+                Err(RotationOfferError::NotActive) if state == MemberState::MovedCut => {}
+                applied => done = done.and(rotated(applied)),
             }
         }
         done

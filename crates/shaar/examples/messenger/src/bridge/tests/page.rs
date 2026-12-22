@@ -21,6 +21,7 @@ const SCRIPTS: &[(&str, &str)] = assets![
     "scripts/screens/contacts.js",
     "scripts/screens/conversation.js",
     "scripts/screens/rotation.js",
+    "scripts/screens/rotation_progress.js",
     "scripts/screens/share.js",
     "scripts/strings/en.js",
     "scripts/strings/he.js",
@@ -200,6 +201,8 @@ fn is_name(text: &str) -> bool {
 fn sample(field: &str) -> &'static str {
     match field {
         "address_id" | "contact_id" => r#""1""#,
+        "rotation_id" => r#""0a""#,
+        "contact_ids" => r#"["1"]"#,
         "name" => r#""Ada""#,
         "code" => r#""shaar-x""#,
         "message_id" | "before" => r#""00112233445566778899aabbccddeeff""#,
@@ -247,7 +250,7 @@ fn the_page_sends_exactly_the_fields_of_the_bridge_commands() {
             added.extend(assigned.filter(|field| is_name(field)));
         }
     }
-    assert_eq!(sent.len(), 20, "{sent:?}");
+    assert_eq!(sent.len(), 24, "{sent:?}");
     assert_eq!(groupings.len(), 3, "{groupings:?}");
     // The one field a script adds after the literal.
     assert_eq!(added, ["before"]);
@@ -270,17 +273,19 @@ fn the_page_handles_exactly_the_events_of_the_bridge() {
         .collect();
     let events = [
         "addresses",
+        "contact_followed",
+        "contact_moved",
         "contacts",
         "conversation",
         "error",
         "message_state",
         "rotation_preview",
+        "rotations",
         "share_code",
         "share_imported",
     ];
-    assert_eq!(handled.len(), 8, "{handled:?}");
     assert_eq!(handled, BTreeSet::from(events));
-    for name in handled {
+    for name in events {
         let refusal = decode_event(&format!(r#"{{"type":"{name}"}}"#));
         assert_eq!(refusal, Err(ErrorCode::MissingField), "{name}");
     }
@@ -302,7 +307,7 @@ fn every_error_code_has_a_text() {
             .clone()
             .all(|code| ErrorCode::from_code(code).is_some())
     );
-    assert_eq!(codes.count(), 26, "one text for each code of the bridge");
+    assert_eq!(codes.count(), 30, "one text for each code of the bridge");
 }
 
 #[test]

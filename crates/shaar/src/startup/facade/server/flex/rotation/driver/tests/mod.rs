@@ -1,12 +1,16 @@
 //! FLEX-L8c: the rotation driver over a scripted host whose Servers are control
 //! handles without a socket, and on loopback over real Servers.
 //!
-//! Identities of these files start with the bytes `l8cD`; the loopback test uses
-//! tags from 0x100, so that parallel tests never share a live Server key.
+//! Identities of these files start with the bytes `l8cD`; the tests over real
+//! Servers use tags from 0x100, so that parallel tests never share a live Server
+//! key.
 
 mod advance;
+mod composed;
 mod journey;
 mod loopback;
+mod restore;
+mod seal;
 
 use std::collections::HashMap;
 use std::future::Future;

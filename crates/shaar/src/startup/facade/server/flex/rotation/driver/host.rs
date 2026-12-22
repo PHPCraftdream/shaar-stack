@@ -13,7 +13,7 @@ use super::super::run::{Effects, Journal, RotationId};
 use super::RotatorError;
 use super::view::Board;
 use crate::identity::PeerKey;
-use crate::network::{RotationOffer, RotationOfferError};
+use crate::network::{RotationOffer, RotationOfferError, RotationPhase};
 use crate::{AccessError, ServerControl, SessionClose};
 
 /// The Servers of one program, as its [`Rotator`](crate::Rotator) sees them.
@@ -40,6 +40,12 @@ pub trait RotationHost: Send + Sync + 'static {
     /// at most 16. A Server with a network gives the relay carrier only to start
     /// keys with a place, and hole punching and Yggdrasil standby only to the keys
     /// that hold a place then: a contact beyond the 16 reaches it over native QUIC only.
+    ///
+    /// The publish gate opens a Server started with
+    /// [`ServerBuilder::start_paused`](crate::ServerBuilder::start_paused). One
+    /// that the program paused with
+    /// [`ServerControl::pause`](crate::ServerControl::pause) stays paused, and its
+    /// group fails with [`GroupFailure::Gate`](crate::GroupFailure::Gate).
     fn target(
         &self,
         request: TargetRequest,
@@ -146,6 +152,18 @@ impl Effects for HostEffects {
             .host
             .source(source)
             .map_or(Ok(()), |server| server.remove_key(contact, close))
+    }
+
+    fn reapply(
+        &self,
+        source: PeerKey,
+        contact: PeerKey,
+        offer: RotationOffer,
+        phase: RotationPhase,
+    ) -> Result<(), RotationOfferError> {
+        self.board.host.source(source).map_or(Ok(()), |server| {
+            server.reapply_rotation(contact, offer, phase)
+        })
     }
 
     fn moved(&self, source: PeerKey, contact: PeerKey, offer: RotationOffer) {

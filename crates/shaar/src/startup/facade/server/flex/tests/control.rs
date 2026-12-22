@@ -186,6 +186,35 @@ fn the_control_cell_follows_the_pause_resume_and_stop_table() {
 }
 
 #[test]
+fn a_call_of_pause_holds_the_cell_until_a_resume() {
+    let refused = Err(ControlError::State(ServingState::Paused));
+    // Born paused: only started so, and not held.
+    let cell = ControlCell::paused(AdmissionGate::closed(), Allowlist::default());
+    assert!(!cell.held());
+    assert_eq!(cell.resume_unheld(), Ok(()));
+    assert_eq!(cell.state(), ServingState::Serving);
+    // A pause from Serving holds.
+    assert_eq!(cell.pause(), Ok(()));
+    assert_eq!(cell.resume_unheld(), refused);
+    assert_eq!(cell.state(), ServingState::Paused);
+    assert!(!cell.admission_open());
+    assert_eq!(cell.resume(), Ok(()));
+    assert!(!cell.held());
+    assert!(cell.admission_open());
+    // So does a pause of a Server that is paused already.
+    let born = ControlCell::paused(AdmissionGate::closed(), Allowlist::default());
+    let mut events = born.events();
+    assert_eq!(born.pause(), Ok(()));
+    assert!(matches!(events.try_recv(), Err(TryRecvError::Empty)));
+    assert_eq!(born.resume_unheld(), refused);
+    assert!(!born.admission_open());
+    assert_eq!(born.resume(), Ok(()));
+    assert!(!born.held());
+    born.request_stop();
+    assert_eq!(born.resume_unheld(), Err(ControlError::Closed));
+}
+
+#[test]
 fn the_event_stream_is_bounded_and_reports_lag() {
     let cell = ControlCell::new(AdmissionGate::new(), Allowlist::default());
     let mut events = cell.events();

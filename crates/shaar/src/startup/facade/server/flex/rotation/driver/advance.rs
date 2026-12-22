@@ -42,7 +42,11 @@ impl Rotator {
     /// Before anything was offered: asks the host for the target of every group,
     /// admits the group's contacts on it and passes the publish gate, which
     /// resumes the Server and waits, at most 60 s, until its record is published.
-    /// Only when every group passed, all offers are recorded in one write and then
+    /// The gate opens a Server that was only started paused, and not one that a
+    /// call of [`ServerControl::pause`](crate::ServerControl::pause) holds, also
+    /// when that call came after the host's answer: its group fails with
+    /// `GroupFailure::Gate(ControlError::State(ServingState::Paused))` until the
+    /// program resumes it. Only when every group passed, all offers are recorded in one write and then
     /// given to the source. Otherwise nothing is offered, the view names the failed
     /// groups and the call is `Targets`: repeat it, or cancel their contacts.
     ///
@@ -176,7 +180,7 @@ impl Rotator {
                 return Err(GroupFailure::Refused);
             }
         }
-        timeout(GATE_BOUND, server.control.resume())
+        timeout(GATE_BOUND, server.control.resume_unheld())
             .await
             .map_err(|_| GroupFailure::Timeout)?
             .map_err(GroupFailure::Gate)?;

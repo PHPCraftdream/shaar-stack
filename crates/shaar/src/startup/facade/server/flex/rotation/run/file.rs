@@ -1,7 +1,7 @@
 //! The file of the rotation journal (FLEX-L8b): a bounded read that never changes
-//! an invalid file, and an owner-only replacement through `<file>.new`. Every call
-//! blocks: the owner runs it on a blocking thread. One owner per file; nothing
-//! here locks it against another process.
+//! an invalid file, and an owner-only replacement through `<file>.new`, plain or
+//! sealed. Every call blocks: the owner runs it on a blocking thread. One owner per
+//! file; nothing here locks it against another process.
 
 use std::fmt;
 use std::fs::{self, File};
@@ -11,12 +11,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::record::{Journal, JournalError, MAX_DOCUMENT_BYTES};
+use super::seal::{JournalSeal, MAX_SEALED_BYTES, open_file, seal_file};
 use crate::identity::{IdentityError, open_private_new};
 
 /// The step of the file work that failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Step {
     Read,
+    Seal,
     Remove,
     Create,
     Write,
@@ -29,6 +31,7 @@ impl fmt::Display for Step {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Read => "read",
+            Self::Seal => "seal",
             Self::Remove => "removal of the staged file",
             Self::Create => "creation of the staged file",
             Self::Write => "write",
@@ -117,9 +120,23 @@ pub(crate) struct SystemDisk;
 
 impl Disk for SystemDisk {}
 
+/// Where a journal is and, for a sealed one, its seal.
+pub(crate) struct JournalAt {
+    pub(crate) path: PathBuf,
+    pub(crate) seal: Option<Arc<dyn JournalSeal>>,
+}
+
+/// A plain journal.
+impl From<PathBuf> for JournalAt {
+    fn from(path: PathBuf) -> Self {
+        Self { path, seal: None }
+    }
+}
+
 /// The journal file of one owner.
 pub(crate) struct JournalFile {
     path: PathBuf,
+    seal: Option<Arc<dyn JournalSeal>>,
     staged: PathBuf,
     disk: Arc<dyn Disk>,
     /// The staged file could not be removed: it is removed before the next create.
@@ -131,7 +148,11 @@ impl JournalFile {
     /// missing file is the empty journal. The file itself is never changed here.
     /// A symbolic link is followed once, here; a path that is not a regular file
     /// is refused before it is opened.
-    pub(crate) fn open(path: PathBuf, disk: Arc<dyn Disk>) -> Result<(Self, Journal), FileError> {
+    pub(crate) fn open(
+        at: impl Into<JournalAt>,
+        disk: Arc<dyn Disk>,
+    ) -> Result<(Self, Journal), FileError> {
+        let JournalAt { path, seal } = at.into();
         let path = regular_target(path)?;
         let mut staged = path
             .file_name()
@@ -141,6 +162,7 @@ impl JournalFile {
         let file = Self {
             staged: path.with_file_name(staged),
             path,
+            seal,
             disk,
             leftover: AtomicBool::new(false),
         };
@@ -153,7 +175,12 @@ impl JournalFile {
     /// content stands; a failed directory sync leaves the new content in place,
     /// not known to be durable.
     pub(crate) fn replace(&self, journal: &Journal) -> Result<(), FileError> {
-        let text = journal.encode().map_err(FileError::Content)?;
+        let mut bytes = journal.encode().map_err(FileError::Content)?.into_bytes();
+        // Before any file work: a failed seal leaves the disk as it is.
+        if let Some(seal) = &self.seal {
+            bytes = seal_file(seal.as_ref(), &bytes)
+                .ok_or(FileError::Io(Step::Seal, io::ErrorKind::Other))?;
+        }
         if self.leftover.load(Ordering::Relaxed) {
             self.remove_staged()?;
         }
@@ -163,7 +190,7 @@ impl JournalFile {
             .map_err(failed(Step::Create))?;
         // Set until the rename: a panic below must not leave the next create blocked.
         self.leftover.store(true, Ordering::Relaxed);
-        let renamed = self.fill(file, text.as_bytes()).and_then(|()| {
+        let renamed = self.fill(file, &bytes).and_then(|()| {
             self.disk
                 .rename(&self.staged, &self.path)
                 .map_err(failed(Step::Rename))
@@ -191,12 +218,20 @@ impl JournalFile {
             }
             Err(error) => return Err(failed(Step::Read)(error)),
         };
+        let limit = match self.seal {
+            Some(_) => MAX_SEALED_BYTES,
+            None => MAX_DOCUMENT_BYTES,
+        };
         let mut bytes = Vec::new();
-        file.take(MAX_DOCUMENT_BYTES as u64 + 1)
+        file.take(limit as u64 + 1)
             .read_to_end(&mut bytes)
             .map_err(failed(Step::Read))?;
-        if bytes.len() > MAX_DOCUMENT_BYTES {
+        if bytes.len() > limit {
             return Err(FileError::Content(JournalError::TooLarge));
+        }
+        if let Some(seal) = &self.seal {
+            bytes =
+                open_file(seal.as_ref(), &bytes).ok_or(FileError::Content(JournalError::Sealed))?;
         }
         let text =
             std::str::from_utf8(&bytes).map_err(|_| FileError::Content(JournalError::Malformed))?;

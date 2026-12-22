@@ -242,6 +242,18 @@ impl Allowlist {
         at.is_ok_and(|at| table.entries[at].access == KeyAccess::Active)
     }
 
+    /// Whether the key held as bytes is present and [`KeyAccess::Refused`].
+    pub(crate) fn refuses(&self, key: &[u8; 32]) -> bool {
+        let table = self
+            .table
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let at = table
+            .entries
+            .binary_search_by(|entry| entry.key.as_bytes().cmp(key));
+        at.is_ok_and(|at| table.entries[at].access == KeyAccess::Refused)
+    }
+
     /// Owned snapshot of the [`KeyAccess::Active`] keys in ascending order,
     /// for the start-time identity checks and Ping replies of every listed key.
     pub(crate) fn keys(&self) -> std::vec::IntoIter<PeerKey> {

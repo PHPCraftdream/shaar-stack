@@ -140,13 +140,22 @@ record per live address; redirecting contacts per address 64/256; contacts per r
   group, and makes a repeated `resume` answer `Ok` only for a published record. After the review of L8c (written, not yet run): a cut concerns the old key
   only, so a contact cut after it moved stays one of its target's; the publish gate is bounded above the
   publisher's own bound; a `resume` with no address to publish fails. L8d (the publish gate of a
-  composed target on a DHT fixture) is not written.
+  composed target on a DHT fixture, `rotation/driver/tests/composed.rs`) is written, not yet run.
   L9 is split (2026-12-22). L9a (`Peer` and its companions at the crate root, `AllowList::MAX_ENTRIES`, the live
   limits in the planner), L9b (`Peer::start_with_limit`, 1 to 32 destinations, 16 by default), L9c (the example
   `crates/shaar/examples/contacts.rs`: keys, contacts, a rotation of one contact, a restart) and L9d (the SDK guide
   walkthrough and one table of bounds) are written, not yet run. With them a Direct lane whose session was closed
   as denied ends, answers the denial and is rebuilt by the next open. L9e (a registry that hands out dialing
   addresses) is dropped (2026-12-22): one `Peer` per address covers it, and it advances no scenario step.
+- Messenger key change (2026-12-22), written with both sides: the changing side and the contact that follows.
+  Changes from the first design, each found by review: the offered key is a saved pending target, not admitted or
+  attributed, until the move is accepted or the new key greets (admitting it first let a contact name another
+  person's key); only the old key's own word drops a saved offer; the earlier keys of a contact go after the first
+  success by the new one; a contact that is let back gets its open offer again, since the SDK drops the offer of a
+  removed key; there is no let back for a contact that has moved. Remaining: an accepted contact can still name a
+  key whose owner also admits us (a countersignature of the target is a later protocol change). The SDK calls for the
+  two gaps the reviews found, `Rotator::lift_cut` and `Rotator::reapply`, are written, not yet run; a contact that was
+  cut after it had moved stays final.
 - L5 was split (2026-12-22) into L5a, DELIVERED: the process-wide key lease (one live facade Server per key in the
   process, `AddressError::KeyInUse` refused before any bind, generation claim or budget side effect, released by the role
   task tail before `wait()`/`shutdown()` return, also on failed/dropped/panicked starts) and L5b: the thin

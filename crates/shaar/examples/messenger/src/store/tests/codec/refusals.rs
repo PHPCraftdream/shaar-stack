@@ -2,6 +2,7 @@
 //! oversized texts, padding, order, counts and changes that do not fit.
 
 use super::*;
+use crate::core::state::MAX_CUT_MARKS;
 use crate::store::journal::{MAX_FRAME_CHANGES, MAX_PARTS, MAX_REMOVED_KEYS};
 
 #[test]
@@ -68,8 +69,7 @@ fn padded(json: &str) -> Vec<u8> {
     plain
 }
 
-const EMPTY_END: &str =
-    r#"{"end":{"parts":0,"model":false,"addresses":0,"contacts":0,"removed_keys":0,"messages":0}}"#;
+const EMPTY_END: &str = r#"{"end":{"parts":0,"model":false,"addresses":0,"contacts":0,"cuts":0,"rotations_expected":false,"removed_keys":0,"messages":0}}"#;
 const MODEL: &str = r#"{"key_limit":{"version":1,"limit":8}}"#;
 
 /// Reads `plain` as the first batch after an empty snapshot.
@@ -120,7 +120,7 @@ fn unknown_fields_kinds_and_values_are_refused() {
         r#"{"batch":{"ops":[],"x":1}}"#,
         r#"{"batch":{"ops":[]},"x":1}"#,
         r#"{"part":{"n":0,"ops":[],"x":1}}"#,
-        r#"{"end":{"parts":0,"model":false,"addresses":0,"contacts":0,"removed_keys":0,"messages":0,"x":1}}"#,
+        r#"{"end":{"parts":0,"model":false,"addresses":0,"contacts":0,"cuts":0,"rotations_expected":false,"removed_keys":0,"messages":0,"x":1}}"#,
     ] {
         let read = after_end(&padded(plain));
         assert_eq!(read, Err(CodecError::Malformed), "{plain}");
@@ -365,4 +365,63 @@ fn the_reader_bounds_addresses_contacts_removed_keys_and_parts() {
         assert_eq!(replay.read(&part(n)), Ok(()));
     }
     assert_eq!(replay.read(&part(MAX_PARTS)), Err(CodecError::TooLarge));
+}
+
+#[test]
+fn cut_marks_are_bounded_and_checked() {
+    let key = key(1);
+    let put = |address: usize, state: &str| {
+        format!(r#"{{"cut_put":{{"address":{address},"key":"{key}","state":"{state}"}}}}"#)
+    };
+    let remove = format!(r#"{{"cut_remove":{{"address":1,"key":"{key}"}}}}"#);
+    let flag = r#"{"rotations_expected":true}"#;
+    let all = [MODEL, &put(1, "cut"), &put(1, "let_back"), &remove, flag].join(",");
+    assert_eq!(batch(&all), Ok(()));
+    for bad in [
+        put(1, "other"),
+        put(1, "cut").replace(":{", r#":{"x":1,"#),
+        r#"{"cut_remove":{"address":1,"key":"00"}}"#.to_owned(),
+        r#"{"rotations_expected":1}"#.to_owned(),
+    ] {
+        let ops = format!("{MODEL},{bad}");
+        assert_eq!(batch(&ops), Err(CodecError::Malformed), "{bad}");
+    }
+    // Before a model, or a mark that is not held.
+    for ops in [put(1, "cut"), flag.to_owned(), format!("{MODEL},{remove}")] {
+        assert_eq!(batch(&ops), Err(CodecError::Refused), "{ops}");
+    }
+
+    let mut marks: Vec<CutMark> = (0..=MAX_CUT_MARKS as u64)
+        .map(|address| CutMark {
+            address: AddressId::new(address),
+            key,
+            state: CutState::Cut,
+        })
+        .collect();
+    let append = |cuts: &[CutMark]| {
+        let snapshot = Snapshot {
+            cuts: cuts.to_vec(),
+            ..model(Vec::new(), Vec::new())
+        };
+        Mirror::default()
+            .append(vec![Record::Model(snapshot)])
+            .err()
+    };
+    assert_eq!(append(&marks), Some(CodecError::TooLarge));
+    marks.pop();
+    assert_eq!(append(&marks), None);
+    marks.swap(0, 1);
+    assert_eq!(append(&marks), Some(CodecError::Refused));
+
+    let mut replay = Replay::default();
+    replay.read(&padded(EMPTY_END)).unwrap();
+    let joined =
+        |ops: Vec<String>| padded(&format!(r#"{{"batch":{{"ops":[{}]}}}}"#, ops.join(",")));
+    replay.read(&joined(vec![MODEL.to_owned()])).unwrap();
+    let full = joined((0..MAX_CUT_MARKS).map(|n| put(n, "cut")).collect());
+    assert_eq!(replay.read(&full), Ok(()));
+    // One held already may be put again.
+    assert_eq!(replay.read(&joined(vec![put(0, "let_back")])), Ok(()));
+    let above = joined(vec![put(MAX_CUT_MARKS, "cut")]);
+    assert_eq!(replay.read(&above), Err(CodecError::TooLarge));
 }

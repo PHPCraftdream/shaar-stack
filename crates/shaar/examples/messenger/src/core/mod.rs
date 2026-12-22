@@ -9,6 +9,7 @@ mod model_tests;
 use std::fmt;
 
 pub mod proto;
+pub mod rotation;
 pub mod share;
 
 /// Shortest allowed display name, counted in characters after trimming.

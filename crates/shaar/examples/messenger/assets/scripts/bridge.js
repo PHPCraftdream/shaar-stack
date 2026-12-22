@@ -6,10 +6,12 @@ const listeners = new Set();
 let counter = 0;
 
 export class BridgeError extends Error {
-  constructor(code) {
+  constructor(code, contactId) {
     super(String(code));
     this.name = 'BridgeError';
     this.code = String(code);
+    // The contact a refusal is about, when it names one.
+    this.contactId = typeof contactId === 'string' ? contactId : null;
   }
 }
 
@@ -75,7 +77,8 @@ function settle(event) {
   pending.delete(event.id);
   window.clearTimeout(entry.timer);
   if (event.type === 'error') {
-    entry.reject(new BridgeError(typeof event.code === 'string' ? event.code : 'internal'));
+    const code = typeof event.code === 'string' ? event.code : 'internal';
+    entry.reject(new BridgeError(code, event.contact_id));
   } else {
     entry.resolve(event);
   }

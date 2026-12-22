@@ -35,7 +35,8 @@
 //! on the next open. [`Peer::forget`] releases one destination lane.
 //!
 //! A Peer also asks a destination whether it moved to another key and accepts that
-//! move (`flex::rotation::client`), over the same routes and outside the lanes.
+//! move (`flex::rotation::client`), over the same routes and the Yggdrasil standby,
+//! outside the lanes.
 //!
 //! Error selection: the Peer-level outcomes (the destination limit, a Direct
 //! Peer asked to resolve, a lookup without a record and a lookup that ended
@@ -61,7 +62,7 @@ use super::lane::{
     start_client, unavailable_lane,
 };
 use crate::identity::Identity;
-use crate::network::{ForwardError, NativeDial};
+use crate::network::ForwardError;
 use crate::startup::facade::{OpenedStream, PeerKey, RunningServer, SdkError, ServerControl};
 use crate::startup::role::LaneAddresses;
 use crate::startup::role::server::dispatch::attached::AttachedStack;
@@ -123,15 +124,6 @@ impl From<(PeerKey, SocketAddr)> for PeerTarget {
     }
 }
 
-/// How a control request reaches a destination: the route a data dial of it takes.
-pub(in crate::startup::facade) enum Route {
-    /// From a socket of its own to this address, as a Direct lane dials.
-    Direct(SocketAddr),
-    /// The record candidates through the live Server's native stack, as a key-only
-    /// lane dials.
-    Native(NativeDial, Vec<SocketAddr>),
-}
-
 /// One started Server acting as a messenger peer.
 ///
 /// `connect` takes `&self`, so distinct destinations may be opened concurrently.
@@ -144,7 +136,7 @@ pub struct Peer {
     direct: bool,
     server: Option<RunningServer>,
     /// The composed Server's attach seam; `None` for a Direct Server.
-    stack: Option<AttachedStack>,
+    pub(in crate::startup::facade) stack: Option<AttachedStack>,
     lanes: Mutex<Lanes>,
     stopping: AtomicBool,
     /// `true` after a stop request of the Server, also one through its control.
@@ -447,7 +439,7 @@ impl Peer {
     /// [`PeerError::LookupFailed`]; a stopped Peer or a closed Server answers
     /// [`SdkError::Closed`]. cancel-safe: NO —
     /// cancellation abandons the caller's result.
-    async fn resolve_addresses(
+    pub(in crate::startup::facade) async fn resolve_addresses(
         &self,
         key: PeerKey,
         fresh: bool,
@@ -471,24 +463,6 @@ impl Peer {
         };
         let stop = self.server_stop.clone();
         record_addresses(&self.lookup_turn, &resources, key, fresh, stop).await
-    }
-
-    /// The route of a control request to `target`, refusing what `connect` refuses: a
-    /// stopped Peer and a key-only target of a Direct Peer. A key-only target costs one
-    /// record lookup. cancel-safe: NO — cancellation abandons the lookup.
-    pub(in crate::startup::facade) async fn route(
-        &self,
-        target: PeerTarget,
-    ) -> Result<Route, SdkError> {
-        if self.stop_asked() {
-            return Err(SdkError::Closed);
-        }
-        if let Some(address) = target.address() {
-            return Ok(Route::Direct(address));
-        }
-        let addresses = self.resolve_addresses(target.key(), false).await?;
-        let stack = self.stack.as_ref().ok_or(SdkError::Closed)?;
-        Ok(Route::Native(stack.dial.clone(), addresses))
     }
 
     /// The identity this Peer dials and signs with.
@@ -569,7 +543,7 @@ impl Peer {
     }
 
     /// Whether this Peer or its Server was asked to stop.
-    fn stop_asked(&self) -> bool {
+    pub(in crate::startup::facade) fn stop_asked(&self) -> bool {
         self.stopping.load(Ordering::SeqCst) || *self.server_stop.borrow()
     }
 
