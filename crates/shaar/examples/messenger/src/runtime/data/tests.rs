@@ -404,6 +404,27 @@ fn tiny_messages_are_bounded_by_the_charge_of_each() {
 }
 
 #[test]
+fn an_evicted_conversation_gives_its_room_back() {
+    const CONVERSATIONS: u64 = 40;
+    let mut history = History::default();
+    let body = text(&"a".repeat(2000));
+    // Each fills up once; the app bound then cuts every one down to a fraction.
+    for conversation in 1..=CONVERSATIONS {
+        for number in 0..MAX_CONVERSATION_MESSAGES as u64 {
+            let number = conversation * 10_000 + number;
+            receive(&mut history, conv(conversation), number, body.clone()).unwrap();
+        }
+    }
+    for conversation in (1..=CONVERSATIONS).map(conv) {
+        let held = history.entries(conversation).count();
+        assert!(held < MAX_CONVERSATION_MESSAGES / 4, "{held}");
+        let (entries, ids) = history.room(conversation);
+        assert!(entries <= 4 * held, "{entries} for {held}");
+        assert!(ids <= 8 * held, "{ids} for {held}");
+    }
+}
+
+#[test]
 fn removing_a_conversation_frees_its_bytes() {
     let mut history = History::default();
     send(&mut history, CONV, 1, text("one")).unwrap();

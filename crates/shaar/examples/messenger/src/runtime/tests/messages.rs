@@ -10,7 +10,7 @@ use shaar::identity::Identity;
 use super::{App, TestJournal, within};
 use crate::bridge::{
     Action, AddressId, ContactId, ConversationPage, ErrorCode, Event, EventBody, MessageDirection,
-    MessageId, MessageState, MessageText, MessageView, RequestId,
+    MessageId, MessageState, MessageStateView, MessageText, MessageView, RequestId,
 };
 use crate::core::contacts::{self, ConversationId, KeyLabel, TrustState};
 use crate::core::state::{self, Command, Model};
@@ -100,6 +100,15 @@ fn answered(request_id: RequestId, messages: Vec<MessageView>) -> Event {
 
 fn refused(request_id: RequestId, code: ErrorCode) -> Event {
     Event::answer_error(request_id, code)
+}
+
+fn state_push(number: u64, state: MessageState) -> Event {
+    Event::push(EventBody::MessageState(MessageStateView {
+        address_id: address("1"),
+        contact_id: contact("1"),
+        message_id: message(number),
+        state,
+    }))
 }
 
 /// The page that alone answers `request_id`.
@@ -265,26 +274,36 @@ async fn a_sent_text_is_answered_only_after_it_is_durable() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_lost_journal_refuses_what_is_not_saved() {
+async fn a_lost_journal_fails_what_is_not_saved() {
     let mut app = ready(Vec::new()).await;
+    app.ask(page(None)).await;
+    app.ask(send(1, "kept")).await;
     app.journal.held.store(true, SeqCst);
-    let first = app.send(send(1, "one"));
+    let lost = app.send(send(2, "lost"));
+    // A repeat of a saved text waits behind the unsaved one.
+    let again = app.send(send(1, "kept"));
     assert!(app.quiet().await.is_empty());
 
     app.journal.lose();
     assert_eq!(
         app.quiet().await,
         [
-            refused(first, ErrorCode::Internal),
+            refused(lost, ErrorCode::Internal),
+            refused(again, ErrorCode::Internal),
+            state_push(2, MessageState::Failed),
             Event::push_error(ErrorCode::Internal),
         ]
     );
-    for action in [send(1, "one"), send(2, "two")] {
+    for action in [send(2, "lost"), send(3, "new")] {
         let (id, events) = app.ask(action).await;
         assert_eq!(events, [refused(id, ErrorCode::Internal)]);
     }
+    let failed = MessageView {
+        state: MessageState::Failed,
+        ..outgoing(2, "lost")
+    };
     let (id, events) = app.ask(page(None)).await;
-    assert_eq!(events, [answered(id, vec![outgoing(1, "one")])]);
+    assert_eq!(events, [answered(id, vec![outgoing(1, "kept"), failed])]);
     within(app.handle.shutdown()).await;
 }
 
@@ -360,6 +379,23 @@ async fn reading_marks_the_incoming_messages_up_to_one_without_an_answer() {
         .collect();
     use MessageState::{Queued, Read};
     assert_eq!(states, [Read, Queued, Read, Read]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn reading_a_watched_conversation_pushes_each_new_mark_once() {
+    let mut history = History::default();
+    let records = (1..=3)
+        .filter_map(|number| history.insert_incoming(TALK, core_id(number), 0, body("in")))
+        .collect();
+    let mut app = ready(records).await;
+    app.ask(page(None)).await;
+    let (_, events) = app.ask(read(2)).await;
+    let read_up_to_two = [1, 2].map(|number| state_push(number, MessageState::Read));
+    assert_eq!(events, read_up_to_two);
+    let (_, events) = app.ask(read(2)).await;
+    assert!(events.is_empty());
+    let (_, events) = app.ask(read(3)).await;
+    assert_eq!(events, [state_push(3, MessageState::Read)]);
 }
 
 #[tokio::test(start_paused = true)]
