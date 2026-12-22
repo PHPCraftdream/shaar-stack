@@ -150,4 +150,4 @@ def chain_loss(run):
 
 FLOWS = {"single": single, "failover": failover, "denied-key": denied_key, "hole": perturb.hole, "switch": perturb.switch,
          "ipv6": perturb.ipv6, "outage-recovery": perturb.outage_recovery, "relay-full": perturb.relay_full,
-         "chain-loss": chain_loss, "peer": peer.added}
+         "chain-loss": chain_loss, "peer": peer.added, "peer-blocked": peer.blocked}

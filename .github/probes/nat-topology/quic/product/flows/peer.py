@@ -8,10 +8,12 @@ import sys
 import time
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE.parent / "runtime"))
 import configs  # noqa: E402
 import contract  # noqa: E402
+import dynamic  # noqa: E402
 import worker  # noqa: E402
 
 PROBE = "shaar-peer-probe"
@@ -28,10 +30,20 @@ REFUSALS = ("stream:deadline", "stream:path-unavailable", "stream:access-denied"
 # The probe bounds one dial (40 s); the controller waits a little longer.
 COMMAND_SECONDS = 45
 ROUTERS = ("rtr_a", "rtr_b")
+# The blocked case (flow `peer-blocked`): UDP is dropped at the first dial and lifted before the second.
+BLOCKED_FLOW = "peer-blocked"
+STANDBY_ROUTE = b"shaar-client: route path=ygg-standby"
+NATIVE_ROUTE = contract.ROUTE_LINE.encode("ascii")
+# `peer-b` printed that its probe burst ended.
+BURST = b"shaar: server punch candidates="
+# Product counters that stay zero while UDP is blocked.
+CROSSED = ("peer_sent", "peer_recv", "native_out")
+# Both punch lines under the block; the native route after the lift; more than the 5 s stable hold of the path policy.
+ATTEMPT_SECONDS, NATIVE_SECONDS, HOLD_SECONDS = 20, 45, 7
 
 
-def start(run, name, namespace, config, needle):
-    child = run.launch(name, namespace, run.products[PROBE]["executable"], [config], markers=(needle,))
+def start(run, name, namespace, config, needles):
+    child = run.launch(name, namespace, run.products[PROBE]["executable"], [config], markers=needles)
     ready = run.await_event(child, "SHAAR_NAT_READY", run.limit(40))
     contract.require(ready == {"role": "peer-probe", "pid": child.process.pid}, "peer probe role/owned PID mismatch")
     run.identity(child)
@@ -44,25 +56,31 @@ def bring_up(run, after_live):
     b_key, a_key, spare = run.server_key, keys["client_key"], keys.get("spare_key")
     contract.require(contract.hex_value(spare, 64) and spare not in (a_key, b_key), "spare identity invalid")
     run.peer_key = a_key
+    spec = contract.CASES[run.case]
+    standby = spec["flow"] == BLOCKED_FLOW
+    accepts = ["--accepts", str(spec["target_accepts"])] if spec["target_accepts"] > 1 else []
     run.target = run.launch("target", "host_b", run.tools["python"],
-                            ["-I", str(WORKER), "target", run.nonce, "--announce"], markers=(ADMITTED,))
+                            ["-I", str(WORKER), "target", run.nonce, *accepts, "--announce"], markers=(ADMITTED,))
     contract.require(run.await_event(run.target, "SHAAR_NAT_READY", run.limit(20))["port"] == contract.TARGET_PORT,
                      "fixed target port differs")
     run.identity(run.target)
-    # `peer-b` starts with a spare key only; `peer-a` allows `peer-b`, so its own punch desk holds that link.
+    # `peer-a` allows `peer-b`, so its own punch desk holds that link. `peer-b` allows `peer-a` from the start only in
+    # the blocked case; otherwise it starts with a spare key only.
+    admitted = a_key if standby else spare
     configured = {}
-    for name, namespace, key_file, allowed in ((B, "host_b", "server.key", spare), (A, "host_a", "client.key", b_key)):
+    for name, namespace, key_file, allowed in ((B, "host_b", "server.key", admitted), (A, "host_a", "client.key", b_key)):
         allow = run.owned_file("allow-" + name + ".txt", configs.allowlist_text(allowed))
         configured[name] = run.owned_file(name + ".ktav", configs.server_text(
             run.case, str(run.work / "keys" / key_file), allow, run.ports, None, ns=namespace))
     run.active_start = time.monotonic()
     run.active_end = min(run.active_start + contract.ACTIVE_SECONDS, wan_started + 95)
-    run.server = start(run, B, "host_b", configured[B], ANSWERED)
+    run.server = start(run, B, "host_b", configured[B], (ANSWERED, BURST) if standby else (ANSWERED,))
     publication = run.await_event(run.wan, "SHAAR_NAT_PUBLICATION", run.limit(45), watch=(run.server,))
     contract.validate_publication(publication, run.nonce, b_key)
     # The lane of `peer-a` looks the record up once and keeps it, so it must already name the router of `peer-b`.
     run.publication = run.ev["publication"] = run.await_router_record(publication, False)
-    run.first = start(run, A, "host_a", configured[A], PUNCHED)
+    run.first = start(run, A, "host_a", configured[A],
+                      (PUNCHED, STANDBY_ROUTE, NATIVE_ROUTE) if standby else (PUNCHED,))
     run.live_hook(after_live, **{"wan": run.wan, "target": run.target, A: run.first, B: run.server})
 
 
@@ -89,12 +107,69 @@ def allowed(observed):
     contract.require(observed.get("allow") == {"op": "allow", "ok": True}, "peer-b did not allow the contact at run time")
 
 
+def served(result, path, reply, when):
+    """One dial result: served on `path` with the exact reply."""
+    result = result or {}
+    contract.require(result.get("op") == "dial" and result.get("ok") is True, f"the dial {when} failed")
+    contract.require(result.get("path") == path, f"the dial {when} did not take the {path} path")
+    contract.require(result.get("reply_hex") == reply.hex(), "the reply is not the exact fixed-target reply")
+
+
 def crossed(observed, reply):
     """The dial after `ALLOW` was served on the native path with the exact reply."""
-    second = observed.get("second_dial") or {}
-    contract.require(second.get("op") == "dial" and second.get("ok") is True, "the dial after ALLOW failed")
-    contract.require(second.get("path") == "native", "the dial after ALLOW did not take the native path")
-    contract.require(second.get("reply_hex") == reply.hex(), "the reply is not the exact fixed-target reply")
+    served(observed.get("second_dial"), "native", reply, "after ALLOW")
+
+
+def under_block(observed):
+    """Both routers dropped UDP, none crossed, and the dial moved Ygg TCP through both."""
+    block = observed.get("blocked") or {}
+    for router in ROUTERS:
+        dropped = (block.get("drops") or {}).get(router) or {}
+        contract.require(dropped.get("packets", 0) > 0, f"the block dropped no UDP at {router}: nothing was tried under it")
+    contract.require(block.get("native_route") is False, "peer-a printed a native route while UDP was blocked")
+    contract.require(block.get("crossed") == {router: dict.fromkeys(CROSSED, 0) for router in ROUTERS},
+                     "UDP crossed a router while it was blocked")
+    growth = block.get("ygg_tcp_growth") or {}
+    contract.require(all(growth.get(router, 0) > 0 for router in ROUTERS),
+                     "the dial under the block moved no Yggdrasil TCP through both routers")
+
+
+def returned(observed, reply):
+    """A native route within the bound of the lift, then a dial served on it."""
+    seconds = observed.get("native_seconds")
+    contract.require(type(seconds) in (int, float) and 0 <= seconds <= NATIVE_SECONDS,
+                     f"no native route within {NATIVE_SECONDS} s of the lift")
+    served(observed.get("second_dial"), "native", reply, "after the lift")
+
+
+def blocked(run):
+    """A dial under a UDP block, served over the standby; the block is lifted and a new dial is native."""
+    a, b = run.first, run.server
+    observed = run.ev["observations"].setdefault("peer", {})
+    lines = run.ev["markers"].setdefault("peer_lines", {})
+    request, reply = worker.payloads(run.nonce)
+    dial = "DIAL " + run.server_key + " " + request.hex()
+    dynamic.install(run.cfg, run.tools, "native", run.ports, run.limit(10))
+    before = {router: run.counters(router)["ygg_tcp"] for router in ROUTERS}
+    observed["first_dial"] = command(run, a, dial)
+    served(observed["first_dial"], "ygg-standby", reply, "under the block")
+    # Both ends must have tried UDP under the block before it is lifted.
+    deadline = min(run.limit(ATTEMPT_SECONDS), run.active_end)
+    for name, child, needle in (("standby_route", a, STANDBY_ROUTE), ("punch", a, PUNCHED),
+                                ("answer", b, ANSWERED), ("burst", b, BURST)):
+        lines[name] = run.sup.mark(child, needle, deadline)
+    now = {router: run.counters(router) for router in ROUTERS}
+    block = observed["blocked"] = {
+        "native_route": a.markers[NATIVE_ROUTE] is not None,
+        "crossed": {router: {name: now[router][name] for name in CROSSED} for router in ROUTERS},
+        "ygg_tcp_growth": {router: now[router]["ygg_tcp"] - before[router] for router in ROUTERS}}
+    block["drops"], lifted_at = dynamic.remove(run.cfg, run.tools, "native", run.limit(10))
+    under_block(observed)
+    lines["native_route"] = run.sup.mark(a, NATIVE_ROUTE, min(lifted_at + NATIVE_SECONDS, run.active_end))
+    observed["native_seconds"] = round(time.monotonic() - lifted_at, 3)
+    run.settle(HOLD_SECONDS)
+    observed["second_dial"] = command(run, a, dial)
+    returned(observed, reply)
 
 
 def added(run):
@@ -131,18 +206,37 @@ def stop(run):
     run.stop_fixtures()
 
 
-def verdict(counters, result):
-    """A punch through both NATs, from the raw evidence; the common checks and the NAT probe are the caller's."""
+def blocked_lines(lines):
+    """The product's own lines of the blocked case."""
+    for name, needle in (("standby_route", STANDBY_ROUTE), ("native_route", NATIVE_ROUTE)):
+        contract.require(needle.decode("ascii") in str(lines.get(name)), f"peer-a printed no {name.replace('_', ' ')} line")
+    burst = str(lines.get("burst"))
+    contract.require(BURST.decode("ascii") in burst and " outcome=fallback " in burst,
+                     "peer-b printed no probe burst that ran out under the block")
+    contract.require(" outcome=fallback " in str(lines.get("punch")), "the punch of peer-a under the block did not fail")
+
+
+def verdict(spec, counters, result):
+    """The peer cases from the raw evidence; the common checks and the NAT probe are the caller's."""
     observations = result.get("observations") or {}
     observed, target = observations.get("peer") or {}, observations.get("target") or {}
     request, reply = worker.payloads(target.get("nonce"))
-    refused(observed)
-    allowed(observed)
-    crossed(observed, reply)
-    contract.require(worker.ADMITTED in str(observed.get("admitted_line")), "the target admission detector was not proven live")
-    contract.require((target.get("request_bytes"), target.get("reply_bytes")) == (len(request), len(reply)),
-                     "the fixed target did not see exactly one exact exchange")
     lines = (result.get("markers") or {}).get("peer_lines") or {}
+    standby = spec["flow"] == BLOCKED_FLOW
+    if standby:
+        served(observed.get("first_dial"), "ygg-standby", reply, "under the block")
+        under_block(observed)
+        returned(observed, reply)
+        blocked_lines(lines)
+    else:
+        refused(observed)
+        allowed(observed)
+        crossed(observed, reply)
+        contract.require(worker.ADMITTED in str(observed.get("admitted_line")),
+                         "the target admission detector was not proven live")
+    count = spec["target_accepts"]
+    contract.require((target.get("request_bytes"), target.get("reply_bytes")) == (count * len(request), count * len(reply)),
+                     f"the fixed target did not see exactly {'two exact exchanges' if count == 2 else 'one exact exchange'}")
     answer = str(lines.get("answer"))
     contract.require(OFFER_LINE in answer and answer.endswith("answer=sent"), "peer-b printed no answered punch offer")
     punch = re.search(r"shaar: client punch candidates=(\d+) ", str(lines.get("punch")))

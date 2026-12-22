@@ -148,7 +148,7 @@ def evidence(case):
         if spec.get("chain"):
             chainfix.chain_evidence(spec, routers, observations, publication, result_extra)
     elif net == "peer":
-        observations = peerfix.peer_evidence(routers, result_extra)
+        observations = peerfix.peer_evidence(spec, routers, result_extra)
     elif net == "relay":
         observations = {"target": {"accepts": 0}, "relay_full":{"server_exit": 1, "seconds": 31.0,
                                                                   "message": "shaar-server: composed startup: relay reservation failed at startup"}}
@@ -272,7 +272,7 @@ def mutate(case, name):
     changed = copy.deepcopy(evidence(case))
     result = changed["case_result"]
     counters = result["kernel"]
-    role = "peer-b" if spec.get("flow") == "peer" else "server"
+    role = "peer-b" if spec["net"] == "peer" else "server"
     if name == "status":
         changed["status"] = "fail"
     elif name == "case":
@@ -377,7 +377,7 @@ def mutate(case, name):
         result["markers"]["client_lines"][contract.PUNCH_DIRECT] = contract.PUNCH_TRACE + "2 outcome=fallback elapsed_ms=120"
     elif name == "punch-zero":
         result["markers"]["client_lines"][contract.PUNCH_DIRECT] = contract.PUNCH_TRACE + "0 outcome=direct elapsed_ms=120"
-    elif name in peerfix.REASONS:
+    elif name in peerfix.REASONS or name in peerfix.BLOCKED_REASONS:
         peerfix.mutate_peer(result, name)
     elif name in MAPPED_MUTATIONS:
         mutate_mapped(spec, result, counters, name)
@@ -436,7 +436,8 @@ MUTATIONS = {
     "flow:hole": ("slow-perturb", "no-new-mapping", "perturb-no-reply"),
 }
 MUTATIONS["flow:switch"] = MUTATIONS["flow:hole"]
-MUTATIONS["peer"] = ("probe-flavor", "probe-missing", "punch-missing", *peerfix.REASONS)
+MUTATIONS["peer"] = ("probe-flavor", "probe-missing", "punch-missing")
+MUTATIONS["flow:peer"], MUTATIONS["flow:peer-blocked"] = tuple(peerfix.REASONS), tuple(peerfix.BLOCKED_REASONS)
 
 
 class EvidenceTests(unittest.TestCase):
@@ -548,7 +549,7 @@ class PlanTests(unittest.TestCase):
         products = sum(1 for entry in phase.PLAN if entry[1] == "product")
         controls = len(phase.PLAN) - products
         self.assertEqual((products, controls), (12, 3))
-        self.assertEqual(len(contract.CASES), 45)
+        self.assertEqual(len(contract.CASES), 46)
         # The worst case of every case at its ceiling does not fit 20 minutes; admission control refuses a case
         # that cannot finish, and the expected total (about 8 minutes) leaves the margin recorded in the contract.
         self.assertGreater(products * contract.CASE_SECONDS, contract.PHASE_SECONDS)

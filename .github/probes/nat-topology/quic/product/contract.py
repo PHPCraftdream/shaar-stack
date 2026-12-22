@@ -143,6 +143,11 @@ CASES = {
     "peer-added-signal": {"mode": "signal", "server_ns": "host_b", "net": "peer", "flow": "peer", "udp_blocked": False,
                           "nat": "cone", "norelay": True, "dht_observed": True, "publish": "plain", "ygg_client_blocked": False,
                           "target_accepts": 1, "client_exit": None},
+    # The same ends in standby with UDP blocked at the first dial: it is served over Ygg, and native returns once the block
+    # is lifted. The block is a runtime table, so `udp_blocked` stays False. Oracle written before any run.
+    "peer-blocked-standby": {"mode": "standby", "server_ns": "host_b", "net": "peer", "flow": "peer-blocked", "udp_blocked": False,
+                             "nat": "cone", "norelay": True, "dht_observed": True, "publish": "plain", "ygg_client_blocked": False,
+                             "target_accepts": 2, "client_exit": None},
 }
 CHAIN_CASES = ("chain-full-signal", "chain-hop2-natpmp-only", "chain-hop2-refused-signal", "chain-hop2-silent-signal", "chain-loss-refused-signal")
 # Typed, address-free Server chain outcome lines (leaf PORT-CHAIN): one line per chain episode names why it closed.
@@ -282,7 +287,7 @@ def chain_server_needles(spec):
 
 
 def identity_roles(spec):
-    if spec.get("flow") == "peer":
+    if spec.get("net") == "peer":
         return PEER_ROLES
     roles = [role for role in IDENTITY_ROLES if role != "client" or spec["client_exit"] is not None]
     if spec.get("flow") in ("denied-key", "outage-recovery"):

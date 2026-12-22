@@ -20,7 +20,7 @@ import peer  # noqa: E402
 import processes  # noqa: E402
 import worker  # noqa: E402
 
-CASE = "peer-added-signal"
+CASE, BLOCKED_CASE = "peer-added-signal", "peer-blocked-standby"
 NONCE, SOURCE = "d" * 32, "a" * 40
 B_KEY, A_KEY, SPARE_KEY = "ab" * 32, "cd" * 32, "ef" * 32
 PORTS = {"dht": 42001, "relay": 42002, "transit": 42003}
@@ -31,16 +31,33 @@ ALLOWED = {"op": "allow", "ok": True}
 SERVED = {"op": "dial", "ok": True, "path": "native", "reply_hex": REPLY.hex()}
 ANSWER_LINE = "shaar: server punch offer candidates=2 answer=sent"
 PUNCH_LINE = "shaar: client punch candidates=2 outcome=fallback reason=probe elapsed_ms=900"
+STANDBY = {**SERVED, "path": "ygg-standby"}
+BURST_LINE = "shaar: server punch candidates=2 outcome=fallback reason=probe elapsed_ms=1500"
+STANDBY_LINE = "shaar-client: route path=ygg-standby candidates=record:0,hint:0 resolve=cached elapsed_ms=40"
+NATIVE_LINE = "shaar-client: route path=native candidates=record:1,hint:0 resolve=cached elapsed_ms=300"
 
 
-def peer_evidence(routers, result_extra):
-    """Passing receipts of the punch, added to the builder of `phase_tests.evidence`; returns the observations."""
+def blocked_evidence(result_extra):
+    """The receipts of the blocked case on top of the punch."""
+    result_extra["markers"]["peer_lines"].update(burst=BURST_LINE, standby_route=STANDBY_LINE, native_route=NATIVE_LINE)
+    block = {"native_route": False, "crossed": {router: dict.fromkeys(peer.CROSSED, 0) for router in peer.ROUTERS},
+             "ygg_tcp_growth": {router: 5 for router in peer.ROUTERS},
+             "drops": {router: {"packets": 7, "bytes": 8400} for router in peer.ROUTERS}}
+    observed = {"first_dial": dict(STANDBY), "blocked": block, "native_seconds": 8.5, "second_dial": dict(SERVED)}
+    target = {"accepts": 2, "nonce": NONCE, "request_bytes": 2 * len(REQUEST), "reply_bytes": 2 * len(REPLY)}
+    return {"target": target, "peer": observed}
+
+
+def peer_evidence(spec, routers, result_extra):
+    """Passing receipts of a peer case, added to the builder of `phase_tests.evidence`; returns the observations."""
     for router in routers:
         for name, value in (("peer_sent", 5), ("peer_recv", 6), ("ygg_tcp", 9)):
             routers[router]["counters"][name]["packets"] = value
     result_extra["nat_calibration"] = [{"router": router, "flavor": "cone", "kept": 3, "moved": 0} for router in routers]
     result_extra["punch_control"] = {"status": "pass", "receipts": [{"host": "host_a"}, {"host": "host_b"}]}
     result_extra["markers"] = {"peer_lines": {"answer": ANSWER_LINE, "punch": PUNCH_LINE}}
+    if spec["flow"] == peer.BLOCKED_FLOW:
+        return blocked_evidence(result_extra)
     observed = {"first_dial": dict(REFUSED), "allow": dict(ALLOWED), "second_dial": dict(SERVED),
                 "before_allow": {"target_admitted": False, "answered": False, "peer_recv": {"rtr_a": 0, "rtr_b": 0}},
                 "admitted_line": worker.ADMITTED}
@@ -74,10 +91,96 @@ REASONS = {
 }
 COUNTER_BREAKS = {"peer-a-received-nothing": ("rtr_a", "peer_recv"), "peer-b-received-nothing": ("rtr_b", "peer_recv"),
                   "peer-nothing-sent": ("rtr_a", "peer_sent"), "peer-no-rendezvous": ("rtr_b", "ygg_tcp")}
+# The same for the blocked case; the counter breaks prove that its zero counters are live ones.
+BLOCKED_REASONS = {
+    "peer-cut-first-refused": "the dial under the block failed",
+    "peer-cut-first-native": "did not take the ygg-standby path",
+    "peer-cut-first-reply": "not the exact fixed-target reply",
+    "peer-cut-no-record": "dropped no UDP at rtr_a",
+    "peer-cut-a-dropped-nothing": "dropped no UDP at rtr_a",
+    "peer-cut-b-dropped-nothing": "dropped no UDP at rtr_b",
+    "peer-cut-native-early": "native route while UDP was blocked",
+    "peer-cut-crossed": "crossed a router while it was blocked",
+    "peer-cut-translated": "crossed a router while it was blocked",
+    "peer-cut-no-ygg": "moved no Yggdrasil TCP",
+    "peer-cut-slow-native": "no native route within",
+    "peer-cut-no-native-time": "no native route within",
+    "peer-cut-second-refused": "the dial after the lift failed",
+    "peer-cut-second-standby": "after the lift did not take the native path",
+    "peer-cut-second-reply": "not the exact fixed-target reply",
+    "peer-cut-one-exchange": "two exact exchanges",
+    "peer-cut-no-standby-line": "no standby route line",
+    "peer-cut-no-native-line": "no native route line",
+    "peer-cut-no-burst": "no probe burst that ran out",
+    "peer-cut-burst-direct": "no probe burst that ran out",
+    "peer-cut-punch-direct": "under the block did not fail",
+    "peer-cut-no-answer": "no answered punch offer",
+    "peer-cut-punch-empty": "no punch attempt with candidates",
+    **{name: REASONS[name] for name in COUNTER_BREAKS},
+}
+
+
+def mutate_blocked(result, name):
+    """One closed breakage of the blocked receipts."""
+    observed, lines = result["observations"]["peer"], result["markers"]["peer_lines"]
+    block = observed["blocked"]
+    if name == "peer-cut-first-refused":
+        observed["first_dial"] = dict(REFUSED)
+    elif name == "peer-cut-first-native":
+        observed["first_dial"] = dict(SERVED)
+    elif name == "peer-cut-first-reply":
+        observed["first_dial"]["reply_hex"] = REPLY.hex()[:-2]
+    elif name == "peer-cut-no-record":
+        del observed["blocked"]
+    elif name == "peer-cut-a-dropped-nothing":
+        block["drops"]["rtr_a"]["packets"] = 0
+    elif name == "peer-cut-b-dropped-nothing":
+        block["drops"]["rtr_b"]["packets"] = 0
+    elif name == "peer-cut-native-early":
+        block["native_route"] = True
+    elif name == "peer-cut-crossed":
+        block["crossed"]["rtr_b"]["peer_recv"] = 1
+    elif name == "peer-cut-translated":
+        block["crossed"]["rtr_a"]["native_out"] = 1
+    elif name == "peer-cut-no-ygg":
+        block["ygg_tcp_growth"]["rtr_b"] = 0
+    elif name == "peer-cut-slow-native":
+        observed["native_seconds"] = peer.NATIVE_SECONDS + 0.1
+    elif name == "peer-cut-no-native-time":
+        del observed["native_seconds"]
+    elif name == "peer-cut-second-refused":
+        observed["second_dial"] = dict(REFUSED)
+    elif name == "peer-cut-second-standby":
+        observed["second_dial"] = dict(STANDBY)
+    elif name == "peer-cut-second-reply":
+        observed["second_dial"]["reply_hex"] = REPLY.hex()[:-2]
+    elif name == "peer-cut-one-exchange":
+        result["observations"]["target"].update(request_bytes=len(REQUEST), reply_bytes=len(REPLY))
+    elif name == "peer-cut-no-standby-line":
+        del lines["standby_route"]
+    elif name == "peer-cut-no-native-line":
+        del lines["native_route"]
+    elif name == "peer-cut-no-burst":
+        del lines["burst"]
+    elif name == "peer-cut-burst-direct":
+        lines["burst"] = BURST_LINE.replace("outcome=fallback", "outcome=direct")
+    elif name == "peer-cut-punch-direct":
+        lines["punch"] = PUNCH_LINE.replace("outcome=fallback", "outcome=direct")
+    elif name == "peer-cut-no-answer":
+        del lines["answer"]
+    else:
+        lines["punch"] = PUNCH_LINE.replace("candidates=2", "candidates=0")
 
 
 def mutate_peer(result, name):
     """One closed breakage of the peer receipts."""
+    if name in COUNTER_BREAKS:
+        router, counter = COUNTER_BREAKS[name]
+        result["kernel"][router]["counters"][counter]["packets"] = 0
+        return
+    if name in BLOCKED_REASONS:
+        mutate_blocked(result, name)
+        return
     observed, lines = result["observations"]["peer"], result["markers"]["peer_lines"]
     if name == "peer-first-served":
         observed["first_dial"] = dict(SERVED)
@@ -111,11 +214,9 @@ def mutate_peer(result, name):
         del result["markers"]
     elif name == "peer-no-punch-line":
         del lines["punch"]
-    elif name == "peer-punch-empty":
-        lines["punch"] = PUNCH_LINE.replace("candidates=2", "candidates=0")
     else:
-        router, counter = COUNTER_BREAKS[name]
-        result["kernel"][router]["counters"][counter]["packets"] = 0
+        assert name == "peer-punch-empty", name
+        lines["punch"] = PUNCH_LINE.replace("candidates=2", "candidates=0")
 
 
 class PeerVerdictTests(unittest.TestCase):
@@ -123,11 +224,11 @@ class PeerVerdictTests(unittest.TestCase):
         import phase
         import phase_tests  # imported late: it imports this module for the evidence above
 
-        good = phase_tests.evidence(CASE)
-        phase.verify_product_case(good, CASE, SOURCE, NONCE)
-        for name, reason in REASONS.items():
-            with self.subTest(mutation=name), self.assertRaisesRegex(ValueError, reason):
-                phase.verify_product_case(phase_tests.mutate(CASE, name), CASE, SOURCE, NONCE)
+        for case, reasons in ((CASE, REASONS), (BLOCKED_CASE, BLOCKED_REASONS)):
+            phase.verify_product_case(phase_tests.evidence(case), case, SOURCE, NONCE)
+            for name, reason in reasons.items():
+                with self.subTest(case=case, mutation=name), self.assertRaisesRegex(ValueError, reason):
+                    phase.verify_product_case(phase_tests.mutate(case, name), case, SOURCE, NONCE)
 
     def test_the_case_and_its_group_are_closed(self):
         import phase
@@ -137,9 +238,15 @@ class PeerVerdictTests(unittest.TestCase):
         self.assertEqual((spec["target_accepts"], spec["client_exit"], contract.final_client_exit(spec)), (1, None, None))
         self.assertTrue(spec["norelay"] and spec["dht_observed"] and not spec["ygg_client_blocked"])
         self.assertEqual(contract.identity_roles(spec), ("wan", "target", "peer-a", "peer-b"))
-        self.assertEqual(phase.GROUPS["peer"], (phase.PLAN[0], ("peer-added-signal", "product", CASE, ()), *phase.PLAN[-2:]))
-        self.assertEqual(phase.allocated(phase.GROUPS["peer"]), 12 * 1024 * 1024)
+        products = tuple((name, "product", name, ()) for name in (CASE, BLOCKED_CASE))
+        self.assertEqual(phase.GROUPS["peer"], (phase.PLAN[0], *products, *phase.PLAN[-2:]))
+        self.assertEqual(phase.allocated(phase.GROUPS["peer"]), 16 * 1024 * 1024)
         self.assertEqual({entry[2] for entry in phase.GROUPS["peer"] if entry[1] != "product"}, {"native-signal"})
+
+        blocked = contract.CASES[BLOCKED_CASE]
+        self.assertEqual((blocked["net"], blocked["flow"], blocked["mode"]), ("peer", "peer-blocked", "standby"))
+        self.assertEqual((blocked["target_accepts"], blocked["udp_blocked"], blocked["client_exit"]), (2, False, None))
+        self.assertEqual(contract.identity_roles(blocked), ("wan", "target", "peer-a", "peer-b"))
 
 
 class FlowRun:
@@ -216,11 +323,82 @@ class PeerFlowTests(unittest.TestCase):
         self.assertFalse(failed.fixtures_stopped)
 
 
+class BlockedRun(FlowRun):
+    """A run of the blocked case; one log keeps the order of the block, the commands, the marks and the settle."""
+
+    def __init__(self, *results, crossed=0, dropped=7, native_early=False):
+        super().__init__(*results)
+        self.cfg, self.tools, self.ports, self.log, self.deadlines = {}, {}, PORTS, [], {}
+        self.first.markers.update({peer.STANDBY_ROUTE: None, peer.NATIVE_ROUTE: "a line" if native_early else None})
+        self.server.markers[peer.BURST] = None
+        self.crossed, self.dropped, self.ygg, self.lifted = crossed, dropped, 0, None
+        self.sup.command.side_effect = lambda child, data: self.log.append(("command", child.name))
+        self.sup.mark.side_effect = self.mark
+
+    def mark(self, child, needle, deadline):
+        self.log.append(("mark", child.name, needle))
+        self.deadlines[needle] = deadline
+        return "line " + needle.decode("ascii")
+
+    def counters(self, router):
+        self.ygg += 1
+        return {**dict.fromkeys(peer.CROSSED, self.crossed), "ygg_tcp": self.ygg}
+
+    def settle(self, seconds):
+        self.log.append(("settle", seconds))
+
+    def install(self, cfg, tools, kind, ports, deadline):
+        self.log.append(("block", kind))
+
+    def remove(self, cfg, tools, kind, deadline):
+        self.log.append(("lift", kind))
+        self.lifted = time.monotonic()
+        return {router: {"packets": self.dropped, "bytes": 9} for router in peer.ROUTERS}, self.lifted
+
+    def flow(self):
+        with mock.patch.object(peer.dynamic, "install", self.install), mock.patch.object(peer.dynamic, "remove", self.remove):
+            peer.blocked(self)
+
+
+class PeerBlockedFlowTests(unittest.TestCase):
+    TRIED = [("block", "native"), ("command", "peer-a"), ("mark", "peer-a", peer.STANDBY_ROUTE),
+             ("mark", "peer-a", peer.PUNCHED), ("mark", "peer-b", peer.ANSWERED), ("mark", "peer-b", peer.BURST),
+             ("lift", "native")]
+
+    def test_the_block_precedes_the_dial_and_lifts_only_after_both_ends_tried(self):
+        run = BlockedRun(STANDBY, SERVED)
+        run.flow()
+        self.assertEqual(run.log, self.TRIED + [("mark", "peer-a", peer.NATIVE_ROUTE), ("settle", peer.HOLD_SECONDS),
+                                                ("command", "peer-a")])
+        self.assertEqual(run.deadlines[peer.NATIVE_ROUTE], run.lifted + peer.NATIVE_SECONDS)
+        observed = run.ev["observations"]["peer"]
+        self.assertEqual(observed["blocked"]["ygg_tcp_growth"], {"rtr_a": 2, "rtr_b": 2})
+        self.assertFalse(observed["blocked"]["native_route"])
+        self.assertEqual((observed["first_dial"], observed["second_dial"]), (STANDBY, SERVED))
+        self.assertEqual(set(run.ev["markers"]["peer_lines"]),
+                         {"standby_route", "punch", "answer", "burst", "native_route"})
+
+    def test_the_block_stays_when_the_standby_did_not_serve_the_dial(self):
+        for result in (SERVED, REFUSED):
+            run = BlockedRun(result)
+            with self.assertRaisesRegex(ValueError, "under the block"):
+                run.flow()
+            self.assertEqual(run.log, self.TRIED[:2])
+
+    def test_a_broken_block_ends_the_case_before_the_native_route_is_awaited(self):
+        for options, reason in (({"dropped": 0}, "dropped no UDP"), ({"crossed": 1}, "crossed a router"),
+                                ({"native_early": True}, "native route while UDP was blocked")):
+            run = BlockedRun(STANDBY, **options)
+            with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason):
+                run.flow()
+            self.assertEqual(run.log, self.TRIED)
+
+
 class BringUpRun:
     """The parts of a case run that the peer bring-up uses, in call order."""
 
-    def __init__(self, spare=SPARE_KEY):
-        self.case, self.nonce, self.ports, self.spare = CASE, NONCE, PORTS, spare
+    def __init__(self, spare=SPARE_KEY, case=CASE):
+        self.case, self.nonce, self.ports, self.spare = case, NONCE, PORTS, spare
         self.work, self.tools = PurePosixPath("/w"), {"python": "/usr/bin/python3"}
         self.products = {"shaar-peer-probe": {"executable": "/p/shaar-peer-probe"}}
         self.ev, self.files, self.order, self.launched = {}, {}, [], {}
@@ -284,6 +462,17 @@ class PeerBringUpTests(unittest.TestCase):
             self.assertIn("fallback: signal\n", text, name)
             self.assertNotIn("relay", text, name)
         self.assertEqual((run.peer_key, run.publication), (A_KEY, run.ev["publication"]))
+
+    def test_the_blocked_case_admits_peer_a_at_start_and_marks_every_line_of_its_oracle(self):
+        run = BringUpRun(case=BLOCKED_CASE)
+        peer.bring_up(run, lambda: None)
+        self.assertEqual(run.launched["target"][1][-3:], ["--accepts", "2", "--announce"])
+        self.assertEqual(run.launched["peer-b"][2], (peer.ANSWERED, peer.BURST))
+        self.assertEqual(run.launched["peer-a"][2], (peer.PUNCHED, peer.STANDBY_ROUTE, peer.NATIVE_ROUTE))
+        self.assertEqual((run.files["allow-peer-b.txt"], run.files["allow-peer-a.txt"]), (A_KEY + "\n", B_KEY + "\n"))
+        for name in ("peer-b.ktav", "peer-a.ktav"):
+            self.assertIn("fallback: standby\n", run.files[name], name)
+            self.assertNotIn("relay", run.files[name], name)
 
     def test_a_missing_or_reused_spare_key_is_refused_before_anything_starts(self):
         for spare in (None, "", A_KEY, B_KEY, "EF" * 32):
