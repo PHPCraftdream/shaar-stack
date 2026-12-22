@@ -175,7 +175,9 @@ class FlowRun:
 class PeerFlowTests(unittest.TestCase):
     def test_the_contact_is_dialed_refused_allowed_and_dialed_again(self):
         run = FlowRun(REFUSED, ALLOWED, SERVED)
+        run.first.markers[peer.PUNCHED] = "the line of the refused dial"
         peer.added(run)
+        self.assertIsNone(run.first.markers[peer.PUNCHED], "a line of the refused dial proves nothing")
         self.assertEqual(run.sent, [("peer-a", DIAL), ("peer-b", ("ALLOW " + A_KEY + "\n").encode("ascii")), ("peer-a", DIAL)])
         observed = run.ev["observations"]["peer"]
         self.assertEqual(observed["before_allow"], {"target_admitted": False, "answered": False,

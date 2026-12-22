@@ -109,6 +109,8 @@ def added(run):
         "answered": b.markers[ANSWERED] is not None,
         "peer_recv": {router: run.counters(router)["peer_recv"] for router in ROUTERS}}
     refused(observed)
+    # The refused dial punched too: its line is not evidence of the dial after ALLOW.
+    a.markers[PUNCHED] = None
     observed["allow"] = command(run, b, "ALLOW " + run.peer_key)
     allowed(observed)
     observed["second_dial"] = command(run, a, dial)
