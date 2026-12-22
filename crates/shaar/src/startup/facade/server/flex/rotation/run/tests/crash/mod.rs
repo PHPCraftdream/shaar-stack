@@ -20,9 +20,11 @@ use crate::{AccessError, RotationConfirm, SessionClose};
 
 /// The commands of the swept scenario.
 const COMMANDS: usize = 6;
-/// Its write steps and effects: four writes of five steps and six effects, and
+/// Its write steps and effects: five writes of five steps and six effects, and
 /// nothing for the acceptance that is sent again.
 const STEPS: usize = 31;
+/// The rename of the last write; its directory sync and the removal follow.
+const CUT_RENAME: usize = STEPS - 3;
 
 fn on_disk(path: &Path) -> Journal {
     let text = fs::read_to_string(path).expect("journal file");
@@ -180,9 +182,9 @@ impl Disk for World {
         })
     }
 
-    fn sync_directory(&self, directory: &Path) -> io::Result<()> {
+    fn sync_directory(&self, directory: &Path, target: &Path) -> io::Result<()> {
         self.step(|| {
-            SystemDisk.sync_directory(directory)?;
+            SystemDisk.sync_directory(directory, target)?;
             self.lock().unsynced = false;
             Ok(())
         })
@@ -319,6 +321,19 @@ async fn scenario(crash: Option<(usize, bool)>) -> (String, BTreeSet<Seen>, usiz
         world.arm(None);
         let (handle, task) = start(&scratch, world.clone(), &world, QUEUE).await;
         assert!(!scratch.staged().exists(), "{crash:?}");
+        // Before anything is repeated, a written cut is known to the next start,
+        // also when the key was never removed.
+        if first == COMMANDS - 1 {
+            let (step, performed) = crash.expect("a crashed run");
+            let written = (step, performed) >= (CUT_RENAME, true);
+            let expected = if written {
+                vec![contact(0)]
+            } else {
+                Vec::new()
+            };
+            let journal = handle.snapshot().await.expect("snapshot");
+            assert_eq!(journal.cuts(source()), expected, "{crash:?}");
+        }
         assert_eq!(run(&handle, &world, first).await, None, "{crash:?}");
         drop(handle);
         task.await.expect("owner ends");

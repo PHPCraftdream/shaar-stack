@@ -25,7 +25,8 @@ pub(crate) const QUEUE: usize = 64;
 
 /// The effects of the journal on the running Servers. Every call returns at once
 /// and is idempotent. A source that is not running is `Ok`: its next start applies
-/// the record. `Closed` of a stopping Server counts the same.
+/// the record (`Journal::restore`, and `Journal::cuts` for the removed keys).
+/// `Closed` of a stopping Server counts the same.
 pub(crate) trait Effects: Send + 'static {
     fn offer(
         &self,
@@ -227,7 +228,8 @@ impl JournalHandle {
         .await?
     }
 
-    /// Drops a finished rotation.
+    /// Drops a finished rotation. Its cut keys leave `cuts`, so the application
+    /// must have dropped them from its own contact list before.
     pub(crate) async fn forget(&self, id: RotationId) -> Result<(), RunError> {
         self.call(|reply| Command::Forget { id, reply }).await?
     }

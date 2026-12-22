@@ -186,6 +186,39 @@ async fn a_failed_effect_is_reported_and_a_repeat_performs_it_again() {
     assert_eq!(calls(), 12);
 }
 
+/// Panics in the next write once armed.
+#[derive(Default)]
+struct Panicking(AtomicBool);
+
+impl Disk for Panicking {
+    fn write(&self, file: &mut fs::File, bytes: &[u8]) -> io::Result<()> {
+        assert!(!self.0.swap(false, Ordering::SeqCst), "armed write");
+        SystemDisk.write(file, bytes)
+    }
+}
+
+#[tokio::test]
+async fn a_panic_in_a_write_is_reported_and_the_next_command_writes() {
+    let scratch = Scratch::create();
+    let world = World::new(&scratch);
+    let disk = Arc::new(Panicking::default());
+    let (handle, _task) = start(&scratch, disk.clone(), &world, QUEUE).await;
+    offer_two_groups(&handle).await;
+    disk.0.store(true, Ordering::SeqCst);
+    assert_eq!(
+        handle.cancel(ID, vec![contact(2)]).await,
+        Err(RunError::Writer)
+    );
+    assert!(scratch.staged().exists());
+    assert_eq!(handle.cancel(ID, vec![contact(2)]).await, Ok(Vec::new()));
+    assert!(!scratch.staged().exists());
+    let journal = on_disk(&scratch.journal());
+    assert_eq!(
+        state_of(&journal, ID, contact(2)),
+        Some(MemberState::Cancelled)
+    );
+}
+
 /// Holds one write until released.
 struct Gate {
     held: AtomicBool,

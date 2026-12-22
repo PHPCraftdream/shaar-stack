@@ -425,3 +425,32 @@ fn queries_give_the_restore_offer_and_serve_views() {
         ]
     );
 }
+
+#[test]
+fn cuts_are_the_hard_cut_contacts_of_one_source_until_forgotten() {
+    let chosen = [contact(0), contact(1), contact(2)];
+    let journal = offered(&chosen)
+        .accept(source(), contact(1), ID, target(0), NOW)
+        .expect("accept");
+    assert!(journal.cuts(source()).is_empty());
+    let other = plan(key(2), &chosen[..1], Grouping::OneNewKey);
+    let journal = journal
+        .begin(&other, OTHER, END, NOW)
+        .and_then(|next| next.offer_all(OTHER, &[Some(target(1))]))
+        .and_then(|next| next.cut(OTHER, contact(0)))
+        .and_then(|next| next.cut(ID, contact(1)))
+        .and_then(|next| next.cancel(ID, &[contact(2)]).map(|(next, _)| next))
+        .expect("events");
+    assert_eq!(journal.cuts(source()), [contact(1)]);
+    assert_eq!(journal.cuts(key(2)), [contact(0)]);
+    assert!(journal.cuts(key(3)).is_empty());
+    assert!(journal.restore(key(2)).is_empty());
+    let journal = journal.cut(ID, contact(0)).expect("cut");
+    let mut cut = journal.cuts(source());
+    cut.sort();
+    let mut expected = [contact(0), contact(1)];
+    expected.sort();
+    assert_eq!(cut, expected);
+    let journal = journal.forget(ID, NOW).expect("forget");
+    assert!(journal.cuts(source()).is_empty());
+}

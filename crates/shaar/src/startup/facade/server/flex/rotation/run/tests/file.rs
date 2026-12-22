@@ -82,9 +82,9 @@ impl Disk for Failing {
         SystemDisk.rename(from, to)
     }
 
-    fn sync_directory(&self, directory: &Path) -> io::Result<()> {
+    fn sync_directory(&self, directory: &Path, target: &Path) -> io::Result<()> {
         self.check(Step::SyncDirectory)?;
-        SystemDisk.sync_directory(directory)
+        SystemDisk.sync_directory(directory, target)
     }
 
     fn remove(&self, path: &Path) -> io::Result<()> {
@@ -172,8 +172,91 @@ fn a_path_that_cannot_be_read_is_an_error() {
     let error = JournalFile::open(scratch.journal(), Arc::new(SystemDisk))
         .err()
         .expect("refused");
-    assert!(matches!(error, FileError::Io(Step::Read, _)), "{error:?}");
+    assert_eq!(
+        error,
+        FileError::Io(Step::Read, io::ErrorKind::InvalidInput)
+    );
     assert!(scratch.journal().is_dir());
+}
+
+/// A FIFO without a writer would hang an open, so the wait is bounded.
+#[cfg(unix)]
+#[test]
+fn a_fifo_is_refused_before_it_is_opened() {
+    let scratch = Scratch::create();
+    let fifo = scratch.journal();
+    let made = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .is_ok_and(|status| status.success());
+    if !made {
+        // No `mkfifo` here: the directory case covers the kind check.
+        return;
+    }
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(JournalFile::open(fifo, Arc::new(SystemDisk)).err());
+    });
+    let error = receiver
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the open must not block");
+    let refused = FileError::Io(Step::Read, io::ErrorKind::InvalidInput);
+    assert_eq!(error, Some(refused));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symbolic_link_is_followed_once_and_stays() {
+    use std::os::unix::fs::symlink;
+
+    let scratch = Scratch::create();
+    let held = Scratch::create();
+    fs::write(held.journal(), SAMPLE_TEXT).expect("fixture file");
+    fs::write(held.staged(), "half a doc").expect("leftover");
+    symlink(held.journal(), scratch.journal()).expect("link");
+    let (file, journal) = open(&scratch, Arc::new(SystemDisk));
+    assert_eq!(journal, sample());
+    assert!(!held.staged().exists());
+    file.replace(&Journal::default()).expect("replaced");
+    let link = fs::symlink_metadata(scratch.journal()).expect("link");
+    assert!(link.file_type().is_symlink());
+    assert_eq!(open(&held, Arc::new(SystemDisk)).1, Journal::default());
+    assert!(!held.staged().exists());
+    assert!(!scratch.staged().exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_dangling_link_is_refused_and_stays() {
+    use std::os::unix::fs::symlink;
+
+    let scratch = Scratch::create();
+    symlink(scratch.staged(), scratch.journal()).expect("link");
+    let error = JournalFile::open(scratch.journal(), Arc::new(SystemDisk)).err();
+    let missing = FileError::Io(Step::Read, io::ErrorKind::NotFound);
+    assert_eq!(error, Some(missing));
+    let link = fs::symlink_metadata(scratch.journal()).expect("link");
+    assert!(link.file_type().is_symlink());
+}
+
+/// Windows flushes the renamed file itself, so it has to open it.
+#[cfg(windows)]
+#[test]
+fn the_sync_after_the_rename_opens_the_renamed_file() {
+    let scratch = Scratch::create();
+    let directory = scratch.journal();
+    let directory = directory.parent().expect("scratch directory");
+    let missing = SystemDisk.sync_directory(directory, &scratch.journal());
+    assert_eq!(
+        missing.map_err(|error| error.kind()),
+        Err(io::ErrorKind::NotFound)
+    );
+    fs::write(scratch.journal(), SAMPLE_TEXT).expect("fixture file");
+    SystemDisk
+        .sync_directory(directory, &scratch.journal())
+        .expect("flushed");
+    let text = fs::read_to_string(scratch.journal()).expect("file");
+    assert_eq!(text, SAMPLE_TEXT);
 }
 
 #[test]

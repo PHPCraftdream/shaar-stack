@@ -34,7 +34,7 @@ impl fmt::Display for Step {
             Self::Write => "write",
             Self::Sync => "sync",
             Self::Rename => "rename",
-            Self::SyncDirectory => "directory sync",
+            Self::SyncDirectory => "sync after the rename",
         })
     }
 }
@@ -86,9 +86,10 @@ pub(crate) trait Disk: Send + Sync + 'static {
         fs::rename(from, to)
     }
 
-    /// Makes a rename inside `directory` durable; Unix only.
-    fn sync_directory(&self, directory: &Path) -> io::Result<()> {
-        sync_directory(directory)
+    /// Flushes the rename of `target` inside `directory`, as far as the platform
+    /// can; see the functions below.
+    fn sync_directory(&self, directory: &Path, target: &Path) -> io::Result<()> {
+        sync_rename(directory, target)
     }
 
     fn remove(&self, path: &Path) -> io::Result<()> {
@@ -97,13 +98,18 @@ pub(crate) trait Disk: Send + Sync + 'static {
 }
 
 #[cfg(unix)]
-fn sync_directory(directory: &Path) -> io::Result<()> {
+fn sync_rename(directory: &Path, _target: &Path) -> io::Result<()> {
     File::open(directory)?.sync_all()
 }
 
+/// There is no directory sync here: the renamed file is opened for writing and
+/// flushed. On NTFS this flushes the file and its metadata and in practice forces
+/// out the log that holds the rename, but Windows documents no such guarantee
+/// (only a write-through move, which `std` does not use), and another file system
+/// may give none.
 #[cfg(not(unix))]
-fn sync_directory(_directory: &Path) -> io::Result<()> {
-    Ok(())
+fn sync_rename(_directory: &Path, target: &Path) -> io::Result<()> {
+    fs::OpenOptions::new().write(true).open(target)?.sync_all()
 }
 
 /// The real file system.
@@ -123,7 +129,10 @@ pub(crate) struct JournalFile {
 impl JournalFile {
     /// Removes a leftover staged file, never reading it, and reads the journal; a
     /// missing file is the empty journal. The file itself is never changed here.
+    /// A symbolic link is followed once, here; a path that is not a regular file
+    /// is refused before it is opened.
     pub(crate) fn open(path: PathBuf, disk: Arc<dyn Disk>) -> Result<(Self, Journal), FileError> {
+        let path = regular_target(path)?;
         let mut staged = path
             .file_name()
             .ok_or(FileError::Io(Step::Read, io::ErrorKind::InvalidInput))?
@@ -152,6 +161,8 @@ impl JournalFile {
             .disk
             .create(&self.staged)
             .map_err(failed(Step::Create))?;
+        // Set until the rename: a panic below must not leave the next create blocked.
+        self.leftover.store(true, Ordering::Relaxed);
         let renamed = self.fill(file, text.as_bytes()).and_then(|()| {
             self.disk
                 .rename(&self.staged, &self.path)
@@ -162,8 +173,13 @@ impl JournalFile {
             let _ = self.remove_staged();
             return Err(error);
         }
+        self.leftover.store(false, Ordering::Relaxed);
+        self.sync_after_rename()
+    }
+
+    fn sync_after_rename(&self) -> Result<(), FileError> {
         self.disk
-            .sync_directory(self.directory())
+            .sync_directory(self.directory(), &self.path)
             .map_err(failed(Step::SyncDirectory))
     }
 
@@ -186,9 +202,7 @@ impl JournalFile {
             std::str::from_utf8(&bytes).map_err(|_| FileError::Content(JournalError::Malformed))?;
         let journal = Journal::decode(text).map_err(FileError::Content)?;
         // The rename of a crashed owner may not be durable yet.
-        self.disk
-            .sync_directory(self.directory())
-            .map_err(failed(Step::SyncDirectory))?;
+        self.sync_after_rename()?;
         Ok(journal)
     }
 
@@ -216,5 +230,24 @@ impl JournalFile {
             Some(parent) if !parent.as_os_str().is_empty() => parent,
             _ => Path::new("."),
         }
+    }
+}
+
+/// The file the journal reads and replaces: the target of a symbolic link, so that
+/// the link stays. A dangling link and anything but a regular file are errors; a
+/// missing path is kept.
+fn regular_target(path: PathBuf) -> Result<PathBuf, FileError> {
+    let path = match fs::symlink_metadata(&path) {
+        Ok(found) if found.file_type().is_symlink() => {
+            fs::canonicalize(&path).map_err(failed(Step::Read))?
+        }
+        _ => path,
+    };
+    match fs::metadata(&path) {
+        Ok(found) if !found.is_file() => {
+            Err(FileError::Io(Step::Read, io::ErrorKind::InvalidInput))
+        }
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(failed(Step::Read)(error)),
+        _ => Ok(path),
     }
 }
