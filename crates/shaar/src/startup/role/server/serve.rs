@@ -2,9 +2,12 @@
 // each file within its size limit. Every accepted Session of every arm
 // passes through the single dispatcher ingress before it is served.
 
+use super::dispatch;
 use super::server_close;
 use super::*;
-use crate::network::{Limits, NetworkError, observe};
+use crate::network::{
+    Accepted, ControlConnection, ControlContext, ControlSlots, Limits, NetworkError, observe,
+};
 use crate::path::{AdapterError, PathKind};
 use crate::startup::StartupError;
 use crate::startup::facade::{SdkError, attach_config_budget, attach_sdk_config_budget};
@@ -69,6 +72,7 @@ pub(super) async fn drive_loop(
             None => (None, None),
         };
         let mut hits = parts.hits.as_mut();
+        let mut hit_controls = parts.hit_controls.as_mut();
         // Parked hit resumes stay in the set without a live session or a slot: count live
         // sessions without them; parked resumes are bounded independently at the resume
         // reservation point in `server_close`, never here. A concurrent park or release
@@ -174,8 +178,8 @@ pub(super) async fn drive_loop(
                 .endpoint
                 .as_mut()
                 .expect("server holds the native endpoint while live")
-                .accept() => match accepted {
-                Ok(session) => {
+                .accept_any() => match accepted {
+                Ok(Accepted::Data(session)) => {
                     observe::emit(observe::server_route(observe::RoutePath::Native));
                     #[cfg(test)]
                     if let Some(events) = &parts.events {
@@ -199,6 +203,7 @@ pub(super) async fn drive_loop(
                         );
                     }
                 }
+                Ok(Accepted::Control(control)) => spawn_control(parts, control),
                 // Endpoint closed: serving cannot continue truthfully.
                 Err(NetworkError::Closed) => {
                     parts.outcome = Some(StartupError::Close {
@@ -229,10 +234,10 @@ pub(super) async fn drive_loop(
                 ygg_endpoint
                     .as_mut()
                     .expect("ygg accept arm is guarded")
-                    .accept()
+                    .accept_any()
                     .await
             }, if ygg_endpoint.is_some() && !parts.ygg_down => match accepted {
-                Ok(session) => {
+                Ok(Accepted::Data(session)) => {
                     observe::emit(observe::server_route(observe::RoutePath::YggStandby));
                     if let Some(admitted) =
                         admit_or_reject(dispatcher, session)
@@ -252,6 +257,7 @@ pub(super) async fn drive_loop(
                         );
                     }
                 }
+                Ok(Accepted::Control(control)) => spawn_control(parts, control),
                 Err(NetworkError::Closed) => parts.ygg_down = true,
                 Err(NetworkError::Capacity) => {
                     #[cfg(test)]
@@ -317,6 +323,18 @@ pub(super) async fn drive_loop(
                     parts.note_hit_receiver_closed_for_tests().await;
                     parts.hits_down = true;
                 }
+            },
+            // Control connections of the hit endpoints (leaf L4a): unconditional
+            // on the live-session count, exactly like the data hit arm's channel.
+            hit_control = async {
+                hit_controls
+                    .as_mut()
+                    .expect("hit control arm is guarded")
+                    .recv()
+                    .await
+            }, if hit_controls.is_some() && !parts.hit_controls_down => match hit_control {
+                Some(control) => spawn_control(parts, control),
+                None => parts.hit_controls_down = true,
             },
             // A session task parked or released a resume: the parked count
             // changed, so recompute the guards. The arm stays unconditional;
@@ -392,4 +410,156 @@ pub(super) fn attach_budget(
             stage: "stream-budget",
         },
     })
+}
+
+/// Spawns one control connection into the parts' bounded task set; the tasks
+/// close on the stop watch and are joined by the close.
+fn spawn_control(parts: &mut ServerParts, control: ControlConnection) {
+    let stop = parts
+        .stop
+        .as_ref()
+        .expect("server holds the stop watch")
+        .1
+        .clone();
+    crate::network::spawn_control(&mut parts.controls, control, stop);
+}
+
+impl ServerRole {
+    /// Resumable accept loop over the native endpoint and, while the
+    /// transferred payload pair is live, the Yggdrasil endpoint, with the
+    /// pump drive and a bounded session set. Cancel-safe: YES — ownership
+    /// is retained across cancellation (the phase keeps every owner), and
+    /// both accept arms are cancel-safe per `network/admission/mod.rs` and
+    /// `network/admission/ygg/mod.rs`: a losing select arm parks the polled
+    /// attempt in its endpoint (bounded by the pending cap), the next run
+    /// completes the SAME handshake, and a failed parked handshake is
+    /// returned as its own error; close drops still-parked handshakes.
+    pub async fn run(
+        &mut self,
+        shutdown: &mut std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
+    ) -> Result<(), StartupError> {
+        if !matches!(self.phase, ServerPhase::Live(_)) {
+            // Terminal or not-yet-live phases are answered untouched.
+            let phase = std::mem::replace(&mut self.phase, ServerPhase::Done(Ok(())));
+            let error = match &phase {
+                ServerPhase::Closing(_) => Some(StartupError::Close {
+                    stage: "role-closing",
+                }),
+                ServerPhase::Done(result) => result.clone().err(),
+                _ => Some(StartupError::Close {
+                    stage: "role-not-started",
+                }),
+            };
+            self.phase = phase;
+            return match error {
+                Some(error) => Err(error),
+                None => Ok(()),
+            };
+        }
+        let ServerPhase::Live(parts) = &mut self.phase else {
+            unreachable!("re-seated live phase")
+        };
+        if parts.stop.is_none() {
+            parts.stop = Some(tokio::sync::watch::channel(false));
+        }
+        // Attach the control context ONCE, before the responder spawn below:
+        // the same gate clone as the dispatcher and ControlCell, and the slot
+        // pool persists across a cancelled `run` so re-entry never replaces it.
+        if parts.control.is_none() {
+            let control = ControlContext::new(ControlSlots::of(), self.admission.clone());
+            if let Some(endpoint) = parts.endpoint.as_mut() {
+                endpoint.attach_control(control.clone());
+            }
+            if let Some((ygg, _)) = parts.payload.as_mut() {
+                ygg.attach_control(control.clone());
+            }
+            parts.control = Some(control);
+        }
+        // Relay-less compositions answer authenticated punch offers over the
+        // retained Yggdrasil bridge (leaf L4), a pinned relay over the carrier
+        // side channel (leaf L4b); the responder owns burst execution END TO
+        // END, off the accept loop and capped (Finding 1).
+        if parts.punch_task.is_none() {
+            server_close::spawn_responders(parts, &self.identity, &self.allowlist, self.limits);
+        }
+        let budget = parts.budget.clone();
+        // The single ingress provenance of this Server: its local key, the
+        // exact bound pool the sessions are served through, the live
+        // allowed-key storage and the live-session pool bound, with the
+        // configured Target-or-Handler selection and the budget gate.
+        let slots = parts
+            .endpoint
+            .as_ref()
+            .expect("server holds the native endpoint while live")
+            .admission_slots();
+        let plan = match self.handler.clone() {
+            Some(handler) => dispatch::ServicePlan::of_handler(handler),
+            None => dispatch::ServicePlan::of_target(self.config.target()),
+        };
+        let dispatcher =
+            dispatch::Dispatcher::new(&self.identity, &slots, &self.allowlist, plan, budget)
+                .with_gate(self.admission.clone());
+        let outcome = drive_loop(parts, self.limits, &dispatcher, shutdown).await;
+        let parts = match std::mem::replace(&mut self.phase, ServerPhase::Done(Ok(()))) {
+            ServerPhase::Live(parts) => parts,
+            _ => unreachable!("re-seated live phase"),
+        };
+        self.phase = ServerPhase::Live(parts);
+        match outcome {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    /// Resumable joined shutdown. The joined cleanup is stored as a boxed
+    /// continuation, so cancelling this waiter keeps it resumable.
+    /// Cancel-safe: YES.
+    pub async fn shutdown(&mut self) -> Result<(), StartupError> {
+        // The registry is closed from the FIRST shutdown step onward, before
+        // any phase branch: a shutdown before the start transfer must leave
+        // `with_overlay_adapter` refused, even with the builder still held.
+        // Regression: `a_shutdown_before_start_closes_the_registry` in
+        // `overlay/role_cases.rs` turns red if this assignment is removed.
+        self.registry_closed = true;
+        // Incomplete cleanup leaves the phase `Starting`, so command/join
+        // routes stay owned for retry; the result is cached once.
+        if let ServerPhase::Starting(start) = &mut self.phase {
+            let result = crate::startup::role::shutdown_start(start).await;
+            let cached = result.clone();
+            self.phase = ServerPhase::Done(cached);
+            return result;
+        }
+        loop {
+            match std::mem::replace(&mut self.phase, ServerPhase::Done(Ok(()))) {
+                ServerPhase::New => return Ok(()),
+                // Handled above, before the phase take.
+                ServerPhase::Starting(_) => unreachable!("Starting handled before the phase take"),
+                ServerPhase::Done(result) => {
+                    self.phase = ServerPhase::Done(result.clone());
+                    return result;
+                }
+                ServerPhase::Admitted(parts) | ServerPhase::Live(parts) => {
+                    self.phase = ServerPhase::Closing(Box::pin(server_close::close_parts(*parts)));
+                }
+                ServerPhase::Closing(continuation) => {
+                    self.phase = ServerPhase::Closing(continuation);
+                    let ServerPhase::Closing(continuation) = &mut self.phase else {
+                        unreachable!("re-seated closing phase")
+                    };
+                    let result = continuation.as_mut().await;
+                    self.phase = ServerPhase::Done(result.clone());
+                    return result;
+                }
+            }
+        }
+    }
+
+    /// Boxes the joined close continuation and awaits it; `parts.outcome` is seeded first.
+    pub(super) async fn begin_close(
+        &mut self,
+        parts: Box<ServerParts>,
+    ) -> Result<(), StartupError> {
+        self.phase = ServerPhase::Closing(Box::pin(server_close::close_parts(*parts)));
+        self.shutdown().await
+    }
 }

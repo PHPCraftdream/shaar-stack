@@ -64,6 +64,11 @@ impl ServerBuilder {
         }
     }
 
+    /// The key the Server will have.
+    pub(in crate::startup::facade) fn key(&self) -> PeerKey {
+        PeerKey::of(&self.identity)
+    }
+
     /// The clients to admit; the default list is empty and admits nobody.
     pub fn allow(mut self, allow: AllowList) -> Self {
         self.allow = allow;

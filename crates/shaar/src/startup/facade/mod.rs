@@ -53,7 +53,8 @@ pub use client::{Client, ClientBuilder, RunningClient};
 pub use peers::{AllowAction, allowlist_command};
 pub use peers::{AllowList, AllowListError};
 pub use server::flex::{
-    AccessError, Contact, ContactState, ControlError, Grouping, KeyAccess, PlanError,
+    AccessError, AddressError, AddressId, AddressInfo, AddressRegistry, Contact, ContactState,
+    ControlError, DEFAULT_LIVE_LIMIT, Grouping, HARD_LIVE_LIMIT, KeyAccess, PlanError,
     PublicationFailure, RotationBounds, RotationGroup, RotationPlan, RotationRequest,
     RotationTarget, ServerControl, ServerEvent, ServingState, SessionClose, plan_rotation,
 };
@@ -275,6 +276,8 @@ pub enum SdkError {
     Budget(BudgetError),
     /// Opening or serving a stream failed.
     Forward(ForwardError),
+    /// A Server address or process-wide key lease was refused.
+    Address(AddressError),
     /// A Peer precondition failure or key-lookup outcome.
     Peer(PeerError),
     /// A local socket operation failed.
@@ -299,6 +302,7 @@ macro_rules! sdk_error_from {
 
 sdk_error_from! {
     ConfigError => Config,
+    AddressError => Address,
     IdentityError => Identity,
     AllowListError => AllowList,
     StartupError => Startup,
@@ -315,6 +319,7 @@ impl fmt::Display for SdkError {
             Self::AllowList(error) => write!(f, "{error}"),
             Self::Startup(error) => write!(f, "startup: {error}"),
             Self::Budget(error) => write!(f, "budget: {error}"),
+            Self::Address(error) => write!(f, "address: {error}"),
             Self::Network(error) => write!(f, "network: {error}"),
             Self::Forward(error) => write!(f, "stream: {error}"),
             Self::Peer(error) => write!(f, "peer: {error}"),
@@ -334,6 +339,7 @@ impl std::error::Error for SdkError {
             Self::AllowList(error) => Some(error),
             Self::Startup(error) => Some(error),
             Self::Budget(error) => Some(error),
+            Self::Address(error) => Some(error),
             Self::Network(error) => Some(error),
             Self::Forward(error) => Some(error),
             Self::Peer(error) => Some(error),
