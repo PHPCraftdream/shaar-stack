@@ -14,13 +14,19 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
 use shaar::{
-    ContactProgress, JournalSeal, PeerKey, RotationHost, RotationOffer, RotationPlan,
-    RotationStage, RotationView, Rotator, RotatorError, ServerBuilder, ServerControl, SessionClose,
-    TargetFailure, TargetRequest, TargetServer,
+    ContactProgress, JournalSeal, PeerKey, RotationHost, RotationPlan, RotationStage, RotationView,
+    Rotator, RotatorError, ServerBuilder, ServerControl, SessionClose, TargetFailure,
+    TargetRequest, TargetServer,
 };
 use tokio::sync::watch;
+use tokio::time::sleep;
 
 use crate::core::rotation::{GroupFacts, Progress, RotationFacts, RotationId};
+
+/// The pause before a reapply that found the journal's queue full is repeated: the first
+/// and the longest.
+const BUSY_PAUSE_FIRST: Duration = Duration::from_millis(10);
+const BUSY_PAUSE_MAX: Duration = Duration::from_secs(1);
 
 /// `None` for a state that this build does not know: such a contact is left out.
 fn progress_of(progress: ContactProgress) -> Option<Progress> {
@@ -151,7 +157,6 @@ pub struct Rotations {
     rotator: Arc<Rotator>,
     stopped: watch::Sender<bool>,
     found: bool,
-    hosts: Hosts,
 }
 
 impl Rotations {
@@ -198,48 +203,42 @@ impl Rotations {
         self.unless_stopped(cut).await
     }
 
+    /// Lifts the cut of a contact that had not moved: a later start keeps its key and a
+    /// later change takes it.
+    ///
+    /// cancel-safe: NO: it may be recorded; repeat the call.
+    pub async fn lift_cut(&self, id: RotationId, contact: PeerKey) -> Result<(), RotatorError> {
+        self.unless_stopped(self.rotator.lift_cut(id, contact))
+            .await
+    }
+
+    /// Gives the running Server of `source` what the record holds of `contacts` again; see
+    /// `Rotator::reapply`. A journal with too many calls waiting is asked again, after a
+    /// pause that doubles up to a second, until it takes the call or [`Rotations::stop`].
+    ///
+    /// cancel-safe: NO: it may still be applied; repeat the call.
+    pub async fn reapply(&self, source: PeerKey, contacts: &[PeerKey]) -> Result<(), RotatorError> {
+        let mut pause = BUSY_PAUSE_FIRST;
+        loop {
+            let call = self.rotator.reapply(source, contacts);
+            match self.unless_stopped(call).await {
+                Err(RotatorError::Busy) => {}
+                done => return done,
+            }
+            let waited = async {
+                sleep(pause).await;
+                Ok(())
+            };
+            self.unless_stopped(waited).await?;
+            pause = (pause * 2).min(BUSY_PAUSE_MAX);
+        }
+    }
+
     /// Drops a finished rotation, and with it what it remembers of moved and cut contacts.
     ///
     /// cancel-safe: NO: it may be recorded.
     pub async fn forget(&self, id: RotationId) -> Result<(), RotatorError> {
         self.unless_stopped(self.rotator.forget(id)).await
-    }
-
-    /// Gives the running Server of `source` the open offer of `contact` again. A Server
-    /// drops the offer of a key that leaves its allow list, and allowing the key again
-    /// brings none back; the record still holds it, and is not changed here. A source that
-    /// is not running gets it at its start.
-    pub fn offer_again(&self, source: PeerKey, contact: PeerKey) {
-        let Some(server) = self.hosts.source(source) else {
-            return;
-        };
-        let Some(offer) = self.open_offer(source, contact) else {
-            return;
-        };
-        // The journal shows a withdrawal before it tells the Server: one that this look
-        // still misses reaches the Server after the offer, and one it sees is made here.
-        // A refusal is of a Server that is stopping.
-        if server.offer_rotation(contact, offer).is_ok()
-            && self.open_offer(source, contact) != Some(offer)
-        {
-            let _ = server.withdraw_rotation(contact, offer.rotation_id);
-        }
-    }
-
-    /// The offer that the record holds open for `contact` on `source`.
-    fn open_offer(&self, source: PeerKey, contact: PeerKey) -> Option<RotationOffer> {
-        let view = self.rotator.watch();
-        let view = view.borrow();
-        let here = view.rotations.iter().filter(|found| found.source == source);
-        here.flat_map(|found| found.groups.iter().map(move |group| (found, group)))
-            .find_map(|(found, group)| {
-                let open = (contact, ContactProgress::Offered);
-                Some(RotationOffer {
-                    rotation_id: found.id,
-                    target: group.target.filter(|_| group.contacts.contains(&open))?,
-                    window_end: found.window_end,
-                })
-            })
     }
 
     /// Every rotation as it stands now.
@@ -318,7 +317,6 @@ impl Shelf {
                 rotator,
                 stopped: watch::Sender::new(false),
                 found,
-                hosts: self.hosts.clone(),
             }
         }))
     }

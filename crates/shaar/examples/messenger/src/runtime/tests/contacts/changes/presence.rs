@@ -36,7 +36,11 @@ fn has_offer(body: &EventBody) -> bool {
 }
 
 /// Asks until the offer is there: a call that opens the way may still run.
-async fn once_offered(peer: &Peer, directory: &Directory, source: PeerKey) -> VerifiedRotation {
+pub(super) async fn once_offered(
+    peer: &Peer,
+    directory: &Directory,
+    source: PeerKey,
+) -> VerifiedRotation {
     within(async {
         loop {
             let asked = peer.ask_rotation(dialed(directory, source)).await;

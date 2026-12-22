@@ -124,9 +124,10 @@ impl<E: Env> Owner<E> {
         );
     }
 
-    /// A chosen contact whose key the journal still records as cut from the address: it
-    /// begins no change with it, also after a let back. A choice that does not name the
-    /// address and its contacts is left to the other checks.
+    /// A chosen contact whose key is cut from the address, by the model's mark or still by
+    /// the journal's record: it begins no change with it, also after a let back until the
+    /// journal has lifted or dropped the cut. A choice that does not name the address and its
+    /// contacts is left to the other checks.
     fn kept_out(
         &self,
         address: &bridge::AddressId,
@@ -141,7 +142,9 @@ impl<E: Env> Owner<E> {
             .filter_map(|id| ContactId::try_from(id).ok())
             .find(|&id| {
                 self.model.contact(id).is_some_and(|found| {
-                    found.address() == address && cut.contains(&found.keys().current())
+                    let key = found.keys().current();
+                    found.address() == address
+                        && (self.model.is_cut(address, key) || cut.contains(&key))
                 })
             })
     }

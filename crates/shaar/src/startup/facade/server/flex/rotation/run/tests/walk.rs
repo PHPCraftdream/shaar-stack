@@ -67,7 +67,7 @@ impl World {
     fn step(&self, journal: &Journal, rng: &mut Rng, now: u64) -> Result<Journal, JournalError> {
         let id: RotationId = [u8::try_from(1 + rng.below(5)).expect("small id"); 16];
         let held = journal.rotations.get(&id);
-        match rng.below(8) {
+        match rng.below(9) {
             0 | 1 => {
                 let source = self.source(rng);
                 let chosen = self.subset(rng);
@@ -114,6 +114,7 @@ impl World {
                 .cancel(id, &self.subset(rng)[..1])
                 .map(|(next, _)| next),
             6 => journal.cut(id, self.aimed(held, Moved, rng)),
+            7 => journal.lift_cut(id, self.aimed(held, Cut, rng)),
             _ => journal.forget(id, now),
         }
     }
@@ -128,6 +129,7 @@ fn allowed(old: MemberState, new: MemberState) -> bool {
                 | (Offered, Moved)
                 | (Offered, Cancelled)
                 | (Offered, Cut)
+                | (Cut, Cancelled)
                 | (Moved, MovedCut)
         )
 }
@@ -171,6 +173,7 @@ fn a_random_walk_keeps_the_invariants() {
     };
     let mut seen = Vec::new();
     let mut forgotten = 0;
+    let mut lifted = 0;
     for seed in 1..=SEEDS {
         let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         let mut journal = Journal::default();
@@ -184,7 +187,15 @@ fn a_random_walk_keeps_the_invariants() {
                 continue;
             }
             check(&world, &journal, &next, now);
-            forgotten += usize::from(next.rotations.len() < journal.rotations.len());
+            let cuts = |journal: &Journal| {
+                let each = world.sources.map(|source| journal.cuts(source).len());
+                each.iter().sum::<usize>()
+            };
+            if next.rotations.len() < journal.rotations.len() {
+                forgotten += 1;
+            } else {
+                lifted += usize::from(cuts(&next) < cuts(&journal));
+            }
             for rotation in next.rotations.values() {
                 for (_, _, state) in rotation.members() {
                     if !seen.contains(&state) {
@@ -197,4 +208,5 @@ fn a_random_walk_keeps_the_invariants() {
     }
     assert_eq!(seen.len(), 6, "{seen:?}");
     assert!(forgotten > 0);
+    assert!(lifted > 0);
 }

@@ -842,7 +842,8 @@ retry) and `Accepted` (the contact already moved; an offer never moves it back).
 The state lives in memory. After a restart, give each recorded rotation back with
 `ServerBuilder::restore_rotation(contact, offer, phase)`; the contact must be in the allow
 list. `remove_key` drops the rotation of the key, with either `SessionClose`, so removing and
-adding a key again resets it. `set_access(key, KeyAccess::Refused)` keeps it. A clock set
+adding a key again resets it (a `Rotator` puts its record back with `reapply`; written, not yet
+run). `set_access(key, KeyAccess::Refused)` keeps it. A clock set
 back does not fail a start: a restored offer whose window ends more than 30 days ahead is
 shortened to 30 days, and the window of a `Moved` contact is not looked at.
 
@@ -932,13 +933,15 @@ A `signal` Server and a Direct target have no such fallback.
 Bounds per destination: a key lookup 30 s, the request 20 s, a Direct socket 20 s to bind and
 5 s to close. With a standby, Yggdrasil starts when the native path fails, or 10 s after the
 request began, and ends 20 s after it began; a slow lookup, or one that waits for its turn, is
-still used if Yggdrasil fails. When both fail, the error is `PeerError::NotFound` or
-`LookupFailed` (a target of `accept_rotation`: `RotationFailure::TargetUnreachable`) if the
-lookup gave no candidate and Yggdrasil did not reach the destination; `SdkError::Closed` after
-a stop; else the error of the Yggdrasil path, such as `NetworkError::Capacity` when this side
-had no binding to give. An `accept_rotation` that answers any of these may have been recorded.
-With a standby the record lookup is part of the request, so it holds one of the four request
-turns below while it runs.
+still used if Yggdrasil fails. The destination holds one control connection per contact, so
+Yggdrasil may shut a native candidate out: candidates that met a capacity close beside it and
+all failed are walked once more after it has failed, within another 20 s. When both fail, the
+error is `PeerError::NotFound` or `LookupFailed` (a target of `accept_rotation`:
+`RotationFailure::TargetUnreachable`) if the lookup gave no candidate and Yggdrasil did not
+reach the destination; `SdkError::Closed` after a stop; else the error of the Yggdrasil path,
+such as `NetworkError::Capacity` when this side had no binding to give. An `accept_rotation`
+that answers any of these may have been recorded. With a standby the record lookup is part of
+the request, so it holds one of the four request turns below while it runs.
 
 A request is attempted up to four times, and again only after the Server's capacity close (it
 holds one control connection per contact and four in all) or a connection that closed under it;
@@ -1013,8 +1016,36 @@ The calls:
   `remove_key` on the source, and kept out by `attach` at every later start. It does not concern
   the target: a contact that had moved is shown as `ContactProgress::MovedCut` and stays one of
   its target's contacts; one cut while only offered is `Cut`.
+- `lift_cut(id, contact).await` (written, not yet run) undoes the cut of one contact that was
+  only offered: its entry becomes `Cancelled`, `attach` keeps the key in the list again and
+  `begin` takes the contact for a new move, while the rest of the rotation, its moved contacts
+  included, stays as it is. It admits nobody and offers nothing: the program decides about its
+  own list and calls `allow_key` on a running source. A contact that is not cut stays as it is.
+  The cut of a moved contact (`MovedCut`) is final: `RotatorError::ContactNotActive`.
+- `reapply(source, &contacts).await` (written, not yet run) gives the running Server of `source`
+  what the journal records of `contacts`: the open offer, or the move. The move of a contact
+  that was cut after it moved (`MovedCut`) is given back too: a key the program admits again has
+  not moved back. Call it after `allow_key` on a running source: `remove_key` dropped the
+  rotation of the key, and `attach` restores only the contacts of the builder's list, so a
+  contact added later has none either. The journal is only read and nobody is admitted. A
+  cancelled contact, one cut while only offered and one the journal does not know change
+  nothing; a rotation that the Server holds is not replaced, and only a recorded move of the
+  same rotation and target marks it, so a running confirmation goes on. A source that does not
+  run is `Ok`. An offered or moved contact that the Server does not admit is
+  `RotatorError::Offer(RotationOfferError::NotActive)`, and the others are still done; a
+  `MovedCut` one that is not admitted is no error. Pass all contacts in one call: it is one
+  command in the journal's bounded queue, and a full queue is `RotatorError::Busy`, so repeat
+  the call after a pause.
+
+  **Gap:** `allow_key` and `reapply` are two steps, and this version has no call that does both
+  at once. Until `reapply` takes effect, the contact's own key can open a data session on the
+  old address, also when it had moved, and the later mark refuses new sessions only: it does
+  not close that one. A program that cannot accept this calls `ServerControl::pause` before
+  `allow_key` and `resume` after `reapply`: no new session is admitted meanwhile, for any
+  contact, and the published record is withdrawn and published again.
 - `forget(id).await` drops a finished rotation. Its moved and cut contacts are no longer
-  restored or kept out, so take them out of the source's contact list first.
+  restored or kept out, so take them out of the source's contact list first. To free one cut
+  contact and keep the rest, use `lift_cut`.
 - `watch()` gives the `RotationView`: per rotation its stage (`Planned`, `Offered`,
   `Finished`), per group the target key and the last failure, per contact its
   `ContactProgress`, and whether the source or a target is down. It is published at every change
@@ -1039,7 +1070,8 @@ covers on the public network; a target's contact without a
 merging into an existing address is not offered as a feature (a plan may name a key, and the
 host then serves that key); no countersignature; nothing is retired automatically; a `cancel` or `cut` between `attach` and the start of the source is
 not applied to that start (the acceptance of a cancelled contact is still refused; repeat the
-`cut`).
+`cut`), and a `lift_cut` or `forget` in that window does not put a key back into its list (call
+`allow_key` and `reapply` on the started source).
 
 ##### A sealed journal
 

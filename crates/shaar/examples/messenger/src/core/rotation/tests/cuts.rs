@@ -165,6 +165,37 @@ fn a_contact_let_back_is_not_marked_again() {
 }
 
 #[test]
+fn a_let_back_beside_a_moved_contact_is_lifted_once_saved() {
+    let mut model = two_contacts();
+    redirect(&mut model, 2);
+    confirm(&mut model, 2, TARGET);
+    step(&mut model, mark(1));
+    lift(&mut model, 1);
+    let entries = [(1, Progress::Cut), (2, Progress::Moved)];
+    let mut rotations = vec![rotation(1, SOURCE, TARGET, &entries)];
+    let found = settle(&mut model, &mut rotations);
+    assert!(found.commands.is_empty());
+    let lifted = Call::Lift {
+        rotation: [1; 16],
+        contact: key(1),
+    };
+    assert_eq!(found.calls, [lifted]);
+    let entries = [(1, Progress::Cancelled), (2, Progress::Moved)];
+    assert_eq!(rotations, [rotation(1, SOURCE, TARGET, &entries)]);
+}
+
+#[test]
+fn a_lifted_rotation_is_dropped_once_its_other_offer_ran_out() {
+    let mut model = two_contacts();
+    step(&mut model, mark(1));
+    lift(&mut model, 1);
+    let entries = [(1, Progress::Cancelled), (2, Progress::WindowClosed)];
+    let mut rotations = vec![rotation(1, SOURCE, TARGET, &entries)];
+    let found = settle(&mut model, &mut rotations);
+    assert_eq!(found.calls, [Call::Forget { rotation: [1; 16] }]);
+}
+
+#[test]
 fn a_cut_without_room_for_its_mark_is_shown() {
     let mut model = two_contacts();
     for index in 1..MAX_CUT_MARKS as u64 {

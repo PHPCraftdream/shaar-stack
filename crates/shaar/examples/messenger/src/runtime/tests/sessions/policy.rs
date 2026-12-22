@@ -12,12 +12,17 @@ use tokio::time::{Instant, sleep, sleep_until};
 use super::super::scripted::{Call, Dial, ScriptNet};
 use super::super::{identity, key, start, within};
 use super::{
-    Side, accept, add, address, block, friends, named, open, pushed, send, shown, started, view,
+    App, Side, accept, add, address, block, boot, friends, named, open, pushed, send, shown,
+    started, view,
 };
 use crate::bridge::{
-    Action, ContactId, MessageDirection, MessageState, MessageText, ShareCodeText,
+    Action, ContactId, EventBody, FollowResult, MessageDirection, MessageState, MessageText,
+    ShareCodeText,
 };
+use crate::core::contacts::{self, Offered, TrustState};
 use crate::core::proto::{self, Conversation, Frame, MAX_FRAME_BYTES, RETRY_FIRST, RETRY_MAX};
+use crate::core::state::{self, Model};
+use crate::runtime::data::{Journal, Record};
 use crate::runtime::net::Wire;
 
 use MessageDirection::Outgoing;
@@ -258,6 +263,58 @@ async fn say_hello<S: Wire>(own: Identity, to: PeerKey, stream: S) -> FrameWrite
     let hello = hello.encode().expect("the hello encodes");
     within(writer.send(&hello)).await.expect("it is written");
     writer
+}
+
+/// The current key took the stream and reset it before its answer was read, as an address
+/// that the contact has moved away from may: the offered key is dialed now, not after a pause.
+#[tokio::test(start_paused = true)]
+async fn a_stream_reset_while_it_opens_leads_to_the_offered_key() {
+    let net = ScriptNet::default();
+    let mut side = started(&net).await;
+    let mut new = start(&net, 82, 2, &[side.key]).await;
+    let old = key(82, 1);
+    side.app.ask(add(&code_of(old))).await;
+    let App {
+        handle,
+        keys,
+        journal,
+        ..
+    } = side.app;
+    within(handle.shutdown()).await;
+
+    // A saved offer, asked for by an address that is gone.
+    let saved = journal.saved().await.model.expect("a model is saved");
+    let mut model = Model::from_snapshot(saved).expect("the model is valid");
+    let contact = contacts::ContactId::new(1);
+    let trust = TrustState::Accepted;
+    let offered = Some(Offered {
+        target: new.key,
+        asker: state::AddressId::new(9),
+    });
+    for command in [
+        state::Command::SetTrust { contact, trust },
+        state::Command::SetOffered { contact, offered },
+    ] {
+        model.apply(command).expect("the command applies");
+    }
+    journal.memory.append(vec![Record::Model(model.snapshot())]);
+
+    net.script_dial(
+        old,
+        Dial::Fail(|| SdkError::Forward(ForwardError::StreamReset)),
+    );
+    let mut app = boot(&net, keys, journal);
+    app.ask(Action::PageReady).await;
+    let inbound = new.admitted().await;
+    let _writer = say_hello(identity(82, 2), side.key, inbound.stream).await;
+    let events = app.quiet().await;
+    let followed = events.iter().any(|event| {
+        let body = &event.body;
+        matches!(body, EventBody::ContactFollowed(view) if view.result == FollowResult::Followed)
+    });
+    assert!(followed, "{events:?}");
+    assert_eq!(dialed(&net, side.key)[..2], [old, new.key]);
+    new.join().await;
 }
 
 #[tokio::test(start_paused = true)]

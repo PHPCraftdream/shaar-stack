@@ -3,9 +3,9 @@
 //! The record and the state machine use no file, clock, randomness or secret.
 //!
 //! A contact goes `planned -> offered | cancelled`, `offered -> moved |
-//! cancelled | cut` and `moved -> moved-cut`; `cancelled`, `cut` and `moved-cut`
-//! are final. A cut concerns the old key only, so a cut contact that had moved
-//! stays a contact of its target.
+//! cancelled | cut`, `cut -> cancelled` when the cut is lifted and `moved ->
+//! moved-cut`; `cancelled` and `moved-cut` are final. A cut concerns the old key
+//! only, so a cut contact that had moved stays a contact of its target.
 //!
 //! Every event reads one record and gives the next one or a refusal, and the
 //! given record never changes, so the executor can write the next one before any
@@ -384,6 +384,24 @@ impl Journal {
         Ok(self.with(id, group, contact, cut))
     }
 
+    /// Lifts the hard cut of a contact that was only offered: its entry becomes
+    /// cancelled, so the contact is kept out no more and may be chosen again. Every
+    /// other state stays, and the cut of a moved contact is final.
+    pub(crate) fn lift_cut(&self, id: RotationId, contact: PeerKey) -> Result<Self, JournalError> {
+        let (group, state) = self
+            .rotation(&id)?
+            .member(&contact)
+            .ok_or(JournalError::UnknownContact(0))?;
+        match state {
+            MemberState::Cut => Ok(self.with(id, group, contact, MemberState::Cancelled)),
+            MemberState::MovedCut => Err(JournalError::ContactNotActive(0)),
+            MemberState::Planned
+            | MemberState::Offered
+            | MemberState::Moved
+            | MemberState::Cancelled => Ok(self.clone()),
+        }
+    }
+
     /// Drops a finished rotation with its moved and cut entries, so the journal
     /// no longer restores or refuses them. An unknown id changes nothing, so a
     /// repeat is harmless. A cut key leaves `cuts` here: the application must
@@ -420,26 +438,39 @@ impl Journal {
     /// The offered and moved contacts of `source`, each once, as the Server
     /// restores them; offers with a closed window are included.
     pub(crate) fn restore(&self, source: PeerKey) -> Vec<(PeerKey, RotationOffer, RotationPhase)> {
-        let mut restored = Vec::new();
-        for (&id, rotation) in &self.rotations {
-            if rotation.source != source {
-                continue;
-            }
-            for (group, contact, state) in rotation.members() {
+        self.recorded(source)
+            .filter_map(|(contact, offer, state)| {
                 let phase = match state {
                     MemberState::Offered => RotationPhase::Offered,
                     MemberState::Moved => RotationPhase::Moved,
-                    MemberState::Planned
-                    | MemberState::Cancelled
-                    | MemberState::Cut
-                    | MemberState::MovedCut => continue,
+                    _ => return None,
                 };
-                if let Some(offer) = rotation.offer(id, group) {
-                    restored.push((contact, offer, phase));
-                }
-            }
-        }
-        restored
+                Some((contact, offer, phase))
+            })
+            .collect()
+    }
+
+    /// The offered, moved and moved-cut contacts of `source`, each once, with their
+    /// offers.
+    fn recorded(
+        &self,
+        source: PeerKey,
+    ) -> impl Iterator<Item = (PeerKey, RotationOffer, MemberState)> {
+        self.rotations
+            .iter()
+            .filter(move |(_, rotation)| rotation.source == source)
+            .flat_map(|(&id, rotation)| {
+                rotation
+                    .members()
+                    .filter_map(move |(group, contact, state)| {
+                        let held = matches!(
+                            state,
+                            MemberState::Offered | MemberState::Moved | MemberState::MovedCut
+                        );
+                        let offer = rotation.offer(id, group).filter(|_| held)?;
+                        Some((contact, offer, state))
+                    })
+            })
     }
 
     /// What to offer on the Server of `source`: the open offers at `now`. A window
