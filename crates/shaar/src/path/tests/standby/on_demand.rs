@@ -67,6 +67,26 @@ async fn a_returned_native_path_releases_the_fallback_and_a_new_loss_dials_it_ag
     assert_eq!(rig.fallback_dials()[1], (100, 130));
 }
 
+/// Turns red if the route observer misses a loss or a return, or names a path that carries
+/// nothing.
+#[tokio::test(start_paused = true)]
+async fn the_route_observer_reports_each_change_of_path_kind() {
+    let mut rig = on_demand(
+        &[Dial::Fail, Dial::Up(Some(100)), Dial::Fail, Dial::Fail],
+        &[Dial::Up(None), Dial::Up(None)],
+        roomy(),
+    );
+    let mut seen = Vec::new();
+    // The standby, the returned native path, and the standby again after its loss.
+    for expected in [PathKind::Yggdrasil, PathKind::Native, PathKind::Yggdrasil] {
+        let followed = rig.owner.follow_observing_route(|route| seen.push(route));
+        assert_eq!(followed.await, Ok(expected));
+    }
+    seen.dedup();
+    let (native, ygg) = (Some(PathKind::Native), Some(PathKind::Yggdrasil));
+    assert_eq!(seen, [None, ygg, native, None, ygg]);
+}
+
 /// A lane that knows no address. Turns red if the fallback waits for the native attempt to
 /// fail before it is dialed, or carries payload before that attempt has ended.
 #[tokio::test(start_paused = true)]

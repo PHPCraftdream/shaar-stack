@@ -38,7 +38,7 @@ class ProductContractTests(unittest.TestCase):
             "chain-full-signal", "chain-hop2-natpmp-only", "chain-hop2-refused-signal", "chain-hop2-silent-signal", "chain-loss-refused-signal",
             "dnat-sym-signal", "dnat-sym-standby",
             "hole-signal", "hole-standby", "switch-signal", "switch-standby", "relay-full-signal", "relay-full-standby",
-            "ipv6-signal", "ipv6-standby", "denied-native-signal", "recover-standby", "peer-added-signal"])
+            "ipv6-signal", "ipv6-standby", "denied-native-signal", "recover-standby", "peer-added-signal", "peer-blocked-standby"])
         self.assertEqual(contract.PHASE_SECONDS, 1200)
         self.assertEqual(contract.CASE_SECONDS, 150)
         self.assertEqual(contract.MAX_CHILDREN, 16)
@@ -68,7 +68,7 @@ class ProductContractTests(unittest.TestCase):
         self.assertEqual(opted, {"dnat-cone-norelay-signal", "dnat-cone-norelay-standby", "dnat-cone-relaypunch-signal",
                                  "dnat-cone-relaypunch-standby", "dnat-cone-dhtdrop-signal", "dnat-cone-encrypted-signal",
                                  "dnat-cone-encrypted-standby", "dnat-mapped-signal", "dnat-mapped-standby",
-                                 "dnat-mapped-refused-signal", "dnat-mapped-shifted-signal", "peer-added-signal"})
+                                 "dnat-mapped-refused-signal", "dnat-mapped-shifted-signal", "peer-added-signal", "peer-blocked-standby"})
 
     def test_mapped_trio_closes_every_other_path_so_only_the_router_mapping_can_carry_the_client(self):
         cases = contract.CASES
@@ -216,7 +216,7 @@ class ProductContractTests(unittest.TestCase):
         self.assertEqual(contract.SEGMENT_NETS, ("lan", "ipv6"))
         self.assertEqual(cases["denied-native-signal"]["net"], "nat")
         for spec in cases.values():
-            self.assertIn(spec.get("flow", "single"), ("single", "failover", "denied-key", "hole", "switch", "ipv6", "outage-recovery", "relay-full", "chain-loss", "peer"))
+            self.assertIn(spec.get("flow", "single"), ("single", "failover", "denied-key", "hole", "switch", "ipv6", "outage-recovery", "relay-full", "chain-loss", "peer", "peer-blocked"))
 
     def test_case_table_groups_and_negative_controls_are_consistent(self):
         cases = contract.CASES

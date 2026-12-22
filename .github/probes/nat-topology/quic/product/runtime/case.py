@@ -310,7 +310,7 @@ class Run:
 
     def stop_all(self):
         sup, spec = self.sup, self.spec
-        if spec.get("flow") == "peer":
+        if spec["net"] == "peer":
             return peer.stop(self)
         expected, client_code = contract.final_client_exit(spec), None
         if self.client is not None:
@@ -475,7 +475,7 @@ class Run:
 
     def bring_up(self, after_live):
         spec, ev = self.spec, self.ev
-        if spec.get("flow") == "peer":
+        if spec["net"] == "peer":
             return peer.bring_up(self, after_live)
         keys, wan_started = self.provision()
         client_key = keys["client_key"]

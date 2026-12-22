@@ -205,7 +205,7 @@ impl Keeper {
     }
 
     /// Stops the task and deletes the mapping at the gateway, within a short bound.
-    /// cancel-safe: yes — a cancelled stop leaves the task stopped and the mapping to expire.
+    /// cancel-safe: yes — a cancelled stop leaves the task to delete the mapping by itself.
     pub async fn stop(mut self) {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
@@ -217,10 +217,11 @@ impl Keeper {
 }
 
 impl Drop for Keeper {
-    /// A keeper that is dropped without `stop` ends its task; the gateway expires the mapping.
+    /// A keeper that is dropped without `stop` is signalled the same way: the task is not
+    /// aborted, so it still deletes the mapping within its short bound while the runtime runs.
     fn drop(&mut self) {
-        if let Some(task) = self.task.take() {
-            task.abort();
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
         }
     }
 }
@@ -288,6 +289,8 @@ async fn keep<F, Fut>(
 {
     let mut held: Option<Mapping> = None;
     let mut known: Option<Gateway> = None;
+    // The router of the last grant: a failed renewal forgets `known`, not where to delete.
+    let mut granted_at: Option<Gateway> = None;
     let mut reported: Option<Outcome> = None;
     // Whether the last state published was `Pending`: watch receivers only keep the latest
     // value, so a consecutive identical `Pending` is suppressed until another state was seen.
@@ -371,6 +374,7 @@ async fn keep<F, Fut>(
                 }
                 let deadline = mapping.details.lease_deadline;
                 held = Some(mapping);
+                granted_at = Some(gateway);
                 if !wait_for_renewal(deadline, wait, &mut stopped, &state, &mut pending).await {
                     break 'keeping;
                 }
@@ -407,7 +411,7 @@ async fn keep<F, Fut>(
             () = sleep(wait) => {}
         }
     }
-    if let (Some(mapping), Some(gateway)) = (held, known)
+    if let (Some(mapping), Some(gateway)) = (held, granted_at)
         && is_live(&mapping)
     {
         let _ = release(gateway.address, gateway.local, &mapping).await;

@@ -379,7 +379,7 @@ let mut stream = running_client.connect().await?;      // AsyncRead + AsyncWrite
 |---|---|
 | `PeerKey` | A public Ed25519 key: the address of a Server, the name of a Client. Text form 64 hex digits (parsing accepts either case and the key type's other text forms); `of(&Identity)`, `from_bytes`, `as_bytes`, `peer_id()` (libp2p text), `ygg_ip()`, `summary_lines()`, `to_share_code() -> String` and `from_share_code(&str) -> Result<PeerKey, ShareCodeError>` (see [Share codes](#share-codes)). Ordered and hashable. |
 | `AllowList` | Distinct client keys, sorted. `new(keys)`, `parse(text)`, `read(path).await` use the allowlist file format and its bounds (at most `AllowList::MAX_ENTRIES` = 256 input keys counted before deduplication, 16,896 bytes) with the messages of the binary. Facade peer lists are deduplicated before composed preflight, which accepts at most 256 application-peer entries; of those keys at most 16 hold a [fallback place](#fallback-places). `text_with` and `text_without` edit allowlist text keeping comments. |
-| `Server::builder(identity)` | `allow`, `forward_to(loopback target)` or `handler(..)` (one is required), `network(Network)`, `fallback`, `publish_address`, `address_key_file`, `address_key` (in-memory; see below), `bind` (direct shape only), `start_paused()` (the Server binds but neither advertises nor admits until the first `resume`; see [Server control](#server-control)), `rotation_confirm(hook)`, `rotation_proof_validity(Duration)` and `restore_rotation(contact, offer, phase)` (see [Rotating the contacts of an address](#rotating-the-contacts-of-an-address)), `budget(ProgramBudget, weight)` (initial process-budget share weight) to bind this Server identity to a process-wide weighted stream budget, `slow(soft_streams, slow_bytes_per_second)` (the optional slowdown pair, equivalent to the configuration fields of the same names; it needs a process budget at build time) |
+| `Server::builder(identity)` | `allow`, `forward_to(loopback target)` or `handler(..)` (one is required), `network(Network)`, `fallback`, `publish_address`, `address_key_file`, `address_key` (in-memory; see below), `bind` (direct shape only), `router_mapping()` (composed shape only; see [Router mapping](#router-mapping)), `start_paused()` (the Server binds but neither advertises nor admits until the first `resume`; see [Server control](#server-control)), `rotation_confirm(hook)`, `rotation_proof_validity(Duration)` and `restore_rotation(contact, offer, phase)` (see [Rotating the contacts of an address](#rotating-the-contacts-of-an-address)), `budget(ProgramBudget, weight)` (initial process-budget share weight) to bind this Server identity to a process-wide weighted stream budget, `slow(soft_streams, slow_bytes_per_second)` (the optional slowdown pair, equivalent to the configuration fields of the same names; it needs a process budget at build time) |
 | `Server::from_config_file(path)` / `Server::from_config_file_with_password(path, password)` (for a key file `key encrypt` made) / `Server::from_config(config, identity, allow) -> Result<Server, SdkError>` | Loads or accepts a validated configuration; file form loads identity, clients and TCP target. `from_config` returns a `Result` and attaches the process budget through its own SDK entry, which runs the ONE transaction that also serves the builder (see [Program-wide stream budget](#program-wide-stream-budget)): it accepts configured `program_threads` as the `ProgramTotals.threads` total (minimum four, equal totals share, conflicts fail, and a new total after first role start is refused), reconciles `program_streams`, registers the identity at file `weight` (default 1), and applies the slowdown pair. CLI configurations use the same declaration validation and budget transaction in legacy and unified Server commands, in direct and composed shapes. The public attachment hook and `ServerRole::new` also accept configured `program_threads`. |
 | `Server::run(shutdown)` | A start-paused Server is refused with `SdkError::Setup` before any bind (`run` has no handle to resume it). Without a sink, serves on the caller's runtime when no `ProgramTotals.threads` total is installed (no SDK runtime or thread starts; the caller's runtime is never resized). With one installed, it fails typed with `BudgetError::SinkFreeRunThreadsInstalled` — its Display names `program_threads` — BEFORE anything starts: a sink-free run and the fixed shared-generation sizing are mutually exclusive, so use `Server::start` or configure `log_sink`/`with_log_sink` instead. A sink-free run still claims the generation-start slot, so a NEW thread total afterwards fails with `BudgetError::ProgramThreadsAfterStart`. With `log_sink`/`with_log_sink`, serves through the same shared generation as `Server::start`, awaits startup before polling, then selects caller shutdown against role completion, and joins shutdown on request; dropping the run future is not clean shutdown. |
 | `Server::start()` | Runs the Server through the shared generation (one supervisor, one host thread, one shared runtime; no dedicated per-role thread) and returns a `Send` `RunningServer` once it is up: `address()`, `local_addr()` (the native socket; a wildcard IP means all interfaces), `request_stop()`, `shutdown().await`, `wait().await`. `wait()` is cancel-safe to resume: dropping it keeps the outcome and the joined shutdown, and a later `wait()` returns the original outcome exactly once (`Closed` afterwards). `shutdown().await` consumes the handle, so a cancelled `shutdown` cannot resume; prefer `request_stop()` (synchronous, idempotent) followed by `wait()`. |
@@ -388,7 +388,7 @@ let mut stream = running_client.connect().await?;      // AsyncRead + AsyncWrite
 | `AddressRegistry` | The Servers of one program, one per key, under one budget. It listens only. See [Several addresses in one program](#several-addresses-in-one-program). |
 | `Rotator` / `RotationHost` / `JournalSeal` | Moves chosen contacts of an address to new keys from a journal file, plain or sealed by the program. See [the rotation driver](#the-rotation-driver-rotator). |
 | `ProgramBudget` | Program-wide totals of streams and threads, shared by key weights. See [Program-wide stream budget](#program-wide-stream-budget). |
-| `Peer::start(server)` / `Peer::start_with_limit(server, destinations)` / `Peer` | Starts the supplied `Server` through the shared generation and keeps its identity privately (the second form sets the [destination limit](#bounds)); returns a `Peer` with `address()`, `local_addr()` (same meaning and `Option<SocketAddr>` shape as `RunningServer::local_addr`), `server_control()`, `resolve(&self, PeerKey) -> Result<Vec<PeerTarget>, SdkError>`, `connect(&self, PeerTarget)`, `forget(&self, PeerKey)`, `ask_rotation(&self, PeerTarget)` and `accept_rotation(&self, &VerifiedRotation, old, target)` (see [Rotating the contacts of an address](#rotating-the-contacts-of-an-address)), synchronous idempotent `request_stop()`, and resumable `wait()`. It dials and listens: how it opens, fails and stops is in [Messenger](#messenger-peer). |
+| `Peer::start(server)` / `Peer::start_with_limit(server, destinations)` / `Peer` | Starts the supplied `Server` through the shared generation and keeps its identity privately (the second form sets the [destination limit](#bounds)); returns a `Peer` with `address()`, `local_addr()` (same meaning and `Option<SocketAddr>` shape as `RunningServer::local_addr`), `server_control()`, `resolve(&self, PeerKey) -> Result<Vec<PeerTarget>, SdkError>`, `connect(&self, PeerTarget)`, `watch_path(&self, PeerKey)` (see [Messenger](#messenger-peer)), `forget(&self, PeerKey)`, `ask_rotation(&self, PeerTarget)` and `accept_rotation(&self, &VerifiedRotation, old, target)` (see [Rotating the contacts of an address](#rotating-the-contacts-of-an-address)), synchronous idempotent `request_stop()`, and resumable `wait()`. It dials and listens: how it opens, fails and stops is in [Messenger](#messenger-peer). |
 | `PeerTarget` | One destination: `PeerTarget::direct(PeerKey, SocketAddr)` or `From<(PeerKey, SocketAddr)>` (a Direct target with a stored address), or `PeerTarget::by_key(PeerKey)` (a key-only target accepted only by a composed Peer), with `key()` and `address() -> Option<SocketAddr>` (`None` for a key-only target). The same key reuses the existing lane; the first registered target wins. |
 | `PeerError` | The one typed carrier for Peer outcomes: `PeerError::LimitReached { limit }`, `PeerError::NotComposed` (a Direct Peer has no Mainline lookup), `PeerError::NotFound` (the key has no published address record), `PeerError::LookupFailed` (the lookup ended without an answer) and `PeerError::PeerDown` (a Direct destination could not be reached; Display `the destination peer could not be reached`; when: [Messenger](#messenger-peer)). The destination limit is produced before a destination Client is built or started. |
 | `SdkError::Peer(PeerError)` | The facade variant that carries a `PeerError`, so a Peer precondition refusal or a Direct destination that went away is told apart from a failed open. Its Display is `peer: ...`, and the typed error is available as `source()`. |
@@ -433,6 +433,46 @@ The addresses have independent keys, sockets and records, but one program does n
 they belong together: they share the public IP address of the device, and records published or
 sessions closed at the same moment can be linked by an observer or by a contact that knows both.
 The resource use of many live addresses that join the DHT and Yggdrasil has not been measured.
+
+### Router mapping
+
+Written, not yet run.
+
+`ServerBuilder::router_mapping()` makes a Server with a network ask the home router (the gateway
+the system names) to forward the UDP port of its native endpoint, by PCP, NAT-PMP, then UPnP, with
+the same keeper as the command line. It is off unless called, on every builder: a program that
+builds another Server (a new address of a `Rotator`, an `AddressRegistry` start) calls it again.
+A Server from a configuration file has no mapping, the SDK does not read `SHAAR_ROUTER_MAPPING`,
+and `build` refuses the call with `SdkError::Setup` for `Network::Direct`.
+
+The mapping is requested when the Server starts (a `start_paused` one too), renewed while it runs
+and deleted by the joined shutdown (`shutdown`, `wait` after `request_stop`). Dropping the handle,
+or a sink-free `run` future, only signals the stop: a program that exits right afterwards deletes
+nothing, so call `shutdown().await` before exit. Deletion is best-effort: after a killed process the
+mapping lasts until its lease ends, a router that grants only permanent UPnP mappings may keep it,
+and a stop while the first request is in flight does not delete what the router may already have
+granted. The `LogSink` gets
+`shaar: router mapping outcome=granted protocol=<pcp|nat-pmp|upnp> lifetime_s=<N>` or
+`shaar: router mapping outcome=unavailable reason=<...>`, one line per change of outcome, without
+an address or a port. A failed mapping does not stop the start; a loopback endpoint is not mapped.
+
+If the router grants a private or shared (carrier-grade) address, another NAT is in front of it.
+The Server then also tries to map through it, as the command line does: a few TTL-limited probes
+toward a root name server find the next gateway (`shaar: chain ...` lines). A process makes at
+most four such walks, one at a time, across all its Servers and restarts; a Server that is refused
+one (`shaar: chain trace outcome=refused reason=in-flight|cap-reached`) maps only its home router.
+
+What it does with `publish_address`:
+
+- `Off` (the default): the record is unchanged. It carries **neither the mapped external port nor
+  any external address**, so a client that only resolves the key learns nothing from the mapping.
+  The forward helps only a peer that reaches the router's external address and port some other way.
+- `Plain` or `Encrypted`: the public entry of the record (the DHT-voted public IP with the local
+  port) takes the granted external port when the two differ. When the second-NAT mapping succeeds
+  with a public address, the outer router's granted address and port are published in place of
+  that voted entry.
+
+The mapping changes no admission rule: the allow list applies as before.
 
 ### Framing messages
 
@@ -1135,8 +1175,30 @@ composition (one absolute lookup deadline of 30 s) and dials the record's native
 addresses through the live Server's native stack. The attached Client role uses the Client's
 native dial: public addresses first, the next one started 250 ms after a silent one, 1 s for a
 private or local address, 3 s per attempt, up to 6 attempts with a backoff of 500 ms to 4 s. The
-lane does not look a found record up again. It keeps the session it found, watches it and dials a lost
-path again; once the attempts are spent, or after a refusal, it dials no more until the next open.
+lane keeps the session it found, watches it and dials a lost path again; once the attempts are spent,
+or after a refusal, it dials no more until the next open.
+
+**A peer that moved** (written, not yet run). A lane looks the record up again when its native path
+is lost and while its attempts reach nothing, so it follows a destination that published a new
+address, without a `forget` or a new `Peer`. A link or an attempt that the destination denied asks
+for nothing. The attempts after the answer dial the new addresses. A lane on standby keeps
+attempting, so it returns to `Native` by itself; a lane without a standby stops once its attempts are
+spent, and an open makes them again.
+
+A request waits 3 s before its lookup, so that an attempt which then succeeds by a punch withdraws
+it. Two lookups of one lane start at least 10 s apart. While no attempt reaches the destination the
+gap doubles up to 120 s. The loss of a link that had lasted 5 s starts the gap over; a shorter link
+does not. Only attempts and lost links ask: a lane that no longer dials looks nothing up.
+
+These refresh lookups of one `Peer` run one at a time and none starts within 20 s after the one
+before ended. The lanes wait for theirs in the order they asked, so every lane gets one; a lane that
+reaches its destination while it waits gives its place up. A lane whose turn comes while another
+lookup of the Peer runs, or while the resolver is still busy, asks again 10 s later, at the back.
+Each walk is bounded by 10 s, so refresh walks hold the lookup turn at most a third of the time and
+number at most 3 a minute per `Peer`, however many lanes ask. A lane therefore waits up to 30 s for
+each lane ahead of it. A `connect` or `resolve` that needs the turn can wait up to 10 s behind one
+walk and never waits in that order. A failed or empty lookup keeps the addresses the lane has, and the resolver refuses a
+record older than one it has seen.
 
 The 20 s bound of an open covers only the wait for a route, that is for a direct session to the
 destination. It does not cover the record lookup of the first open (30 s, counted from its turn),
@@ -1185,6 +1247,28 @@ may still be dialed natively. Removing or refusing the destination takes the sta
 streams; what already runs over it goes on until it ends, or `remove_key` with `CloseLive` closes it,
 as it does every session that this Server dialed over Yggdrasil.
 
+**Watching the path** (written, not yet run). `peer.watch_path(key)` returns
+`Option<tokio::sync::watch::Receiver<Option<StreamPath>>>`: which path a new stream to `key` would
+take now, without opening one. It is `None` without a key-only lane for `key` (no lane yet, a
+Direct lane, a forgotten one) and once the Peer or its Server was asked to stop; ask after a
+`connect`. The value is `None` while the lane holds no route: between a lost link and its
+replacement, or once the lane gave up dialing (attempts spent without a standby or with the standby
+unreachable, or a refusal) until the next open, which may still dial one: waiting on the watch dials
+nothing. The value can be stale while opens are in progress, for the 10 s of one stream setup and
+longer while further opens wait. Do not keep what `borrow` or `wait_for` returned across an await or
+a call into the Peer: the lane writes the value as it runs and would block. A lane on the standby reports `Native`, with no further
+`connect`, once the direct path has returned and stayed up for 5 s. Streams already open never
+move: compare the value with the path of the stream you hold and reopen if you want to. The receiver
+keeps only the latest value and closes when the lane goes (`forget`, a stop); call `watch_path`
+again for a new lane. Inbound streams and Direct lanes have no path information here.
+
+```rust
+if let Some(mut paths) = peer.watch_path(key) {
+    // An error means the lane has gone.
+    paths.wait_for(|path| *path == Some(StreamPath::Native)).await?;
+}
+```
+
 **The first dial does not wait for the record** (written, not yet run). Where the lane can stand by,
 it is built at once and its lookup runs beside it, as the ordinary Client's does: the standby is
 dialed beside the first native attempt, which waits for the record at most 1 s where it can punch
@@ -1198,9 +1282,9 @@ as above. An open that no path answered before
 the lookup has answered waits for it and, with addresses, dials once more; a denial or a full pool
 is answered at once. A lookup that finds no record (`NotFound`) or ends
 without an answer (`LookupFailed`) does not fail a dial that the standby serves: while its native
-attempts go on, such a lane looks the record up again, 10 s after the last lookup ended, each walk
-bounded by 10 s and only when no other lookup of the Peer has the turn. When the first dial of such
-a lane ends without a route, the lane goes: the open answers `PeerError::NotFound` or
+attempts go on, such a lane looks the record up again as one of the Peer's refresh lookups (see "A
+peer that moved"), its own gap staying at 10 s until it has addresses. When the first dial of such a
+lane ends without a route, the lane goes: the open answers `PeerError::NotFound` or
 `PeerError::LookupFailed` as the lookup did (a denial or a full pool stays what it is), the
 destination place is free again and the next open looks the record up anew. Without the standby the
 dial waits for its lookup and the two errors come from it.

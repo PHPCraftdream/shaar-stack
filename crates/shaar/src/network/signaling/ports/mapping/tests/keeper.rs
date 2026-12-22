@@ -547,3 +547,61 @@ async fn a_home_keeper_exposes_the_gateway_only_after_its_lookup() {
     let _ = stop.send(());
     task.await.expect("keeper task joins");
 }
+
+#[tokio::test]
+async fn a_stop_after_a_failed_renewal_still_deletes_at_the_granting_router() {
+    let mut granted = false;
+    // Grants once, never answers the renewal, and answers the deletion.
+    let home = fake(move |_, request| {
+        if request[4..8] == [0; 4] {
+            vec![grant(request, 0, 0)]
+        } else if std::mem::replace(&mut granted, true) {
+            Vec::new()
+        } else {
+            vec![grant(request, 51_111, 6)]
+        }
+    })
+    .await;
+    let found = gateway(home.address);
+    let lookups = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&lookups);
+    let (sender, mut state) = watch::channel(State::Pending);
+    let (gateway, _seen) = watch::channel(None);
+    let (stop, stopped) = oneshot::channel();
+    let timing = Timing {
+        request_budget: Duration::from_secs(1),
+        ..FAST
+    };
+    let task = tokio::spawn(keep(
+        Source::Home,
+        INTERNAL,
+        timing,
+        sender,
+        gateway,
+        stopped,
+        move || {
+            let first = counted.fetch_add(1, Ordering::SeqCst) == 0;
+            async move {
+                if !first {
+                    // The second lookup never ends, so the stop arrives during it.
+                    std::future::pending::<()>().await;
+                }
+                Some(found)
+            }
+        },
+    ));
+    reaches(&mut state, 51_111).await;
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while lookups.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the router is looked up again");
+    let _ = stop.send(());
+    task.await.expect("keeper task joins");
+    let requests = home.requests();
+    let deletion = requests.iter().find(|sent| sent[4..8] == [0; 4]);
+    let deletion = deletion.expect("the live mapping is deleted");
+    assert_eq!(deletion[24..36], requests[0][24..36], "the same mapping");
+}

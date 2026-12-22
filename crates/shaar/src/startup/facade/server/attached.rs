@@ -12,11 +12,11 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use super::super::client::{OPEN_QUEUE, tracked_open};
 use super::super::runtime::{self, Ready, Running};
-use super::super::{OpenedStream, PeerError, SdkError, WorkRole};
+use super::super::{OpenedStream, PeerError, SdkError, StreamPath, WorkRole};
 use crate::identity::PeerKey;
 use crate::network::ForwardError;
 use crate::startup::role::LaneAddresses;
@@ -136,6 +136,8 @@ pub(super) fn unfound_answer(error: &SdkError, missed: PeerError) -> SdkError {
 /// waits for this role to stop and join. The handle is `Send`.
 pub(crate) struct AttachedClient {
     opener: mpsc::Sender<OpenReply>,
+    /// The path a new stream would take now; closed once the role ends.
+    paths: watch::Receiver<Option<StreamPath>>,
     running: Running<()>,
 }
 
@@ -153,6 +155,7 @@ impl AttachedClient {
     ) -> Result<Self, SdkError> {
         let addresses = addresses.into();
         let (opener, requests) = mpsc::channel::<OpenReply>(OPEN_QUEUE);
+        let (told, paths) = watch::channel(None);
         let sink = stack.sink.clone();
         let running = runtime::spawn_with_role(
             "shaar-attached-client",
@@ -162,13 +165,22 @@ impl AttachedClient {
                 let role = AttachedRole::new(stack, peer, addresses);
                 ready.announce(Ok(()));
                 async move {
-                    role.run(requests, stop.wait()).await;
+                    role.run(requests, stop.wait(), told).await;
                     Ok(())
                 }
             },
         )
         .await?;
-        Ok(Self { opener, running })
+        Ok(Self {
+            opener,
+            paths,
+            running,
+        })
+    }
+
+    /// The watch of the path a new stream to this destination would take.
+    pub(super) fn paths(&self) -> watch::Receiver<Option<StreamPath>> {
+        self.paths.clone()
     }
 
     /// Opens one handler stream to the attached destination and reports the
@@ -214,7 +226,12 @@ impl AttachedClient {
         let running = runtime::spawn("shaar-refusing-client", None, role)
             .await
             .expect("the scripted role starts");
-        Self { opener, running }
+        let paths = watch::channel(None).1;
+        Self {
+            opener,
+            paths,
+            running,
+        }
     }
 }
 

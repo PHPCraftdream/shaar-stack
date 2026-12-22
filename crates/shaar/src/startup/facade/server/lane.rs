@@ -37,7 +37,9 @@ use crate::native_discovery::runtime::owner::{
     LOOKUP_BOUND, ResolveError, ResolvedAddresses, RuntimeError,
 };
 use crate::network::{ForwardError, NetworkError};
-use crate::startup::facade::{Client, Network, OpenedStream, PeerKey, RunningClient, SdkError};
+use crate::startup::facade::{
+    Client, Network, OpenedStream, PeerKey, RunningClient, SdkError, StreamPath,
+};
 use crate::startup::resources::SharedResources;
 
 /// The first and the longest pause before a held resolver is asked again.
@@ -206,6 +208,8 @@ pub(super) struct Lane {
 pub(super) struct LaneHandle {
     pub(super) opens: mpsc::Sender<OpenReply>,
     pub(super) stop: watch::Sender<bool>,
+    /// The path watch of a key-only lane.
+    pub(super) paths: Option<watch::Receiver<Option<StreamPath>>>,
 }
 
 /// One queued open: the caller's answer channel.
@@ -219,6 +223,14 @@ pub(super) enum LaneClient {
 }
 
 impl LaneClient {
+    /// The path watch of a key-only lane; a Direct lane has none.
+    pub(super) fn paths(&self) -> Option<watch::Receiver<Option<StreamPath>>> {
+        match self {
+            Self::Direct(_) => None,
+            Self::Attached(client) => Some(client.paths()),
+        }
+    }
+
     async fn open(&mut self) -> Result<OpenedStream, SdkError> {
         match self {
             Self::Direct(client) => RunningClient::connect_with_path(client).await,

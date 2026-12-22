@@ -48,14 +48,20 @@ impl JournalSeal for Plain {
 
 /// What one runtime of a case keeps over a restart.
 pub(super) struct Home {
-    directory: Directory,
+    net: SdkNet,
     folder: PathBuf,
     keys: Arc<TestKeys>,
     journal: Arc<TestJournal>,
 }
 
 impl Home {
+    /// On the loopback network of `directory`.
     pub(super) fn new(directory: &Directory) -> Self {
+        Self::over(SdkNet::direct(directory.clone()))
+    }
+
+    /// On `net`.
+    pub(super) fn over(net: SdkNet) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let number = NEXT.fetch_add(1, SeqCst);
         let name = format!("shaar-messenger-follow-{}-{number}", std::process::id());
@@ -63,7 +69,7 @@ impl Home {
         let _ = fs::remove_dir_all(&folder);
         fs::create_dir(&folder).expect("a new temporary folder");
         Self {
-            directory: directory.clone(),
+            net,
             folder,
             keys: Arc::default(),
             journal: Arc::default(),
@@ -72,7 +78,7 @@ impl Home {
 
     pub(super) fn boot(&self) -> App {
         let file = self.folder.join("rotations");
-        let net = SdkNet::direct(self.directory.clone()).with_rotations(file, Plain);
+        let net = self.net.clone().with_rotations(file, Plain);
         let handle = Runtime::start(
             net,
             Arc::clone(&self.keys),
@@ -120,7 +126,7 @@ impl Home {
         offered.map(|offered| offered.target)
     }
 
-    async fn own_key(&self, id: u64) -> PeerKey {
+    pub(super) async fn own_key(&self, id: u64) -> PeerKey {
         let model = self.model().await;
         let found = model.address(state::AddressId::new(id));
         found.expect("the address is saved").key()
@@ -281,14 +287,14 @@ async fn delivered(app: &mut App, number: u8) {
 }
 
 /// Sends a text on the conversation at `at` and waits until it has arrived.
-async fn said(app: &mut App, at: u64, number: u8) {
+pub(super) async fn said(app: &mut App, at: u64, number: u8) {
     page_of(app, at).await;
     app.send(send(at, number));
     delivered(app, number).await;
 }
 
 /// The conversation at `at` holds exactly the texts of `numbers`, each once and arrived.
-async fn each_once(app: &mut App, at: u64, numbers: &[u8]) {
+pub(super) async fn each_once(app: &mut App, at: u64, numbers: &[u8]) {
     let page = page_of(app, at).await;
     assert_eq!(page.messages.len(), numbers.len(), "{page:?}");
     for &number in numbers {
@@ -300,7 +306,7 @@ async fn each_once(app: &mut App, at: u64, numbers: &[u8]) {
     }
 }
 
-fn change() -> Action {
+pub(super) fn change() -> Action {
     Action::RotationStart {
         address_id: address(1),
         chosen: vec![contact(1)],
@@ -309,7 +315,7 @@ fn change() -> Action {
 }
 
 /// Whether the contact moved from address "1" to the new address "2".
-fn is_moved(body: &EventBody) -> bool {
+pub(super) fn is_moved(body: &EventBody) -> bool {
     matches!(body, EventBody::ContactMoved(view)
         if view.from_address_id == address(1) && view.to_address_id == address(2))
 }

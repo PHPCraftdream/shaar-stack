@@ -13,7 +13,7 @@ use crate::startup::role::dialers::MissingYggDialer;
 
 /// What the next dials of the fake do.
 #[derive(Clone, Copy)]
-enum Next {
+pub(super) enum Next {
     Link,
     Fail,
     Silent,
@@ -23,7 +23,7 @@ enum Next {
 }
 
 /// The scripted world of one lane under test.
-struct World {
+pub(super) struct World {
     next: Cell<Next>,
     /// Set: opening a stream answers this error and ends the link.
     refuse_open: Cell<Option<ForwardError>>,
@@ -38,13 +38,14 @@ struct World {
     denied: Cell<u32>,
     /// Every link numbered up to this one has no path left.
     lost: watch::Sender<u32>,
-    refusals: watch::Sender<Option<NetworkError>>,
+    pub(super) refusals: watch::Sender<Option<NetworkError>>,
+    pub(super) paths: watch::Sender<Option<StreamPath>>,
     /// What the streams opened on the links hold; clearing it drops them.
     users: RefCell<Vec<watch::Receiver<()>>>,
 }
 
 impl World {
-    fn new(next: Next) -> Rc<Self> {
+    pub(super) fn new(next: Next) -> Rc<Self> {
         Rc::new(Self {
             next: Cell::new(next),
             refuse_open: Cell::new(None),
@@ -56,6 +57,7 @@ impl World {
             denied: Cell::new(0),
             lost: watch::channel(0).0,
             refusals: watch::channel(None).0,
+            paths: watch::channel(None).0,
             users: RefCell::default(),
         })
     }
@@ -196,7 +198,7 @@ type Opens = mpsc::Sender<Reply<u32>>;
 
 /// Runs `script` beside the lane loop over the fake until both end; the script stops
 /// the loop through the sender it is given, or by returning.
-async fn with_lane<Script>(
+pub(super) async fn with_lane<Script>(
     world: &Rc<World>,
     script: impl FnOnce(Opens, oneshot::Sender<()>) -> Script,
 ) where
@@ -222,6 +224,7 @@ async fn with_lane<Script>(
         },
         world.refusals.subscribe(),
         build,
+        world.paths.clone(),
     );
     let driven = async {
         if let Some(stop) = script(opens, stop).await {
@@ -237,7 +240,7 @@ async fn request(opens: &Opens) -> oneshot::Receiver<Opened> {
     answer
 }
 
-async fn open(opens: &Opens) -> Opened {
+pub(super) async fn open(opens: &Opens) -> Opened {
     request(opens)
         .await
         .await
@@ -640,6 +643,7 @@ async fn with_standby_lane<Script>(
         },
         native.refusals.subscribe(),
         build,
+        native.paths.clone(),
     );
     let driven = async {
         script(opens).await;

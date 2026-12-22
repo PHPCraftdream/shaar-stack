@@ -5,10 +5,11 @@
 //! (PDN-2). Where the Server holds a Yggdrasil payload endpoint, the role claims the
 //! payload binding of its peer and stands by over it, only while the native path is missing
 //! (PDN-3). A lane whose record lookup still runs, or answered none, dials that standby beside
-//! its first native attempt; after an answer of none it looks the record up again as its
-//! native attempts go on. The role builds no composition, endpoint,
-//! Mainline node, mapping keeper, registration of its own or relay reservation, and runs no
-//! birthday trial.
+//! its first native attempt. A native attempt that reaches nothing and a lost native link ask
+//! for another record lookup (PDN-8); the Peer's lanes queue for these, with a rest between.
+//! The lane's path watch is told the path a new stream would take.
+//! The role builds no composition, endpoint, Mainline node, mapping keeper, registration of
+//! its own or relay reservation, and runs no birthday trial.
 
 #![forbid(unsafe_code)]
 
@@ -27,18 +28,20 @@ use crate::network::{
     ForwardError, NativeDial, NetworkError, ServiceStream, Session, YggClaim, YggDial,
 };
 use crate::path::{Dialer, Mode, PathKind, PolicyConfig, Route, StandbyError, StandbyOwner};
+use crate::startup::facade::StreamPath;
 use crate::startup::resources::SharedResources;
 use crate::startup::role::OpenReply;
+use crate::startup::role::client::route_link::Refreshes;
 use crate::startup::role::dialers::{LaneAddresses, LaneDial, LaneYgg, NativeDialer};
 use crate::startup::role::server_close::DeskClaim;
 
 /// The total bound of one open while it waits for a route.
 const DIAL_BUDGET: Duration = Duration::from_secs(20);
 
-/// The pause before a lane without addresses looks its record up again, and between such
-/// lookups; one of them has this long for its walk too.
+/// The least time between two lookups that a lane makes again, and the most that it grows to
+/// while the addresses it knows reach nothing.
 const RELOOKUP_PAUSE: Duration = Duration::from_secs(10);
-const RELOOKUP_BOUND: Duration = Duration::from_secs(10);
+const RELOOKUP_CAP: Duration = Duration::from_secs(120);
 
 /// The most sessions of an idle lane: the newest one and the one it superseded, which has lost
 /// its paths or is a standby that native replaced, and may still carry streams.
@@ -55,6 +58,8 @@ pub(crate) struct AttachedRole {
     addresses: LaneAddresses,
     /// The turn that the record lookups of one Peer take.
     turn: Arc<Semaphore>,
+    /// The rest between the refresh walks of that Peer's lanes.
+    refreshes: Arc<Refreshes>,
     /// The hold on the peer's punch link, released with the role.
     claim: Option<DeskClaim>,
     /// The hold on the peer's payload binding and the dial side that uses it.
@@ -73,6 +78,7 @@ impl AttachedRole {
             desk,
             standby,
             turn,
+            refreshes,
         } = stack;
         let guard = gate.attach();
         Self {
@@ -82,6 +88,7 @@ impl AttachedRole {
             peer,
             addresses,
             turn,
+            refreshes,
             claim: desk.map(|desk| desk.claim(peer)),
             standby: standby.map(|dial| (dial.claim(peer.to_iroh()), dial)),
         }
@@ -93,12 +100,13 @@ impl AttachedRole {
     /// forwarding error, which is never fatal to the role. With a standby, the fallback is
     /// dialed only once a native attempt has failed or the native link is lost; while no
     /// address is known it is dialed at once, and carries payload once the first native
-    /// attempt has ended.
+    /// attempt has ended. `paths` is told of every change of the route and closes with the role.
     /// cancel-safe: NO — an in-flight dial or open is abandoned on drop.
     pub(crate) async fn run(
         self,
         requests: mpsc::Receiver<OpenReply>,
         stop: impl Future<Output = ()>,
+        paths: watch::Sender<Option<StreamPath>>,
     ) {
         let Self {
             _guard,
@@ -107,6 +115,7 @@ impl AttachedRole {
             peer,
             addresses,
             turn,
+            refreshes,
             claim,
             standby,
         } = self;
@@ -134,31 +143,30 @@ impl AttachedRole {
                 .on_demand();
             if early { owner.before_native() } else { owner }
         };
-        let finding = async {
-            known
-                .find(RELOOKUP_PAUSE, || relookup(&turn, &lookups, peer))
-                .await;
-            std::future::pending::<()>().await;
-        };
+        let finding = known.find(RELOOKUP_PAUSE, RELOOKUP_CAP, || {
+            relookup(&turn, &refreshes, &lookups, peer, known.withdrawn())
+        });
         tokio::select! {
-            () = serve_opens(requests, stop, refusals, build) => {}
+            () = serve_opens(requests, stop, refusals, build, paths) => {}
             () = finding => {}
         }
     }
 }
 
-/// One more lookup of the peer's record, skipped while another lookup of the Peer has the
-/// turn, so that it queues behind none. cancel-safe: NO — a dropped lookup is abandoned; its
-/// turn is freed.
+/// One more lookup of the peer's record, as [`Refreshes::walk`] runs it.
+/// cancel-safe: NO — a dropped lookup is abandoned; its turn and place are freed.
 async fn relookup(
     turn: &Semaphore,
+    refreshes: &Refreshes,
     resources: &SharedResources,
     key: EndpointId,
+    withdrawn: impl Future<Output = ()>,
 ) -> Option<Vec<SocketAddr>> {
-    let _turn = turn.try_acquire().ok()?;
-    let deadline = Instant::now() + RELOOKUP_BOUND;
-    let resolved = resources.resolve_until(key, true, deadline).await.ok()?;
-    Some(resolved.addresses().to_vec())
+    let walk = |deadline: Instant| async move {
+        let resolved = resources.resolve_until(key, true, deadline).await;
+        resolved.map(|answer| answer.addresses().to_vec())
+    };
+    refreshes.walk(turn, withdrawn, walk).await
 }
 
 /// A routed link of the lane.
@@ -359,6 +367,7 @@ async fn serve_opens<S, D, F>(
     stop: impl Future<Output = ()>,
     mut refusals: watch::Receiver<Option<NetworkError>>,
     mut build: impl FnMut() -> StandbyOwner<D, F>,
+    paths: watch::Sender<Option<StreamPath>>,
 ) where
     D: Dialer + 'static,
     D::Link: LaneStream<S> + 'static,
@@ -373,7 +382,7 @@ async fn serve_opens<S, D, F>(
             biased;
             () = stop.as_mut() => break,
             request = requests.recv() => request,
-            () = idle(&mut owner, &mut held, &mut refusals) => continue,
+            () = idle(&mut owner, &mut held, &mut refusals, &paths) => continue,
         };
         let Some(mut reply) = request else { break };
         // A caller that gave up while its open waited costs nothing.
@@ -385,24 +394,34 @@ async fn serve_opens<S, D, F>(
             () = stop.as_mut() => break,
             // The open is given up with its caller; the owner keeps its progress.
             () = reply.closed() => continue,
-            answer = open_one(&mut owner, &mut held, &mut build, &mut refusals) => answer,
+            answer = open_one(&mut owner, &mut held, &mut build, &mut refusals, &paths) => answer,
         };
         // No answer drops the reply: the caller reads a closed lane.
         if let Some(answer) = answer {
             let _ = reply.send(answer);
         }
     }
-    discard(&mut owner).await;
+    discard(&mut owner, &paths).await;
 }
 
-/// Closes and drops the owner; a cancelled call still releases its links.
-async fn discard<D, F>(owner: &mut Option<StandbyOwner<D, F>>)
-where
+/// Tells the path watch the path a new stream would take now, only when that changed.
+fn report(paths: &watch::Sender<Option<StreamPath>>, path: Option<PathKind>) {
+    let path = path.map(StreamPath::from_kind);
+    paths.send_if_modified(|told| std::mem::replace(told, path) != path);
+}
+
+/// Closes and drops the owner, whose routes are told as given up first; a cancelled call
+/// still releases its links.
+async fn discard<D, F>(
+    owner: &mut Option<StandbyOwner<D, F>>,
+    paths: &watch::Sender<Option<StreamPath>>,
+) where
     D: Dialer + 'static,
     D::Link: 'static,
     F: Dialer + 'static,
     F::Link: 'static,
 {
+    report(paths, None);
     if let Some(mut spent) = owner.take() {
         // Neither dialer of a lane fails its close.
         let _ = spent.close().await;
@@ -410,7 +429,10 @@ where
 }
 
 /// Advances the owner, if there is one. cancel-safe: YES — the progress stays in the owner.
-async fn follow<D, F>(owner: &mut Option<StandbyOwner<D, F>>) -> Result<PathKind, StandbyError>
+async fn follow<D, F>(
+    owner: &mut Option<StandbyOwner<D, F>>,
+    paths: &watch::Sender<Option<StreamPath>>,
+) -> Result<PathKind, StandbyError>
 where
     D: Dialer + 'static,
     D::Link: 'static,
@@ -418,7 +440,10 @@ where
     F::Link: 'static,
 {
     match owner {
-        Some(live) => live.follow_observing_route(|_| {}).await,
+        Some(live) => {
+            live.follow_observing_route(|path| report(paths, path))
+                .await
+        }
         None => std::future::pending().await,
     }
 }
@@ -431,6 +456,7 @@ async fn idle<D, F>(
     owner: &mut Option<StandbyOwner<D, F>>,
     held: &mut Held<D::Link, F::Link>,
     refusals: &mut watch::Receiver<Option<NetworkError>>,
+    paths: &watch::Sender<Option<StreamPath>>,
 ) where
     D: Dialer + 'static,
     D::Link: LaneLink + 'static,
@@ -440,7 +466,7 @@ async fn idle<D, F>(
     // Ended sessions leave first. A session the owner dialed since the last stream takes a
     // place too, before it has served anything.
     if held.release_ended() {
-        return discard(owner).await;
+        return discard(owner, paths).await;
     }
     if let Some(route) = owner.as_ref().and_then(StandbyOwner::route) {
         held.make_room(&route);
@@ -449,10 +475,10 @@ async fn idle<D, F>(
         biased;
         Ok(()) = refusals.changed() => ends_owner(*refusals.borrow_and_update(), owner),
         () = held.ended() => held.release_ended(),
-        advanced = follow(owner) => advanced.is_err(),
+        advanced = follow(owner, paths) => advanced.is_err(),
     };
     if spent {
-        discard(owner).await;
+        discard(owner, paths).await;
     }
 }
 
@@ -463,6 +489,7 @@ async fn open_one<S, D, F>(
     held: &mut Held<D::Link, F::Link>,
     build: &mut impl FnMut() -> StandbyOwner<D, F>,
     refusals: &mut watch::Receiver<Option<NetworkError>>,
+    paths: &watch::Sender<Option<StreamPath>>,
 ) -> Option<Result<(S, PathKind), ForwardError>>
 where
     D: Dialer + 'static,
@@ -481,9 +508,10 @@ where
         .and_then(StandbyOwner::route)
         .is_some_and(|route| !state_of(&route).0);
     if refused || stale {
-        discard(owner).await;
+        discard(owner, paths).await;
     }
-    let route = match tokio::time::timeout(DIAL_BUDGET, route_of(owner, build, refusals)).await {
+    let routed = route_of(owner, build, refusals, paths);
+    let route = match tokio::time::timeout(DIAL_BUDGET, routed).await {
         Ok(Ok(route)) => route,
         Ok(Err(error)) => return error.map(Err),
         // The owner stays: its schedule goes on for the next open. A refusal noted in this
@@ -503,7 +531,7 @@ where
         // Releases the dead session's admission slot before the answer.
         drop(route);
         held.release_ended();
-        discard(owner).await;
+        discard(owner, paths).await;
     }
     Some(opened.map(|stream| (stream, kind)))
 }
@@ -517,6 +545,7 @@ async fn route_of<D, F>(
     owner: &mut Option<StandbyOwner<D, F>>,
     build: &mut impl FnMut() -> StandbyOwner<D, F>,
     refusals: &mut watch::Receiver<Option<NetworkError>>,
+    paths: &watch::Sender<Option<StreamPath>>,
 ) -> Result<Route<D::Link, F::Link>, Option<ForwardError>>
 where
     D: Dialer + 'static,
@@ -533,12 +562,12 @@ where
         let advanced = tokio::select! {
             biased;
             Ok(()) = refusals.changed() => None,
-            advanced = live.follow_observing_route(|_| {}) => Some(advanced),
+            advanced = live.follow_observing_route(|path| report(paths, path)) => Some(advanced),
         };
         match advanced {
             Some(Ok(_)) => {}
             Some(Err(spent)) => {
-                discard(owner).await;
+                discard(owner, paths).await;
                 let error = owner_error(spent);
                 if fresh || error.is_none() {
                     return Err(error);
@@ -550,7 +579,7 @@ where
                 if !ends_owner(refused, owner) {
                     continue;
                 }
-                discard(owner).await;
+                discard(owner, paths).await;
                 return Err(refused.map(forward_error));
             }
         }
@@ -580,3 +609,5 @@ fn forward_error(error: NetworkError) -> ForwardError {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod watch_cases;
