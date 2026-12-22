@@ -10,11 +10,13 @@ use tokio::time::timeout;
 use super::super::run::{RotationId, Status, target_label};
 use super::{GroupFailure, Rotator, RotatorError, TargetFailure, TargetRequest, TargetServer};
 use crate::identity::PeerKey;
+use crate::native_discovery::runtime::owner::PUBLISH_BOUND;
 
 /// The longest wait for the host's Server of one group.
 pub(super) const TARGET_BOUND: Duration = Duration::from_secs(60);
-/// The longest wait for the publication of one target's record.
-pub(super) const GATE_BOUND: Duration = Duration::from_secs(30);
+/// The longest wait for the publication of one target's record: longer than the
+/// publisher's own bound, with room for a withdrawal that is still running.
+pub(super) const GATE_BOUND: Duration = PUBLISH_BOUND.saturating_add(Duration::from_secs(15));
 
 /// What one group's target has to do.
 struct Wanted {
@@ -39,14 +41,16 @@ impl Rotator {
     ///
     /// Before anything was offered: asks the host for the target of every group,
     /// admits the group's contacts on it and passes the publish gate, which
-    /// resumes the Server and waits, at most 30 s, until its record is published.
+    /// resumes the Server and waits, at most 60 s, until its record is published.
     /// Only when every group passed, all offers are recorded in one write and then
     /// given to the source. Otherwise nothing is offered, the view names the failed
     /// groups and the call is `Targets`: repeat it, or cancel their contacts.
     ///
-    /// Afterwards: sees that the targets of offered, moved and cut contacts are
-    /// served with the recorded keys, and offers the open offers again. A target
-    /// that now has another key is a failure and never replaces the recorded one.
+    /// Afterwards: sees that the targets of offered and moved contacts, also of
+    /// those cut after they moved, are served with the recorded keys, and offers the
+    /// open offers again. A target that now has another key is a failure and never
+    /// replaces the recorded one. A window that closed while the targets were
+    /// prepared is `Window`, and nothing is offered.
     ///
     /// A source that does not run gets its offers from [`Rotator::attach`]. A
     /// second advance of the same id at the same time is `Busy`.
@@ -90,7 +94,10 @@ impl Rotator {
                 .map(|served| Wanted {
                     group: served.group,
                     expected: Some(served.target),
-                    contacts: of(&members[served.group], &[Status::Offered, Status::Moved]),
+                    contacts: of(
+                        &members[served.group],
+                        &[Status::Offered, Status::Moved, Status::MovedCut],
+                    ),
                     admit: of(&members[served.group], &[Status::Offered]),
                 })
                 .collect()

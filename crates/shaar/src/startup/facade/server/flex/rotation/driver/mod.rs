@@ -9,6 +9,10 @@
 //! After a restart of the application: [`Rotator::open`]; [`Rotator::advance`] every
 //! rotation of the view that is not finished or has a moved contact; start each
 //! source through [`Rotator::attach`]; then advance the same rotations again.
+//!
+//! [`Rotator::attach`] restores the open offers without the publish gate. That is
+//! harmless: a contact probes the target before it accepts, so an unserved target
+//! gets no acceptance. Advancing first only spares the contact that failed try.
 
 mod advance;
 mod host;
@@ -226,7 +230,13 @@ impl Rotator {
     /// the journal (it replaces `rotation_confirm`), restores the offered and moved
     /// contacts that are in its allow list, and keeps the hard-cut ones out of that
     /// list. Call it for every start of a source, just before the start: it reads
-    /// the journal as it is now.
+    /// the journal as it is now. A `rotation_confirm` after it would lose the
+    /// recorded consent, so the build of such a builder is refused.
+    ///
+    /// The open offers are restored without the publish gate of
+    /// [`Rotator::advance`]. That is harmless, because a contact asks the target
+    /// before it sends its acceptance and keeps the old key when the target does not
+    /// answer; advance the rotation before the start to spare it that failed try.
     /// cancel-safe: YES — nothing changes.
     pub async fn attach(&self, builder: ServerBuilder) -> Result<ServerBuilder, RotatorError> {
         let source = builder.key();
@@ -280,8 +290,10 @@ impl Rotator {
         }
     }
 
-    /// The hard cut of an offered or moved contact: records it and removes the key
-    /// from the source, which [`Rotator::attach`] repeats at every later start.
+    /// The hard cut of an offered or moved contact from the old key: records it and
+    /// removes the key from the source, which [`Rotator::attach`] repeats at every
+    /// later start. It concerns the old key only: a contact that had moved stays a
+    /// contact of its target.
     /// cancel-safe: NO — see [`Rotator::cancel`].
     pub async fn cut(
         &self,

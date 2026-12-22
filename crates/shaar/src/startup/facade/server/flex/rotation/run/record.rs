@@ -36,7 +36,11 @@ pub(crate) enum MemberState {
     Offered,
     Moved,
     Cancelled,
+    /// Removed from the old key while it was only offered.
     Cut,
+    /// Removed from the old key after it had moved: it stays a contact of its target.
+    #[serde(rename = "moved-cut")]
+    MovedCut,
 }
 
 /// Why a record was not read or an event was refused. A `usize` is a position in
@@ -217,7 +221,10 @@ impl Rotation {
             } else if group.contacts.values().any(|&state| {
                 matches!(
                     state,
-                    MemberState::Offered | MemberState::Moved | MemberState::Cut
+                    MemberState::Offered
+                        | MemberState::Moved
+                        | MemberState::Cut
+                        | MemberState::MovedCut
                 )
             }) {
                 return Err(JournalError::MissingTarget);

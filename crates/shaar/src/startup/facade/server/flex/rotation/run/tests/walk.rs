@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use super::super::Status;
-use super::MemberState::{Cancelled, Cut, Moved, Offered, Planned};
+use super::MemberState::{Cancelled, Cut, Moved, MovedCut, Offered, Planned};
 use super::*;
 
 const SEEDS: u64 = 16;
@@ -81,7 +81,7 @@ impl World {
                         }
                     })
                     .collect();
-                journal.offer_all(id, &targets)
+                journal.offer_all(id, &targets, now)
             }
             3 | 4 => {
                 let contact = self.contact(rng);
@@ -113,7 +113,7 @@ fn allowed(old: MemberState, new: MemberState) -> bool {
                 | (Offered, Moved)
                 | (Offered, Cancelled)
                 | (Offered, Cut)
-                | (Moved, Cut)
+                | (Moved, MovedCut)
         )
 }
 
@@ -180,6 +180,6 @@ fn a_random_walk_keeps_the_invariants() {
             journal = next;
         }
     }
-    assert_eq!(seen.len(), 5, "{seen:?}");
+    assert_eq!(seen.len(), 6, "{seen:?}");
     assert!(forgotten > 0);
 }

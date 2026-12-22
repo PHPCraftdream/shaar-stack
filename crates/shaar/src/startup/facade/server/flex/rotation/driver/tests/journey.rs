@@ -10,7 +10,8 @@ use super::super::{RotationStage, RotatorError};
 use super::*;
 use crate::network::{Acceptance, Answer, Confirmation, Request, RotationAnswers};
 use crate::{
-    AllowList, Domain, RotationOfferError, RotationPhase, Server, ServingState, SessionClose,
+    AllowList, Domain, RotationOfferError, RotationPhase, SdkError, Server, ServingState,
+    SessionClose,
 };
 
 const WINDOW: Duration = Duration::from_secs(600);
@@ -301,7 +302,10 @@ fn losing(inner: impl RotationConfirm, written_first: bool) -> impl RotationConf
 
 /// The hook answer is lost after the record was written: the retry is accepted
 /// inside the window and after it, without a restart.
-#[tokio::test]
+///
+/// The clock is paused, so the desk's 3 s bound cannot run out while the journal is
+/// written: a paused clock does not advance while a blocking task runs.
+#[tokio::test(start_paused = true)]
 async fn a_recorded_move_whose_answer_was_lost_is_accepted_also_after_the_window() {
     for written_first in [true, false] {
         let bench = Bench::new();
@@ -334,6 +338,119 @@ async fn a_recorded_move_whose_answer_was_lost_is_accepted_also_after_the_window
         assert_eq!(answer(&desk, &offer).await, Answer::Accepted);
         rotator.close().await;
     }
+}
+
+#[tokio::test]
+async fn a_cut_concerns_the_old_key_only() {
+    let bench = Bench::new();
+    bench.script.answer(0, Fake::new(T0, &[]).server());
+    bench.script.answer(1, Fake::new(T1, &[]).server());
+    let rotator = bench.open().await;
+    let id = rotator.begin(fresh(&[A, B]), WINDOW).await.expect("begun");
+    rotator.advance(id).await.expect("advanced");
+    let offer = bench.source.offer_to(A).expect("offered");
+    let hook = rotator.handle.confirm_hook(bench.source.key);
+    assert!(hook.confirm(key(A), offer).await);
+    for tag in [A, B] {
+        rotator
+            .cut(id, key(tag), SessionClose::KeepLive)
+            .await
+            .expect("cut");
+        assert!(!bench.source.table.contains(&key(tag)));
+    }
+    assert_eq!(
+        progress(&rotator, id),
+        [ContactProgress::MovedCut, ContactProgress::Cut]
+    );
+    rotator.close().await;
+
+    // After a restart the moved contact is still one of its target's.
+    let rotator = bench.open().await;
+    let (first, second) = (Fake::new(T0, &[]), Fake::new(T1, &[]));
+    bench.script.answer(0, first.server());
+    bench.script.answer(1, second.server());
+    assert_eq!(rotator.advance(id).await, Ok(()));
+    let request = bench.script.requests(0).pop().expect("asked again");
+    assert_eq!(request.contacts, [key(A)]);
+    assert!(
+        !first.table.contains(&key(A)),
+        "the program's list decides about a moved contact"
+    );
+    assert_eq!(
+        bench.script.requests(1).len(),
+        1,
+        "a contact cut while only offered needs no target"
+    );
+    rotator.close().await;
+}
+
+#[tokio::test]
+async fn a_window_that_closes_while_a_target_is_prepared_offers_nothing() {
+    let bench = Bench::new();
+    bench.script.answer(0, Fake::new(T0, &[]).server());
+    let rotator = bench.open().await;
+    let id = rotator.begin(fresh(&[A]), WINDOW).await.expect("begun");
+    let end = status(&rotator, id).window_end;
+    let (entered, mut calls) = mpsc::unbounded_channel();
+    let release = Arc::new(Semaphore::new(0));
+    *bench.script.held.lock().expect("held") = Some((entered, Arc::clone(&release)));
+    let (done, ()) = tokio::join!(rotator.advance(id), async {
+        calls.recv().await.expect("the host is asked");
+        bench.now.store(end, Ordering::SeqCst);
+        release.add_permits(1);
+    });
+    assert_eq!(done, Err(RotatorError::Window));
+    assert_eq!(bench.source.offer_to(A), None);
+    assert_eq!(progress(&rotator, id), [ContactProgress::Planned]);
+    rotator.close().await;
+}
+
+#[tokio::test]
+async fn a_clock_set_back_does_not_strand_a_recorded_offer() {
+    let bench = Bench::new();
+    bench.script.answer(0, Fake::new(T0, &[]).server());
+    let real = bench.now.load(Ordering::SeqCst);
+    // The clock runs 40 days ahead while the rotation is recorded.
+    bench.now.store(real + 40 * DAY, Ordering::SeqCst);
+    let rotator = bench.open().await;
+    bench.script.stop(bench.source.key);
+    let id = rotator.begin(fresh(&[A]), WINDOW).await.expect("begun");
+    rotator.advance(id).await.expect("recorded");
+
+    bench.now.store(real, Ordering::SeqCst);
+    bench.script.run(bench.source.server());
+    assert_eq!(rotator.advance(id).await, Ok(()));
+    let offer = bench.source.offer_to(A).expect("offered");
+    assert!(offer.window_end <= unix_now() + 30 * DAY);
+    rotator.close().await;
+}
+
+#[tokio::test]
+async fn a_hook_set_after_attach_is_refused_at_build() {
+    let bench = Bench::new();
+    let rotator = bench.open().await;
+    let builder = || {
+        Server::builder(identity(SOURCE))
+            .forward_to("127.0.0.1:9".parse().expect("a loopback target"))
+    };
+    let other = |_: PeerKey, _: RotationOffer| std::future::ready(true);
+    let replaced = rotator
+        .attach(builder())
+        .await
+        .expect("attached")
+        .rotation_confirm(other)
+        .build();
+    assert!(matches!(
+        replaced,
+        Err(SdkError::Setup(message)) if message.contains("journal hook")
+    ));
+    // A hook set before attach is replaced by the journal's.
+    let attached = rotator
+        .attach(builder().rotation_confirm(other))
+        .await
+        .expect("attached");
+    assert!(attached.build().is_ok());
+    rotator.close().await;
 }
 
 #[tokio::test]

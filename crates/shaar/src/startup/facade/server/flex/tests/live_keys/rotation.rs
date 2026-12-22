@@ -352,7 +352,6 @@ async fn rotation_settings_are_checked_before_anything_is_bound() {
         "restore_rotation needs rotation_confirm",
     );
 
-    let far = offer(1, rot_key(15), window_end + 31 * 24 * 3600);
     let own = offer(1, rot_key(13), window_end);
     let zero = offer(0, rot_key(15), window_end);
     let cases = [
@@ -367,10 +366,6 @@ async fn rotation_settings_are_checked_before_anything_is_bound() {
         (
             vec![(contact, zero)],
             "restore_rotation rotation id is all zeros",
-        ),
-        (
-            vec![(contact, far)],
-            "restore_rotation window ends more than 30 days ahead",
         ),
         (
             vec![(contact, good), (contact, good)],
@@ -390,6 +385,22 @@ async fn rotation_settings_are_checked_before_anything_is_bound() {
             .expect("the refusal resolves in time");
         assert_setup(started, expected);
     }
+
+    // A window further ahead than an offer may be given (a clock set back) is
+    // shortened instead of failing the start.
+    let far = offer(1, rot_key(15), window_end + 31 * 24 * 3600);
+    let server = base()
+        .rotation_confirm(refusing)
+        .restore_rotation(contact, far, RotationPhase::Offered)
+        .build()
+        .expect("builds");
+    let server = timeout(WAIT, server.start())
+        .await
+        .expect("the Server starts in time")
+        .expect("the Server starts");
+    let (restored, _) = server.control().rotation(&contact).expect("restored");
+    assert!(restored.window_end <= unix_now() + 30 * 24 * 3600);
+    clean_shutdown(server).await;
 
     // Without a hook nothing can be offered.
     let server = timeout(WAIT, base().build().expect("builds").start())

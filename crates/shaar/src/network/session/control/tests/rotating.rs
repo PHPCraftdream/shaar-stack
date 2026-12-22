@@ -220,21 +220,12 @@ fn a_recorded_move_marks_only_the_same_offer_and_outlives_its_confirmation() {
 }
 
 #[test]
-fn a_restore_takes_past_windows_but_no_foreign_key_or_far_window() {
+fn a_restore_takes_past_windows_but_no_foreign_key() {
     let table = table();
     for phase in [RotationPhase::Offered, RotationPhase::Moved] {
         assert_eq!(
             table.restore_rotation(key(7), offer(1, TARGET, NOW + 1), phase, NOW),
             Err(RotationOfferError::NotActive)
-        );
-        assert_eq!(
-            table.restore_rotation(
-                key(CONTACT),
-                offer(1, TARGET, NOW + THIRTY_DAYS + 1),
-                phase,
-                NOW
-            ),
-            Err(RotationOfferError::Window)
         );
     }
     let past = offer(1, TARGET, NOW - 1);
@@ -246,6 +237,27 @@ fn a_restore_takes_past_windows_but_no_foreign_key_or_far_window() {
         table.begin_confirmation(&key(CONTACT), &past, NOW),
         Confirmation::Settled(Answer::WindowClosed)
     ));
+}
+
+/// A clock set back leaves windows further ahead than an offer may be given.
+#[test]
+fn a_restore_shortens_a_far_offer_and_keeps_a_moved_contact_as_recorded() {
+    let table = table();
+    let far = offer(1, TARGET, NOW + THIRTY_DAYS + 1_000);
+    table
+        .restore_rotation(key(CONTACT), far, RotationPhase::Offered, NOW)
+        .expect("the offer is restored");
+    assert_eq!(
+        table.rotation_of(&key(CONTACT)),
+        Some((offer(1, TARGET, NOW + THIRTY_DAYS), RotationPhase::Offered))
+    );
+    table
+        .restore_rotation(key(OTHER), far, RotationPhase::Moved, NOW)
+        .expect("the move is restored");
+    assert_eq!(
+        table.rotation_of(&key(OTHER)),
+        Some((far, RotationPhase::Moved))
+    );
 }
 
 #[test]

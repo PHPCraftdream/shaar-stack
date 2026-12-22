@@ -354,11 +354,14 @@ is final and later calls change nothing.
   repeats the publication request. A repeated `resume` on a `Serving` Server is
   `Ok` only when its record is published: it waits for a publication that runs
   or waits, tries a failed one again at once, and answers without a publication
-  only after a successful one. Their error is
+  only after a successful one. A Server with no address to publish gets no
+  record, and `resume` then fails with `NoAddress`. `resume` does not see the
+  later refreshes of a published record: it still answers `Ok` after one
+  failed. The error of both calls is
   `ControlError` (`Closed` after a stop, `Superseded` when a later pause
   overtook a resume, `State(ServingState)` while still `Starting`, and
-  `Publication(PublicationFailure)` with `Closed`, `Timeout` or `Failed`) and
-  never carries internals.
+  `Publication(PublicationFailure)` with `Closed`, `Timeout`, `Failed` or
+  `NoAddress`) and never carries internals.
 - `request_stop()` is synchronous and idempotent and has the same effect as
   `RunningServer::request_stop`, callable from any clone without `&mut`.
 
@@ -470,7 +473,9 @@ retry) and `Accepted` (the contact already moved; an offer never moves it back).
 The state lives in memory. After a restart, give each recorded rotation back with
 `ServerBuilder::restore_rotation(contact, offer, phase)`; the contact must be in the allow
 list. `remove_key` drops the rotation of the key, with either `SessionClose`, so removing and
-adding a key again resets it. `set_access(key, KeyAccess::Refused)` keeps it.
+adding a key again resets it. `set_access(key, KeyAccess::Refused)` keeps it. A clock set
+back does not fail a start: a restored offer whose window ends more than 30 days ahead is
+shortened to 30 days, and the window of a `Moved` contact is not looked at.
 
 The contact signs, under `Domain::Control`, the 113 bytes `0x02 || rotation_id || old key ||
 target || contact key`.
@@ -547,7 +552,9 @@ answers through `RotationHost`:
   (`r{rotation id in hex}-{group}`) always names the same key: store the seed under it before
   returning, and reuse a Server that already runs. `expected` is the key the Server must have,
   when the plan named one or it was offered already. `contacts` are the ones to put into its
-  allow list. The future is dropped after 60 s, or with the call, and asked again later.
+  allow list: those to be offered, and later the offered and moved ones, also the moved ones
+  that were cut from the old key since; a contact cut while only offered is left out. The
+  future is dropped after 60 s, or with the call, and asked again later.
 
 The calls:
 
@@ -556,22 +563,31 @@ The calls:
   application's. An invalid journal is refused and left as it is.
 - `attach(builder).await -> ServerBuilder` installs the confirmation hook, restores the offered
   and moved contacts that are in the builder's allow list, and keeps the hard-cut contacts out
-  of that list. Call it for every start of a source, just before the start.
+  of that list. Call it for every start of a source, just before the start. A
+  `rotation_confirm` after it would lose the recorded consent, so `build` refuses that with
+  `SdkError::Setup`. The open offers are restored without the publish gate: that is harmless,
+  because a contact asks the target before it sends its acceptance and keeps the old key when
+  the target does not answer. Advance the rotation first to spare it that failed try.
 - `begin(plan_rotation(..)?, window).await -> [u8; 16]` records the plan; nothing is offered.
 - `advance(id).await` asks for the target of every group, admits the group's contacts on it and
-  passes the publish gate: `resume` of the target, at most 30 s, `Ok` only when its record is
-  published (it also reopens a paused target). Only when every group passed, all offers are
+  passes the publish gate: `resume` of the target, at most 60 s (longer than the publisher's
+  own bound of 45 s), `Ok` only when its record is published (it also reopens a paused
+  target; a refresh that fails later is not seen). Only when every group passed, all offers are
   recorded in one write and given to the source. Otherwise nobody is offered, the call is
   `RotatorError::Targets` and the view names each failed group (`GroupFailure`): repeat the
-  call, or cancel the group's contacts and the rest go on. Later calls see that the targets of
-  offered, moved and cut contacts are served with the recorded keys and offer the open offers
-  again; a target with another key is a failure and never replaces the recorded one. A second
+  call, or cancel the group's contacts and the rest go on. A window that closed while the
+  targets were prepared is `RotatorError::Window`, and nothing is offered. Later calls see that
+  the targets of offered and moved contacts, also of those cut after they moved, are served with
+  the recorded keys and offer the open offers again; a target with another key is a failure and
+  never replaces the recorded one. A second
   `advance` of the same id at the same time is `Busy`; other rotations pass.
 - `cancel(id, &contacts).await` withdraws planned and offered contacts and returns the positions
   of the moved and cut ones, which stay. While the source confirms an acceptance the call
   repeats for about 5 s.
-- `cut(id, contact, SessionClose).await` is the hard cut: recorded, then `remove_key` on the
-  source, and kept out by `attach` at every later start.
+- `cut(id, contact, SessionClose).await` is the hard cut from the OLD key: recorded, then
+  `remove_key` on the source, and kept out by `attach` at every later start. It does not concern
+  the target: a contact that had moved is shown as `ContactProgress::MovedCut` and stays one of
+  its target's contacts; one cut while only offered is `Cut`.
 - `forget(id).await` drops a finished rotation. Its moved and cut contacts are no longer
   restored or kept out, so take them out of the source's contact list first.
 - `watch()` gives the `RotationView`: per rotation its stage (`Planned`, `Offered`,

@@ -144,10 +144,12 @@ impl World {
                 entry(id, source, contact),
                 Some((Some(held), _, MemberState::Moved)) if held == target
             ),
-            Seen::Remove(source, contact, _) => journal
-                .rotations
-                .keys()
-                .any(|&id| matches!(entry(id, source, contact), Some((_, _, MemberState::Cut)))),
+            Seen::Remove(source, contact, _) => journal.rotations.keys().any(|&id| {
+                matches!(
+                    entry(id, source, contact),
+                    Some((_, _, MemberState::Cut | MemberState::MovedCut))
+                )
+            }),
         }
     }
 

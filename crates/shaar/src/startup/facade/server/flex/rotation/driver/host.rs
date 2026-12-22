@@ -49,8 +49,9 @@ pub struct TargetRequest {
     /// The key the Server must have: the one the plan named, or the one that was
     /// offered. `None` for a fresh key that was not offered yet.
     pub expected: Option<PeerKey>,
-    /// The contacts the Server has to serve: those to be offered, and later the
-    /// offered and moved ones.
+    /// The contacts the Server has to serve, all of them for its allow list: those
+    /// to be offered, and later the offered and moved ones, also the moved ones that
+    /// were cut from the old key since. A contact cut while only offered is left out.
     pub contacts: Vec<PeerKey>,
 }
 

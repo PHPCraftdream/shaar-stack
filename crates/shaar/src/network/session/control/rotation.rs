@@ -207,21 +207,23 @@ impl Allowlist {
     }
 
     /// Puts back a rotation the application recorded before a restart; its window may
-    /// have closed. It replaces nothing the caller has not checked with `rotation_of`.
+    /// have closed. A clock set back must not fail a start, so an offer that ends more
+    /// than 30 days ahead is shortened, and the window of a moved contact is not looked
+    /// at. It replaces nothing the caller has not checked with `rotation_of`.
     pub(crate) fn restore_rotation(
         &self,
         contact: PeerKey,
-        offer: RotationOffer,
+        mut offer: RotationOffer,
         phase: RotationPhase,
         now: u64,
     ) -> Result<(), RotationOfferError> {
         let mut table = self.rotation_table();
         admissible(&table, &contact, &offer)?;
-        if offer.window_end.saturating_sub(now) > MAX_WINDOW_SECONDS {
-            return Err(RotationOfferError::Window);
-        }
         let state = match phase {
-            RotationPhase::Offered => State::Offered,
+            RotationPhase::Offered => {
+                offer.window_end = offer.window_end.min(now.saturating_add(MAX_WINDOW_SECONDS));
+                State::Offered
+            }
             RotationPhase::Moved => State::Moved(None),
         };
         table.rotations.0.insert(contact, Slot { offer, state });

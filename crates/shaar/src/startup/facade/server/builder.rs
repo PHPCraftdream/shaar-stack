@@ -176,6 +176,7 @@ impl ServerBuilder {
     /// told; [`ServerControl::offer_rotation`](crate::ServerControl::offer_rotation)
     /// needs it.
     pub fn rotation_confirm(mut self, hook: impl RotationConfirm) -> Self {
+        self.rotation.replaced |= self.rotation.journal;
         self.rotation.confirm = Some(Arc::new(hook));
         self
     }
@@ -190,8 +191,10 @@ impl ServerBuilder {
     /// Puts back a rotation recorded before a restart, so the Server starts with it.
     /// `contact` must be in the allow list and named once, and the Server needs
     /// [`ServerBuilder::rotation_confirm`]. A `Moved` contact gets the control channel
-    /// only, never a data session. Invalid records are refused by `build` or, for
-    /// those checked against the Server's key table, by the start before any bind.
+    /// only, never a data session. The window of a moved contact is not checked, and
+    /// an offer that ends more than 30 days ahead (a clock set back) is shortened to
+    /// that. Invalid records are refused by `build` or, for those checked against the
+    /// Server's key table, by the start before any bind.
     pub fn restore_rotation(
         mut self,
         contact: PeerKey,
@@ -212,7 +215,10 @@ impl ServerBuilder {
     ) -> Self {
         self.rotation.recorded = recorded;
         self.rotation.cut = cut;
-        self.rotation_confirm(hook)
+        self.rotation.confirm = Some(Arc::new(hook));
+        self.rotation.journal = true;
+        self.rotation.replaced = false;
+        self
     }
 
     /// Takes the cut contacts out of the allow list and restores the recorded

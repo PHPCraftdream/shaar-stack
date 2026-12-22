@@ -83,6 +83,10 @@ pub(in crate::startup::facade) struct RotationSettings {
     pub(in crate::startup::facade) recorded: Vec<(PeerKey, RotationOffer, RotationPhase)>,
     /// Hard-cut contacts, kept out of the allow list at build.
     pub(in crate::startup::facade) cut: Vec<PeerKey>,
+    /// `confirm` is the hook of a `Rotator` journal.
+    pub(in crate::startup::facade) journal: bool,
+    /// The journal hook was replaced afterwards: the build is refused.
+    pub(in crate::startup::facade) replaced: bool,
 }
 
 impl Default for RotationSettings {
@@ -93,6 +97,8 @@ impl Default for RotationSettings {
             restored: Vec::new(),
             recorded: Vec::new(),
             cut: Vec::new(),
+            journal: false,
+            replaced: false,
         }
     }
 }
@@ -109,6 +115,11 @@ impl RotationSettings {
         if !(Duration::from_secs(1)..=MAX_PROOF_VALIDITY).contains(&self.proof_validity) {
             return Err(SdkError::Setup(
                 "rotation_proof_validity must be from 1 second to 1 hour",
+            ));
+        }
+        if self.replaced {
+            return Err(SdkError::Setup(
+                "rotation_confirm after Rotator::attach would replace the journal hook",
             ));
         }
         if self.confirm.is_none() && !self.restored.is_empty() {
@@ -138,7 +149,7 @@ impl RotationSettings {
                             "restore_rotation target is the Server's or the contact's key"
                         }
                         Refused::RotationId => "restore_rotation rotation id is all zeros",
-                        _ => "restore_rotation window ends more than 30 days ahead",
+                        _ => "restore_rotation was refused",
                     })
                 })?;
         }

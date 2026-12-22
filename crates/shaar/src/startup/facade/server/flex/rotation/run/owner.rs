@@ -338,7 +338,7 @@ impl Owner {
                 let _ = reply.send(self.commit(next).await);
             }
             Command::OfferAll { id, targets, reply } => {
-                let next = self.journal.offer_all(id, &targets);
+                let next = self.journal.offer_all(id, &targets, (self.clock)());
                 let done = self.commit(next).await.and_then(|()| self.offer(id));
                 let _ = reply.send(done);
             }

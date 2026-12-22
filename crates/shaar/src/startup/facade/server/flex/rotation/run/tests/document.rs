@@ -38,7 +38,7 @@ fn one(groups: &[String]) -> String {
 
 #[test]
 fn a_hand_made_document_reads() {
-    for state in ["offered", "moved", "cancelled", "cut"] {
+    for state in ["offered", "moved", "cancelled", "cut", "moved-cut"] {
         let text = one(&[group(Some(KEY_B), &[entry(KEY_C, state)])]);
         assert_eq!(refusal(&text), None, "{state}");
     }
@@ -148,7 +148,7 @@ fn targets_are_distinct_and_foreign() {
 
 #[test]
 fn an_offered_moved_or_cut_contact_needs_a_target() {
-    for state in ["offered", "moved", "cut"] {
+    for state in ["offered", "moved", "cut", "moved-cut"] {
         let text = one(&[group(
             None,
             &[entry(KEY_C, "cancelled"), entry(KEY_D, state)],
@@ -188,6 +188,7 @@ fn a_source_holds_one_entry_of_a_contact_that_is_not_cancelled() {
         ("moved", "planned"),
         ("offered", "offered"),
         ("cut", "offered"),
+        ("moved-cut", "offered"),
     ] {
         let text = pair(first, KEY_A, second);
         assert_eq!(refusal(&text), Some(E::ContactTwice), "{first} {second}");

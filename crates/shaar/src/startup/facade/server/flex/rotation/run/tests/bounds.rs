@@ -27,7 +27,7 @@ fn the_largest_record_by_events_fits_the_document() {
         let request = plan(source, &chosen, Grouping::PerContact);
         journal = journal
             .begin(&request, id(index), END, NOW)
-            .and_then(|next| next.offer_all(id(index), &targets))
+            .and_then(|next| next.offer_all(id(index), &targets, NOW))
             .and_then(|next| next.cancel(id(index), &chosen).map(|(next, _)| next))
             .expect("inside the bounds");
     }

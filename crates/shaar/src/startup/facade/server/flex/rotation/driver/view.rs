@@ -140,8 +140,10 @@ pub enum ContactProgress {
     Moved,
     /// Withdrawn by the program: it stays on the old key.
     Cancelled,
-    /// Removed from the old key by the program.
+    /// Removed from the old key by the program while it was only offered.
     Cut,
+    /// It accepted the move and the program then removed it from the old key.
+    MovedCut,
 }
 
 impl From<Status> for ContactProgress {
@@ -153,6 +155,7 @@ impl From<Status> for ContactProgress {
             Status::Moved => Self::Moved,
             Status::Cancelled => Self::Cancelled,
             Status::Cut => Self::Cut,
+            Status::MovedCut => Self::MovedCut,
         }
     }
 }
