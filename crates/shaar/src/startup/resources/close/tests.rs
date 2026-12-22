@@ -10,6 +10,7 @@ use super::*;
 use crate::config::PublishAddress;
 use crate::network::RelayFixture;
 use crate::startup::resources::maintain::Maintenance;
+use crate::startup::tests::resources::reserve_udp_port;
 
 fn loopback_relay() -> RelayAddr {
     // RFC 8032 style identity multihash prefix plus a fixture key; the
@@ -150,9 +151,10 @@ async fn faulted_maintenance_retains_owner_and_joined_close_releases_resources()
     )
     .await
     .expect("mainline owner starts");
+    // Loopback on a reserved port: no other case takes it before the rebind below.
     let endpoint = SignaledEndpoint::bind(
         &identity,
-        SocketAddr::from(([0, 0, 0, 0], 0)),
+        SocketAddr::from((Ipv4Addr::LOCALHOST, reserve_udp_port())),
         SocketAddr::from(([127, 0, 0, 1], 0)),
         &[],
         Limits::default(),

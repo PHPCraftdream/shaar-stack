@@ -34,6 +34,19 @@ fn poll_wait_once<R>(running: &mut super::Running<R>) -> Poll<Result<(), SdkErro
     wait.as_mut().poll(&mut Context::from_waker(Waker::noop()))
 }
 
+// The pinned layout is never reset, so the cases that pin it run as spawned children.
+#[test]
+fn two_interleaved_roles_drain_their_own_cleanup_queues_before_their_joined_acks() {
+    use super::generation_tests::run_child;
+    run_child(
+        concat!(
+            "startup::facade::runtime::cleanup_tests::",
+            "two_interleaved_roles_drain_their_own_cleanup_queues_before_their_joined_acks_child",
+        ),
+        "drain",
+    );
+}
+
 /// Each role owns its own cleanup queue, carried by its composite sink
 /// context into every role poll and wrapped blocking closure. Two
 /// interleaved roles queue their session closes concurrently; each role's
@@ -44,7 +57,9 @@ fn poll_wait_once<R>(running: &mut super::Running<R>) -> Poll<Result<(), SdkErro
 /// stop and join fully without disturbing it, and only opening the gate
 /// releases the join plus the drain receipt.
 #[tokio::test]
-async fn two_interleaved_roles_drain_their_own_cleanup_queues_before_their_joined_acks() {
+#[ignore = "runs only as a spawned child process"]
+async fn two_interleaved_roles_drain_their_own_cleanup_queues_before_their_joined_acks_child() {
+    super::generation_tests::marker("drain");
     pin_layout();
     // Each close future is gated on its own test-held sender and sends one
     // receipt when the drain runs it to completion. The gates stay CLOSED
@@ -152,12 +167,26 @@ async fn two_interleaved_roles_drain_their_own_cleanup_queues_before_their_joine
     );
 }
 
+#[test]
+fn a_panicking_role_still_drains_its_cleanup_queue_before_the_joined_ack() {
+    use super::generation_tests::run_child;
+    run_child(
+        concat!(
+            "startup::facade::runtime::cleanup_tests::",
+            "a_panicking_role_still_drains_its_cleanup_queue_before_the_joined_ack_child",
+        ),
+        "panic-drain",
+    );
+}
+
 /// The panic path drains too: a role that queues a session close and then
 /// panics still runs its queued close to completion BEFORE its joined
 /// acknowledgement reports the panic. The close is gated, so the held gate
 /// provably holds the whole drain-before-ack on the panic path as well.
 #[tokio::test]
-async fn a_panicking_role_still_drains_its_cleanup_queue_before_the_joined_ack() {
+#[ignore = "runs only as a spawned child process"]
+async fn a_panicking_role_still_drains_its_cleanup_queue_before_the_joined_ack_child() {
+    super::generation_tests::marker("panic-drain");
     pin_layout();
     let (receipt_tx, mut receipt_rx) = tokio::sync::oneshot::channel::<&'static str>();
     let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();

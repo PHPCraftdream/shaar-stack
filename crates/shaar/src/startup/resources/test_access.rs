@@ -402,6 +402,28 @@ impl SharedResourcesStart {
         pause_after_bridge: bool,
         pause_after_native_close: bool,
     ) -> (Self, StageControls) {
+        Self::start_gated_for_tests(
+            identity,
+            plan,
+            limits,
+            false,
+            pause_after_bridge,
+            pause_after_native_close,
+            None,
+        )
+    }
+
+    /// `native_bind` replaces the wildcard port 0, which takes a port of the fixed set that
+    /// parallel cases take too: a case that rebinds the port after the close needs its own.
+    pub(crate) fn start_gated_for_tests(
+        identity: &Identity,
+        plan: &ComposedStartupPlan<'_>,
+        limits: Limits,
+        cleanup_hold: bool,
+        pause_after_bridge: bool,
+        pause_after_native_close: bool,
+        native_bind: Option<SocketAddr>,
+    ) -> (Self, StageControls) {
         let (after_bridge_gate, after_bridge) = if pause_after_bridge {
             let (gate, control) = stage_pair();
             (Some(gate), Some(control))
@@ -417,7 +439,7 @@ impl SharedResourcesStart {
         let gates = StageGates {
             after_bridge: after_bridge_gate,
             after_native_close: after_native_close_gate,
-            native_bind: None,
+            native_bind,
         };
         let controls = StageControls {
             after_bridge,
@@ -429,7 +451,7 @@ impl SharedResourcesStart {
                 plan,
                 limits,
                 false,
-                false,
+                cleanup_hold,
                 false,
                 None,
                 false,
