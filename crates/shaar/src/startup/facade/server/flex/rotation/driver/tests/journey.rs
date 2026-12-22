@@ -133,7 +133,8 @@ async fn a_cancel_is_repeated_while_the_server_confirms() {
         Err(RotatorError::Offer(RotationOfferError::Confirming)),
         "a confirmation that never ends is reported"
     );
-    let (done, ()) = tokio::join!(rotator.cancel(id, &[key(A)]), async {
+    let contacts = [key(A)];
+    let (done, ()) = tokio::join!(rotator.cancel(id, &contacts), async {
         sleep(Duration::from_millis(250)).await;
         bench
             .source
