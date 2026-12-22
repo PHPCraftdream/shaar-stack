@@ -186,11 +186,10 @@ async fn forget_during_a_build_leaves_no_orphan_lane() {
     park(forgetting.as_mut()).await;
     let mut late = Box::pin(a.connect(destination));
     park(late.as_mut()).await;
-    let (built, forgotten, opened) = timeout(WAIT * 2, async {
-        tokio::join!(building, forgetting, late)
-    })
-    .await
-    .expect("all three calls resolve in time");
+    let (built, forgotten, opened) =
+        timeout(WAIT * 2, async { tokio::join!(building, forgetting, late) })
+            .await
+            .expect("all three calls resolve in time");
     assert!(
         matches!(&built, Err(SdkError::Closed)),
         "the open in flight is cut: {built:?}"
