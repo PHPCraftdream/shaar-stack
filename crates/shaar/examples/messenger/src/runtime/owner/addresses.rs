@@ -365,8 +365,10 @@ impl<E: Env> Owner<E> {
                 let identity = KeyStore::load(keys.as_ref(), &label)
                     .await
                     .map_err(|error| ErrorCode::from(&error))?;
-                let started = net.start(identity, admitted, paused, inbox).await;
-                started.map_err(|error| ErrorCode::from(&error))
+                let started = net.start(identity.clone(), admitted, paused, inbox).await;
+                started
+                    .map(|host| (identity, host))
+                    .map_err(|error| ErrorCode::from(&error))
             },
             move |owner: &mut Self, started| owner.host_started(address, started),
         );
@@ -375,7 +377,7 @@ impl<E: Env> Owner<E> {
     fn host_started(
         &mut self,
         address: AddressId,
-        started: Result<<E::Net as Net>::Host, ErrorCode>,
+        started: Result<(Identity, <E::Net as Net>::Host), ErrorCode>,
     ) {
         let Some(Live {
             epoch,
@@ -384,8 +386,8 @@ impl<E: Env> Owner<E> {
         else {
             return;
         };
-        let host = match started {
-            Ok(host) => Arc::new(host),
+        let (identity, host) = match started {
+            Ok((identity, host)) => (identity, Arc::new(host)),
             // A stop was asked for, so the failure is of no interest.
             Err(_) if stop => return self.mark_down(address),
             Err(code) => return self.refuse_start(address, code),
@@ -402,6 +404,7 @@ impl<E: Env> Owner<E> {
         let status = host.status();
         let serving = *status.borrow();
         self.lifecycle.hosts.insert(address, host);
+        self.sessions.keep_identity(address, identity);
         let stage = Stage::Up { toggling: false };
         self.lifecycle.live.insert(address, Live { epoch, stage });
         // A host that has already ended is left to its watcher.
@@ -551,7 +554,6 @@ impl<E: Env> Owner<E> {
         let Some(host) = self.lifecycle.hosts.remove(&address) else {
             return;
         };
-        host.request_stop();
         if let Some(live) = self.lifecycle.live.get_mut(&address) {
             live.stage = Stage::Stopping {
                 host: Some(host),
@@ -559,12 +561,33 @@ impl<E: Env> Owner<E> {
             };
         }
         self.observe_serving(address, ServingState::Stopping);
+        self.stop_host(address);
+    }
+
+    /// Asks the host of a stopping address to stop, once its sessions have said goodbye,
+    /// and joins it.
+    pub(super) fn stop_host(&mut self, address: AddressId) {
+        if self.sessions.live_on(address) {
+            return;
+        }
+        if let Some(Live {
+            stage: Stage::Stopping {
+                host: Some(host), ..
+            },
+            ..
+        }) = self.lifecycle.live.get(&address)
+        {
+            host.request_stop();
+        }
         self.join_if_idle(address);
     }
 
-    /// Joins the host of a stopping address once the owner alone holds it. Whoever held a
-    /// clone of it calls this when done.
+    /// Joins the host of a stopping address once the owner alone holds it and no session
+    /// runs on it. Whoever held a clone of it calls this when done.
     pub(super) fn join_if_idle(&mut self, address: AddressId) {
+        if self.sessions.live_on(address) {
+            return;
+        }
         let Some(Live {
             stage: Stage::Stopping { host, .. },
             ..

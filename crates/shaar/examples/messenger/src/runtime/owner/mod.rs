@@ -26,7 +26,7 @@ use self::addresses::Lifecycle;
 use self::contacts::ContactsState;
 use self::messages::MessagesState;
 use self::output::{Output, Reply, Ticket};
-use self::sessions::SessionsState;
+use self::sessions::{GOODBYE_BOUND, SessionsState};
 use self::share::ShareState;
 use super::data::{
     Clock, History, Journal, KeyStore, PicturePicker, Record, Revision, Saved, StoreError,
@@ -54,6 +54,8 @@ impl<N: Net, K: KeyStore, J: Journal, P: PicturePicker, C: Clock> Env for (N, K,
     type Clock = C;
 }
 
+/// What the session tasks report on.
+type Notes = mpsc::Receiver<Note>;
 /// What the owner does with the result of a finished call.
 type Apply<E> = Box<dyn FnOnce(&mut Owner<E>) + Send>;
 /// What waits for a revision; `false` when the journal can no longer save it.
@@ -134,7 +136,8 @@ pub(super) async fn run<N: Net, K: KeyStore, J: Journal, P: PicturePicker, C: Cl
     }
     drop(sink);
     drop(input);
-    owner.close(durable).await;
+    drop(inbound);
+    owner.close(durable, notes).await;
 }
 
 /// The saved state as a model and its history.
@@ -341,14 +344,13 @@ impl<E: Env> Owner<E> {
 
     /// Asks everything that waits to end, then finishes the calls in flight and the saving.
     /// No call is aborted.
-    async fn close(mut self, mut durable: watch::Receiver<Revision>) {
+    async fn close(mut self, mut durable: watch::Receiver<Revision>, mut notes: Notes) {
         self.share.stop();
         self.sessions.stop();
         self.stop_addresses();
+        let mut cut_at = Some(Instant::now() + GOODBYE_BOUND);
         loop {
-            while let Some(done) = self.calls.join_next().await {
-                self.finish(done);
-            }
+            self.finish_calls(&mut notes, &mut cut_at).await;
             let revision = self.revision;
             let lost = durable.wait_for(|saved| *saved >= revision).await.is_err();
             if lost {
@@ -358,6 +360,27 @@ impl<E: Env> Owner<E> {
             self.release_gate(saved);
             if self.calls.is_empty() && self.gate.is_empty() && self.revision == revision {
                 break;
+            }
+        }
+    }
+
+    /// Finishes every call, the session tasks among them, and takes what those report.
+    /// Sessions that have not ended at `cut_at` are cut.
+    async fn finish_calls(&mut self, notes: &mut Notes, cut_at: &mut Option<Instant>) {
+        loop {
+            while let Ok(note) = notes.try_recv() {
+                self.on_note(note);
+            }
+            if self.calls.is_empty() {
+                break;
+            }
+            tokio::select! {
+                Some(done) = self.calls.join_next() => self.finish(done),
+                Some(note) = notes.recv() => self.on_note(note),
+                () = sleep_until(cut_at.unwrap_or_else(Instant::now)), if cut_at.is_some() => {
+                    *cut_at = None;
+                    self.sessions.cut_all();
+                }
             }
         }
     }

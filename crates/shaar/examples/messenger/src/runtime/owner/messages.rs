@@ -1,7 +1,8 @@
 //! The conversations: what the page reads and writes, and what a session reports of one.
 //!
 //! The history is the authority for the texts. A text to send is saved before its command is
-//! answered and before a session gets it.
+//! answered and before a session gets it. A read receipt is not saved: one that was never
+//! sent is lost at a restart.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -101,9 +102,9 @@ impl<E: Env> Owner<E> {
     ) {
         let target = named(&self.model, address, contact).and_then(|found| {
             let id = MessageId::try_from(message)?;
-            Ok((found.id(), found.conversation(), id))
+            Ok((chat_of(found), found.conversation(), id))
         });
-        let (contact, conversation, id) = match target {
+        let (chat, conversation, id) = match target {
             Ok(target) => target,
             Err(code) => return self.output.fail(ticket, code),
         };
@@ -112,7 +113,14 @@ impl<E: Env> Owner<E> {
         if records.is_empty() {
             return;
         }
-        let receipts = self.messages.receipts.entry(contact).or_default();
+        if self.output.watched.contains(&chat) {
+            let marked = records.iter().filter_map(|record| match record {
+                Record::State(_, id, _) => Some((chat, *id)),
+                _ => None,
+            });
+            self.output.states.extend(marked);
+        }
+        let receipts = self.messages.receipts.entry(chat.1).or_default();
         receipts.extend(records.iter().filter_map(|record| match record {
             Record::State(_, id, _) => Some(*id),
             _ => None,
@@ -120,6 +128,7 @@ impl<E: Env> Owner<E> {
         let excess = receipts.len().saturating_sub(DEDUP_WINDOW);
         receipts.drain(..excess);
         self.append(records);
+        self.receipts_ready(chat.1);
     }
 
     /// Takes a text to send. The same text under the same id is answered again and added
@@ -161,19 +170,28 @@ impl<E: Env> Owner<E> {
         let revision = self.revision;
         self.after_durable(revision, move |owner: &mut Self, saved| {
             if !saved {
+                if new {
+                    // Never to be sent: failed in memory, since nothing more is saved.
+                    owner.messages.unsaved.remove(&(conversation, id));
+                    let failed = owner
+                        .history
+                        .advance(conversation, id, DeliveryState::Failed);
+                    if failed.is_some() && owner.output.watched.contains(&chat) {
+                        owner.output.states.insert((chat, id));
+                    }
+                }
                 return owner.output.fail(ticket, (&StoreError::Failed).into());
             }
             owner.output.reply(ticket, Reply::Conversation(chat));
             if new {
                 owner.messages.unsaved.remove(&(conversation, id));
-                owner.wake_talk(chat.1);
+                owner.text_ready(chat.1, id);
             }
         });
     }
 
     /// A text of the peer arrived. It is dropped unless the contact is accepted, and when the
     /// conversation already holds its id.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the sessions leaf calls it"))]
     pub(super) fn text_arrived(&mut self, contact: ContactId, message: &TextMessage) {
         let Some(found) = self
             .model
@@ -198,26 +216,17 @@ impl<E: Env> Owner<E> {
     }
 
     /// The peer acknowledged one of our texts.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the sessions leaf calls it"))]
     pub(super) fn peer_received(&mut self, contact: ContactId, id: MessageId) {
         self.advance_text(contact, id, DeliveryState::Delivered);
     }
 
     /// The peer read one of our texts; this may come before its acknowledgement.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the sessions leaf calls it"))]
     pub(super) fn peer_read(&mut self, contact: ContactId, id: MessageId) {
         self.advance_text(contact, id, DeliveryState::Read);
     }
 
-    /// A pending text will not be sent.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the sessions leaf calls it"))]
-    pub(super) fn text_given_up(&mut self, contact: ContactId, id: MessageId) {
-        self.advance_text(contact, id, DeliveryState::Failed);
-    }
-
     /// The conversation refused a command. A text stays pending for the next top-up; a read
     /// mark refused for room is handed out again.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the sessions leaf calls it"))]
     pub(super) fn not_queued(
         &mut self,
         contact: ContactId,
@@ -227,12 +236,15 @@ impl<E: Env> Owner<E> {
         if error != ConversationError::Backpressure {
             return;
         }
-        let incoming = self
-            .model
-            .contact(contact)
-            .and_then(|found| self.history.entry(found.conversation(), id))
-            .is_some_and(|entry| entry.direction == MessageDirection::Incoming);
-        if incoming {
+        let Some(found) = self.model.contact(contact) else {
+            return;
+        };
+        // A text read may be evicted by now: only one known to be ours has no receipt.
+        let ours = self
+            .history
+            .entry(found.conversation(), id)
+            .is_some_and(|entry| entry.direction == MessageDirection::Outgoing);
+        if !ours {
             let receipts = self.messages.receipts.entry(contact).or_default();
             if receipts.len() < DEDUP_WINDOW && !receipts.contains(&id) {
                 receipts.push_front(id);
@@ -241,7 +253,6 @@ impl<E: Env> Owner<E> {
     }
 
     /// The saved texts of a contact that still wait for delivery, oldest first.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the sessions leaf calls it"))]
     pub(super) fn pending_texts(&self, contact: ContactId) -> impl Iterator<Item = &Entry> {
         let conversation = self.model.contact(contact).map(Contact::conversation);
         conversation.into_iter().flat_map(move |conversation| {
@@ -252,7 +263,6 @@ impl<E: Env> Owner<E> {
     }
 
     /// Takes the oldest read mark that no session has taken.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the sessions leaf calls it"))]
     pub(super) fn next_receipt(&mut self, contact: ContactId) -> Option<MessageId> {
         self.messages.receipts.get_mut(&contact)?.pop_front()
     }
@@ -529,7 +539,6 @@ mod tests {
         let revision = owner.revision;
         owner.peer_received(BOB, mid(1));
         owner.peer_read(BOB, mid(2));
-        owner.text_given_up(BOB, mid(2));
         owner.peer_read(BOB, mid(9));
         owner.peer_received(EVE, mid(1));
         owner.peer_read(ContactId::new(9), mid(1));
@@ -573,13 +582,6 @@ mod tests {
         assert_eq!(pending(&owner), [mid(2), mid(1)]);
         assert_eq!(owner.pending_texts(EVE).count(), 0);
         assert_eq!(owner.pending_texts(ContactId::new(9)).count(), 0);
-
-        owner.text_given_up(BOB, mid(2));
-        assert_eq!(pending(&owner), [mid(1)]);
-        assert_eq!(state(&owner, 2), Some(DeliveryState::Failed));
-        // A later proof of arrival replaces the failure.
-        owner.peer_received(BOB, mid(2));
-        assert_eq!(state(&owner, 2), Some(DeliveryState::Delivered));
     }
 
     #[tokio::test]
@@ -625,6 +627,22 @@ mod tests {
         read(&mut owner, 4);
         owner.forget_talk(BOB);
         assert_eq!(owner.next_receipt(BOB), None);
+    }
+
+    #[tokio::test]
+    async fn a_read_mark_outlives_its_evicted_message() {
+        // A full conversation: the next arrival evicts the oldest text.
+        let (_, records) = received(1000);
+        let mut owner = owner_with(records).await;
+        read(&mut owner, 1);
+        events(&mut owner);
+        assert_eq!(owner.next_receipt(BOB), Some(mid(1)));
+        owner.text_arrived(BOB, &arrived(1001, "in"));
+        assert_eq!(state(&owner, 1), None);
+        owner.not_queued(BOB, mid(1), ConversationError::Backpressure);
+        owner.not_queued(ContactId::new(9), mid(1), ConversationError::Backpressure);
+        assert_eq!(receipts(&mut owner), [mid(1)]);
+        assert_eq!(owner.next_receipt(ContactId::new(9)), None);
     }
 
     #[tokio::test]
