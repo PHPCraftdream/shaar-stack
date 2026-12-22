@@ -8,9 +8,10 @@
 //! checksum: it finds damage and protects nothing.
 //!
 //! A change writes `vault.new`, reads it back and renames it over `vault`, so a stop leaves the
-//! old vault or the new one. A creation makes `vault.new` durable before any journal file and
-//! renames it last: journal files without a vault are those of an unfinished creation only
-//! while `vault.new` is there. Every call blocks.
+//! old vault or the new one; each unlock writes the vault anew in the same way. A creation makes
+//! the marker `creating` durable before any journal file and publishes the vault last: journal
+//! files without a vault are those of an unfinished creation only while the marker is there.
+//! Every call blocks.
 
 use std::fmt;
 use std::io;
@@ -167,7 +168,7 @@ fn on_read(error: io::Error) -> OpenError {
     }
 }
 
-/// An opened store: the held lock and the keys that the other stores use.
+/// What opening a vault gives: the held lock and the keys of the other files.
 pub struct Unlocked<L> {
     #[allow(dead_code, reason = "held for its drop")]
     pub(in crate::store) lock: L,
@@ -197,27 +198,30 @@ impl<L> fmt::Debug for Unlocked<L> {
 /// What the folder holds, without a password and without the lock. `Damaged` also for keys or
 /// journal files that lost their vault: a new store must not take their place.
 pub fn inspect<D: Disk>(disk: &D) -> Result<State, OpenError> {
-    if let Some(bytes) = read(disk)? {
-        return Ok(if bytes[MODE_AT] == PASSWORD_MODE {
+    let state = |bytes: VaultBytes| {
+        if bytes[MODE_AT] == PASSWORD_MODE {
             State::NeedsPassword
         } else {
             State::Open
-        });
+        }
+    };
+    if let Some(bytes) = read(disk)? {
+        return Ok(state(bytes));
     }
     let exists = |name| disk.exists(name).map_err(on_read);
     let journals = exists(Name::Slot(Slot::A))? || exists(Name::Slot(Slot::B))?;
-    let lost = !disk.keys_empty().map_err(on_read)? || (journals && !exists(Name::VaultNew)?);
-    if lost {
-        Err(OpenError::Damaged)
-    } else {
-        Ok(State::Absent)
+    let lost = !disk.keys_empty().map_err(on_read)? || (journals && !exists(Name::Creating)?);
+    if !lost {
+        return Ok(State::Absent);
     }
+    // Another holder may have finished making the store since the first look.
+    read(disk)?.map(state).ok_or(OpenError::Damaged)
 }
 
 /// Makes a store: with `password`, or without any when it is `None`. `initialize` writes the
 /// journal files of the new store, durably, before the vault is published; a stop or an error
 /// until then leaves no store. After `Unconfirmed` the store is there: unlock it.
-pub fn create<D: Disk>(
+pub(in crate::store) fn create<D: Disk>(
     disk: &D,
     password: Option<&str>,
     cost: KeyCost,
@@ -245,26 +249,32 @@ pub(in crate::store) fn create_with<D: Disk>(
     let bytes = encode(&vault_id, &master, password, cost, random)?;
     let unlocked = Unlocked::new(lock, vault_id, &master);
     discard_unfinished(disk)?;
-    if let Err(error) = publish(disk, &bytes, password, &master, || initialize(&unlocked)) {
+    let marked = disk.write_new(Name::Creating, &[]).map_err(OpenError::from);
+    let published =
+        marked.and_then(|()| publish(disk, &bytes, password, &master, || initialize(&unlocked)));
+    if let Err(error) = published {
         // The first error is the one to report; what stays, the next creation removes.
         let _ = discard_unfinished(disk);
         return Err(error);
     }
     confirm(disk)?;
+    // The store is made. A marker that stays, the next unlock removes.
+    let _ = disk
+        .remove(Name::Creating)
+        .and_then(|()| disk.sync_dir(Dir::Root));
     Ok(unlocked)
 }
 
 /// Opens the store. `None` opens only a store made without a password, and a password only one
-/// behind a password. A `vault.new` left by a stop is removed once the vault has opened.
-pub fn unlock<D: Disk>(disk: &D, password: Option<&str>) -> Result<Unlocked<D::Lock>, OpenError> {
+/// behind a password. The vault is written anew, which also removes a `vault.new` left by a
+/// stop.
+pub(in crate::store) fn unlock<D: Disk>(
+    disk: &D,
+    password: Option<&str>,
+) -> Result<Unlocked<D::Lock>, OpenError> {
     let (lock, bytes) = locked(disk)?;
     let master = master_of(&bytes, password)?;
-    disk.remove_if_present(Name::VaultNew)?;
-    // Found now rather than at the first save: a folder that takes no new file.
-    drop(disk.create_new(Name::VaultNew)?);
-    disk.remove(Name::VaultNew)?;
-    // What an earlier run renamed is durable before anything is built on it.
-    disk.sync_dir(Dir::Root)?;
+    renew(disk, &bytes)?;
     Ok(Unlocked::new(lock, vault_id_of(&bytes), &master))
 }
 
@@ -462,16 +472,28 @@ fn master_of(bytes: &VaultBytes, password: Option<&str>) -> Result<Key, OpenErro
 }
 
 /// Removes what an unfinished creation left: the journal files first, durably, and only then
-/// the `vault.new` that marks them as such.
+/// `vault.new` and the marker that says whose they are.
 fn discard_unfinished<D: Disk>(disk: &D) -> io::Result<()> {
     disk.remove_if_present(Name::Slot(Slot::A))?;
     disk.remove_if_present(Name::Slot(Slot::B))?;
     disk.sync_dir(Dir::Root)?;
-    disk.remove_if_present(Name::VaultNew)
+    disk.remove_if_present(Name::VaultNew)?;
+    disk.remove_if_present(Name::Creating)
 }
 
-/// Writes `vault.new`, reads it back, runs `before`, and renames it over `vault`. After an
-/// error the old state stands; [`confirm`] makes the rename durable.
+/// Writes `vault.new` and reads it back.
+fn stage<D: Disk>(disk: &D, bytes: &VaultBytes) -> Result<(), OpenError> {
+    disk.write_new(Name::VaultNew, &bytes[..])?;
+    let mut read = Zeroizing::new([0_u8; VAULT_LEN + 1]);
+    let length = disk.read_into(Name::VaultNew, &mut read[..])?;
+    if length != Some(VAULT_LEN) || read[..VAULT_LEN] != bytes[..] {
+        return Err(OpenError::Io);
+    }
+    Ok(())
+}
+
+/// Stages a new vault, checks that `password` opens it, runs `before`, and renames it over
+/// `vault`. After an error the old state stands; [`confirm`] makes the rename durable.
 fn publish<D: Disk>(
     disk: &D,
     bytes: &VaultBytes,
@@ -479,22 +501,39 @@ fn publish<D: Disk>(
     master: &Key,
     before: impl FnOnce() -> Result<(), OpenError>,
 ) -> Result<(), OpenError> {
-    disk.write_new(Name::VaultNew, &bytes[..])?;
-    let mut read = Zeroizing::new([0_u8; VAULT_LEN + 1]);
-    let length = disk.read_into(Name::VaultNew, &mut read[..])?;
-    if length != Some(VAULT_LEN) || read[..VAULT_LEN] != bytes[..] {
-        return Err(OpenError::Io);
-    }
+    stage(disk, bytes)?;
     if *master_of(bytes, password)? != **master {
         return Err(OpenError::Io);
     }
-    // `vault.new` is durable before any file that `before` makes.
+    // What marks a creation is durable before any file that `before` makes.
     disk.sync_dir(Dir::Root)?;
     before()?;
     // And what it made, before the vault that vouches for it.
     disk.sync_dir(Dir::Root)?;
     disk.rename(Name::VaultNew, Name::Vault)?;
     Ok(())
+}
+
+/// Writes the opened vault anew. A rename whose folder sync failed is not made durable by a
+/// later sync, and what is now built on the store must not outlive its vault. A folder that
+/// takes no new file is also found here, not at the first save.
+fn renew<D: Disk>(disk: &D, bytes: &VaultBytes) -> Result<(), OpenError> {
+    disk.remove_if_present(Name::VaultNew)?;
+    let written = stage(disk, bytes).and_then(|()| Ok(disk.rename(Name::VaultNew, Name::Vault)?));
+    if let Err(error) = written {
+        // The first error is the one to report; a leftover is removed at the next unlock.
+        let _ = disk.remove_if_present(Name::VaultNew);
+        return Err(error);
+    }
+    disk.sync_dir(Dir::Root)?;
+    // The vault is durable: the marker of its creation goes, for good.
+    match disk.remove(Name::Creating) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        removed => {
+            removed?;
+            Ok(disk.sync_dir(Dir::Root)?)
+        }
+    }
 }
 
 /// The rename took effect; only its durability can still fail.

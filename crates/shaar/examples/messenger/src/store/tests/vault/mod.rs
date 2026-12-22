@@ -1,11 +1,11 @@
 //! The vault: its modes and password changes, damage, hostile cost and versions. The
 //! derivation cost is the lowest the bounds allow.
 
+mod open;
 mod stops;
 
 use shaar::identity::KeyCost;
 
-use crate::store::Store;
 use crate::store::disk::memory::{Entries, MemoryDisk, Unsynced};
 use crate::store::disk::tests::TempFolder;
 use crate::store::disk::{Disk, KeyName, Name, RealDisk, Slot};
@@ -35,7 +35,7 @@ pub(super) fn copy(disk: &MemoryDisk) -> MemoryDisk {
 
 /// Every disk a restart after a stop can find.
 pub(super) fn restarts(disk: &MemoryDisk) -> Vec<MemoryDisk> {
-    let unsynced = [
+    const DATA: [Unsynced; 7] = [
         Unsynced::Lost,
         Unsynced::Prefix(1),
         Unsynced::Prefix(60),
@@ -44,11 +44,12 @@ pub(super) fn restarts(disk: &MemoryDisk) -> Vec<MemoryDisk> {
         Unsynced::ZeroHead(60),
         Unsynced::Applied,
     ];
-    let found = unsynced.into_iter().flat_map(|data| {
-        disk.entry_choices()
-            .map(move |entries| disk.crash(data, entries))
-    });
-    found.collect()
+    let mut found = Vec::new();
+    for data in disk.data_choices(&DATA) {
+        let choices = disk.entry_choices();
+        found.extend(choices.map(|entries| disk.crash_each(&data, entries)));
+    }
+    found
 }
 
 pub(super) fn file(disk: &MemoryDisk, name: Name) -> Option<Vec<u8>> {
@@ -324,69 +325,6 @@ fn password_changes_keep_the_master_key() {
 }
 
 #[test]
-fn an_open_store_changes_its_password_under_its_own_lock() {
-    let disk = made(Some("old"));
-    let original = keys(&copy(&disk), Some("old"));
-    let store = Store::new(disk.clone(), unlock(&disk, Some("old")).unwrap());
-    assert_eq!(
-        change_password(&disk, Some("old"), Some("new"), CHEAP),
-        Err(OpenError::InUse)
-    );
-    assert_eq!(
-        store.change_password(Some("bad"), Some("new"), CHEAP),
-        Err(OpenError::WrongPassword)
-    );
-    assert_eq!(
-        store.change_password(Some("old"), Some(""), CHEAP),
-        Err(OpenError::EmptyPassword)
-    );
-    store
-        .change_password(Some("old"), Some("new"), CHEAP)
-        .unwrap();
-    assert_eq!(
-        unlock(&disk, Some("new")).unwrap_err(),
-        OpenError::InUse,
-        "the lock stays held"
-    );
-    drop(store);
-    assert!(!opens(&disk, Some("old")));
-    assert_eq!(keys(&disk, Some("new")), original);
-}
-
-#[test]
-fn two_changes_of_one_open_store_run_one_after_the_other() {
-    let disk = made(Some("old"));
-    let store = Store::new(disk.clone(), unlock(&disk, Some("old")).unwrap());
-    let shared = &store;
-    let done = std::thread::scope(|scope| {
-        let changes = ["one", "two"]
-            .map(|new| scope.spawn(move || shared.change_password(Some("old"), Some(new), CHEAP)));
-        changes.map(|change| change.join().unwrap())
-    });
-    // Whichever runs second no longer knows the password.
-    let winner = if done[0].is_ok() { 0 } else { 1 };
-    assert_eq!(done[winner], Ok(()));
-    assert_eq!(done[1 - winner], Err(OpenError::WrongPassword));
-    drop(store);
-    assert!(opens(&disk, Some(["one", "two"][winner])));
-    assert!(!opens(&disk, Some(["two", "one"][winner])));
-    assert!(!opens(&disk, Some("old")));
-}
-
-#[test]
-fn a_store_does_not_rewrite_the_vault_of_another() {
-    let disk = made(Some("pw"));
-    let other = made(Some("pw"));
-    let store = Store::new(other.clone(), unlock(&disk, Some("pw")).unwrap());
-    let before = file(&other, Name::Vault);
-    assert_eq!(
-        store.change_password(Some("pw"), Some("new"), CHEAP),
-        Err(OpenError::Damaged)
-    );
-    assert_eq!(file(&other, Name::Vault), before);
-}
-
-#[test]
 fn a_stale_vault_new_goes_once_the_vault_has_opened() {
     let disk = made(Some("pw"));
     put(&disk, Name::VaultNew, b"left over");
@@ -429,28 +367,6 @@ fn a_store_is_made_once_and_never_over_keys() {
 }
 
 #[test]
-fn journals_that_lost_their_vault_are_damage_and_are_kept() {
-    for slot in [Slot::A, Slot::B] {
-        let disk = MemoryDisk::new();
-        put(&disk, Name::Slot(slot), b"journal");
-        let operations = disk.operations();
-        assert_eq!(inspect(&disk), Err(OpenError::Damaged));
-        let over = create(&disk, Some("pw"), CHEAP, |_| initialize(&disk));
-        assert_eq!(over.unwrap_err(), OpenError::Damaged);
-        assert_eq!(unlock(&disk, None).unwrap_err(), OpenError::Damaged);
-        assert_eq!(disk.operations(), operations);
-        assert_eq!(file(&disk, Name::Slot(slot)), Some(b"journal".to_vec()));
-
-        // With `vault.new` they are those of an unfinished creation.
-        put(&disk, Name::VaultNew, b"unfinished");
-        assert_eq!(inspect(&disk), Ok(State::Absent));
-        drop(create(&disk, Some("pw"), CHEAP, |_| initialize(&disk)).unwrap());
-        assert_eq!(file(&disk, SNAPSHOT), Some(b"snapshot".to_vec()));
-        assert_eq!(file(&disk, Name::Slot(Slot::B)), None);
-    }
-}
-
-#[test]
 fn a_store_has_one_holder() {
     let disk = made(Some("pw"));
     let held = unlock(&disk, Some("pw")).unwrap();
@@ -484,7 +400,7 @@ fn a_new_store_shows_its_keys_to_initialization_before_it_is_published() {
         Err(OpenError::Io)
     });
     assert_eq!(refused.unwrap_err(), OpenError::Io);
-    for name in [Name::Vault, Name::VaultNew, SNAPSHOT] {
+    for name in [Name::Vault, Name::VaultNew, Name::Creating, SNAPSHOT] {
         assert_eq!(file(&failed, name), None);
     }
     assert!(create(&failed, Some("pw"), CHEAP, |_| Ok(())).is_ok());

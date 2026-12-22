@@ -2,7 +2,8 @@
 //!
 //! Files are made owner-only: on Unix 0600 in folders of 0700, and an existing file or folder
 //! that another user owns or that others can reach is refused, as the SDK refuses such a key
-//! file. On Windows each file is made with the owner-only descriptor of
+//! file; only an empty folder of this user is made owner-only instead. On Windows each file is
+//! made with the owner-only descriptor of
 //! `shaar_platform::winfile`; folders inherit their parent's, and nothing that exists is
 //! checked. The parent of the state folder is trusted, as in the SDK.
 
@@ -11,7 +12,7 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use super::{Dir, Disk, DiskFile, LockError, Name, Slot, is_insecure};
+use super::{Dir, Disk, DiskFile, KeyName, LockError, Name, Slot, is_insecure};
 
 const LOCK_FILE: &str = "lock";
 const KEYS_DIR: &str = "keys";
@@ -26,6 +27,10 @@ pub struct RealDisk {
 
 impl RealDisk {
     /// The state folder `root`; nothing is touched until a call needs it.
+    ///
+    /// Pass a folder that does not exist yet, such as a new subfolder of the application's
+    /// data folder: the store makes it owner-only. On Unix an existing folder that others can
+    /// reach is made owner-only if it is empty and refused if it has content.
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             root: root.into(),
@@ -45,6 +50,7 @@ impl RealDisk {
         match name {
             Name::Vault => self.root.join("vault"),
             Name::VaultNew => self.root.join("vault.new"),
+            Name::Creating => self.root.join("creating"),
             Name::Slot(Slot::A) => self.root.join("journal.a"),
             Name::Slot(Slot::B) => self.root.join("journal.b"),
             Name::Key(key) => self.folder(Dir::Keys).join(key.label()),
@@ -58,8 +64,8 @@ impl RealDisk {
             .ancestors()
             .take_while(|level| !level.as_os_str().is_empty() && !level.exists())
             .count();
-        create_folder(&self.root)?;
-        create_folder(&self.folder(Dir::Keys))?;
+        prepare_folder(&self.root)?;
+        prepare_folder(&self.folder(Dir::Keys))?;
         sync_folder(&self.root)?;
         sync_above(&self.root, made)?;
         let path = self.root.join(LOCK_FILE);
@@ -226,11 +232,23 @@ impl Disk for RealDisk {
     }
 
     fn keys_empty(&self) -> io::Result<bool> {
-        match fs::read_dir(self.folder(Dir::Keys)) {
-            Ok(mut entries) => Ok(entries.next().transpose()?.is_none()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
-            Err(error) => Err(error),
+        let entries = match fs::read_dir(self.folder(Dir::Keys)) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+            Err(error) => return Err(error),
+        };
+        // A media scanner or a file manager may leave files of its own: they are no keys.
+        for entry in entries {
+            if entry?
+                .file_name()
+                .to_str()
+                .and_then(KeyName::parse)
+                .is_some()
+            {
+                return Ok(false);
+            }
         }
+        Ok(true)
     }
 }
 
@@ -251,10 +269,7 @@ fn check_private(metadata: &fs::Metadata, user: Option<u32>) -> io::Result<()> {
     if metadata.mode() & 0o077 == 0 && user.is_none_or(|user| metadata.uid() == user) {
         Ok(())
     } else {
-        Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            super::Insecure,
-        ))
+        Err(insecure())
     }
 }
 
@@ -359,13 +374,39 @@ fn create_private(path: &Path) -> io::Result<File> {
     options.open(path)
 }
 
-/// Makes a folder and every absent one above it, owner-only on Unix.
-fn create_folder(path: &Path) -> io::Result<()> {
+/// Makes an absent folder and every absent one above it, owner-only on Unix. An existing one
+/// that is open to others is made owner-only if it is empty, as one that was just made for the
+/// store is, and refused if it has content. Nothing is made inside before that.
+fn prepare_folder(path: &Path) -> io::Result<()> {
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(path)
+    builder.create(path)?;
+    restrict(path)
+}
+
+#[cfg(unix)]
+fn restrict(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    if fs::metadata(path)?.permissions().mode() & 0o077 == 0 {
+        return Ok(());
+    }
+    if fs::read_dir(path)?.next().transpose()?.is_some() {
+        return Err(insecure());
+    }
+    // Only the owner may change the mode: for another user's folder this fails.
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|_| insecure())
+}
+
+#[cfg(not(unix))]
+fn restrict(_path: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn insecure() -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, super::Insecure)
 }
 
 /// The parent of a relative path of one part.
