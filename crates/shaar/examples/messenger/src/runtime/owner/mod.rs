@@ -339,6 +339,7 @@ impl<E: Env> Owner<E> {
             };
             effect(self, revision <= saved);
         }
+        self.confirm_saved(saved);
     }
 
     fn lose_journal(&mut self) {

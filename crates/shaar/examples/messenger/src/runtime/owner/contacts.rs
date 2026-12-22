@@ -44,6 +44,11 @@ impl ContactsState {
         }
     }
 
+    /// Whether an accept of the contact is in force and not yet saved.
+    pub(super) fn awaits_save(&self, contact: ContactId) -> bool {
+        self.unsaved.contains_key(&contact)
+    }
+
     /// Takes what a loaded model fixes, such as the ids already used.
     pub(super) fn load(&mut self, model: &Model) {
         for address in model.addresses() {

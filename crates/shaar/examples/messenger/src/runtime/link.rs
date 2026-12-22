@@ -53,13 +53,20 @@ pub(super) async fn run<S: Wire>(
     // A dropped driver has not detached, and a violation leaves the conversation closed.
     conversation.disconnect();
     conversation.reopen();
-    // Read marks the driver never took are sent by the next stream. Texts stay pending in
-    // the history.
+    // Read marks and confirmations the driver never took go to the conversation, for the
+    // next stream. Texts stay pending in the history.
     commands.close();
-    while let Ok(command) = commands.try_recv() {
-        if let DriverCommand::MarkRead(message) = command {
-            // Refused only for a message this conversation never received.
-            let _ = conversation.mark_read(message);
+    // Until it ends: a place the owner reserved before the close is still filled.
+    while let Some(command) = commands.recv().await {
+        // Refused only for a message this conversation never received.
+        match command {
+            DriverCommand::MarkRead(message) => {
+                let _ = conversation.mark_read(message);
+            }
+            DriverCommand::Stored(message) => {
+                let _ = conversation.confirm_stored(message);
+            }
+            _ => {}
         }
     }
     while let Ok(event) = reported.try_recv() {

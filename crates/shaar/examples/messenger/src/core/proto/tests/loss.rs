@@ -1,6 +1,7 @@
 use crate::core::DisplayName;
 use crate::core::proto::{
-    Conversation, ConversationEvent, ConversationState, MessageId, MessageText, TimestampHint,
+    Conversation, ConversationError, ConversationEvent, ConversationState, DEDUP_WINDOW, Frame,
+    Hello, IdentityCard, MessageId, MessageText, TextMessage, TimestampHint,
 };
 use shaar::PeerKey;
 use shaar::identity::Identity;
@@ -72,6 +73,9 @@ fn pump(
             progressed = true;
             let event = b.receive(frame).expect("B accepts A's frame");
             if let Some(event) = event {
+                if let ConversationEvent::Text(message) = &event {
+                    b.confirm_stored(message.id()).expect("B stores the text");
+                }
                 maybe_mark_read(b, &event, read_marked, id_read);
                 events_b.push(event);
             }
@@ -229,4 +233,94 @@ fn state_machine_survives_loss_of_every_single_frame_in_a_short_script() {
         let outcome = run_loss(Some(cut));
         assert_converged(&outcome);
     }
+}
+
+fn incoming(n: u16) -> Frame {
+    Frame::Text(TextMessage::new(id(n), time(1), text("in")))
+}
+
+/// A conversation attached to a peer whose Hello arrived, with nothing left to send, and
+/// that Hello for the next stream.
+fn greeted() -> (Conversation, Frame) {
+    let id_a = identity(*b"pStW", 23);
+    let id_b = identity(*b"pStX", 24);
+    let mut a = Conversation::new(&id_a, display("Ada"), PeerKey::of(&id_b));
+    let card = IdentityCard::new(&id_b, PeerKey::of(&id_a));
+    let hello = Frame::Hello(Hello::new(display("Bob"), card));
+    a.connect().expect("connects");
+    a.receive(hello.clone()).expect("the hello is accepted");
+    let _ = sent(&mut a);
+    (a, hello)
+}
+
+fn sent(conversation: &mut Conversation) -> Vec<Frame> {
+    std::iter::from_fn(|| conversation.next_outbound()).collect()
+}
+
+/// A new stream: what is queued after our Hello.
+fn reconnect(conversation: &mut Conversation, hello: &Frame) -> Vec<Frame> {
+    conversation.disconnect();
+    conversation.connect().expect("connects again");
+    conversation
+        .receive(hello.clone())
+        .expect("the hello is accepted");
+    sent(conversation).split_off(1)
+}
+
+#[test]
+fn a_text_is_acknowledged_only_once_it_is_stored() {
+    let (mut a, _) = greeted();
+    assert!(matches!(
+        a.receive(incoming(1)),
+        Ok(Some(ConversationEvent::Text(_)))
+    ));
+    assert_eq!(sent(&mut a), []);
+    assert_eq!(a.receive(incoming(1)), Ok(None));
+    a.mark_read(id(1)).expect("the mark is taken");
+    assert_eq!(sent(&mut a), [], "neither a repeat nor a read says more");
+
+    a.confirm_stored(id(1)).expect("stored");
+    assert_eq!(sent(&mut a), [Frame::Received(id(1)), Frame::Read(id(1))]);
+    a.confirm_stored(id(1)).expect("a repeat");
+    assert_eq!(sent(&mut a), []);
+    assert_eq!(a.receive(incoming(1)), Ok(None));
+    assert_eq!(sent(&mut a), [Frame::Received(id(1)), Frame::Read(id(1))]);
+    assert_eq!(
+        a.confirm_stored(id(9)),
+        Err(ConversationError::UnknownMessage)
+    );
+}
+
+#[test]
+fn a_confirmation_without_a_stream_answers_the_text_sent_again() {
+    let (mut a, hello) = greeted();
+    a.receive(incoming(1)).expect("delivered");
+    a.receive(incoming(2)).expect("delivered");
+    a.mark_read(id(2)).expect("read, not stored");
+    a.disconnect();
+    a.confirm_stored(id(1)).expect("stored");
+    a.mark_read(id(1)).expect("read");
+    assert_eq!(sent(&mut a), []);
+
+    // Only the read of the stored text is replayed.
+    assert_eq!(reconnect(&mut a, &hello), [Frame::Read(id(1))]);
+    assert_eq!(a.receive(incoming(1)), Ok(None));
+    assert_eq!(a.receive(incoming(2)), Ok(None));
+    assert_eq!(sent(&mut a), [Frame::Received(id(1)), Frame::Read(id(1))]);
+}
+
+#[test]
+fn a_read_mark_refused_for_room_is_sent_by_the_next_connect() {
+    let (mut a, hello) = greeted();
+    let window = u16::try_from(DEDUP_WINDOW).expect("the window fits");
+    for n in 0..window {
+        a.receive(incoming(n)).expect("delivered");
+        a.confirm_stored(id(n)).expect("stored");
+    }
+    // Nothing is written: the acknowledgements stay queued and the marks fill the rest.
+    let refused = (0..window).find(|&n| a.mark_read(id(n)) == Err(ConversationError::Backpressure));
+    let refused = refused.expect("the queue fills up");
+    let replayed = reconnect(&mut a, &hello);
+    assert!(replayed.contains(&Frame::Read(id(refused))));
+    assert_eq!(replayed.len(), usize::from(refused) + 1);
 }

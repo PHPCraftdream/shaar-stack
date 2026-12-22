@@ -191,7 +191,7 @@ impl<E: Env> Owner<E> {
     }
 
     /// A text of the peer arrived. It is dropped unless the contact is accepted, and when the
-    /// conversation already holds its id.
+    /// conversation already holds its id; its sender is told once the record is durable.
     pub(super) fn text_arrived(&mut self, contact: ContactId, message: &TextMessage) {
         let Some(found) = self
             .model
@@ -202,15 +202,15 @@ impl<E: Env> Owner<E> {
         };
         let (chat, conversation) = (chat_of(found), found.conversation());
         let time = self.messages.clock.unix_seconds();
-        let text = message.text().clone();
-        let Some(record) = self
-            .history
-            .insert_incoming(conversation, message.id(), time, text)
-        else {
-            return;
-        };
-        self.append(vec![record]);
-        if self.output.watched.contains(&chat) {
+        let (id, text) = (message.id(), message.text().clone());
+        let record = self.history.insert_incoming(conversation, id, time, text);
+        let new = record.is_some();
+        if let Some(record) = record {
+            self.append(vec![record]);
+        }
+        // Also for a text held already: its sender may have seen no acknowledgement.
+        self.sessions.confirm_later(contact, self.revision, id);
+        if new && self.output.watched.contains(&chat) {
             self.output.pages.insert(chat);
         }
     }
