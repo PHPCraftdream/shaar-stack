@@ -60,7 +60,7 @@ PROFILES = {
     "denied-native-signal": _NATIVE,
     "recover-standby": _FAILOVER,
     # Two `Peer` probes behind the punch gateways: no relay, Ygg TCP open on both routers.
-    "peer-added-signal": _PUNCH,
+    "peer-added-signal": _PUNCH, "peer-blocked-standby": _PUNCH,
 }
 CASES = set(PROFILES)
 

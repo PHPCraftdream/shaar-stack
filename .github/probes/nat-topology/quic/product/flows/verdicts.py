@@ -508,7 +508,7 @@ def verify_class(spec, result, counters):
     elif net == "peer":
         nat_mapping(result, spec["nat"])
         punch_control(result)
-        peer.verdict(counters, result)
+        peer.verdict(spec, counters, result)
     else:
         raise ValueError("unreviewed case class")
     if spec.get("flow") in ("hole", "switch"):
