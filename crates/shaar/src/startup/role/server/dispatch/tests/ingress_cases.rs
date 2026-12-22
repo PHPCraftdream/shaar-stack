@@ -547,7 +547,6 @@ async fn native_and_hit_pair(held_before: usize, hit_admitted: bool) {
         .map(|_| {
             allow
                 .register(client_key, native_session.close_handle())
-                .ok()
                 .expect("a free place")
         })
         .collect();
@@ -583,7 +582,6 @@ async fn a_hit_resumed_at_the_session_cap_is_refused_and_its_client_is_told_at_o
             .map(|_| {
                 allow
                     .register(client_key, server_session.close_handle())
-                    .ok()
                     .expect("a free place")
             })
             .collect();
@@ -622,7 +620,8 @@ async fn a_hit_resumed_at_the_session_cap_is_refused_and_its_client_is_told_at_o
             .await
             .expect("the refused task ends in time")
             .expect("one session task was dispatched")
-            .expect("the session task does not panic");
+            .expect("the session task does not panic")
+            .ok();
         assert!(slots.try_admit().is_ok(), "the permit was released");
         assert_eq!(calls.load(Ordering::SeqCst), 0, "no handler was reached");
         assert_eq!(allow.live_sessions_of(&client_key), held.len());
