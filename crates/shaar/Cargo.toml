@@ -7,6 +7,11 @@ publish.workspace = true
 license.workspace = true
 autoexamples = false
 
+# The public API as a program uses it; a library test (`startup::facade::tests::guide`) runs it too.
+[[example]]
+name = "contacts"
+path = "examples/contacts.rs"
+
 [[test]]
 name = "native_graph_witness"
 path = "../../.github/probes/native-graph/fixture/witness.rs"
