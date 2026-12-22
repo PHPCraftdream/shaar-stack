@@ -34,7 +34,9 @@ struct Control {
 
 impl Control {
     async fn bind(identity: &Identity, server: &RunningServer) -> Self {
-        let bound = server.local_addr().expect("a started Server has an address");
+        let bound = server
+            .local_addr()
+            .expect("a started Server has an address");
         let address = if bound.ip().is_unspecified() {
             SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), bound.port())
         } else {
@@ -380,7 +382,9 @@ async fn rotation_settings_are_checked_before_anything_is_bound() {
         for (who, record) in records {
             builder = builder.restore_rotation(who, record, RotationPhase::Offered);
         }
-        let server = builder.build().expect("the table rules are checked at start");
+        let server = builder
+            .build()
+            .expect("the table rules are checked at start");
         let started = timeout(WAIT, server.start())
             .await
             .expect("the refusal resolves in time");

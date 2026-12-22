@@ -32,6 +32,9 @@
 //! whose destination went away answers [`PeerError::PeerDown`] and is rebuilt
 //! on the next open. [`Peer::forget`] releases one destination lane.
 //!
+//! A Peer also asks a destination whether it moved to another key and accepts that
+//! move (`flex::rotation::client`), over the same routes and outside the lanes.
+//!
 //! Error selection: the Peer-level outcomes (the destination limit, a Direct
 //! Peer asked to resolve, a lookup without a record and a lookup that ended
 //! without an answer) share ONE carried type, [`PeerError`], reachable as
@@ -45,7 +48,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use super::Server;
@@ -56,7 +59,7 @@ use super::lane::{
 use crate::identity::Identity;
 use crate::native_discovery::RecordError;
 use crate::native_discovery::runtime::owner::{LOOKUP_BOUND, ResolveError, RuntimeError};
-use crate::network::ForwardError;
+use crate::network::{ForwardError, NativeDial};
 use crate::startup::facade::{OpenedStream, PeerKey, RunningServer, SdkError, ServerControl};
 use crate::startup::role::server::dispatch::attached::AttachedStack;
 use iroh_base::EndpointId;
@@ -66,6 +69,11 @@ use iroh_base::EndpointId;
 /// The limit is checked when a destination is first registered, before its
 /// Client is built or started, so reaching it performs no network I/O.
 pub const MAX_PEERS: usize = 16;
+
+/// The most rotation requests of one Peer that run at once; a further one waits. Each
+/// holds at most one connection, so a sweep over many contacts leaves the connections of
+/// the Server's endpoint to its sessions.
+const ROTATION_REQUESTS: usize = 4;
 
 /// Why a [`Peer`] refused a connect or could not resolve a key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,6 +153,15 @@ impl From<(PeerKey, SocketAddr)> for PeerTarget {
     }
 }
 
+/// How a control request reaches a destination: the route a data dial of it takes.
+pub(in crate::startup::facade) enum Route {
+    /// From a socket of its own to this address, as a Direct lane dials.
+    Direct(SocketAddr),
+    /// The record candidates through the live Server's native stack, as a key-only
+    /// lane dials.
+    Native(NativeDial, Vec<SocketAddr>),
+}
+
 /// One started Server acting as a messenger peer.
 ///
 /// `connect` takes `&self`, so distinct destinations may be opened concurrently.
@@ -168,6 +185,8 @@ pub struct Peer {
     failure: Option<SdkError>,
     /// The index of the next lane to take from `Lanes::order`.
     next: usize,
+    /// The [`ROTATION_REQUESTS`] slots of the rotation requests.
+    rotation_slots: Semaphore,
 }
 
 impl fmt::Debug for Peer {
@@ -202,6 +221,7 @@ impl Peer {
             cursor: None,
             failure: None,
             next: 0,
+            rotation_slots: Semaphore::new(ROTATION_REQUESTS),
         })
     }
 
@@ -448,6 +468,34 @@ impl Peer {
             )) => Err(SdkError::Peer(PeerError::NotFound)),
             Err(_) => Err(SdkError::Peer(PeerError::LookupFailed)),
         }
+    }
+
+    /// The route of a control request to `target`, refusing what `connect` refuses: a
+    /// stopped Peer and a key-only target of a Direct Peer. A key-only target costs one
+    /// record lookup. cancel-safe: NO — cancellation abandons the lookup.
+    pub(in crate::startup::facade) async fn route(
+        &self,
+        target: PeerTarget,
+    ) -> Result<Route, SdkError> {
+        if self.stopping.load(Ordering::SeqCst) {
+            return Err(SdkError::Closed);
+        }
+        if let Some(address) = target.address() {
+            return Ok(Route::Direct(address));
+        }
+        let addresses = self.resolve_addresses(target.key()).await?;
+        let stack = self.stack.as_ref().ok_or(SdkError::Closed)?;
+        Ok(Route::Native(stack.dial.clone(), addresses))
+    }
+
+    /// The identity this Peer dials and signs with.
+    pub(in crate::startup::facade) fn identity(&self) -> &Identity {
+        &self.identity
+    }
+
+    /// The slots one rotation request takes one of while it runs.
+    pub(in crate::startup::facade) fn rotation_slots(&self) -> &Semaphore {
+        &self.rotation_slots
     }
 
     /// Asks the Server and every destination Client to stop, synchronously and

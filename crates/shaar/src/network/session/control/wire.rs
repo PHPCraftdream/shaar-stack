@@ -108,13 +108,6 @@ pub(crate) async fn read_request_frame<R: AsyncRead + Unpin>(
 }
 
 /// Reads one answer frame with the same prefix-bound discipline.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "crate-private control exchange is wired by L4c and exercised by the control tests"
-    )
-)]
 pub(crate) async fn read_answer_frame<R: AsyncRead + Unpin>(
     reader: &mut R,
 ) -> Result<Answer, ReadError> {
@@ -170,13 +163,6 @@ fn parse_request(body: &[u8]) -> Result<Request, ReadError> {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "crate-private control exchange is wired by L4c and exercised by the control tests"
-    )
-)]
 fn parse_answer(body: &[u8]) -> Result<Answer, ReadError> {
     let [version, status, flags, reserved, rest @ ..] = body else {
         return Err(ReadError::Malformed);
@@ -200,13 +186,6 @@ fn parse_answer(body: &[u8]) -> Result<Answer, ReadError> {
 }
 
 /// Encodes one request into a fixed stack buffer; no heap allocation.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "crate-private control exchange is wired by L4c and exercised by the control tests"
-    )
-)]
 pub(crate) fn encode_request(request: &Request) -> ([u8; 2 + 128], usize) {
     let mut frame = [0_u8; 2 + MAX_REQUEST_BODY];
     match request {

@@ -60,6 +60,7 @@ pub use server::flex::{
 };
 pub use server::flex::{Domain, KeyRotationProof, RotationError, Signature};
 pub use server::flex::{RotationConfirm, RotationOffer, RotationOfferError, RotationPhase};
+pub use server::flex::{RotationFailure, RotationNotice, VerifiedRotation};
 pub use server::{
     Handler, MAX_PEERS, Peer, PeerError, PeerTarget, RunningServer, Server, ServerBuilder,
 };
@@ -281,6 +282,8 @@ pub enum SdkError {
     Address(AddressError),
     /// A Peer precondition failure or key-lookup outcome.
     Peer(PeerError),
+    /// A key rotation was not offered or not accepted; keep the old key.
+    Rotation(RotationFailure),
     /// A local socket operation failed.
     Io(std::io::Error),
     /// The builder was misused; the text names what is missing.
@@ -309,6 +312,7 @@ sdk_error_from! {
     StartupError => Startup,
     NetworkError => Network,
     ForwardError => Forward,
+    RotationFailure => Rotation,
     std::io::Error => Io,
 }
 
@@ -324,6 +328,7 @@ impl fmt::Display for SdkError {
             Self::Network(error) => write!(f, "network: {error}"),
             Self::Forward(error) => write!(f, "stream: {error}"),
             Self::Peer(error) => write!(f, "peer: {error}"),
+            Self::Rotation(error) => write!(f, "rotation: {error}"),
             Self::Io(error) => write!(f, "local I/O: {}", error.kind()),
             Self::Setup(message) => f.write_str(message),
             Self::Closed => f.write_str("the Server or Client has ended"),
@@ -344,6 +349,7 @@ impl std::error::Error for SdkError {
             Self::Network(error) => Some(error),
             Self::Forward(error) => Some(error),
             Self::Peer(error) => Some(error),
+            Self::Rotation(error) => Some(error),
             Self::Io(error) => Some(error),
             Self::Setup(_) | Self::Closed | Self::RolePanicked => None,
         }

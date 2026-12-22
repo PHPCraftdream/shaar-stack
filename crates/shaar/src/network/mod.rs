@@ -106,7 +106,7 @@ pub(crate) use session::control::{
     Acceptance, Answer, AnswerFuture, Confirmation, Flight, Gone, Request, RotationAnswers,
 };
 pub use session::control::{RotationOffer, RotationOfferError, RotationPhase};
-// The client exchange is consumed by tests until L4c wires it.
+// The tests drive the exchange and the serve loop directly.
 #[cfg(test)]
 pub(crate) use session::control::{exchange, exchange_on, serve_control};
 // The local provenance of one session, read by the Server ingress.

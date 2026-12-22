@@ -425,13 +425,6 @@ pub(crate) fn spawn_control(
 }
 
 /// Maps a locally observed close reason to the typed error a client sees.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the control client exchange is wired by L4c and exercised by the control tests"
-    )
-)]
 pub(crate) async fn exchange_on(
     connection: &Connection,
     request: &Request,
@@ -479,13 +472,6 @@ pub(crate) async fn exchange_on(
 }
 
 /// Maps a failed raw dial, preserving the two control-channel refusal codes.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the control client exchange is wired by L4c and exercised by the control tests"
-    )
-)]
 fn connect_failure(error: iroh::endpoint::ConnectError) -> NetworkError {
     use iroh::endpoint::{ConnectError, ConnectingError, ConnectionError};
     let closed = match &error {
@@ -513,13 +499,6 @@ fn connect_failure(error: iroh::endpoint::ConnectError) -> NetworkError {
 }
 
 /// Maps a failed handshake completion, preserving the two control refusal codes.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the control client exchange is wired by L4c and exercised by the control tests"
-    )
-)]
 fn handshake_failure(error: iroh::endpoint::ConnectingError) -> NetworkError {
     use iroh::endpoint::{ConnectingError, ConnectionError};
     match &error {
@@ -541,13 +520,6 @@ fn handshake_failure(error: iroh::endpoint::ConnectingError) -> NetworkError {
 }
 
 /// Dials one peer over the control ALPN and runs one exchange.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the control client exchange is wired by L4c and exercised by the control tests"
-    )
-)]
 pub(crate) async fn exchange(
     endpoint: &Endpoint,
     peer: PeerKey,

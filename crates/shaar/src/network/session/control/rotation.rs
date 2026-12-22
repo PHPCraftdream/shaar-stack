@@ -24,8 +24,8 @@ pub struct RotationOffer {
     pub rotation_id: [u8; 16],
     /// The key the contact is to move to.
     pub target: PeerKey,
-    /// The Unix second at which the window closes: proofs are issued and a first
-    /// acceptance is taken only before it.
+    /// The Unix second at which the window closes: an offer is proven and a first
+    /// acceptance is taken only before it. A moved contact is proven also later.
     pub window_end: u64,
 }
 
@@ -301,8 +301,7 @@ impl Allowlist {
     ) -> bool {
         let mut table = self.rotation_table();
         match table.rotations.0.get_mut(contact) {
-            Some(slot)
-                if matches!(&slot.state, State::Confirming(held) if Arc::ptr_eq(held, flight)) =>
+            Some(slot) if matches!(&slot.state, State::Confirming(held) if Arc::ptr_eq(held, flight)) =>
             {
                 slot.state = if confirmed {
                     State::Moved

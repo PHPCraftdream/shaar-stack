@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use super::*;
 use crate::network::{
-    AnswerFuture, Confirmation, Gone, KeyAccess, RotationAnswers, RotationOffer, RotationOfferError,
-    RotationPhase, exchange_on,
+    AnswerFuture, Confirmation, Gone, KeyAccess, RotationAnswers, RotationOffer,
+    RotationOfferError, RotationPhase, exchange_on,
 };
 
 const NOW: u64 = 1_800_000_000;

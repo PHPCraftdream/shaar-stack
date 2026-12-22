@@ -63,7 +63,10 @@ subset exactly, targets are distinct and never the source, bounds hold) and retu
   B), so a contact that was offline longer than the proof validity gets a fresh proof when it returns, while the old
   address still holds its identity. The client checks the old key it knows, its own audience, the rotation id, the
   target and the time window, then dials the target and sends a signed acceptance; the old address moves the contact to
-  `Moved` idempotently. A window that expires stops issuing proofs but moves nothing.
+  `Moved` idempotently. A window that expires stops issuing proofs for an offer that is not accepted and moves
+  nothing. A `Moved` contact is given a proof at any time, with the normal validity from then (engineer's decision of
+  2026-12-22 after the review of L4c): otherwise a lost answer followed by a restart and the end of the window would
+  lock the contact out, with data refused and the target never named again.
 
 ## 4. Privacy and failure
 
@@ -78,6 +81,9 @@ subset exactly, targets are distinct and never the source, bounds hold) and retu
   journal. Concurrent rotations of one source are allowed only for disjoint contact sets (`ContactBusy` otherwise).
   Stopping a source with pending offers leaves those contacts reachable and working on the old key (they were never cut
   off); the interface warns that they are not yet moved. A rejected or declined offer leaves the contact on the old key.
+- The contact's application cannot rely on the SDK to know whose key a target is: it refuses, or asks its user about, a
+  target that is another contact's key or an own address. It records the target before it accepts and tries it if the
+  old address later refuses data, because the answer can be lost after the move was recorded.
 
 ## 5. Bounds (default / hard, all validated before any I/O, errors name the field and never print key material)
 
@@ -115,8 +121,11 @@ record per live address; redirecting contacts per address 64/256; contacts per r
   worker and Yggdrasil binding until the Server stops [security review].
 - L4 control ALPN, on-demand proof, idempotent confirmation [security review]. L4a (transport and wire) is delivered.
   L4b (server side: `Offered` and `Moved`, the proof on demand, the durable confirmation hook, restore before start) is
-  written, not yet run. L4c (client side) is not started. The server takes a first acceptance only before the window
-  end; a resent one of a moved contact is answered `Accepted` also later. L6 contacts, multi-key dialing, identity card;
+  written, not yet run. L4c (client side: `Peer::ask_rotation` and `Peer::accept_rotation`, the proof checks, the
+  target admission probe over the control ALPN before the acceptance) is written, not yet run; `RunningClient` has
+  neither call; one `Peer` runs at most four rotation requests at once. The server takes a first acceptance only before
+  the window end; a resent one of a moved contact is answered `Accepted`, and a moved contact is given a proof, also
+  later. L6 contacts, multi-key dialing, identity card;
   L7 pure planner; L8 executor, journal and loopback integration; L9 bounds as settings, guide and example.
 - L5 was split (2026-12-22) into L5a, DELIVERED: the process-wide key lease (one live facade Server per key in the
   process, `AddressError::KeyInUse` refused before any bind, generation claim or budget side effect, released by the role

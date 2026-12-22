@@ -1,11 +1,13 @@
-//! Audience-bound key-rotation proofs, and the server side of a rotation: the
-//! desk that answers a contact's control requests and the public access calls.
+//! Audience-bound key-rotation proofs and both sides of a rotation: the desk
+//! that answers a contact's control requests, the public access calls of the
+//! Server, and the contact's ask and accept.
 //!
 //! A proof states only that the old key authorised the new key for one
 //! contact until `not_after`; liveness of the new key is the application's
 //! separate check. The clock is never read here: the caller supplies `now`.
 
 mod access;
+pub(in crate::startup::facade) mod client;
 pub(in crate::startup::facade) mod desk;
 mod run;
 
@@ -30,7 +32,8 @@ const SIGNATURE_OFFSET: usize = 128;
 /// key material.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RotationError {
-    /// The validity window is empty, inverted or longer than 30 days.
+    /// The validity window is empty, inverted or longer than allowed (30 days, and one
+    /// hour for a proof a Server sends), or such a proof has an all-zero rotation id.
     Invalid,
     /// The proof is past `not_after`.
     Expired,

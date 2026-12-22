@@ -14,8 +14,8 @@ use futures::FutureExt;
 
 use crate::identity::{Identity, PeerKey};
 use crate::network::{
-    Acceptance, Allowlist, Answer, AnswerFuture, Confirmation, Flight, Gone, Request, RotationAnswers,
-    RotationOffer, RotationPhase,
+    Acceptance, Allowlist, Answer, AnswerFuture, Confirmation, Flight, Gone, Request,
+    RotationAnswers, RotationOffer, RotationPhase,
 };
 use crate::startup::facade::SdkError;
 
@@ -25,7 +25,7 @@ use super::super::{Domain, Signature};
 /// refusal still reaches it.
 pub(in crate::startup::facade) const CONFIRM_BOUND: Duration = Duration::from_secs(3);
 const DEFAULT_PROOF_VALIDITY: Duration = Duration::from_secs(5 * 60);
-const MAX_PROOF_VALIDITY: Duration = Duration::from_secs(60 * 60);
+pub(super) const MAX_PROOF_VALIDITY: Duration = Duration::from_secs(60 * 60);
 /// The first byte of an accepted-rotation message under [`Domain::Control`].
 const ACCEPTANCE_KIND: u8 = 2;
 
@@ -199,23 +199,23 @@ impl Desk {
         }
     }
 
-    /// A proof made now for `contact`, never valid beyond the window.
+    /// A proof made now for `contact`. An offer is proven only before its window ends and
+    /// never beyond it; a moved contact at any time, so that one which lost the answer
+    /// learns its target again.
     fn prove(&self, contact: PeerKey) -> Answer {
-        let Some((offer, _)) = self.contacts.rotation_of(&contact) else {
+        let Some((offer, phase)) = self.contacts.rotation_of(&contact) else {
             return Answer::NoRotation;
         };
         let now = (self.clock)();
-        if now >= offer.window_end {
-            return Answer::WindowClosed;
-        }
-        let not_after = now.saturating_add(self.validity).min(offer.window_end);
-        let proof = self.identity.rotate_to(
-            &offer.target,
-            &contact,
-            offer.rotation_id,
-            now,
-            not_after,
-        );
+        let whole = now.saturating_add(self.validity);
+        let not_after = match phase {
+            RotationPhase::Moved => whole,
+            RotationPhase::Offered if now >= offer.window_end => return Answer::WindowClosed,
+            RotationPhase::Offered => whole.min(offer.window_end),
+        };
+        let proof =
+            self.identity
+                .rotate_to(&offer.target, &contact, offer.rotation_id, now, not_after);
         proof.map_or(Answer::Refused, |proof| Answer::Proof(proof.to_bytes()))
     }
 
