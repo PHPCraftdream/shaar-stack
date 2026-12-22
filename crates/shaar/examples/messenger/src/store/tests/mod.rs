@@ -1,3 +1,4 @@
-//! Tests of the file stores.
+//! Tests of the stores.
 
 mod codec;
+mod vault;
