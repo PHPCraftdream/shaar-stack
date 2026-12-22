@@ -105,9 +105,8 @@ mod tests {
         let lease = KeyLease::acquire(key).expect("leased");
         let text = format!("{lease:?}");
         assert!(text.contains("KeyLease"), "the Debug names the type");
-        let key_text = format!("{key:?}");
         assert!(
-            !text.contains(&key_text),
+            !text.contains(&key.to_string()),
             "the Debug never prints the key text"
         );
     }
