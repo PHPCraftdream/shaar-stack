@@ -116,7 +116,7 @@ impl fmt::Display for HistoryError {
 impl std::error::Error for HistoryError {}
 
 /// One conversation: entries by ascending sequence number, found by message id.
-#[derive(Clone, Default, Eq, PartialEq)]
+#[derive(Clone, Default)]
 struct Thread {
     entries: VecDeque<(u64, Entry)>,
     index: HashMap<MessageId, u64>,
@@ -125,6 +125,18 @@ struct Thread {
     pending_bytes: usize,
     next: u64,
 }
+
+// The sequence numbers are left out: a replayed thread is numbered anew.
+impl PartialEq for Thread {
+    fn eq(&self, other: &Self) -> bool {
+        let entries = self.entries.iter().map(|slot| &slot.1);
+        let pending = self.pending.iter().map(|&sequence| self.at(sequence));
+        entries.eq(other.entries.iter().map(|slot| &slot.1))
+            && pending.eq(other.pending.iter().map(|&sequence| other.at(sequence)))
+    }
+}
+
+impl Eq for Thread {}
 
 impl Thread {
     fn position(&self, sequence: u64) -> Option<usize> {

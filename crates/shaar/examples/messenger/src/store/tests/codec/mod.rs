@@ -1,5 +1,7 @@
-//! The journal plaintexts: differences and parts replay to what the memory journal holds,
-//! and a decoder refuses whatever it did not write.
+//! The journal plaintexts: differences and parts replay to what the memory journal holds.
+//! `refusals` covers what the writer and the decoder turn away.
+
+mod refusals;
 
 use std::mem;
 
@@ -16,10 +18,12 @@ use crate::core::state::{
     AddressId, AddressSnapshot, Command, Model, RunState, SNAPSHOT_VERSION, Snapshot,
 };
 use crate::runtime::data::{
-    DeliveryState, Entry, History, Journal, MAX_HISTORY_BYTES, MemoryJournal, Record, Saved,
+    DeliveryState, Entry, History, HistoryError, Journal, MAX_HISTORY_BYTES,
+    MAX_HISTORY_PENDING_BYTES, MAX_PENDING_BYTES, MAX_PENDING_MESSAGES, MemoryJournal, Record,
+    Saved,
 };
 use crate::store::journal::{
-    Batch, CodecError, FRAME_BYTES, MAX_FRAME_CHANGES, Mirror, PAD_BYTES, PART_BYTES, Replay,
+    Batch, CodecError, FRAME_BYTES, Mirror, PAD_BYTES, PART_BYTES, Replay,
 };
 
 fn key(number: u16) -> PeerKey {
@@ -82,7 +86,7 @@ impl Log {
     /// The snapshot covers what the open batch holds.
     fn compact(&mut self) {
         self.batch = Batch::default();
-        self.texts = snapshot(&self.mirror);
+        self.texts = snapshot(&mut self.mirror);
     }
 
     fn replay(&mut self) -> Mirror {
@@ -91,7 +95,7 @@ impl Log {
     }
 }
 
-fn snapshot(mirror: &Mirror) -> Vec<Vec<u8>> {
+fn snapshot(mirror: &mut Mirror) -> Vec<Vec<u8>> {
     let mut texts = Vec::new();
     mirror
         .snapshot(|plain| {
@@ -127,6 +131,7 @@ fn assert_same(replayed: &Saved, held: &Saved) {
     }
     assert_eq!(ours.charged_bytes(), theirs.charged_bytes());
     assert_eq!(ours.pending_charged_bytes(), theirs.pending_charged_bytes());
+    assert!(ours == theirs);
 }
 
 struct Rng(u64);
@@ -309,6 +314,112 @@ async fn eviction_at_the_history_bounds_replays_the_same() {
     assert_same(&log.replay().saved(), &held);
 }
 
+#[tokio::test]
+async fn pending_texts_at_their_bounds_and_passed_by_eviction_replay_the_same() {
+    let journal = MemoryJournal::default();
+    let mut log = Log::new();
+    let mut history = History::default();
+    let full = text(&"a".repeat(TEXT_MAX_BYTES));
+    let mut number = 0;
+    let mut add = |history: &mut History,
+                   conversation,
+                   body: &MessageText,
+                   outgoing|
+     -> Result<(), HistoryError> {
+        number += 1;
+        let conversation = ConversationId::new(conversation);
+        let record = if outgoing {
+            history.insert_outgoing(conversation, id(number), number, body.clone())?
+        } else {
+            history.insert_incoming(conversation, id(number), number, body.clone())
+        };
+        let records: Vec<Record> = record.into_iter().collect();
+        journal.append(records.clone());
+        log.append(records);
+        Ok(())
+    };
+    // The oldest of all are pending, so every later eviction passes them: first at the
+    // count bound of one conversation, then at the byte bounds of one and of all.
+    for _ in 0..MAX_PENDING_MESSAGES {
+        add(&mut history, 1, &text("x"), true).unwrap();
+    }
+    let refused = add(&mut history, 1, &text("x"), true);
+    assert_eq!(refused, Err(HistoryError::PendingFull));
+    for _ in 0..1100 {
+        add(&mut history, 1, &text("y"), false).unwrap();
+    }
+    for conversation in 2..=5 {
+        while add(&mut history, conversation, &full, true).is_ok() {}
+    }
+    for _ in 0..300 {
+        add(&mut history, 2, &full, false).unwrap();
+    }
+    let pending = |conversation| history.pending(ConversationId::new(conversation)).count();
+    assert_eq!(pending(1), MAX_PENDING_MESSAGES);
+    assert_eq!(pending(2) * TEXT_MAX_BYTES, MAX_PENDING_BYTES);
+    assert!(history.pending_charged_bytes() + 2 * TEXT_MAX_BYTES > MAX_HISTORY_PENDING_BYTES);
+
+    log.compact();
+    let mut replayed = log.replay();
+    let held = journal.load().await.unwrap();
+    assert_same(&replayed.saved(), &held);
+    // Both go on alike: the next message evicts the same one.
+    let next = history.insert_incoming(ConversationId::new(1), id(0), 0, text("z"));
+    let records: Vec<Record> = next.into_iter().collect();
+    journal.append(records.clone());
+    assert!(replayed.append(records).is_ok());
+    assert_same(&replayed.saved(), &journal.load().await.unwrap());
+}
+
+#[test]
+fn the_largest_ids_and_times_survive() {
+    let conversation = ConversationId::new(u64::MAX);
+    let one = model(
+        vec![AddressSnapshot {
+            id: AddressId::new(u64::MAX),
+            label: name("Address"),
+            key: key(1),
+            key_label: label("addr-max"),
+            wanted: RunState::Paused,
+        }],
+        vec![ContactSnapshot {
+            id: ContactId::new(u64::MAX),
+            conversation,
+            address: AddressId::new(u64::MAX),
+            name: name("Ada"),
+            keys: vec![key(2)],
+            current: key(2),
+            trust: TrustState::Blocked,
+            phase: ContactPhase::Active,
+        }],
+    );
+    let largest = MessageId::from_bytes([0xFF; 16]);
+    let entry = Entry {
+        id: largest,
+        direction: MessageDirection::Incoming,
+        text: text("x"),
+        time: u64::MAX,
+        state: DeliveryState::Delivered,
+    };
+    let mut log = Log::new();
+    log.append(vec![
+        Record::Model(one.clone()),
+        Record::Appended(conversation, entry.clone()),
+        Record::State(conversation, largest, DeliveryState::Read),
+    ]);
+    let read = Entry {
+        state: DeliveryState::Read,
+        ..entry
+    };
+    for _ in 0..2 {
+        let saved = log.replay().saved();
+        assert!(saved.model == Some(one.clone()));
+        assert_eq!(saved.history.entry(conversation, largest), Some(&read));
+        // The second time from a snapshot.
+        log.compact();
+    }
+}
+
 fn contact(number: u16, keys: Vec<PeerKey>) -> ContactSnapshot {
     ContactSnapshot {
         id: ContactId::new(u64::from(number)),
@@ -363,14 +474,14 @@ fn a_model_at_its_bounds_is_cut_into_parts_and_put_together() {
         let grown = model(addresses.clone(), contacts[..count].to_vec());
         log.append(vec![Record::Model(grown)]);
     }
-    assert!(log.replay().saved().model == Some(full.clone()));
     log.compact();
     assert!(log.texts.len() > 4);
-    assert!(log.replay().saved().model == Some(full));
+    // Read back once: parsing thousands of keys is slow in a debug build.
+    let mut replayed = log.replay();
+    assert!(replayed.saved().model == Some(full));
 
     let left = model(addresses[1..].to_vec(), contacts[256..].to_vec());
-    log.append(vec![Record::Model(left.clone())]);
-    let replayed = log.replay();
+    assert!(replayed.append(vec![Record::Model(left.clone())]).is_ok());
     assert!(replayed.saved().model == Some(left));
     assert_eq!(replayed.removed_keys(), [label("addr-0")]);
 }
@@ -412,274 +523,4 @@ fn a_removed_label_stays_until_it_is_named_again_or_forgotten() {
     let replayed = log.replay();
     assert!(replayed.removed_keys().is_empty());
     assert!(replayed.saved().model == Some(renamed));
-}
-
-#[test]
-fn the_writer_refuses_what_its_reader_would() {
-    let append = |snapshot| {
-        Mirror::default()
-            .append(vec![Record::Model(snapshot)])
-            .err()
-    };
-    let unsorted = vec![address(2, "b"), address(1, "a")];
-    assert_eq!(
-        append(model(unsorted, Vec::new())),
-        Some(CodecError::Refused)
-    );
-    let many = (0..33).map(|n| address(n, &format!("s{n}"))).collect();
-    assert_eq!(append(model(many, Vec::new())), Some(CodecError::TooLarge));
-    let keys = vec![key(1); 17];
-    assert_eq!(
-        append(model(Vec::new(), vec![contact(1, keys)])),
-        Some(CodecError::TooLarge)
-    );
-
-    let entry = |body| Entry {
-        id: id(1),
-        direction: MessageDirection::Outgoing,
-        text: text(body),
-        time: 1,
-        state: DeliveryState::Queued,
-    };
-    let conversation = ConversationId::new(1);
-    let mut mirror = Mirror::default();
-    let first = vec![Record::Appended(conversation, entry("one"))];
-    assert!(mirror.append(first).is_ok());
-    let other = vec![Record::Appended(conversation, entry("two"))];
-    assert_eq!(mirror.append(other).err(), Some(CodecError::Refused));
-
-    assert!(Mirror::default().append(Vec::new()).unwrap().is_empty());
-}
-
-#[test]
-fn a_batch_takes_whole_appends_up_to_its_bound() {
-    let mut mirror = Mirror::default();
-    let mut batch = Batch::default();
-    let conversation = ConversationId::new(1);
-    let body = text(&"a".repeat(TEXT_MAX_BYTES));
-    let mut history = History::default();
-    let mut taken = 0;
-    loop {
-        let record = history.insert_incoming(conversation, id(taken), 0, body.clone());
-        let changes = mirror.append(record.into_iter().collect()).unwrap();
-        if !batch.push(&changes) {
-            break;
-        }
-        taken += 1;
-    }
-    let plain = batch.finish();
-    assert!(plain.len() <= FRAME_BYTES);
-    assert!(taken > 100, "a batch holds about a mebibyte of texts");
-}
-
-fn padded(json: &str) -> Vec<u8> {
-    let mut plain = json.as_bytes().to_vec();
-    plain.resize(plain.len().next_multiple_of(PAD_BYTES), b' ');
-    plain
-}
-
-const EMPTY_END: &str =
-    r#"{"end":{"parts":0,"model":false,"addresses":0,"contacts":0,"removed_keys":0,"messages":0}}"#;
-const MODEL: &str = r#"{"key_limit":{"version":1,"limit":8}}"#;
-
-/// Reads `plain` as the first batch after an empty snapshot.
-fn after_end(plain: &[u8]) -> Result<(), CodecError> {
-    let mut replay = Replay::default();
-    replay.read(&padded(EMPTY_END)).unwrap();
-    replay.read(plain)
-}
-
-fn batch(ops: &str) -> Result<(), CodecError> {
-    after_end(&padded(&format!(r#"{{"batch":{{"ops":[{ops}]}}}}"#)))
-}
-
-/// A valid change of each kind that carries values, to be spoiled one value at a time.
-fn samples() -> [String; 3] {
-    let key = key(1);
-    [
-        format!(
-            r#"{{"address_put":{{"id":1,"label":"L","key":"{key}","key_label":"S","wanted":"stopped"}}}}"#
-        ),
-        format!(
-            r#"{{"contact_put":{{"id":1,"conversation":1,"address":1,"name":"N","keys":["{key}"],"current":"{key}","trust":"accepted","phase":"active"}}}}"#
-        ),
-        r#"{"appended":{"conversation":1,"id":1,"direction":"incoming","text":"T","time":1,"state":"read"}}"#
-            .to_owned(),
-    ]
-}
-
-#[test]
-fn unknown_fields_kinds_and_values_are_refused() {
-    for sample in samples() {
-        assert_eq!(batch(&format!("{MODEL},{sample}")), Ok(()), "{sample}");
-        let more = sample.replacen(":{", r#":{"x":1,"#, 1);
-        assert_eq!(batch(&more), Err(CodecError::Malformed), "{more}");
-    }
-    for op in [
-        r#"{"merge":1}"#,
-        r#"{"key_limit":{"version":1,"limit":8,"x":1}}"#,
-        r#"{"state":{"conversation":1,"id":1,"state":"seen"}}"#,
-        r#"{"state":{"conversation":1,"id":1,"state":"read","x":1}}"#,
-        r#"{"dropped":1,"x":1}"#,
-        r#"{"dropped":-1}"#,
-    ] {
-        assert_eq!(batch(op), Err(CodecError::Malformed), "{op}");
-    }
-    for plain in [
-        r#"{"other":{}}"#,
-        r#"{"batch":{"ops":[],"x":1}}"#,
-        r#"{"batch":{"ops":[]},"x":1}"#,
-        r#"{"part":{"n":0,"ops":[],"x":1}}"#,
-        r#"{"end":{"parts":0,"model":false,"addresses":0,"contacts":0,"removed_keys":0,"messages":0,"x":1}}"#,
-    ] {
-        let read = after_end(&padded(plain));
-        assert_eq!(read, Err(CodecError::Malformed), "{plain}");
-    }
-}
-
-#[test]
-fn every_length_and_count_is_bounded() {
-    let [address, contact, message] = samples();
-    let key = key(1).to_string();
-    let quoted = format!(r#""{key}""#);
-    let keys = |count| vec![quoted.clone(); count].join(",");
-    let held = |field: &str, count: usize, letter: &str| {
-        let value = letter.repeat(count);
-        match field {
-            "text" => message.replace(r#""T""#, &format!(r#""{value}""#)),
-            "name" => contact.replace(r#""N""#, &format!(r#""{value}""#)),
-            _ => address.replace(r#""S""#, &format!(r#""{value}""#)),
-        }
-    };
-    for (field, bound, letter) in [
-        ("text", TEXT_MAX_BYTES, "a"),
-        ("name", 64, "🚀"),
-        ("label", 64, "s"),
-    ] {
-        let at = held(field, bound, letter);
-        assert_eq!(batch(&format!("{MODEL},{at}")), Ok(()), "{field}");
-        let above = held(field, bound + 1, letter);
-        assert_eq!(batch(&above), Err(CodecError::Malformed), "{field}");
-        let none = held(field, 0, letter);
-        assert_eq!(batch(&none), Err(CodecError::Malformed), "{field}");
-    }
-    let with_keys = |count| contact.replace(&format!("[{quoted}]"), &format!("[{}]", keys(count)));
-    assert_eq!(batch(&format!("{MODEL},{}", with_keys(16))), Ok(()));
-    assert_eq!(batch(&with_keys(17)), Err(CodecError::Malformed));
-    let off_curve = format!("02{}", "0".repeat(62));
-    for bad in [&key[1..], &off_curve] {
-        let op = address.replace(&key, bad);
-        assert_eq!(batch(&op), Err(CodecError::Malformed), "{bad}");
-    }
-    let control = message.replace(r#""T""#, r#""\u0001""#);
-    assert_eq!(batch(&control), Err(CodecError::Malformed));
-    let limit = MODEL.replace(":8", ":17");
-    assert_eq!(batch(&limit), Err(CodecError::Malformed));
-    let drops = |count| vec![r#"{"dropped":1}"#; count].join(",");
-    assert_eq!(batch(&drops(MAX_FRAME_CHANGES)), Ok(()));
-    let above = drops(MAX_FRAME_CHANGES + 1);
-    assert_eq!(batch(&above), Err(CodecError::Malformed));
-}
-
-#[test]
-fn a_truncated_or_oversized_text_is_refused() {
-    let [_, _, message] = samples();
-    let plain = padded(&format!(r#"{{"batch":{{"ops":[{message},{message}]}}}}"#));
-    assert_eq!(after_end(&plain), Ok(()));
-    for length in 0..plain.len() {
-        let read = after_end(&plain[..length]);
-        assert_eq!(read, Err(CodecError::Malformed), "{length}");
-    }
-    let long = message.replace(r#""T""#, &format!(r#""{}""#, "a".repeat(8000)));
-    let many = |count| vec![long.clone(); count].join(",");
-    let part = padded(&format!(r#"{{"part":{{"n":0,"ops":[{}]}}}}"#, many(40)));
-    assert!(part.len() > PART_BYTES);
-    assert_eq!(Replay::default().read(&part), Err(CodecError::TooLarge));
-    let huge = padded(&format!(r#"{{"batch":{{"ops":[{}]}}}}"#, many(140)));
-    assert!(huge.len() > FRAME_BYTES);
-    assert_eq!(after_end(&huge), Err(CodecError::TooLarge));
-}
-
-#[test]
-fn only_the_padding_may_follow_the_value() {
-    let value = r#"{"batch":{"ops":[]}}"#;
-    let plain = padded(value);
-    assert_eq!(after_end(&plain), Ok(()));
-    for byte in [b'\n', b'\t', b'\r', 0, b'}', b'x'] {
-        for at in [value.len(), PAD_BYTES - 1] {
-            let mut spoiled = plain.clone();
-            spoiled[at] = byte;
-            assert_eq!(after_end(&spoiled), Err(CodecError::Malformed), "{byte}");
-        }
-    }
-    let twice = padded(&value.repeat(2));
-    let leading = padded(&format!(" {value}"));
-    let block = [plain.clone(), vec![b' '; PAD_BYTES]].concat();
-    let longer = [plain.clone(), vec![b' ']].concat();
-    let blank = vec![b' '; PAD_BYTES];
-    for spoiled in [twice, leading, block, longer, blank, Vec::new()] {
-        assert_eq!(after_end(&spoiled), Err(CodecError::Malformed));
-    }
-}
-
-#[test]
-fn texts_out_of_order_or_short_of_their_counts_are_refused() {
-    let mut log = Log::new();
-    let conversation = ConversationId::new(1);
-    let body = text(&"a".repeat(TEXT_MAX_BYTES));
-    let mut history = History::default();
-    for number in 0..100 {
-        let record = history.insert_incoming(conversation, id(number), 0, body.clone());
-        log.append(record.into_iter().collect());
-    }
-    log.compact();
-    let [first, second, .., last, end] = log.texts.as_slice() else {
-        panic!("at least three parts");
-    };
-    let read = |texts: &[&Vec<u8>]| {
-        let mut replay = Replay::default();
-        texts.iter().try_for_each(|plain| replay.read(plain))
-    };
-    assert_eq!(read(&[second]), Err(CodecError::Order));
-    assert_eq!(read(&[first, first]), Err(CodecError::Order));
-    assert_eq!(read(&[first, last]), Err(CodecError::Order));
-    assert_eq!(read(&[first, end]), Err(CodecError::Counts));
-    let empty = padded(EMPTY_END);
-    assert_eq!(read(&[&empty, &empty]), Err(CodecError::Order));
-    assert_eq!(read(&[&empty, first]), Err(CodecError::Order));
-    let batch = padded(r#"{"batch":{"ops":[]}}"#);
-    assert_eq!(read(&[&batch]), Err(CodecError::Order));
-    assert_eq!(read(&[first, &batch]), Err(CodecError::Order));
-
-    let mut open = Replay::default();
-    open.read(first).unwrap();
-    assert!(!open.is_complete());
-    assert!(open.finish().is_none());
-
-    for op in [
-        r#"{"dropped":1}"#,
-        r#"{"address_remove":1}"#,
-        r#"{"contact_remove":1}"#,
-        r#"{"state":{"conversation":1,"id":1,"state":"read"}}"#,
-    ] {
-        let part = padded(&format!(r#"{{"part":{{"n":0,"ops":[{op}]}}}}"#));
-        assert_eq!(Replay::default().read(&part), Err(CodecError::Order));
-    }
-}
-
-#[test]
-fn a_change_that_does_not_fit_the_saved_state_is_refused() {
-    let [address, _, message] = samples();
-    let ours = message.replace("incoming", "outgoing");
-    let other = ours.replace(r#""T""#, r#""U""#);
-    let live = format!(r#"{MODEL},{address},{{"removed_key":"S"}}"#);
-    for ops in [
-        address,
-        format!(r#"{MODEL},{{"address_remove":1}}"#),
-        format!(r#"{MODEL},{{"contact_remove":1}}"#),
-        live,
-        format!("{ours},{other}"),
-    ] {
-        assert_eq!(batch(&ops), Err(CodecError::Refused), "{ops}");
-    }
 }

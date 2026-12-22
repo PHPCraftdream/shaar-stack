@@ -113,6 +113,9 @@ pub struct Mirror {
     history: History,
     /// Ascending by text.
     removed_keys: Vec<KeyLabel>,
+    /// Forgotten but still in the snapshot a reader has: they count against the bound until
+    /// the next one. Ascending by text.
+    forgotten: Vec<KeyLabel>,
 }
 
 impl Mirror {
@@ -131,8 +134,11 @@ impl Mirror {
 
     /// Forgets the labels `keep` refuses, once their files are gone. It takes effect on disk
     /// with the next snapshot.
-    pub fn retain_removed_keys(&mut self, keep: impl FnMut(&KeyLabel) -> bool) {
-        self.removed_keys.retain(keep);
+    pub fn retain_removed_keys(&mut self, mut keep: impl FnMut(&KeyLabel) -> bool) {
+        let gone = self.removed_keys.extract_if(.., |label| !keep(label));
+        self.forgotten.extend(gone);
+        self.forgotten
+            .sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
     }
 
     /// Applies the records of one append and returns what to write for them.
@@ -214,9 +220,8 @@ impl Mirror {
                     return Err(CodecError::TooLarge);
                 }
                 // A label in use again: its file must not be deleted.
-                if let Ok(at) = find(&self.removed_keys, &address.key_label) {
-                    self.removed_keys.remove(at);
-                }
+                take_out(&mut self.removed_keys, &address.key_label);
+                take_out(&mut self.forgotten, &address.key_label);
                 model.addresses.insert(address.id, address);
             }
             Change::AddressRemove(id) => {
@@ -239,8 +244,9 @@ impl Mirror {
                 if self.model.as_ref().is_some_and(|model| model.names(&label)) {
                     return Err(CodecError::Refused);
                 }
+                take_out(&mut self.forgotten, &label);
                 if let Err(at) = find(&self.removed_keys, &label) {
-                    if self.removed_keys.len() >= MAX_REMOVED_KEYS {
+                    if self.removed_keys.len() + self.forgotten.len() >= MAX_REMOVED_KEYS {
                         return Err(CodecError::TooLarge);
                     }
                     self.removed_keys.insert(at, label);
@@ -273,8 +279,9 @@ impl Mirror {
     }
 
     /// Hands `sink` the plaintexts of a snapshot, one at a time: the parts, then the end.
+    /// Once all are taken, later texts belong after this snapshot.
     pub fn snapshot<E: From<CodecError>>(
-        &self,
+        &mut self,
         sink: impl FnMut(Vec<u8>) -> Result<(), E>,
     ) -> Result<(), E> {
         let mut cutter = Cutter {
@@ -304,12 +311,20 @@ impl Mirror {
         }
         cutter.flush()?;
         let end = codec::encode_end(self.counts(cutter.parts))?;
-        (cutter.sink)(end)
+        (cutter.sink)(end)?;
+        self.forgotten.clear();
+        Ok(())
     }
 }
 
 fn find(labels: &[KeyLabel], label: &KeyLabel) -> Result<usize, usize> {
     labels.binary_search_by(|held| held.as_str().cmp(label.as_str()))
+}
+
+fn take_out(labels: &mut Vec<KeyLabel>, label: &KeyLabel) {
+    if let Ok(at) = find(labels, label) {
+        labels.remove(at);
+    }
 }
 
 /// Walks the saved values and the new ones, both ascending by id: returns the ids that are

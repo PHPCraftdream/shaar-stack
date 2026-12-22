@@ -1,12 +1,18 @@
-//! The plaintexts of the journal: what one sealed frame holds, without files or cryptography.
+//! The journal of the model and the history: the plaintexts and the slot files that hold them.
 //!
 //! The writer keeps its own copy of what is saved, a [`Mirror`]. It turns every record into
 //! changes to that copy: a whole model becomes the difference from it. The changes of one
 //! append go into one [`Batch`] and are never split. A compaction cuts the copy into `part`
 //! texts closed by one `end` with the counts. A [`Replay`] reads the texts back in order.
+//!
+//! On disk each text is one sealed frame of one of two slot files.
 
 mod codec;
 mod delta;
+#[allow(dead_code, reason = "used by the writer, leaf S6")]
+pub(in crate::store) mod frame;
+#[allow(dead_code, reason = "used by the writer, leaf S6")]
+pub(in crate::store) mod slots;
 
 pub use delta::{Changes, Mirror};
 
@@ -98,8 +104,11 @@ impl Replay {
     pub fn read(&mut self, plain: &[u8]) -> Result<(), CodecError> {
         match codec::decode(plain)? {
             Plain::Part(part) => {
-                if self.complete || part.n != self.parts || self.parts >= MAX_PARTS {
+                if self.complete || part.n != self.parts {
                     return Err(CodecError::Order);
+                }
+                if self.parts >= MAX_PARTS {
+                    return Err(CodecError::TooLarge);
                 }
                 for op in part.ops.0 {
                     let change = op.change()?;
