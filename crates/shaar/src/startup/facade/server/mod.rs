@@ -320,10 +320,12 @@ impl Server {
             },
         )
         .await?;
+        let stop_requests = cell.stop_receiver();
         Ok(RunningServer {
             address,
             running,
             control: ServerControl::from_cell(cell),
+            stop_requests,
         })
     }
     /// Start, serve and close; `ready` receives the bound native address once the Server is up.
@@ -604,6 +606,7 @@ pub struct RunningServer {
     address: PeerKey,
     running: Running<ServerReady>,
     control: ServerControl,
+    stop_requests: tokio::sync::watch::Receiver<bool>,
 }
 
 /// What a started Server announces: its bound native address, for a
@@ -632,6 +635,12 @@ impl RunningServer {
     /// [`RunningServer::shutdown`].
     pub fn control(&self) -> ServerControl {
         self.control.clone()
+    }
+
+    /// Turns `true` at a stop request through this handle or any [`ServerControl`]
+    /// of this Server, and never at an end on its own.
+    pub(in crate::startup::facade) fn stop_requests(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.stop_requests.clone()
     }
 
     /// Crate-internal handle to the Server's composition resources for the

@@ -70,7 +70,21 @@ pub struct Session {
     pub(super) origin: Option<Origin>,
 }
 
+/// Whether the peer closed `connection` with the access-denied code.
+pub(in crate::network) fn denied(connection: &Connection) -> bool {
+    matches!(
+        connection.close_reason(),
+        Some(ConnectionError::ApplicationClosed(reason))
+            if reason.error_code == VarInt::from_u32(ACCESS_DENIED)
+    )
+}
+
 impl Session {
+    /// Whether the peer ended this session with its access denial.
+    pub(crate) fn is_denied(&self) -> bool {
+        denied(&self.connection)
+    }
+
     pub fn peer_id(&self) -> PeerKey {
         PeerKey::from_iroh(self.connection.remote_id())
     }

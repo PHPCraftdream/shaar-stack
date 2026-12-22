@@ -147,7 +147,7 @@ let mut stream = running_client.connect().await?;      // AsyncRead + AsyncWrite
 | `Server::run(shutdown)` | A start-paused Server is refused with `SdkError::Setup` before any bind (`run` has no handle to resume it). Without a sink, serves on the caller's runtime when no `ProgramTotals.threads` total is installed (no SDK runtime or thread starts; the caller's runtime is never resized). With one installed, it fails typed with `BudgetError::SinkFreeRunThreadsInstalled` — its Display names `program_threads` — BEFORE anything starts: a sink-free run and the fixed shared-generation sizing are mutually exclusive, so use `Server::start` or configure `log_sink`/`with_log_sink` instead. A sink-free run still claims the generation-start slot, so a NEW thread total afterwards fails with `BudgetError::ProgramThreadsAfterStart`. With `log_sink`/`with_log_sink`, serves through the same shared generation as `Server::start`, awaits startup before polling, then selects caller shutdown against role completion, and joins shutdown on request; dropping the run future is not clean shutdown. |
 | `Server::start()` | Runs the Server through the shared generation (one supervisor, one host thread, one shared runtime; no dedicated per-role thread) and returns a `Send` `RunningServer` once it is up: `address()`, `local_addr()` (the native socket; a wildcard IP means all interfaces), `request_stop()`, `shutdown().await`, `wait().await`. `wait()` is cancel-safe to resume: dropping it keeps the outcome and the joined shutdown, and a later `wait()` returns the original outcome exactly once (`Closed` afterwards). `shutdown().await` consumes the handle, so a cancelled `shutdown` cannot resume; prefer `request_stop()` (synchronous, idempotent) followed by `wait()`. |
 | `Handler` | Implemented for `Fn(PeerKey, ServiceStream) -> Fut` where the closure is `Send + Sync + 'static` and `Fut: Future<Output = ()> + Send + 'static`; called once per admitted stream with the authenticated client key; at most 16 per client session; a panic ends that stream only. |
-| `Peer::start(server)` / `Peer` | Starts the supplied `Server` through the shared generation and keeps its identity privately; returns a `Peer` with `address()`, `local_addr()` (same meaning and `Option<SocketAddr>` shape as `RunningServer::local_addr`), `resolve(&self, PeerKey) -> Result<Vec<PeerTarget>, SdkError>`, `connect(&self, PeerTarget)`, `ask_rotation(&self, PeerTarget)` and `accept_rotation(&self, &VerifiedRotation, old, target)` (see [Rotating the contacts of an address](#rotating-the-contacts-of-an-address)), synchronous idempotent `request_stop()`, and resumable `wait()`. A Direct Peer has no network object: `resolve` answers `SdkError::Peer(PeerError::NotComposed)`. A composed Peer resolves the key's published record through its Server's own Mainline lookup with one bounded deadline and returns the record's native candidate addresses as Direct targets in record order (private and loopback addresses included); a key without a record answers `PeerError::NotFound`, a lookup that ends without an answer answers `PeerError::LookupFailed`, and a stopped Peer or a closed Server answers `SdkError::Closed`. Both Direct and composed Peers accept `PeerTarget::direct`: the first `connect` for a distinct destination key builds and starts one Direct `Client` with a clone of the Peer identity, and later opens reuse it. A Direct open uses `RunningClient::connect_with_path`, so success proves remote admission and reports `StreamPath::Native`; a Direct target's address dials only the Direct lane, without key-directed punching, relay negotiation or Yggdrasil standby for the dialed leg. A `PeerTarget::by_key` is accepted only by a composed Peer (a Direct Peer answers `PeerError::NotComposed` before any destination is registered): a key-only destination's lane resolves the key's record once through the Peer's own Server composition (one absolute lookup deadline of 30 s) and walks the candidate addresses through the live Server's native stack (the attached Client role) in record order under one 20 s total dial bound, with a 10 s handshake bound per candidate, without key-directed punching, relay negotiation or Yggdrasil standby for the dialed leg; its dial and open failures stay `SdkError::Forward(..)`, and a stopped Peer or a Server that has ended answers `SdkError::Closed`. A Direct destination that went away answers `SdkError::Peer(PeerError::PeerDown)` and the next `connect` rebuilds its lane (no timer or background retry: one attempt per `connect`); an allowlist denial of a Direct destination stays the typed `SdkError::Network(NetworkError::AccessDenied)` or `PeerMismatch`. `wait()` stops and joins the Server and every destination Client, returns the Server's outcome, and survives cancellation; destination Client outcomes are joined but not surfaced (a panicked control task is `ForwardError::TaskFailure`). Destination control tasks use the caller's Tokio runtime. |
+| `Peer::start(server)` / `Peer` | Starts the supplied `Server` through the shared generation and keeps its identity privately; returns a `Peer` with `address()`, `local_addr()` (same meaning and `Option<SocketAddr>` shape as `RunningServer::local_addr`), `resolve(&self, PeerKey) -> Result<Vec<PeerTarget>, SdkError>`, `connect(&self, PeerTarget)`, `ask_rotation(&self, PeerTarget)` and `accept_rotation(&self, &VerifiedRotation, old, target)` (see [Rotating the contacts of an address](#rotating-the-contacts-of-an-address)), synchronous idempotent `request_stop()`, and resumable `wait()`. A Direct Peer has no network object: `resolve` answers `SdkError::Peer(PeerError::NotComposed)`. A composed Peer resolves the key's published record through its Server's own Mainline lookup with one bounded deadline and returns the record's native candidate addresses as Direct targets in record order (private and loopback addresses included); a key without a record answers `PeerError::NotFound`, a lookup that ends without an answer answers `PeerError::LookupFailed`, and a stopped Peer or a closed Server answers `SdkError::Closed`. Both Direct and composed Peers accept `PeerTarget::direct`: the first `connect` for a distinct destination key builds and starts one Direct `Client` with a clone of the Peer identity, and later opens reuse it. A Direct open uses `RunningClient::connect_with_path`, so success proves remote admission and reports `StreamPath::Native`; a Direct target's address dials only the Direct lane, without key-directed punching, relay negotiation or Yggdrasil standby for the dialed leg. A `PeerTarget::by_key` is accepted only by a composed Peer (a Direct Peer answers `PeerError::NotComposed` before any destination is registered): a key-only destination's lane resolves the key's record once through the Peer's own Server composition (one absolute lookup deadline of 30 s) and dials the candidate addresses through the live Server's native stack (the attached Client role) with the Client's native attempt schedule under one 20 s total bound per open (see **By key** below), without key-directed punching, relay negotiation or Yggdrasil standby for the dialed leg; its dial and open failures stay `SdkError::Forward(..)`, and a stopped Peer or a Server that has ended answers `SdkError::Closed`. A Direct destination that went away answers `SdkError::Peer(PeerError::PeerDown)` and the next `connect` rebuilds its lane (no timer or background retry: one attempt per `connect`); an allowlist denial of a Direct destination stays the typed `SdkError::Network(NetworkError::AccessDenied)` or `PeerMismatch`. `wait()` stops and joins the Server and every destination Client, returns the Server's outcome, and survives cancellation; destination Client outcomes are joined but not surfaced (a panicked control task is `ForwardError::TaskFailure`). Destination control tasks use the caller's Tokio runtime. |
 | `PeerTarget` | One destination: `PeerTarget::direct(PeerKey, SocketAddr)` or `From<(PeerKey, SocketAddr)>` (a Direct target with a stored address), or `PeerTarget::by_key(PeerKey)` (a key-only target accepted only by a composed Peer), with `key()` and `address() -> Option<SocketAddr>` (`None` for a key-only target). The same key reuses the existing lane; the first registered target wins. |
 | `PeerError` | The one typed carrier for Peer outcomes: `PeerError::LimitReached { limit }`, `PeerError::NotComposed` (a Direct Peer has no Mainline lookup), `PeerError::NotFound` (the key has no published address record), `PeerError::LookupFailed` (the lookup ended without an answer) and `PeerError::PeerDown` (a Direct destination could not be reached; Display `the destination peer could not be reached`). A Direct destination becomes `PeerDown` when its first dial fails with a timeout, connection, handshake or native-path failure, or when its established session or Client role has ended (the peer closed it or the path was lost); a Direct denial (`SdkError::Network(NetworkError::AccessDenied)` or `PeerMismatch`), `LimitReached`, `NotComposed`, `NotFound`, `LookupFailed`, a key-only destination's `SdkError::Forward(..)` errors and the `SdkError::Closed` of a stopped Peer or a closed Server are never `PeerDown`. The destination limit is produced before a destination Client is built or started. |
 | `SdkError::Peer(PeerError)` | The facade variant that carries a `PeerError`, so a Peer precondition refusal or a Direct destination that went away is told apart from a failed open. Its Display is `peer: ...`, and the typed error is available as `source()`. |
@@ -648,14 +648,37 @@ with an address key). A Direct destination publishes no record, so a key-only di
 answers `PeerError::NotFound`. Only a composed Peer accepts a key-only target (a Direct
 Peer answers `PeerError::NotComposed` before any destination is registered). A key-only
 destination's lane resolves the key's published record once through the Peer's own Server
-composition (one absolute lookup deadline of 30 s) and walks the record's native candidate
-addresses through the live Server's native stack: the attached Client role dials them in record
-order under one 20 s total walk bound, with a 10 s handshake bound per candidate. That leg has no
-key-directed punching, relay negotiation or Yggdrasil standby; its dial and open failures stay
-`SdkError::Forward(..)` (a denial as `ForwardError::AccessDenied`; a deadline as `Deadline`, a full
-pool as `Capacity`, other dial failures as `PathUnavailable`, a key mismatch at the
-dialed address included); a stopped Peer, a Server that has ended, a missing attach
-stack, or an attached lane whose role ended answers `SdkError::Closed`. While the attached role
+composition (one absolute lookup deadline of 30 s) and dials the record's native candidate
+addresses through the live Server's native stack. The attached Client role uses the Client's
+native dial: public addresses first, the next one started 250 ms after a silent one, 1 s for a
+private or local address, 3 s per attempt, up to 6 attempts with a backoff of 500 ms to 4 s. The
+lane never looks the record up again. It keeps the session it found, watches it and dials a lost
+path again; once the attempts are spent, or after a refusal, it dials no more until the next open.
+
+The 20 s bound of an open covers only the wait for a route, that is for a direct session to the
+destination. It does not cover the record lookup of the first open (30 s, counted from its turn),
+the wait for that turn, the wait behind earlier opens in the lane's queue, or the setup of the
+stream on the session found (which has its own bound). A caller that needs one total bound sets
+its own timeout around `connect`; a dropped `connect` gives its open up, queued or running.
+
+The record lookups of one Peer (`connect` by key, `resolve`, rotation calls by key) take turns in
+the order they asked, since the Server resolves one key at a time; a stop ends the running lookup
+and the waiting ones with `SdkError::Closed`.
+
+One dial of a lane holds one session slot of the Server's pool of 32, however many addresses it
+tries, so 16 lanes dialing for the first time take half of the pool and leave the rest to inbound
+sessions. A stream keeps its session: a lane holds up to two sessions while they are open (the
+newest one and one superseded, whose paths were lost) and releases each as soon as it ends; a
+third one gives up an ended session first, else the oldest, whose streams are cut. Those held
+sessions come on top of the slot of a dial.
+
+That leg has no key-directed punching, relay negotiation or Yggdrasil standby; its dial and open
+failures stay `SdkError::Forward(..)`: a denial is `ForwardError::AccessDenied` and a full pool
+`Capacity`, both at once; a peer that does not answer is `PathUnavailable` when the attempts are
+spent, or `Deadline` when the 20 s end first (a key mismatch at the dialed address is one of
+these). A stopped Peer, a Server that has ended, a
+missing attach stack, or an attached lane whose role ended answers `SdkError::Closed`. The
+role's operator lines go to the Server's `LogSink`, labelled `shaar-client`. While the attached role
 lives it holds one attach guard on
 the live Server, and the Server's joined close waits (bounded, 2 s) for that guard to be released;
 `Peer::wait` stops and joins every lane before the Server.
@@ -668,12 +691,12 @@ arrives — the caller's own timeout is the only other deadline.
 `SdkError::Peer(PeerError::PeerDown)` and the next `connect` rebuilds that destination's lane (no
 timer or background retry: one attempt per `connect`); an allowlist denial of a Direct destination
 stays the typed `SdkError::Network(NetworkError::AccessDenied)` or `PeerMismatch`. A key-only
-destination keeps its lane: the attached role re-dials at every open, and its failures stay
-`SdkError::Forward(..)`.
+destination keeps its lane: the attached role dials a lost path again, at the latest at the next
+open, and its failures stay `SdkError::Forward(..)`.
 
 **Forgetting a destination.** `peer.forget(key).await` stops and joins the lane of `key` and frees
 its slot: `Ok(true)` when a lane was registered, `Ok(false)` when there was none,
-`SdkError::Closed` once the Peer was asked to stop (a panicked lane task answers
+`SdkError::Closed` once the Peer or its Server was asked to stop (a panicked lane task answers
 `ForwardError::TaskFailure` after the slot is freed). The next `connect` builds a new lane; a
 key-only lane build always looks the record up on the network, not in the lookup cache, so a
 changed record is seen. **Forgetting cuts the streams already opened through the lane**, Direct and
@@ -688,6 +711,12 @@ it takes no new opens and is asked to stop, and it may keep its slot until a lat
 `Peer::wait` is cancel-safe to resume and returns the Server outcome; destination Client outcomes
 are joined but not surfaced, except that a destination control task that panicked is reported as
 `SdkError::Forward(ForwardError::TaskFailure)` and replaces the Server outcome.
+
+A stop requested through `peer.server_control().request_stop()` ends every destination lane,
+Direct and key-only, as `Peer::request_stop` does: pending and later opens answer
+`SdkError::Closed`, also one whose Direct lane is still starting, the lanes' streams are cut and
+rotation requests are refused, so the Server's close does not wait out the bound of an attached
+lane. Call `wait()` to observe the outcome.
 
 Dropping a `Peer` without `request_stop()` and `wait()` still winds the stack down: the
 dropped `RunningServer` sends its best-effort stop signal, each lane's stop sender goes

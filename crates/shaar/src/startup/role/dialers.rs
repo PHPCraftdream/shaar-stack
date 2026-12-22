@@ -25,12 +25,14 @@ use crate::network::observe::{
 };
 use crate::network::signaling::punch::ScanEpoch;
 use crate::network::signaling::{RelayOperations, punch, spray};
-use crate::network::{Session, SignaledEndpoint, YggEndpoint};
+use crate::network::{NativeDial, Session, SignaledEndpoint};
 use crate::path::{DialError, Dialer};
 use crate::startup::resources::{HeldLookup, SharedResources};
 
 use super::client::candidates::{candidate_is_local, dial_candidate_list, without_failed};
-pub(crate) use super::client::route_link::{ErasedClientOwner, RouteLink};
+pub(crate) use super::client::route_link::{
+    ErasedClientOwner, LaneDial, MissingYggDialer, NativePort, RouteLink, YggDialer,
+};
 
 #[cfg(test)]
 #[path = "../tests/dial_order_tests.rs"]
@@ -68,13 +70,14 @@ fn resolve_budget(now: Instant, deadline: Instant, punch_present: bool) -> Insta
     deadline.min(now + ceiling)
 }
 
-/// Direct-then-relay native dialer over the transferred signaling endpoint. The relay phase exists
-/// only when a relay is configured (L0); punch scan epochs are owned by this NativeDialer instance.
-/// The Client role keeps the endpoint behind an [`Arc`] because dialing uses `&self` methods, and
-/// never accepts native sessions. The punch phase exists only when the channel is present, which
-/// the role creates only for the relay-less composition.
-pub(crate) struct NativeDialer {
-    endpoint: Arc<SignaledEndpoint>,
+/// Direct-then-relay native dialer over a [`NativePort`]. The relay phase exists only when a relay
+/// is configured (L0); punch scan epochs are owned by this NativeDialer instance. The Client role
+/// keeps its endpoint behind an [`Arc`] because dialing uses `&self` methods, and never accepts
+/// native sessions; the attached role dials over the handle its Server lends. The punch phase
+/// exists only when the channel is present, which the Client creates only for the relay-less
+/// composition.
+pub(crate) struct NativeDialer<P: NativePort = Arc<SignaledEndpoint>> {
+    endpoint: P,
     peer: PublicKey,
     resources: SharedResources,
     candidates: Vec<SocketAddr>,
@@ -107,6 +110,8 @@ pub(crate) struct NativeDialer {
     note: tokio::sync::watch::Sender<Option<ResolveObservation>>,
     /// Configured hint candidate count; splits the cached observation by source.
     hint_count: usize,
+    /// Set only for the attached role.
+    lane: Option<LaneDial>,
     #[cfg(test)]
     events: Option<super::RoleEventLog>,
 }
@@ -125,7 +130,56 @@ impl NativeDialer {
         nodes: spray::KnownNodes,
         #[cfg(test)] events: Option<super::RoleEventLog>,
     ) -> Self {
-        let hint_count = candidates.len();
+        let mut dialer = Self::over(
+            endpoint,
+            peer,
+            resources,
+            note,
+            nodes,
+            #[cfg(test)]
+            events,
+        );
+        dialer.hint_count = candidates.len();
+        dialer.candidates = candidates;
+        dialer.relay = relay;
+        dialer.punch = punch;
+        dialer
+    }
+}
+
+impl NativeDialer<NativeDial> {
+    /// The attached role's dialer over the handle its Server lends: the lane's addresses only,
+    /// with no relay, punch channel or hit handover.
+    pub(crate) fn attached(
+        dial: NativeDial,
+        peer: PublicKey,
+        resources: SharedResources,
+        lane: LaneDial,
+    ) -> Self {
+        let mut dialer = Self::over(
+            dial,
+            peer,
+            resources,
+            tokio::sync::watch::channel(None).0,
+            spray::remember_nodes(&[]),
+            #[cfg(test)]
+            None,
+        );
+        dialer.lane = Some(lane);
+        dialer
+    }
+}
+
+impl<P: NativePort> NativeDialer<P> {
+    /// A dialer with no candidate and no phase beyond the direct one.
+    fn over(
+        endpoint: P,
+        peer: PublicKey,
+        resources: SharedResources,
+        note: tokio::sync::watch::Sender<Option<ResolveObservation>>,
+        nodes: spray::KnownNodes,
+        #[cfg(test)] events: Option<super::RoleEventLog>,
+    ) -> Self {
         let spray = super::client::spray::SprayDial::new(super::client::spray::Real {
             nodes,
             resources: resources.clone(),
@@ -135,20 +189,21 @@ impl NativeDialer {
             endpoint,
             peer,
             resources,
-            candidates,
+            candidates: Vec::new(),
             failed: Vec::new(),
             refresh_after_loss: false,
             resume: None,
             pending_resolve: None,
-            relay,
-            punch,
+            relay: None,
+            punch: None,
             carrier_punch: None,
             punch_epoch: 0,
             scan_epoch: punch::ScanEpoch::new(),
             spray,
             lease: None,
             note,
-            hint_count,
+            hint_count: 0,
+            lane: None,
             #[cfg(test)]
             events,
         }
@@ -181,7 +236,14 @@ impl NativeDialer {
             events.record_trace("resolve-entry", None);
         }
         let listed = self.candidates.len();
-        let observation = if listed > 0 {
+        let observation = if let Some(lane) = &self.lane {
+            // The lane's one lookup is the only one: a timed-out address or a lost link neither
+            // shrinks the list nor looks the record up again.
+            self.candidates.clear();
+            self.candidates.extend_from_slice(&lane.addresses);
+            self.failed.clear();
+            ResolveObservation::cached(self.candidates.len(), 0)
+        } else if listed > 0 {
             // Candidates already carried: the configured hint, or the retained
             // list of an earlier resolve. No lookup happens this dial.
             let (record, hint) = if self.hint_count > 0 {
@@ -255,7 +317,7 @@ fn negotiation_target(relay: &Option<(RelayAddr, RelayOperations)>) -> Option<Re
     relay.as_ref().map(|(relay_addr, _)| *relay_addr)
 }
 
-impl Dialer for NativeDialer {
+impl<P: NativePort> Dialer for NativeDialer<P> {
     type Link = Session;
 
     /// One attempt: direct candidates first — public/reflexive-scope
@@ -276,7 +338,7 @@ impl Dialer for NativeDialer {
     /// cancel-safe: NO — handshakes may complete after cancellation; the
     /// abandoned link closes on drop and the candidate list stays consistent.
     async fn dial(&mut self, deadline: Instant) -> Result<Self::Link, DialError> {
-        if Instant::now() >= deadline {
+        if Instant::now() >= deadline || self.lane.as_ref().is_some_and(|lane| lane.denied) {
             return Err(DialError);
         }
         // A session that a birthday-trial hit made (leaf BDAY-2c-3) is the answer of this attempt:
@@ -375,9 +437,22 @@ impl Dialer for NativeDialer {
                 ResolveObservation::from_answer(None)
             }
         };
-        // One Arc clone per candidate attempt (bounded by MAX_CANDIDATES) so
+        // The candidates share what the port reserves: the attached role holds one slot per
+        // dial, so a full pool is met here, before any of them.
+        let slot = match self.endpoint.reserve() {
+            Ok(slot) => slot,
+            Err(error) => {
+                if let Some(lane) = &self.lane {
+                    lane.tell(error);
+                }
+                return Err(DialError);
+            }
+        };
+        // One handle clone per candidate attempt (bounded by MAX_CANDIDATES) so
         // the connect future is owned and the seam stays injectable in tests.
-        let endpoint = Arc::clone(&self.endpoint);
+        let endpoint = self.endpoint.clone();
+        let refusals = self.lane.as_ref().map(LaneDial::phase);
+        let (told, shared) = (refusals.clone(), slot.clone());
         let peer = self.peer;
         let listed = self.candidates.len();
         let local = self
@@ -402,11 +477,22 @@ impl Dialer for NativeDialer {
                 if let Some(events) = &events {
                     events.record_trace("candidate", None);
                 }
-                let endpoint = Arc::clone(&endpoint);
-                async move { endpoint.connect(peer, address).await }
+                let endpoint = endpoint.clone();
+                let refusals = told.clone();
+                let slot = shared.clone();
+                async move {
+                    let connected = endpoint.dial_native(&slot, peer, address).await;
+                    if let (Some(refusals), Err(error)) = (&refusals, &connected) {
+                        refusals.candidate(*error);
+                    }
+                    connected
+                }
             },
         )
         .await;
+        if let Some(refusals) = &refusals {
+            refusals.ended(matches!(connected, Ok(Some(_))));
+        }
         if listed > 0 {
             let connected = matches!(connected, Ok(Some(_)));
             emit(client_direct(
@@ -439,14 +525,16 @@ impl Dialer for NativeDialer {
             }
             self.punch_epoch = self.punch_epoch.wrapping_add(1);
             let reflexive = self.resources.punch_address();
-            let candidates = punch::local_candidates(self.endpoint.local_addr(), reflexive);
-            let endpoint = Arc::clone(&self.endpoint);
+            let candidates = punch::local_candidates(self.endpoint.bound(), reflexive);
+            let endpoint = self.endpoint.clone();
+            let shared = slot.clone();
             let epoch = self.punch_epoch;
             let scanner = self.scan_epoch.clone();
             let (punched, reason) = punch::client_attempt_reasoned(
                 channel,
                 move |address| {
-                    let endpoint = Arc::clone(&endpoint);
+                    let endpoint = endpoint.clone();
+                    let slot = shared.clone();
                     let scanner = scanner.clone();
                     async move {
                         punch::scan_then_connect(
@@ -454,10 +542,10 @@ impl Dialer for NativeDialer {
                             peer.as_bytes(),
                             scanner.ring(epoch),
                             |probe_addresses| {
-                                let probes = endpoint.probe_handle();
+                                let probes = endpoint.probes();
                                 async move { probes.probe_any(peer, probe_addresses).await }
                             },
-                            |dial_address| endpoint.connect(peer, dial_address),
+                            |dial_address| endpoint.dial_native(&slot, peer, dial_address),
                         )
                         .await
                     }
@@ -500,9 +588,13 @@ impl Dialer for NativeDialer {
             return Err(DialError);
         };
         self.ensure_relay(relay).await?;
+        // A relay is set only beside an endpoint with a signaling carrier.
+        let Some(endpoint) = self.endpoint.carrier() else {
+            return Err(DialError);
+        };
         self.punch_epoch = self.punch_epoch.wrapping_add(1);
         let dial = punch::connect_via_punched(
-            &self.endpoint,
+            endpoint,
             self.carrier_punch.as_mut(),
             self.peer,
             relay,
@@ -550,6 +642,9 @@ impl Dialer for NativeDialer {
         // no longer name it (leaf RESUME-2).
         let kept = link.hit_resume();
         link.native_lost().await;
+        if let Some(lane) = &mut self.lane {
+            lane.lost(link);
+        }
         emit(client_native_lost(
             link.established_age().map(duration_ms),
             link.loss_token(),
@@ -591,91 +686,6 @@ impl Dialer for NativeDialer {
         {
             let _ = ops.release(*relay_addr).await;
         }
-        Ok(())
-    }
-}
-
-/// Yggdrasil fallback dialer over the transferred payload endpoint. As with
-/// the native side, dialing only uses `&self`; the role unwraps the [`Arc`]
-/// after the standby owner has been joined to close the endpoint exclusively.
-pub(crate) struct YggDialer {
-    endpoint: Arc<YggEndpoint>,
-    peer: PublicKey,
-    /// Receives the native dialer's last resolve observation for the route line.
-    note: tokio::sync::watch::Receiver<Option<ResolveObservation>>,
-}
-
-impl YggDialer {
-    pub(crate) fn new(
-        endpoint: Arc<YggEndpoint>,
-        peer: PublicKey,
-        note: tokio::sync::watch::Receiver<Option<ResolveObservation>>,
-    ) -> Self {
-        Self {
-            endpoint,
-            peer,
-            note,
-        }
-    }
-}
-
-impl Dialer for YggDialer {
-    type Link = Session;
-
-    /// One bounded dial of the pinned service key through the Yggdrasil
-    /// custom transport. cancel-safe: NO — the handshake may complete after
-    /// cancellation; the abandoned session closes on drop.
-    async fn dial(&mut self, deadline: Instant) -> Result<Self::Link, DialError> {
-        if Instant::now() >= deadline {
-            return Err(DialError);
-        }
-        let started = std::time::Instant::now();
-        match timeout_at(deadline, self.endpoint.connect(self.peer)).await {
-            Ok(Ok(session)) => {
-                // The standby fallback never consults the record itself: its
-                // line reports the last native resolve observation, or none.
-                let observation =
-                    (*self.note.borrow()).unwrap_or_else(|| ResolveObservation::cached(0, 0));
-                emit(client_route(
-                    RoutePath::YggStandby,
-                    observation,
-                    elapsed_ms(started),
-                ));
-                Ok(session)
-            }
-            Ok(Err(_)) => Err(DialError),
-            Err(_) => Err(DialError),
-        }
-    }
-
-    /// cancel-safe: yes — level-triggered loss observation.
-    async fn lost(&mut self, link: &Self::Link) {
-        let _ = link.closed().await;
-    }
-
-    /// The endpoint is closed by the role; nothing is owned here.
-    async fn close(&mut self) -> Result<(), DialError> {
-        Ok(())
-    }
-}
-
-/// Placeholder fallback for `Mode::Signal`.
-///
-/// Unreachable by construction: the standby owner never dials the fallback
-/// in `Mode::Signal` (path/standby/follow.rs standby gate). Its link type is
-/// the unit type, so no session could even be routed if the gate were bypassed.
-pub(crate) struct MissingYggDialer;
-
-impl Dialer for MissingYggDialer {
-    type Link = ();
-
-    async fn dial(&mut self, _deadline: Instant) -> Result<Self::Link, DialError> {
-        Err(DialError)
-    }
-
-    async fn lost(&mut self, _link: &Self::Link) {}
-
-    async fn close(&mut self) -> Result<(), DialError> {
         Ok(())
     }
 }

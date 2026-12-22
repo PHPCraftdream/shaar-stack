@@ -53,12 +53,14 @@ use tokio::task::JoinHandle;
 
 use super::Server;
 use super::attached::AttachedClient;
+pub use super::lane::PeerError;
 use super::lane::{
-    Claim, LANE_QUEUE, Lane, LaneClient, LaneHandle, Lanes, peer_down, run_lane, start_client,
+    Claim, LANE_QUEUE, Lane, LaneClient, LaneHandle, Lanes, lookup, peer_down, run_lane,
+    start_client, unless_stopped,
 };
 use crate::identity::Identity;
 use crate::native_discovery::RecordError;
-use crate::native_discovery::runtime::owner::{LOOKUP_BOUND, ResolveError, RuntimeError};
+use crate::native_discovery::runtime::owner::{ResolveError, RuntimeError};
 use crate::network::{ForwardError, NativeDial};
 use crate::startup::facade::{OpenedStream, PeerKey, RunningServer, SdkError, ServerControl};
 use crate::startup::role::server::dispatch::attached::AttachedStack;
@@ -74,43 +76,6 @@ pub const MAX_PEERS: usize = 16;
 /// holds at most one connection, so a sweep over many contacts leaves the connections of
 /// the Server's endpoint to its sessions.
 const ROTATION_REQUESTS: usize = 4;
-
-/// Why a [`Peer`] refused a connect or could not resolve a key.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PeerError {
-    /// A Direct Peer has no Mainline lookup for [`Peer::resolve`].
-    NotComposed,
-    /// The looked-up key has no published address record.
-    NotFound,
-    /// The address record lookup ended without an answer.
-    LookupFailed,
-    /// The destination peer could not be reached by this open.
-    PeerDown,
-    /// The Peer already holds [`MAX_PEERS`] distinct destination Clients.
-    LimitReached {
-        /// The bound that was reached; always [`MAX_PEERS`].
-        limit: usize,
-    },
-}
-
-impl fmt::Display for PeerError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::NotComposed => f.write_str("a Direct Peer has no Mainline lookup"),
-            Self::NotFound => f.write_str("no address record was found for the key"),
-            Self::LookupFailed => f.write_str("the address record lookup failed"),
-            Self::PeerDown => f.write_str("the destination peer could not be reached"),
-            Self::LimitReached { limit } => {
-                write!(
-                    f,
-                    "the Peer holds at most {limit} distinct destination Clients"
-                )
-            }
-        }
-    }
-}
-
-impl std::error::Error for PeerError {}
 
 /// One destination: the Server's key and, for a Direct target, its reachable
 /// native address. A key-only target has no stored address; a composed Peer
@@ -177,6 +142,8 @@ pub struct Peer {
     stack: Option<AttachedStack>,
     lanes: Mutex<Lanes>,
     stopping: AtomicBool,
+    /// `true` after a stop request of the Server, also one through its control.
+    server_stop: watch::Receiver<bool>,
     /// The lane join currently awaited by `wait`, kept across cancellation so a
     /// resumed wait continues instead of losing the handle.
     cursor: Option<JoinHandle<Result<(), SdkError>>>,
@@ -187,6 +154,8 @@ pub struct Peer {
     next: usize,
     /// The [`ROTATION_REQUESTS`] slots of the rotation requests.
     rotation_slots: Semaphore,
+    /// The one turn of the record lookups, taken in the order they asked.
+    lookup_turn: Semaphore,
 }
 
 impl fmt::Debug for Peer {
@@ -208,8 +177,13 @@ impl Peer {
         let address = server.address();
         let identity = server.identity.clone();
         let direct = server.config().network().is_none();
+        let sink = server.log_sink.clone();
         let server = server.start().await?;
-        let stack = server.attached_stack();
+        // The attached roles print through the Server's sink.
+        let stack = server
+            .attached_stack()
+            .map(|stack| AttachedStack { sink, ..stack });
+        let server_stop = server.stop_requests();
         Ok(Self {
             address,
             identity,
@@ -218,10 +192,12 @@ impl Peer {
             stack,
             lanes: Mutex::new(Lanes::default()),
             stopping: AtomicBool::new(false),
+            server_stop,
             cursor: None,
             failure: None,
             next: 0,
             rotation_slots: Semaphore::new(ROTATION_REQUESTS),
+            lookup_turn: Semaphore::new(1),
         })
     }
 
@@ -266,14 +242,15 @@ impl Peer {
     /// never exhaust [`MAX_PEERS`]; so does a dropped first build, unless
     /// another call holds the same destination. A new destination
     /// beyond [`MAX_PEERS`] is refused with [`PeerError::LimitReached`] before
-    /// its lane starts. A stop request refuses new opens with
+    /// its lane starts. A stop request, through this Peer or its
+    /// [`ServerControl`], refuses new opens with
     /// [`SdkError::Closed`], and an open waiting for room in a lane's bounded
     /// queue ends with [`SdkError::Closed`] when the stop arrives, as does an
     /// open cut by [`Peer::forget`].
     /// cancel-safe: NO — cancellation abandons the caller's result; the
     /// destination may still observe the open.
     pub async fn connect(&self, target: PeerTarget) -> Result<OpenedStream, SdkError> {
-        if self.stopping.load(Ordering::SeqCst) {
+        if self.stop_asked() {
             return Err(SdkError::Closed);
         }
         if target.address().is_none() {
@@ -292,7 +269,7 @@ impl Peer {
             }
         };
         let unavailable = || {
-            let cut = self.stopping.load(Ordering::SeqCst) || claim.lane().is_retired();
+            let cut = self.stop_asked() || claim.lane().is_retired();
             unavailable_lane(cut, target.address().is_some())
         };
         let (reply, answer) = oneshot::channel();
@@ -304,7 +281,7 @@ impl Peer {
     /// next [`Peer::connect`] of that key builds a new lane (a key-only target
     /// looks its record up again). `Ok(true)` when a lane was registered at the
     /// call, `Ok(false)` when there was none; [`SdkError::Closed`] once this
-    /// Peer was asked to stop. The Server, its allowlist and the other lanes
+    /// Peer or its Server was asked to stop. The Server, its allowlist and the other lanes
     /// are not touched.
     ///
     /// Forgetting cuts the streams already opened through the lane, Direct and
@@ -323,7 +300,7 @@ impl Peer {
     /// It may keep its slot until a later `forget` or `connect` of the key
     /// finishes the job; [`Peer::wait`] joins it otherwise.
     pub async fn forget(&self, key: PeerKey) -> Result<bool, SdkError> {
-        if self.stopping.load(Ordering::SeqCst) {
+        if self.stop_asked() {
             return Err(SdkError::Closed);
         }
         let registered = self
@@ -371,7 +348,9 @@ impl Peer {
         let client = self.build_lane_client(target).await?;
         let (opens, commands) = mpsc::channel(LANE_QUEUE);
         let (stop, stopped) = watch::channel(false);
-        let join = tokio::spawn(run_lane(client, commands, stopped, Arc::downgrade(lane)));
+        let server_stop = self.server_stop.clone();
+        let lane_task = run_lane(client, commands, stopped, server_stop, Arc::downgrade(lane));
+        let join = tokio::spawn(lane_task);
         lane.join
             .lock()
             .expect("the peer lane join lock")
@@ -422,7 +401,8 @@ impl Peer {
     /// Server composition, in record order, with one absolute deadline at the
     /// existing lookup bound; shared by [`Peer::resolve`] and the key-only
     /// lane's one lookup, which is `fresh` (never served from the cache, so a
-    /// forgotten lane sees a changed record). A Direct Peer answers
+    /// forgotten lane sees a changed record). The lookups of one Peer take turns,
+    /// and a stop ends both the wait and the lookup. A Direct Peer answers
     /// [`PeerError::NotComposed`]; a key without a record answers
     /// [`PeerError::NotFound`]; a lookup that ends without an answer answers
     /// [`PeerError::LookupFailed`]; a stopped Peer or a closed Server answers
@@ -433,7 +413,7 @@ impl Peer {
         key: PeerKey,
         fresh: bool,
     ) -> Result<Vec<SocketAddr>, SdkError> {
-        if self.stopping.load(Ordering::SeqCst) {
+        if self.stop_asked() {
             return Err(SdkError::Closed);
         }
         if self.direct {
@@ -452,8 +432,8 @@ impl Peer {
         };
         let endpoint =
             EndpointId::from_bytes(key.as_bytes()).expect("a PeerKey is an endpoint key");
-        let deadline = tokio::time::Instant::now() + LOOKUP_BOUND;
-        match resources.resolve_until(endpoint, fresh, deadline).await {
+        let looked = lookup(&self.lookup_turn, &resources, endpoint, fresh);
+        match unless_stopped(self.server_stop.clone(), looked).await? {
             Ok(resolved) => {
                 let addresses: Vec<SocketAddr> = resolved.addresses().to_vec();
                 if addresses.is_empty() {
@@ -477,7 +457,7 @@ impl Peer {
         &self,
         target: PeerTarget,
     ) -> Result<Route, SdkError> {
-        if self.stopping.load(Ordering::SeqCst) {
+        if self.stop_asked() {
             return Err(SdkError::Closed);
         }
         if let Some(address) = target.address() {
@@ -551,6 +531,10 @@ impl Peer {
                 self.failure = Some(SdkError::Forward(ForwardError::TaskFailure));
             }
         }
+        // The lanes are joined: nothing prints through the stack's sink any more.
+        if let Some(stack) = self.stack.as_mut() {
+            stack.sink = None;
+        }
         let outcome = match self.server.as_mut() {
             Some(server) => server.wait().await,
             None => Err(SdkError::Closed),
@@ -559,6 +543,11 @@ impl Peer {
             Some(error) => Err(error),
             None => outcome,
         }
+    }
+
+    /// Whether this Peer or its Server was asked to stop.
+    fn stop_asked(&self) -> bool {
+        self.stopping.load(Ordering::SeqCst) || *self.server_stop.borrow()
     }
 
     /// The registered destination lane of `key`, created under the limit.
@@ -587,15 +576,20 @@ impl Peer {
     async fn build_lane_client(&self, target: PeerTarget) -> Result<LaneClient, SdkError> {
         match target.address() {
             Some(address) => Ok(LaneClient::Direct(
-                start_client(&self.identity, target.key(), address)
-                    .await
-                    .map_err(|error| {
-                        if peer_down(&error) {
-                            SdkError::Peer(PeerError::PeerDown)
-                        } else {
-                            error
-                        }
-                    })?,
+                start_client(
+                    &self.identity,
+                    target.key(),
+                    address,
+                    self.server_stop.clone(),
+                )
+                .await
+                .map_err(|error| {
+                    if peer_down(&error) {
+                        SdkError::Peer(PeerError::PeerDown)
+                    } else {
+                        error
+                    }
+                })?,
             )),
             None => {
                 let addresses = self.resolve_addresses(target.key(), true).await?;
@@ -620,6 +614,14 @@ impl Peer {
             self.next += 1;
         }
         lane
+    }
+
+    /// Holds the composed Server's close, as a live role does (test seam only).
+    #[cfg(test)]
+    pub(crate) fn hold_close(
+        &self,
+    ) -> Option<crate::startup::role::server::dispatch::attached::AttachGuard> {
+        self.stack.as_ref().map(|stack| stack.gate.attach())
     }
 
     /// The number of registered destinations (test oracle only).
