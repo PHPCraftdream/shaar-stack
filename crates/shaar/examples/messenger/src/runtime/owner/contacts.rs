@@ -3,8 +3,6 @@
 //! A host admits the keys of the accepted contacts of its address. A removal reaches the
 //! host at once, whether or not it can be saved; an admission only once it is saved.
 
-use std::collections::BTreeSet;
-
 use shaar::{AccessError, PeerKey, RotationBounds, RotationRequest, RotationTarget, plan_rotation};
 
 use super::output::{Reply, Ticket};
