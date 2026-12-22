@@ -33,10 +33,11 @@ def commit(value):
 
 
 def integration_base(head):
+    # Work reaches the upstream main only on a green exact revision, so older work owes no test.
     try:
-        ref = commit(git("rev-parse", "--verify", "refs/remotes/ci-upstream/develop^{commit}").decode("ascii").strip())
+        ref = commit(git("rev-parse", "--verify", "refs/remotes/ci-upstream/main^{commit}").decode("ascii").strip())
     except subprocess.CalledProcessError:
-        ref = commit(git("rev-parse", "--verify", "refs/remotes/origin/develop^{commit}").decode("ascii").strip())
+        ref = commit(git("rev-parse", "--verify", "refs/remotes/origin/main^{commit}").decode("ascii").strip())
     return commit(git("merge-base", ref, head).decode("ascii").strip())
 
 
@@ -61,12 +62,12 @@ def changes(event_name, event, head, reference=""):
         base = commit(event["pull_request"]["base"]["sha"])
         base = commit(git("merge-base", base, end).decode("ascii").strip())
     elif event_name == "push":
-        base = commit(event["before"]) if ref == "refs/heads/develop" else integration_base(end)
+        base = commit(event["before"]) if ref == "refs/heads/main" else integration_base(end)
     else:
         explicit = event.get("inputs", {}).get("base", "")
         if explicit:
             base = commit(explicit)
-        elif ref == "refs/heads/develop":
+        elif ref == "refs/heads/main":
             base = commit(git("rev-parse", end + "^").decode("ascii").strip())
         else:
             base = integration_base(end)
