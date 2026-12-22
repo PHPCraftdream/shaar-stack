@@ -2,5 +2,6 @@
 
 mod bounds;
 mod convert;
+mod page;
 mod roundtrip;
 mod types;

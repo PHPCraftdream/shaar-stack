@@ -33,6 +33,7 @@ export function createConversationScreen() {
   let sendButton = null;
   let lastMessages = null;
   let lastContactName = null;
+  let shown = new Map();
 
   function utf8Bytes(text) {
     if (encoder) return encoder.encode(text).length;
@@ -98,7 +99,9 @@ export function createConversationScreen() {
         el('p', { class: 'panel-text error-text', text: sendError.text }),
       ]));
     } else {
-      statusNode.appendChild(errorPanel(sendError.code, () => sendMessage()));
+      // After a timeout the message may be queued already: no one-click repeat.
+      const retry = sendError.code === 'timeout' ? null : () => sendMessage();
+      statusNode.appendChild(errorPanel(sendError.code, retry));
     }
   }
 
@@ -169,8 +172,23 @@ export function createConversationScreen() {
     if (!scroller || !list) return;
     const nearBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 32;
     const previousTop = scroller.scrollTop;
-    clear(list);
-    for (const message of messages) list.appendChild(renderMessage(message));
+    // Unchanged messages keep their node, so a screen reader announces only new ones.
+    const next = new Map();
+    let place = list.firstChild;
+    for (const message of messages) {
+      const known = shown.get(message.id);
+      const same = known && known.state === message.state && known.name === lastContactName;
+      const node = same ? known.node : renderMessage(message);
+      next.set(message.id, { node, state: message.state, name: lastContactName });
+      if (node === place) place = place.nextSibling;
+      else list.insertBefore(node, place);
+    }
+    while (place) {
+      const rest = place.nextSibling;
+      list.removeChild(place);
+      place = rest;
+    }
+    shown = next;
     if (nearBottom) scroller.scrollTop = scroller.scrollHeight;
     else scroller.scrollTop = previousTop;
   }
@@ -184,6 +202,7 @@ export function createConversationScreen() {
     sendButton = null;
     lastMessages = null;
     lastContactName = null;
+    shown = new Map();
     root.appendChild(el('div', { class: 'screen-header' }, [
       button(t('conversation.back'), {
         variant: 'ghost',

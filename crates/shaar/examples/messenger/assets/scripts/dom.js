@@ -112,13 +112,21 @@ export function button(label, options) {
 export function paint(root, render) {
   const active = document.activeElement;
   let focusKey = null;
+  let selection = null;
   if (active && active.getAttribute && root.contains(active)) {
     focusKey = active.getAttribute('data-focus');
+    if (typeof active.selectionStart === 'number') {
+      selection = [active.selectionStart, active.selectionEnd];
+    }
   }
   render();
   if (!focusKey) return;
   const next = root.querySelector('[data-focus="' + focusKey + '"]');
-  if (next && typeof next.focus === 'function') next.focus();
+  if (!next || typeof next.focus !== 'function') return;
+  next.focus();
+  if (selection && typeof next.setSelectionRange === 'function') {
+    next.setSelectionRange(selection[0], selection[1]);
+  }
 }
 
 export function loadingPanel(label, extraClass) {
@@ -230,6 +238,7 @@ export function askDialog(options) {
     }
     dialog.showModal();
     if (input) input.focus();
+    else if (options.danger) cancelButton.focus();
     else confirmButton.focus();
   });
 }
