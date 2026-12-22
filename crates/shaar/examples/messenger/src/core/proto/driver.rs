@@ -153,7 +153,10 @@ where
         let _ = timeout_at(deadline, async {
             if writer.shutdown().await.is_ok() {
                 let mut dropped = Vec::new();
-                while matches!(reader.recv_into(&mut dropped).await, Ok(true)) {}
+                while matches!(reader.recv_into(&mut dropped).await, Ok(true)) {
+                    // A peer that never stops sending must not keep the deadline from firing.
+                    tokio::task::yield_now().await;
+                }
             }
         })
         .await;

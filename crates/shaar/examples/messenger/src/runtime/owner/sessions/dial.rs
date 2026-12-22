@@ -242,7 +242,8 @@ impl<E: Env> Owner<E> {
                 Some((session.used, other))
             })
             .filter(|&(_, other)| {
-                !self.sessions.unconfirmed.waits(other)
+                // What a lost journal never saves is not confirmed later either.
+                (self.journal_lost || !self.sessions.unconfirmed.waits(other))
                     && !self.has_receipts(other)
                     && self.pending_texts(other).next().is_none()
             })
