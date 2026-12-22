@@ -20,7 +20,7 @@ use crate::bridge::{
 use crate::core::contacts::{self, KeyLabel, TrustState};
 use crate::core::proto::MessageId;
 use crate::core::state::{self, Model};
-use crate::runtime::data::Record;
+use crate::runtime::data::{Journal as _, Record};
 use crate::runtime::net::{Directory, Host, SdkNet};
 use crate::runtime::owner::probe::Bench;
 

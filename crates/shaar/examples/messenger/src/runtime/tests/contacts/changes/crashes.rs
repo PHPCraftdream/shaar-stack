@@ -12,7 +12,7 @@ use super::super::super::{App, TestJournal, TestKeys, key, within};
 use super::super::rotation::{
     Folder, WINDOW, dialed, errors, gone, net_over, opened, plan, raw_peer, serving, upto,
 };
-use super::super::{named, page_address, page_contact, put, saved};
+use super::super::{page_address, page_contact, put, saved};
 use super::{
     accept_move, again, all_serving, host, left, moved, offered, redirecting, refused_by, run_over,
     running, served_by, until,
