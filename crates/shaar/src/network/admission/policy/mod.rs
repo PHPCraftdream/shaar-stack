@@ -55,7 +55,7 @@ pub(crate) enum AccessError {
 pub(crate) enum Refusal {
     /// The key is absent or [`KeyAccess::Refused`] at registration.
     Inactive,
-    /// The defensive live-session cap of the table is reached.
+    /// The key's live-session cap or the table's defensive cap is reached.
     Full,
 }
 
@@ -81,8 +81,8 @@ pub(in crate::network) struct Table {
 }
 
 impl Table {
-    /// Unregisters one live session id, idempotently; an id already drained
-    /// by a removal is a no-op.
+    /// Unregisters one session id, idempotently; for an id that a removal
+    /// revoked this frees its place.
     pub(in crate::network) fn unregister_session(&mut self, id: u64) {
         self.sessions.remove(id);
     }
@@ -317,7 +317,7 @@ impl Allowlist {
     /// [`KeyAccess::Active`] in the table at that moment, so a registration
     /// and a removal are decided by whoever takes the lock second. Ids are
     /// never reused and the registry is bounded by the admission permits
-    /// (defensive cap 32).
+    /// (defensive cap 32); one key holds at most `MAX_SESSIONS_PER_KEY` of them.
     pub(crate) fn register(
         &self,
         key: PeerKey,
@@ -331,7 +331,10 @@ impl Allowlist {
         if table.access_of(&key) != Some(KeyAccess::Active) || table.rotations.is_moved(&key) {
             return Err(Refusal::Inactive);
         }
-        let id = table.sessions.insert(key, handle).ok_or(Refusal::Full)?;
+        let id = table
+            .sessions
+            .insert_session(key, handle)
+            .ok_or(Refusal::Full)?;
         Ok(SessionLease::new(Arc::clone(&self.table), id))
     }
 

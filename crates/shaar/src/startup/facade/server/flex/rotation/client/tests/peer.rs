@@ -4,7 +4,9 @@ use tokio::sync::{Semaphore, mpsc};
 
 use super::super::persist;
 use super::*;
-use crate::network::{Acceptance, Allowlist, Endpoint, Limits, NetworkError, Request};
+use crate::network::{
+    Acceptance, Allowlist, Endpoint, Limits, MAX_SESSIONS_PER_KEY, NetworkError, Request,
+};
 use crate::startup::facade::PeerError;
 use crate::startup::facade::server::flex::rotation::desk::acceptance_message;
 use crate::{Domain, RotationConfirm, RotationFailure, RotationPhase};
@@ -327,37 +329,47 @@ async fn a_full_data_pool_of_the_old_address_still_answers_and_accepts() {
     const FILLER: u8 = 53;
     /// The session slots of one facade Server.
     const SLOTS: usize = 32;
+    // One key holds only its cap of them, so several keys fill the pool.
+    const FILLERS: usize = SLOTS / MAX_SESSIONS_PER_KEY;
+    let filler_tags: [u8; FILLERS] = std::array::from_fn(|index| FILLER + index as u8);
+    let mut allowed = vec![ME];
+    allowed.extend(filler_tags);
     let calls = Arc::new(AtomicUsize::new(0));
     let hook = counted(Arc::clone(&calls), true);
-    let old = started(echo_server(OLD, &[ME, FILLER]).rotation_confirm(hook)).await;
+    let old = started(echo_server(OLD, &allowed).rotation_confirm(hook)).await;
     let target = started(echo_server(TARGET, &[ME])).await;
     let me = peer_of(ME, OLD).await;
     old.control()
         .offer_rotation(cl_key(ME), offer(1, TARGET))
         .expect("offered");
 
-    let filler = Endpoint::bind(
-        &cl_identity(FILLER),
-        loopback(),
-        Allowlist::default(),
-        Limits::new(SLOTS).expect("the filler limits are valid"),
-    )
-    .await
-    .expect("the filler endpoint binds");
     let address = old.local_addr().expect("a started Server is bound");
+    let mut fillers = Vec::with_capacity(FILLERS);
     let mut held = Vec::with_capacity(SLOTS);
-    for _ in 0..SLOTS {
-        let session = timeout(WAIT, filler.connect(old.address(), address))
-            .await
-            .expect("the filler connects in time")
-            .expect("a data slot is free");
-        // The acknowledged stream proves that the Server admitted the session.
-        let stream = timeout(WAIT, session.open_stream())
-            .await
-            .expect("the filler stream opens in time")
-            .expect("the filler stream opens");
-        held.push((session, stream));
+    for tag in filler_tags {
+        let filler = Endpoint::bind(
+            &cl_identity(tag),
+            loopback(),
+            Allowlist::default(),
+            Limits::new(MAX_SESSIONS_PER_KEY).expect("the filler limits are valid"),
+        )
+        .await
+        .expect("the filler endpoint binds");
+        for _ in 0..MAX_SESSIONS_PER_KEY {
+            let session = timeout(WAIT, filler.connect(old.address(), address))
+                .await
+                .expect("the filler connects in time")
+                .expect("a data slot is free");
+            // The acknowledged stream proves that the Server admitted the session.
+            let stream = timeout(WAIT, session.open_stream())
+                .await
+                .expect("the filler stream opens in time")
+                .expect("the filler stream opens");
+            held.push((session, stream));
+        }
+        fillers.push(filler);
     }
+    assert_eq!(held.len(), SLOTS);
     let full = timeout(WAIT * 4, me.connect(at(&old)))
         .await
         .expect("the refused lane resolves in time");
@@ -370,9 +382,11 @@ async fn a_full_data_pool_of_the_old_address_still_answers_and_accepts() {
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 
     drop(held);
-    timeout(WAIT, filler.close())
-        .await
-        .expect("the filler closes in time");
+    for filler in fillers {
+        timeout(WAIT, filler.close())
+            .await
+            .expect("the filler closes in time");
+    }
     stop_peer(me).await;
     stop_server(old).await;
     stop_server(target).await;

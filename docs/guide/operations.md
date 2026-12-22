@@ -266,7 +266,7 @@ subsequent stream behavior and the existing session lines, such as
 `shaar-server: session path=ygg-standby result=error error=<TOKEN> bytes_in=0 bytes_out=0`.
 Ingress rejections are reported by lines such as
 `shaar: ingress rejected a session outside the allowlist` and
-`shaar: ingress rejected a session on a full session pool`. The Ygg core `phase=` lines go to
+`shaar: ingress rejected a session over the live-session limit of its key`. The Ygg core `phase=` lines go to
 stderr directly.
 
 - A punch attempt names why it ended. The Client counts the candidate list it offered; in a server burst the count is the eligible candidate list received from the peer. A side can offer a usable bound address without a reflexive vote, so a count does not prove a public observation.

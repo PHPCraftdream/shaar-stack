@@ -13,9 +13,14 @@ use shaar::{
         Identity,
         provision::{Role, first_run_summary_lines, provision},
     },
-    network::{Allowlist, Endpoint, ForwardError, Limits, ServeReport, observe},
+    network::{
+        Allowlist, Endpoint, ForwardError, Limits, MAX_SESSIONS_PER_KEY, ServeReport, observe,
+    },
 };
-use tokio::{sync::watch, task::JoinSet};
+use tokio::{
+    sync::watch,
+    task::{AbortHandle, JoinSet},
+};
 
 #[path = "mod.rs"]
 mod cli;
@@ -462,48 +467,6 @@ async fn shutdown_signal() -> std::io::Result<()> {
     }
 }
 
-// Test-only convenience over the gated loop (tests pass their own JoinSet).
-#[cfg(test)]
-async fn server_loop(
-    endpoint: &mut Endpoint,
-    target: std::net::SocketAddr,
-    session_limit: usize,
-    shutdown: &mut std::pin::Pin<Box<impl std::future::Future<Output = std::io::Result<()>>>>,
-    program: &'static str,
-) -> Result<(), String> {
-    server_loop_with_sessions(
-        endpoint,
-        target,
-        session_limit,
-        shutdown,
-        JoinSet::new(),
-        program,
-    )
-    .await
-}
-
-// Test-only convenience over the gated loop (tests pass their own JoinSet).
-#[cfg(test)]
-async fn server_loop_with_sessions(
-    endpoint: &mut Endpoint,
-    target: std::net::SocketAddr,
-    session_limit: usize,
-    shutdown: &mut std::pin::Pin<Box<impl std::future::Future<Output = std::io::Result<()>>>>,
-    mut sessions: JoinSet<Result<ServeReport, ForwardError>>,
-    program: &'static str,
-) -> Result<(), String> {
-    server_loop_with_gate(
-        endpoint,
-        target,
-        session_limit,
-        shutdown,
-        &mut sessions,
-        || std::future::ready(()),
-        program,
-    )
-    .await
-}
-
 trait SessionSource: Send {
     /// cancel-safe: NO — dropping an accept may reject the incoming attempt.
     fn next_session(
@@ -578,6 +541,8 @@ where
     let program = options.program;
     let session_limit = options.session_limit;
     let (stop_sender, stop_receiver) = watch::channel(false);
+    // The per-key session cap: one entry per session task, free as soon as the task ends.
+    let mut places: Vec<(PeerKey, AbortHandle)> = Vec::new();
     let outcome = 'run: loop {
         while let Some(result) = sessions.try_join_next() {
             match result {
@@ -634,10 +599,20 @@ where
                 match accepted {
                     Ok(mut session) => {
                         observe::emit(observe::server_route(observe::RoutePath::Native));
+                        let peer = session.peer_id();
+                        places.retain(|(_, task)| !task.is_finished());
+                        let held = places.iter().filter(|(key, _)| *key == peer).count();
+                        if held >= MAX_SESSIONS_PER_KEY {
+                            eprintln!(
+                                "{program}: rejected/failed session: \
+                                 over the live-session limit of its key"
+                            );
+                            continue 'run;
+                        }
                         let mut stop = stop_receiver.clone();
                         let after_serve = after_serve.clone();
                         let budget = options.serving_budget.clone();
-                        sessions.spawn(async move {
+                        let task = sessions.spawn(async move {
                             let stop = async move {
                                 if *stop.borrow() { return; }
                                 let _ = stop.changed().await;
@@ -651,6 +626,7 @@ where
                             after_serve().await;
                             result
                         });
+                        places.push((peer, task));
                     }
                     Err(shaar::network::NetworkError::Closed) => break 'run Err("SDK endpoint closed unexpectedly".into()),
                     Err(error) => eprintln!("{program}: rejected/failed session: {error}"),

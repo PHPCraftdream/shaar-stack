@@ -15,6 +15,7 @@ mod lease;
 pub(crate) mod control;
 
 pub(crate) use lease::ControlLease;
+pub use lease::MAX_SESSIONS_PER_KEY;
 pub(in crate::network) use lease::Registry;
 pub(crate) use lease::SessionLease;
 
@@ -166,7 +167,23 @@ impl Session {
     /// The transport close is idempotent, so the Drop close does not replace the
     /// access-denied code.
     pub(crate) fn deny(self) {
-        self.connection.close(VarInt::from_u32(ACCESS_DENIED), b"");
+        self.turn_away(ACCESS_DENIED);
+    }
+
+    /// Refuses this session without a denial: the peer may come again.
+    pub(crate) fn refuse(self) {
+        self.turn_away(0);
+    }
+
+    /// Closes with `code` and releases the lease and the permit at once; a hit endpoint
+    /// stays attached until the close frame has left.
+    fn turn_away(mut self, code: u32) {
+        self.connection.close(VarInt::from_u32(code), b"");
+        let owner = self.owner.take();
+        drop(self);
+        if let Some(owner) = owner {
+            owner.close_after_flush();
+        }
     }
 
     /// Waits for an eligible Native path before a negotiated session is published as Native.
