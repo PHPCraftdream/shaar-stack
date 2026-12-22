@@ -146,6 +146,51 @@ fn dials(net: &GatedNet) -> usize {
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_address_saved_as_paused_dials_nobody_by_itself() {
+    let net = GatedNet::default();
+    let keys = Arc::<TestKeys>::default();
+    let journal = Arc::<TestJournal>::default();
+    let mut model = saved_addresses(&keys, &[(1, "Home", RunState::Paused)]).await;
+    befriend(&mut model, 1, 1, &[key(44, 3)], TrustState::Accepted);
+    save(&journal, &model);
+    let mut app = boot(&net, keys, journal);
+    settle().await;
+    agree(&mut app, &net, &[Paused]).await;
+    tokio::time::sleep(RETRY_FIRST).await;
+    assert_eq!(dials(&net), 0);
+
+    // What the user does still dials.
+    app.ask(Action::ConversationPage {
+        address_id: page_id("1"),
+        contact_id: bridge::ContactId::from(ContactId::new(1)),
+        before: None,
+    })
+    .await;
+    assert_eq!(dials(&net), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_open_host_serves_before_the_resume_of_its_start_returns() {
+    let net = GatedNet::default();
+    let (mut app, _, _) = with_contacts(&net).await;
+    net.publishes.shut();
+    let (id, events) = app.ask(start("1")).await;
+    assert_eq!(events, [listed(id, home(Starting)), pushed(home(Serving))]);
+    assert_eq!(dials(&net), 1, "its contacts are dialed");
+
+    // The user may pause while the record is still on its way.
+    let (id, events) = app.ask(pause("1")).await;
+    assert_eq!(events, [listed(id, home(Paused))]);
+    net.publishes.open();
+    assert!(
+        app.quiet().await.is_empty(),
+        "the overtaken resume says nothing"
+    );
+    agree(&mut app, &net, &[Paused]).await;
+    assert_eq!(dials(&net), 1, "and dials nobody");
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_pause_left_behind_by_a_failed_resume_still_dials() {
     let net = GatedNet::default();
     let (mut app, _, _) = with_contacts(&net).await;

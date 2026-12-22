@@ -51,6 +51,8 @@ pub(super) struct GatedNet {
     pub(super) loads: Gate,
     pub(super) starts: Gate,
     pub(super) toggles: Gate,
+    /// Holds a resume back after its host has opened, as publishing the record does.
+    pub(super) publishes: Gate,
     pub(super) joins: Gate,
     /// While true, a toggle and a join fail.
     pub(super) broken: Arc<AtomicBool>,
@@ -172,7 +174,14 @@ impl Host for GatedHost {
 
     async fn resume(&self) -> Result<(), ControlError> {
         self.net.toggle_gate().await?;
-        self.inner.resume().await
+        self.inner.resume().await?;
+        self.net.publishes.pass().await;
+        // As the SDK answers a resume that a pause has overtaken.
+        let serving = *self.inner.status().borrow();
+        if serving == ServingState::Paused {
+            return Err(ControlError::Superseded);
+        }
+        Ok(())
     }
 
     async fn join(self) -> Result<(), SdkError> {

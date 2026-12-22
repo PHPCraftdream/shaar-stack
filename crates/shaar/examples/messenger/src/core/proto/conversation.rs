@@ -51,7 +51,7 @@ pub enum ConversationEvent {
     /// The peer's Hello claim; display it, never trust it implicitly.
     PeerHello(Hello),
     /// A new incoming text, already de-duplicated. It is acknowledged only after
-    /// [`Conversation::confirm_stored`].
+    /// [`Conversation::confirm_stored`]; until then a later stream delivers it again.
     Text(TextMessage),
     /// The peer acknowledged delivery of one of our texts.
     Received(MessageId),
@@ -127,6 +127,8 @@ struct SeenEntry {
     stored: bool,
     /// A read mark refused for room, which the next connect sends.
     owed: bool,
+    /// Delivered on the current stream.
+    reported: bool,
 }
 
 /// Pure conversation state: bounded outbox, resend flags, duplicate window and control queue.
@@ -240,6 +242,7 @@ impl Conversation {
         self.control
             .push_back(Frame::Hello(self.local_hello.clone()));
         for entry in &mut self.seen {
+            entry.reported = false;
             entry.read |= std::mem::take(&mut entry.owed);
             if entry.stored && entry.read {
                 self.control.push_back(Frame::Read(entry.id));
@@ -381,9 +384,11 @@ impl Conversation {
                 }
                 let id = message.id();
                 if let Some(index) = self.seen.iter().position(|entry| entry.id == id) {
-                    // The confirmation of one not yet stored acknowledges it.
+                    // One not yet stored is not acknowledged, and whoever got it may have
+                    // dropped it: it is delivered again, once a stream.
                     if !self.seen[index].stored {
-                        return Ok(None);
+                        let told = std::mem::replace(&mut self.seen[index].reported, true);
+                        return Ok((!told).then(|| ConversationEvent::Text(message)));
                     }
                     let already_read = self.seen[index].read;
                     let needed = if already_read { 2 } else { 1 };
@@ -407,6 +412,7 @@ impl Conversation {
                     read: false,
                     stored: false,
                     owed: false,
+                    reported: true,
                 });
                 Ok(Some(ConversationEvent::Text(message)))
             }

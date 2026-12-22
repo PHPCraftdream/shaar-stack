@@ -286,20 +286,47 @@ impl<E: Env> Owner<E> {
         let serving = *status.borrow();
         self.lifecycle.hosts.insert(address, host);
         self.sessions.keep_identity(address, identity);
-        let stage = Stage::Up { toggling: false };
+        let stage = Stage::Up {
+            toggle: 0,
+            busy: false,
+        };
         self.lifecycle.live.insert(address, Live { epoch, stage });
-        self.spawn(ending(status), move |owner: &mut Self, ()| {
+        self.spawn(ending(status.clone()), move |owner: &mut Self, ()| {
             owner.host_ended(address, epoch);
         });
         self.reconcile_admitted(address, admitted);
         let found = self.model.address(address);
         if found.is_some_and(|found| found.wanted() == RunState::Running) {
-            // The page shows the start until the resume is over.
+            // The page shows the start until the host opens, which is before its record
+            // is published and the resume returns.
             self.spawn_toggle(address, false);
+            self.spawn(opening(status), move |owner: &mut Self, ()| {
+                owner.host_opened(address, epoch);
+            });
         } else if serving == ServingState::Paused {
+            // A paused address dials nobody by itself.
             self.show_serving(address, serving);
         }
-        self.wake_address(address);
+    }
+
+    /// The start's resume has opened the host: it serves, and the user may pause it.
+    fn host_opened(&mut self, address: AddressId, epoch: u64) {
+        let found = self.model.address(address);
+        if found.is_none_or(|found| found.serving() != ServingState::Starting) {
+            return;
+        }
+        match self.lifecycle.live.get_mut(&address) {
+            Some(Live {
+                epoch: now,
+                stage: Stage::Up { busy, .. },
+            }) if *now == epoch => *busy = false,
+            _ => return,
+        }
+        let host = self.lifecycle.hosts.get(&address);
+        if host.is_some_and(|host| *host.status().borrow() == ServingState::Serving) {
+            self.show_serving(address, ServingState::Serving);
+            self.wake_address(address);
+        }
     }
 
     /// A start that failed or was refused: the address stays down until the user asks again.
@@ -372,7 +399,9 @@ impl<E: Env> Owner<E> {
         };
         self.set_wanted(address, wanted);
         self.observe_serving(address, serving);
-        if !pause {
+        if pause {
+            self.calm_address(address);
+        } else {
             self.wake_address(address);
         }
         self.output.reply(ticket, Reply::Addresses);
@@ -383,8 +412,10 @@ impl<E: Env> Owner<E> {
         let Some(host) = self.lifecycle.hosts.get(&address).cloned() else {
             return false;
         };
+        self.lifecycle.toggles += 1;
+        let id = self.lifecycle.toggles;
         match self.lifecycle.stage_mut(address) {
-            Some(Stage::Up { toggling }) if !*toggling => *toggling = true,
+            Some(Stage::Up { toggle, busy }) if !*busy => (*toggle, *busy) = (id, true),
             _ => return false,
         }
         let status = host.status();
@@ -402,15 +433,17 @@ impl<E: Env> Owner<E> {
                     .and_then(|error| ErrorCode::try_from(&error).ok())
             },
             || Some(ErrorCode::Internal),
-            move |owner: &mut Self, failed| owner.toggle_done(address, pause, failed),
+            move |owner: &mut Self, failed| owner.toggle_done(address, id, pause, failed),
         );
         true
     }
 
     /// The page then shows what the host does.
-    fn toggle_done(&mut self, address: AddressId, pause: bool, failed: Option<ErrorCode>) {
+    fn toggle_done(&mut self, address: AddressId, id: u64, pause: bool, failed: Option<ErrorCode>) {
         match self.lifecycle.stage_mut(address) {
-            Some(Stage::Up { toggling }) => *toggling = false,
+            // A later one overtook it and speaks for the host.
+            Some(Stage::Up { toggle, .. }) if *toggle != id => return,
+            Some(Stage::Up { busy, .. }) => *busy = false,
             // The call held the host of an address that was stopped meanwhile.
             _ => return self.join_if_idle(address),
         }
@@ -420,13 +453,16 @@ impl<E: Env> Owner<E> {
         let serving = *host.status().borrow();
         // A host that ends is its watcher's business, and so is its refusal.
         if matches!(serving, ServingState::Serving | ServingState::Paused) {
+            let found = self.model.address(address);
+            let starting = found.is_some_and(|found| found.serving() == ServingState::Starting);
             self.show_serving(address, serving);
             if let Some(code) = failed {
                 self.output.error(code);
             }
-            // Its contacts could not be dialed while it was on its way up. Not after a
-            // pause: a dial would show them that the user is here.
-            if !pause {
+            // The contacts of a start were not dialed while it was on its way up. A user's
+            // resume has woken them already, and a pause wakes nobody: a dial would show
+            // them that the user is here.
+            if starting && !pause {
                 self.wake_address(address);
             }
         }
@@ -533,6 +569,14 @@ fn known_address(model: &Model, id: &bridge::AddressId) -> Result<AddressId, Err
         return Err((&ModelError::UnknownAddress(address)).into());
     }
     Ok(address)
+}
+
+/// Waits until a paused host opens, or ends.
+async fn opening(mut status: watch::Receiver<ServingState>) {
+    // A closed watch is a host that is gone.
+    let _ = status
+        .wait_for(|state| !matches!(state, ServingState::Starting | ServingState::Paused))
+        .await;
 }
 
 /// Waits until a host begins to end, or is gone.

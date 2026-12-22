@@ -208,8 +208,22 @@ impl<E: Env> Owner<E> {
         if let Some(record) = record {
             self.append(vec![record]);
         }
+        // An id of one of ours holds nothing of the peer's: nothing to confirm.
+        let held = self.history.entry(conversation, id);
+        let Some(held) = held.filter(|held| held.direction == MessageDirection::Incoming) else {
+            return;
+        };
+        let read = !new && held.state == DeliveryState::Read;
         // Also for a text held already: its sender may have seen no acknowledgement.
         self.sessions.confirm_later(contact, self.revision, id);
+        // Read while no conversation knew the text, as after a restart: told again.
+        if read {
+            let receipts = self.messages.receipts.entry(contact).or_default();
+            if receipts.len() < DEDUP_WINDOW && !receipts.contains(&id) {
+                receipts.push_back(id);
+            }
+            self.receipts_ready(contact);
+        }
         if new && self.output.watched.contains(&chat) {
             self.output.pages.insert(chat);
         }

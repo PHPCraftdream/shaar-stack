@@ -2,9 +2,10 @@
 
 use std::io;
 use std::pin::Pin;
+use std::sync::Mutex;
 use std::task::{Context, Poll};
 
-use shaar::{AccessError, ControlError, SdkError};
+use shaar::{AccessError, ControlError};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use super::*;
@@ -38,8 +39,14 @@ impl AsyncWrite for Broken {
     }
 }
 
-/// A host whose dials and releases panic.
-struct BrokenHost;
+/// The keys a host was asked to release.
+type Released = Arc<Mutex<Vec<PeerKey>>>;
+
+/// A host whose dials panic, and whose releases panic or are recorded.
+struct BrokenHost {
+    release_panics: bool,
+    released: Released,
+}
 
 impl Dialer for BrokenHost {
     type Stream = Broken;
@@ -48,8 +55,10 @@ impl Dialer for BrokenHost {
         panic!("the scripted panic of an open")
     }
 
-    async fn release(&self, _: PeerKey) -> Result<(), SdkError> {
-        panic!("the scripted panic of a release")
+    async fn release(&self, key: PeerKey) -> Result<(), SdkError> {
+        assert!(!self.release_panics, "the scripted panic of a release");
+        self.released.lock().expect("the lock").push(key);
+        Ok(())
     }
 }
 
@@ -110,8 +119,8 @@ type Broke = (
     MemoryClock,
 );
 
-/// An owner whose address is up and serving on a broken host.
-async fn broken() -> Owner<Broke> {
+/// An owner whose address is up and serving on a broken host, and what it released.
+async fn broken(release_panics: bool) -> (Owner<Broke>, Released) {
     let journal = MemoryJournal::default();
     journal.append(vec![Record::Model(model().snapshot())]);
     let saved = journal.load().await;
@@ -132,14 +141,19 @@ async fn broken() -> Owner<Broke> {
         serving: ServingState::Serving,
     };
     owner.model.apply(serving).expect("the command applies");
-    owner.lifecycle.hosts.insert(HOME, Arc::new(BrokenHost));
+    let released = Released::default();
+    let host = BrokenHost {
+        release_panics,
+        released: Arc::clone(&released),
+    };
+    owner.lifecycle.hosts.insert(HOME, Arc::new(host));
     owner.sessions.keep_identity(HOME, identity(0x71));
-    owner
+    (owner, released)
 }
 
 /// Takes the results of every call.
 async fn finish(owner: &mut Owner<Broke>) {
-    while let Some(done) = owner.calls.join_next().await {
+    while let Some(done) = bounded(owner.calls.join_next()).await {
         owner.finish(done);
     }
 }
@@ -150,19 +164,21 @@ fn idle(owner: &Owner<Broke>) -> bool {
 }
 
 #[tokio::test]
-async fn a_walk_that_panics_is_retried() {
-    let mut owner = broken().await;
+async fn a_walk_that_panics_frees_the_keys_and_is_retried() {
+    let (mut owner, released) = broken(false).await;
     owner.wake_talk(BOB);
     assert!(!idle(&owner));
     finish(&mut owner).await;
     assert!(idle(&owner));
     assert!(owner.sessions.next_due().is_some());
+    let released = released.lock().expect("the lock");
+    assert_eq!(*released, [PeerKey::of(&identity(0x72))]);
 }
 
 #[tokio::test]
 async fn a_release_that_panics_frees_the_contact() {
-    let mut owner = broken().await;
-    owner.release(BOB, HOME, PeerKey::of(&identity(0x72)));
+    let (mut owner, _) = broken(true).await;
+    owner.release(BOB, HOME, vec![PeerKey::of(&identity(0x72))]);
     assert!(!idle(&owner));
     finish(&mut owner).await;
     assert!(idle(&owner));
@@ -170,7 +186,7 @@ async fn a_release_that_panics_frees_the_contact() {
 
 #[tokio::test]
 async fn a_session_that_panics_ends_without_its_conversation() {
-    let mut owner = broken().await;
+    let (mut owner, _) = broken(false).await;
     owner.admit(Inbound {
         address: HOME,
         peer: PeerKey::of(&identity(0x72)),

@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering::SeqCst;
 
 use super::super::scripted::ScriptNet;
 use super::super::{App, TestJournal, within};
-use super::{Side, boot, friends, pushed, send, shown, view};
+use super::{Side, boot, friends, opens, pushed, send, shown, view};
 use crate::bridge::{Action, MessageDirection, MessageState};
 use crate::core::contacts::ConversationId;
 use crate::core::proto::RETRY_FIRST;
@@ -85,8 +85,10 @@ async fn a_receiver_that_lost_its_journal_acknowledges_nothing() {
     net.sever();
     a.app.quiet().await;
     b.app.quiet().await;
+    let dialed = opens(&net);
     tokio::time::sleep(RETRY_FIRST).await;
     pushed(&a.app.quiet().await, &[]);
+    assert!(opens(&net) > dialed, "a new stream was dialed");
     assert_eq!(shown(&mut a.app).await, [view(1, Outgoing, Queued)]);
     assert_eq!(shown(&mut b.app).await, [view(1, Incoming, Delivered)]);
 }

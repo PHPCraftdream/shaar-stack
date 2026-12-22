@@ -3,6 +3,7 @@
 //! to a sender only once the text is saved.
 
 mod acks;
+mod policy;
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering::SeqCst;
@@ -299,15 +300,12 @@ async fn a_read_made_while_the_link_is_down_arrives_with_the_next_stream() {
 
     let dialed = opens(&net);
     b.app.ask(read(1)).await;
-    tokio::time::sleep(2 * RETRY_FIRST).await;
     assert_eq!(opens(&net), dialed, "a read mark dials nobody");
 
-    let (_, events) = a.app.ask(send(2)).await;
-    pushed(&events, &[(1, Read), (2, Delivered)]);
-    assert_eq!(
-        shown(&mut a.app).await,
-        [view(1, Outgoing, Read), view(2, Outgoing, Delivered)]
-    );
+    // The one dial of a lost session brings it back.
+    tokio::time::sleep(RETRY_FIRST).await;
+    pushed(&a.app.quiet().await, &[(1, Read)]);
+    assert_eq!(shown(&mut a.app).await, [view(1, Outgoing, Read)]);
 }
 
 #[tokio::test(start_paused = true)]
