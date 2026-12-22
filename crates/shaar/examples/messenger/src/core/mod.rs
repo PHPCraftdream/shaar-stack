@@ -8,6 +8,8 @@ mod model_tests;
 
 use std::fmt;
 
+pub mod proto;
+
 /// Shortest allowed display name, counted in characters after trimming.
 pub const DISPLAY_NAME_MIN: usize = 1;
 /// Longest allowed display name, counted in characters after trimming.

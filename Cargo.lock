@@ -4451,6 +4451,7 @@ dependencies = [
  "serde",
  "serde_json",
  "shaar",
+ "tokio",
 ]
 
 [[package]]
