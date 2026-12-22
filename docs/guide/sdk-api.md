@@ -777,10 +777,10 @@ over it is denied meanwhile. The binding then goes, after a second in which the
 close frames leave, and the key's later dials meet silence. A datagram whose send was already under way when the call
 was made may still leave. On a Server with a pinned relay the key's relay carrier
 link still comes up, because the carrier admits the peers it was built with; every
-handshake on that link is refused. Allowing the key again serves it again:
-punching by the places as they then stand, the rest through what was built at the
-start. (The relay carrier link and the allowing again on a pinned relay: written,
-not yet run.)
+handshake on that link is refused. Allowing the key again serves it again through
+what was built at the start, punching included (a relay-less Server punches by the
+places as they then stand). (The relay carrier link and the allowing again on a
+pinned relay: written, not yet run.)
 
 A paused Server looks to a client like an unknown or removed key: it refuses new
 sessions with the same access-denied close code and adds no wire message, ALPN
