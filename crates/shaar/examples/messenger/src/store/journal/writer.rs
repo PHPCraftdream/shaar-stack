@@ -27,17 +27,11 @@ use super::{Batch, CodecError, Mirror};
 use crate::runtime::data::{Journal, Record, Revision, Saved, StoreError};
 use crate::store::disk::Disk;
 use crate::store::keys::FileKeys;
-use crate::store::vault::{OpenError, Unlocked};
+use crate::store::vault::OpenError;
 use crate::store::{Opened, Store};
 
 /// Appended bytes under which the size alone never compacts (4 MiB).
 const COMPACT_FLOOR: u64 = 4 * 1024 * 1024;
-
-/// Writes the empty journal of a new store; for the closure of
-/// [`vault::create`](crate::store::vault::create). Blocks.
-pub fn initialize<D: Disk>(disk: &D, unlocked: &Unlocked<D::Lock>) -> Result<(), OpenError> {
-    Ok(slots::initialize(disk, &Sealer::new(unlocked))?)
-}
 
 impl<D: Disk> Store<D>
 where

@@ -15,7 +15,7 @@ pub(in crate::store) mod slots;
 mod writer;
 
 pub use delta::{Changes, Mirror};
-pub use writer::{FileJournal, initialize};
+pub use writer::FileJournal;
 
 use std::fmt;
 

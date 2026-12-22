@@ -23,7 +23,6 @@ use crate::runtime::data::{History, Journal, KeyStore, Record, Revision, Saved, 
 use crate::store::Store;
 use crate::store::disk::memory::{Entries, MemoryDisk, Unsynced};
 use crate::store::disk::{Disk, DiskFile, Name};
-use crate::store::journal;
 use crate::store::journal::frame::WORDS;
 use crate::store::journal::slots::{self, Sealer};
 use crate::store::vault::{self, OpenError};
@@ -36,15 +35,11 @@ async fn within<T>(step: impl Future<Output = T>) -> T {
 
 /// A new store without a password on `disk`, with its empty journal.
 fn create<D: Disk + Clone>(disk: &D) -> Store<D> {
-    let unlocked = vault::create(disk, None, CHEAP, |unlocked| {
-        journal::initialize(disk, unlocked)
-    })
-    .unwrap();
-    Store::new(disk.clone(), unlocked)
+    Store::create(disk.clone(), None, CHEAP).unwrap()
 }
 
 fn reopen<D: Disk + Clone>(disk: &D) -> Store<D> {
-    Store::new(disk.clone(), vault::unlock(disk, None).unwrap())
+    Store::unlock(disk.clone(), None).unwrap()
 }
 
 fn message(conversation: u64, number: u64, text: &str) -> Record {
