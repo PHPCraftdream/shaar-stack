@@ -119,6 +119,10 @@ record per live address; redirecting contacts per address 64/256; contacts per r
   while `Paused` and return `Closed` after `Stopping` or `Stopped`. Two limits remain: on a Server with a network, a
   key added at run time is served over native QUIC only until a restart; a removed key keeps its start-time punch
   worker and Yggdrasil binding until the Server stops [security review].
+  L3c-1a (written, not yet run) lifts the composed limit from 16 to 256 allowed keys and gives punch, Yggdrasil and the
+  relay carrier to 16 fallback places; a key without a place has native QUIC and the control channel only, and a punch
+  or Yggdrasil dial of it times out without a typed refusal. A host that prepares a new address should therefore put
+  its contacts into the Server's start list. Removal at once on punch and Ping and naming the places are L3c-1b.
 - L4 control ALPN, on-demand proof, idempotent confirmation [security review]. L4a (transport and wire) is delivered.
   L4b (server side: `Offered` and `Moved`, the proof on demand, the durable confirmation hook, restore before start) is
   written, not yet run. L4c (client side: `Peer::ask_rotation` and `Peer::accept_rotation`, the proof checks, the

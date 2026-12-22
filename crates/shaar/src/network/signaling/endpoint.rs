@@ -316,7 +316,8 @@ impl SignaledEndpoint {
     }
 
     /// Binds composed native IPv4 plus optional IPv6 using the caller's immutable allowlist
-    /// backing, preserving that exact storage in native authentication.
+    /// backing, preserving that exact storage in native authentication; the carrier
+    /// admits only the keys that hold a fallback place.
     /// cancel-safe: NO — cancellation does not prove joined backend destruction.
     pub(crate) async fn bind_composed_with_allowlist(
         identity: &Identity,
@@ -325,7 +326,11 @@ impl SignaledEndpoint {
         limits: Limits,
         slots: Option<AdmissionSlots>,
     ) -> Result<Self, NetworkError> {
-        let peers: Vec<PublicKey> = allowlist.keys().map(PeerKey::to_iroh).collect();
+        let peers: Vec<PublicKey> = allowlist
+            .places()
+            .into_iter()
+            .map(PeerKey::to_iroh)
+            .collect();
         Self::bind_configured(
             identity,
             NativeBind::Composed,
@@ -353,7 +358,11 @@ impl SignaledEndpoint {
         limits: Limits,
         slots: Option<AdmissionSlots>,
     ) -> Result<Self, NetworkError> {
-        let peers: Vec<PublicKey> = allowlist.keys().map(PeerKey::to_iroh).collect();
+        let peers: Vec<PublicKey> = allowlist
+            .places()
+            .into_iter()
+            .map(PeerKey::to_iroh)
+            .collect();
         Self::bind_configured(
             identity,
             NativeBind::Single(native),

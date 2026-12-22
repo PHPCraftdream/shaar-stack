@@ -85,10 +85,12 @@ impl ServerControl {
     /// `Reserved`; a full table is `KeyLimit { limit }`; after `Stopping` or
     /// `Stopped` the call is `Closed`. Works while `Paused`.
     ///
-    /// On a Server with a network, a key added at run time is served over
-    /// native QUIC only until a restart: the signaling carrier, relay-punch
-    /// router, punch and spray channels and the Yggdrasil payload bindings
-    /// were built once from the builder's start list.
+    /// On a Server with a network, a key added at run time has native QUIC and
+    /// the control channel only until a restart: the signaling carrier,
+    /// relay-punch router, punch and spray channels and the Yggdrasil payload
+    /// bindings were built once, for the at most 16 start keys that held a
+    /// place. So has a start key without a place. A punch or Yggdrasil dial of
+    /// such a key gets no typed refusal, only a timeout.
     /// cancel-safe: N/A — the change commits before the call returns.
     pub fn allow_key(&self, key: PeerKey) -> Result<(), AccessError> {
         self.open_table()?;

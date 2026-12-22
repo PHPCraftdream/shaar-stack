@@ -291,7 +291,6 @@ async fn run_configured_inner(
     // helper as `attach_server_budget`), so nothing is attached here — the
     // identity registers exactly once.
     if config.network().is_some() {
-        test_support::check_composed_limit(&keys, shaar::startup::MAX_STARTUP_APP_PEERS)?;
         let fallback = match config.fallback() {
             Fallback::Standby => "standby",
             Fallback::Signal => "signal",

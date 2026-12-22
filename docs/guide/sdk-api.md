@@ -394,11 +394,36 @@ the configuration file), so the application stores its own contact list and
 re-applies its changes after every start.
 
 Two limits are deliberate: (a) on a Server with a network, a key added at run
-time is served over native QUIC only until a restart — the signaling carrier,
-relay-punch router, punch and spray channels and the Yggdrasil payload bindings
-were built once from the builder's start list; (b) a removed key loses its
-sessions at once with `CloseLive` and gets no new one, but what was built for it
-at the start (the parts listed in (a)) lives until the Server stops.
+time, and a start key without a fallback place (below), is served over native
+QUIC and the control channel only; (b) a removed key loses its sessions at once
+with `CloseLive` and gets no new one, but what was built for it at the start
+(punch worker, Yggdrasil binding, carrier entry) lives until the Server stops.
+
+#### Fallback places
+
+Written, not yet run.
+
+A Server with a network allows up to 256 keys, as a Direct Server does, but it
+builds hole punching, Yggdrasil standby and the relay-pinned signaling carrier
+for at most **16** of them: the keys that hold a *place* when it starts. The
+places go to the start list in ascending public-key order; a contact restored as
+moved comes last and a refused key holds none. The application cannot choose them
+yet, and nothing a remote peer does changes them.
+
+A key **without a place** is a start key beyond those 16, or **any key added while
+the Server runs**, also when a place is free or has just been freed. It connects
+over native QUIC only, so only when the Server's address is reachable directly (a
+public address or a router mapping); the control channel and rotation work there
+too. Coordinated punching, the birthday trial, Yggdrasil standby and the relay
+carrier do not serve it. It is **not told so**: there is no typed refusal, its
+punch or Yggdrasil dial is dropped and **ends in a timeout**. Behind a NAT with no
+mapping it cannot connect at all.
+
+A restart hands out the places again from the new start list and drops the live
+sessions; the application decides when. A Server started with an empty list builds
+no Yggdrasil payload endpoint and no punch responder, so every key added later is
+native only. A change made while the Server is still starting may reach one of
+these parts and not another; do not rely on either outcome.
 
 A paused Server looks to a client like an unknown or removed key: it refuses new
 sessions with the same access-denied close code and adds no wire message, ALPN
@@ -864,7 +889,7 @@ This layer is a supported lower-layer choice for embedding the composed roles di
 2. `run(&mut Pin<&mut impl Future<Output = ()>>).await`: serves until the supplied shutdown future completes (`Ok`) or a terminal error occurs (`Err(StartupError)`).
 3. `shutdown().await`: joined, ordered close; call it after `run` returns on every path, including errors. Dropping a role is only a best-effort fallback.
 
-`RoleOptions::default()` carries the path-policy tuning described in [operations.md](operations.md#path-modes). The roles are not `Send`. `ServerRole::with_stream_budget(budget)` returns `Result<Self, BudgetError>` and checks that the opaque registration belongs to this Server's identity immediately; a registration for another identity returns `BudgetError::IdentityMismatch` before start I/O. A role built by `ServerRole::new` already attaches the configuration budget and does not need this method. The public `attach_server_budget` hook is for the separate direct/config-file serving path, not an additional step for `ServerRole::new`; matching same-identity, same-weight registrations do not inherently conflict, while a conflicting live weight does. See [Program-wide stream budget](#program-wide-stream-budget) for the SDK builder and config-file attachment paths. Server `Limits` of 32 and a client `Limits` of 1 mirror the binaries. `StartupError` variants are listed with their messages in [operations.md](operations.md#error-messages-and-recovery); most errors name stages and fields, never values (`TooManyAppPeers` includes the numeric count), and the table is not an exhaustive enum reference (it also omits, for example, `InvalidPolicy`, `BootstrapUnresolved` and `BootstrapDns`). `TooManyAppPeers` reports the raw entries supplied to preflight (`raw application-peer entries: <N> exceeds the composed startup bound of 16`); the facade deduplicates peer lists before preflight, so this 16-key cap is on distinct keys. The facade allowlist builder accepts at most 256 inputs before deduplication. A Yggdrasil key-in-use failure is also reported; the binaries append `; joined close failed: <error>` when the shutdown that follows a primary error also fails (the facade returns the primary error alone). Exact display texts of the startup errors include `path policy configuration rejected` (`InvalidPolicy`), ``no bootstrap host of `network.mainline.bootstrap` could be resolved`` (`BootstrapUnresolved`), and `Yggdrasil start failed: key already in use by a live transport` (`Ygg(YggStartFailure::KeyInUse)`).
+`RoleOptions::default()` carries the path-policy tuning described in [operations.md](operations.md#path-modes). The roles are not `Send`. `ServerRole::with_stream_budget(budget)` returns `Result<Self, BudgetError>` and checks that the opaque registration belongs to this Server's identity immediately; a registration for another identity returns `BudgetError::IdentityMismatch` before start I/O. A role built by `ServerRole::new` already attaches the configuration budget and does not need this method. The public `attach_server_budget` hook is for the separate direct/config-file serving path, not an additional step for `ServerRole::new`; matching same-identity, same-weight registrations do not inherently conflict, while a conflicting live weight does. See [Program-wide stream budget](#program-wide-stream-budget) for the SDK builder and config-file attachment paths. Server `Limits` of 32 and a client `Limits` of 1 mirror the binaries. `StartupError` variants are listed with their messages in [operations.md](operations.md#error-messages-and-recovery); most errors name stages and fields, never values (`TooManyAppPeers` includes the numeric count), and the table is not an exhaustive enum reference (it also omits, for example, `InvalidPolicy`, `BootstrapUnresolved` and `BootstrapDns`). `TooManyAppPeers` reports the raw entries supplied to preflight (`raw application-peer entries: <N> exceeds the composed startup bound of 256`); the facade deduplicates peer lists before preflight, and its allowlist builder accepts at most 256 inputs before deduplication, so a facade Server does not reach this bound. Of the allowed keys at most 16 hold a [fallback place](#fallback-places). A Yggdrasil key-in-use failure is also reported; the binaries append `; joined close failed: <error>` when the shutdown that follows a primary error also fails (the facade returns the primary error alone). Exact display texts of the startup errors include `path policy configuration rejected` (`InvalidPolicy`), ``no bootstrap host of `network.mainline.bootstrap` could be resolved`` (`BootstrapUnresolved`), and `Yggdrasil start failed: key already in use by a live transport` (`Ygg(YggStartFailure::KeyInUse)`).
 
 Multi-instance use from one process is source-verified by the in-crate test fixture: it composes two independently keyed Servers (distinct Server identities and distinct per-Client allowlists, services and handle lifetimes) in a single process against a shared bootstrap, and a duplicate start with a live composed identity is refused with `Yggdrasil start failed: key already in use by a live transport`. This fixture does not prove detached composed or key-only discovery across processes.
 

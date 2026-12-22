@@ -76,7 +76,7 @@ If something fails, [operations.md](operations.md#error-messages-and-recovery) m
 
 ## Quick start: composed (key-only client)
 
-Same keys and allowlist (at most 16 allowlisted clients in this shape). In addition you provide: 1 to 4 Mainline bootstrap entries (numeric IPv4 endpoints or DNS `host:port` names) and 1 to 4 Yggdrasil peer URIs; a libp2p relay pair is optional. `init` writes public bootstrap and Yggdrasil defaults, so you need not type them; nothing public has been tried beyond the recorded smokes.
+Same keys and allowlist (at most 256 entries; hole punching and Yggdrasil fallback serve only 16 of the clients, the others need a directly reachable Server: see [operations.md](operations.md#allowlist-server)). In addition you provide: 1 to 4 Mainline bootstrap entries (numeric IPv4 endpoints or DNS `host:port` names) and 1 to 4 Yggdrasil peer URIs; a libp2p relay pair is optional. `init` writes public bootstrap and Yggdrasil defaults, so you need not type them; nothing public has been tried beyond the recorded smokes.
 
 1. Server: [`examples/server-composed.ktav`](examples/server-composed.ktav) with your values, `fallback: standby` or `signal`. Start it; read `public_key=` from its stdout line `bound=<ip:port> public_key=<hex>` (also on its stderr startup line).
 2. Client: [`examples/client-composed.ktav`](examples/client-composed.ktav) with `server: <that key>` and the same `network` section (no `server_address`). The client prints `listening=<ip:port>` on stdout once its local listener is bound (so `listen` may use port 0).
