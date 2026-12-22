@@ -1,6 +1,7 @@
 //! Two runtimes on a composed network of their own, with no address directory: a contact is
-//! dialed by its key alone, also after that key has changed. Which path carries a stream,
-//! native or Yggdrasil standby, is not asserted.
+//! dialed by its key alone, also after that key has changed. The two sides reach different
+//! Yggdrasil nodes, which are not connected, so neither the standby nor the punch signaling
+//! leads from one to the other: a delivery needs the addresses of the looked-up record.
 
 mod nodes;
 
@@ -14,7 +15,7 @@ use crate::bridge::Action;
 #[tokio::test]
 async fn two_runtimes_dial_by_key_alone_and_deliver_to_a_changed_key() {
     let nodes = Nodes::start().await;
-    let (home_a, home_b) = (Home::over(nodes.net()), Home::over(nodes.net()));
+    let (home_a, home_b) = (Home::over(nodes.net(0)), Home::over(nodes.net(1)));
     let (mut a, code_a) = served(&home_a).await;
     let (mut b, code_b) = served(&home_b).await;
     // A dial that finds no record waits out the retry pause.

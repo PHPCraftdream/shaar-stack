@@ -1,6 +1,7 @@
 // The attached lane on the real native stack (PDN-1): what it takes of A's one admission
-// pool while it dials, and its answer to a peer that refused it. Included into a module of
-// `attached_role_cases.rs`, so no inner doc comment is allowed here.
+// pool while it dials, its answer to a peer that refused it and what a removal by its own
+// side leaves. Included into a module of `attached_role_cases.rs`, so no inner doc comment
+// is allowed here.
 
 use tokio::net::UdpSocket;
 
@@ -332,4 +333,49 @@ async fn an_open_issued_as_the_native_path_dies_is_served_by_the_standby_in_time
     closed(a).await;
     closed(b).await;
     transit_closed(transit).await;
+}
+
+/// Turns red if a removal on the dialing side, without or with `CloseLive`, cuts the native
+/// session that its lane dialed or refuses the next stream over it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removal_by_the_dialing_side_leaves_the_native_session_of_its_lane() {
+    let key_a = PeerKey::of(&Identity::from_seed(attach_seed(0x85)));
+    let key_b = PeerKey::of(&Identity::from_seed(attach_seed(0x87)));
+    let (server_b, address_b) = direct_server(0x87, key_a).await;
+    let of_a = Allowlist::new(&[key_b]).expect("A's allowlist builds");
+    let table = of_a.clone();
+    let (mut role_a, config_a, transit_a, _bootstrap_a) =
+        start_live_role(0x85, 0x86, of_a, None).await;
+    let stack_a = role_a.attached_stack().expect("the attach stack");
+    let slots_a = role_a.admission_slots_for_tests().expect("A's pool");
+    let mut attached = started(stack_a, key_a, key_b, vec![address_b]).await;
+    // Kept sessions first; the second call asks to close those of the same key.
+    for close_live in [false, true] {
+        let opened = timeout(OPEN_BOUND, attached.open())
+            .await
+            .expect("the open answers within the bound")
+            .expect("the lane reaches B");
+        assert_eq!(opened.path(), StreamPath::Native);
+        let mut held = opened.into_stream();
+        table.remove(key_b, close_live).expect("A removes B");
+        held.write_all(b"held").await.expect("request write");
+        replied(held, key_a, "held").await;
+        assert_eq!(echoed(&attached, key_a).await, StreamPath::Native);
+        assert_eq!(slots_a.available_permits(), 3, "the one session stays");
+    }
+    stopped(&mut attached).await;
+    assert_eq!(slots_a.available_permits(), 4);
+    timeout(CLOSE_BUDGET, role_a.shutdown())
+        .await
+        .expect("A closes within the budget")
+        .expect("A closes cleanly");
+    assert_binds_released(&config_a);
+    timeout(CLOSE_BUDGET, server_b.shutdown())
+        .await
+        .expect("B closes within the budget")
+        .expect("B closes cleanly");
+    timeout(CLOSE_BUDGET, transit_a.close())
+        .await
+        .expect("transit A closes within the budget")
+        .expect("transit A closes cleanly");
 }
