@@ -493,10 +493,7 @@ impl Endpoint {
 
     /// Authenticates one completed handshake, routing by ALPN: control through the control channel, data through the session path.
     fn finish_inbound(&self, outcome: HandshakeOutcome) -> Result<Accepted, NetworkError> {
-        let connection = match outcome.connection {
-            Ok(connection) => connection,
-            Err(failure) => return Err(failure.into()),
-        };
+        let connection = outcome.connection?;
         let peer = PeerKey::from_iroh(connection.remote_id());
         if !self.allowlist.contains(&peer) {
             connection.close(VarInt::from_u32(ACCESS_DENIED), b"");
