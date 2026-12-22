@@ -2,7 +2,7 @@
 
 # Native publisher runtime tests
 
-This report describes source and authored coverage for the private `native_discovery` runtime. The loopback fixture sends real Mainline PUTs and observes actual receipts/cleanup; it uses no public network, observed/bound-address harvesting, synchronization sleeps, or synthetic success receipts. The changes do not add a public SDK API. The original source pass ran no build or tests. Later actual SDK CI `41812873830` at `d75d6a8` compiled and executed the selected suite on both OS: 77 passed, one deadline/recovery case failed. That failed run is not publisher or P09 acceptance. Corrected runtime `dc96f5a` passed all 78 selected cases on both OS in CI `41824086364`, with independently checked inventories and execution logs. The additional source-preservation change described below still needs fresh exact-SHA CI.
+This report describes source and authored coverage for the private `native_discovery` runtime. The loopback fixture sends real Mainline PUTs and observes actual receipts/cleanup; it uses no public network, observed/bound-address harvesting, synchronization sleeps, or synthetic success receipts. The changes do not add a public SDK API. The original source pass ran no build or tests. Later actual SDK CI `41812873830` at `d75d6a8` compiled and executed the selected suite on both OS: 77 passed, one deadline/recovery case failed. That failed run is not publisher or P09 acceptance. Corrected runtime `dc96f5a` passed all 78 selected cases on both OS in CI `41824086364`, with independently checked inventories and execution logs. The source-preservation change made after that run (unwired proposal files) has since been removed (task 47, below). The publication, lifetime, bounds and resolution cases are green on both OS in full CI run `48992505160` (`f148093`).
 
 ## Runtime contract and authored coverage
 
@@ -15,7 +15,7 @@ This report describes source and authored coverage for the private `native_disco
 - PUT packets carry the minimum of the original PUT deadline and any existing operation deadline; an earlier operation bound can shorten work but never restart or extend the original caller budget. This is a conservative shared-operation bound, not an independent full-lifetime guarantee. The deadline is an upper bound, not a guarantee of success within ten seconds.
 - Timestamp checks include overflow, `i64::MAX`, wall-plus-30-second ceiling, independent wall/monotonic bracket comparison, terminal catch-up, and no resume after rollback.
 
-Authored runtime tests are in `runtime/tests.rs` and its modules: `tests/fixture.rs`, `tests/publication.rs`, `tests/lifetime.rs`, and `tests/bounds.rs`. They cover signed initial publication and real acknowledgement, rejected PUT/local recovery, refresh signature/timestamp, requester cancellation, withdrawal/replacement, stale reply, deadline/cleanup/recovery, retained resources across close timeout/cancellation and eventual joins/socket rebind, and boundary cases. The native PUT-until-retry deadline test is at `.github/scripts/p2p/discovery/mainline/ci/ownership/tests/hostile_resource_tests/public_put_tests.rs`; the GET-preserves-scoped-packet test is at `.github/scripts/p2p/discovery/mainline/ci/resources/tests/lifecycle/lifecycle_tests/put_start_tests.rs`. Existing three-attempt 100/200-jitter coverage is preserved, not newly authored here. Shared-GET deadline coverage exercises actual expiry charged to the shared operation. This is authored source, not evidence that the tests were run. No active-DHT proof is claimed.
+Authored runtime tests are in `runtime/tests.rs` and its modules: `tests/fixture.rs`, `tests/publication.rs`, `tests/lifetime.rs`, and `tests/bounds.rs`. They cover signed initial publication and real acknowledgement, rejected PUT/local recovery, refresh signature/timestamp, requester cancellation, withdrawal/replacement, stale reply, deadline/cleanup/recovery, retained resources across close timeout/cancellation and eventual joins/socket rebind, and boundary cases. The native PUT-until-retry deadline test is at `.github/scripts/p2p/discovery/mainline/ci/ownership/tests/hostile_resource_tests/public_put_tests.rs`; the GET-preserves-scoped-packet test is at `.github/scripts/p2p/discovery/mainline/ci/resources/tests/lifecycle/lifecycle_tests/put_start_tests.rs`. Existing three-attempt 100/200-jitter coverage is preserved, not newly authored here. Shared-GET deadline coverage exercises actual expiry charged to the shared operation. In full CI run `48992505160` the runtime cases are green on both OS, and the Mainline lifecycle step, which includes both dependency-level files through its `actor::hostile_resource_tests::` and `actor::resource_tests::` prefixes, passed on both OS; that step fails unless every runnable case under its prefixes executes, and its per-case receipts are run artifacts, not job-log lines. No active-DHT proof is claimed.
 
 ## Parent integration status
 
@@ -25,7 +25,7 @@ That SHA did not contain this SDK runtime. The following original source-pass
 binding checklist describes the dependency capabilities already delivered; it is
 not runtime compilation or execution evidence:
 
-- Root exports: `OwnedPutAdmission`, `OwnedPutAdmissionError`, `OwnedPutCleanup`, `Observer`, `CleanupHold` (resource-level Rust exports are authored; generated crate-root exports remain a parent binding requirement).
+- Root exports: `OwnedPutAdmission`, `OwnedPutAdmissionError`, `OwnedPutCleanup`, `Observer`, `CleanupHold` (resource-level Rust exports are authored; the SDK now imports from the generated crate root and compiles in CI).
 - Copy `.github/scripts/p2p/discovery/mainline/ci/resources/socket/publication_observer.rs` to generated `src/publication_observer.rs`, and bind the `resource.rs` module path.
 - In actor completion hook, replace the current capture-tid/process/owned-note-response block with `actor.process_owned_publication_message(message, from)`. The wrapper processes and notes exactly once; do not change GET provenance.
 - At both socket receive `Response` and `Error` paths, change the ignored-stale receipt predicate from `is_expected_response` to `is_expected_owned_publication_response`. Record accepted response only after actor processing.
@@ -40,11 +40,10 @@ exercise this sampling contract. Controlled-clock samples and strict rollback
 checks remain unchanged. All three clock tests passed on both OS in the failed
 `d75d6a8` run; this does not certify the remaining runtime cases.
 
-The composed runtime remains private and awaits its existing P09 integration
-caller. The non-test dead-code expectation is limited to that unwired module;
-no public API or blanket lint suppression is added. Source parsing/formatting
-is not compilation. A previous graph proof cannot certify the changed SDK source;
-combined source-bound integration remains task #253.
+The composed runtime remains private to the crate. P09 was accepted at `b076458`
+(CI `41975114042`, both OS) and the startup composition now calls the runtime.
+The module keeps a non-test dead-code expectation for the parts that only tests use; no public API or blanket lint suppression is added. Source
+parsing/formatting is not compilation.
 
 ## Disposition of the original #246 contract files (task 47)
 
@@ -110,12 +109,13 @@ for actual held cleanup, releases it, then observes the cleanup barrier and real
 recovery publication. Recovery resumes normal Tokio time before UDP exchange;
 there are no synchronization sleeps, synthetic success receipts or relaxed errors.
 
-The setup repair passed at `dc96f5a`; the retained contract namespace is not new
-execution coverage. Existing Mainline retry/deadline and resource checks remain
+The setup repair passed at `dc96f5a`; the contract namespace retained then, since
+removed (task 47), was not execution coverage. Existing Mainline retry/deadline and resource checks remain
 separate obligations, without a frozen inventory. Independent
 record evidence and SDK regressions are already accepted under #263/#261; they do
-not prove this publisher's lifecycle. Full source-bound integration and production
-caller wiring remain #253. `Clean` means cleanup confirmed; `Unknown` is terminal.
+not prove this publisher's lifecycle. Source-bound integration closed with the P09
+acceptance, and the startup composition is the production caller. `Clean` means
+cleanup confirmed; `Unknown` is terminal.
 
 ## Private resolver composition under #253
 
@@ -124,7 +124,8 @@ caller's original absolute deadline. The same publisher task serializes clock
 samples for publication and resolution; a proven rollback revokes publication
 and remains terminal. Resolution currently borrows the owner exclusively, so
 SDK GETs are serialized without a detached worker or a cache-write race after
-caller cancellation. This private seam is not the final startup/TLS integration.
+caller cancellation. This private seam is not itself the startup/TLS integration,
+which was delivered later in `startup/`.
 
 Only an actual opaque backend completion can mark the handoff as network-derived.
 Its result lease remains owned by the delivered SDK result, not merely until DNS
@@ -136,10 +137,10 @@ field adapter invokes the existing verifier; no custom crypto/DNS/DHT is added.
 responses after cancellation, the original deadline, shared terminal clock
 faults, eight delivered result leases and recovery, and empty/invalid records.
 The ninth result waits in actual backend admission: the expected failure is the
-original deadline, not a fabricated immediate `ResultLimit` receipt. These new
-cases have not yet run. The previously reviewed `eb1c288` CI passed 80 native
-cases on each OS, including both field-adapter regressions; it predates this
-resolver source. No P09, startup/TLS or final normal-graph acceptance is claimed.
+original deadline, not a fabricated immediate `ResultLimit` receipt. These cases
+are green on both OS in full CI run `48992505160`. The earlier `eb1c288` CI
+passed 80 native cases on each OS, including both field-adapter regressions; it
+predates this resolver source.
 
 The resolver commit is transactional: `PolicyOwner::prepare_query` computes
 the delivery plan without mutating winner or cache-deadline state (clock
@@ -155,8 +156,8 @@ sampled locally from the shared clock clone the moment the backend future
 returns, so command-queue delay cannot shift it; the publisher task remains
 the mediated fault gate. A terminal clock fault observed by the resolver clears usable cache
 deadlines through `note_terminal_clock_fault` while replay watermarks stay retained. The publisher's
-terminal routing is unchanged: later publication and resolve after a fault still report `Closed`; making
-them report the explicit clock error is deferred to the coordinator leaf, which owns that lifecycle. Synchronous policy work cannot be
+terminal routing was unchanged by that step; the explicit clock error for later calls came with
+task 44 (next paragraph). Synchronous policy work cannot be
 interrupted in production, so the paused-clock deadline regression pins the
 pre-commit check between preparation and commit via a test-only cooperative
 point. Network results and cache hits are charged alike to one owner-wide
@@ -170,8 +171,8 @@ allocation, current-use freshness boundaries driven through the production
 sampling path (receipt-anchored 30-second cap), and a result that ages out between
 preparation and commit (the controlled wall clock advances at the test-only
 cooperative point): exactly 300 seconds of signed age is accepted with no cache
-lifetime, one microsecond past it is rejected without any commit. None of these
-cases has been executed; GitHub CI remains the only run.
+lifetime, one microsecond past it is rejected without any commit. These
+`resolver_regressions` cases are green on both OS in full CI run `48992505160`.
 
 Terminal clock fault reporting (task 44): the owner remembers the first terminal clock
 fault it observes (through its own resolve sampling, a rejected replacement, or a local
@@ -181,4 +182,8 @@ stays only for a genuinely closed owner. The publisher task keeps its internal t
 routing, so a command already queued before the fault may still be answered `Closed`.
 The two catch-up expectations that formerly expected `Closed` now expect the explicit
 error for exactly this reason. Validated in-memory options and startup attachment belong to
-task 45; nothing here has been executed, and GitHub CI is the only run.
+task 45. Both catch-up cases
+(`wall_clock_rollback_remains_terminal_after_wall_time_catches_up` and
+`resolution_clock_fault_revokes_publication_and_stays_terminal_after_catchup`)
+are green on both OS in full CI run `48992505160`. As of 2026-12-22 no case
+forces a local clock read failure through the runtime owner.
