@@ -1,7 +1,17 @@
-import { applyEvent, getState, setRotation, setSelectedAddress } from '../state.js';
+import {
+  NO_ROOM_CODE,
+  applyEvent,
+  command,
+  getState,
+  rotationIntent,
+  setRotation,
+  setRotationStart,
+  setSelectedAddress,
+} from '../state.js';
 import { request } from '../bridge.js';
 import { CONTACT_STATE_KEYS, TARGET_KEYS, WARNING_KEYS, t } from '../strings/index.js';
 import {
+  announce,
   button,
   clear,
   el,
@@ -13,6 +23,7 @@ import {
   screenTitle,
   uniqueId,
 } from '../dom.js';
+import { createProgress } from './rotation_progress.js';
 
 const MAX_ROTATION_CONTACTS = 64;
 const MAX_ROTATION_GROUPS = 32;
@@ -42,8 +53,11 @@ function defaultRotation(addressId) {
   };
 }
 
+const NO_START = { addressId: null, status: 'idle', code: null };
+
 export function createRotationScreen() {
   const root = el('section', { class: 'screen screen-rotation' });
+  const progress = createProgress(() => render(getState()), startAgain);
   let problem = null;
 
   function codeOf(error) {
@@ -80,10 +94,27 @@ export function createRotationScreen() {
     return true;
   }
 
-  function changeAddress(addressId) {
+  /* A change of the plan by the user drops what was said about the plan before it. */
+  function changePlan(rotation) {
     problem = null;
+    const started = getState().rotationStart;
+    if (started.status === 'error') setRotationStart(NO_START);
+    setRotation(rotation);
+  }
+
+  function changeAddress(addressId) {
     setSelectedAddress(addressId);
-    setRotation(defaultRotation(addressId));
+    changePlan(defaultRotation(addressId));
+  }
+
+  function startAgain(addressId, contactId) {
+    setSelectedAddress(addressId);
+    changePlan(Object.assign(defaultRotation(addressId), {
+      chosen: [contactId],
+      assignments: { [contactId]: 1 },
+    }));
+    const preview = root.querySelector('.rotation-preview-button');
+    if (preview) preview.focus();
   }
 
   function toggleContact(contactId, checked) {
@@ -98,29 +129,25 @@ export function createRotationScreen() {
       chosen = chosen.filter((id) => id !== contactId);
       delete assignments[contactId];
     }
-    problem = null;
-    setRotation(Object.assign({}, rotation, { chosen, assignments, preview: null, status: 'idle', error: null }));
+    changePlan(Object.assign({}, rotation, { chosen, assignments, preview: null, status: 'idle', error: null }));
   }
 
   function changeMode(mode) {
     const rotation = getState().rotation;
-    problem = null;
-    setRotation(Object.assign({}, rotation, { mode, preview: null, status: 'idle', error: null }));
+    changePlan(Object.assign({}, rotation, { mode, preview: null, status: 'idle', error: null }));
   }
 
   function assignGroup(contactId, group) {
     const rotation = getState().rotation;
     if (!(group >= 1 && group <= rotation.groupCount)) return;
     const assignments = Object.assign({}, rotation.assignments, { [contactId]: group });
-    problem = null;
-    setRotation(Object.assign({}, rotation, { assignments, preview: null, status: 'idle', error: null }));
+    changePlan(Object.assign({}, rotation, { assignments, preview: null, status: 'idle', error: null }));
   }
 
   function addGroup() {
     const rotation = getState().rotation;
     if (rotation.groupCount >= MAX_ROTATION_GROUPS) return;
-    problem = null;
-    setRotation(Object.assign({}, rotation, {
+    changePlan(Object.assign({}, rotation, {
       groupCount: rotation.groupCount + 1,
       preview: null,
       status: 'idle',
@@ -177,6 +204,31 @@ export function createRotationScreen() {
     });
   }
 
+  /* Sends what the preview was built from: every change of the selection drops it. */
+  function start() {
+    const state = getState();
+    const rotation = state.rotation;
+    if (state.rotationStart.status === 'sending' || !rotation.preview) return;
+    const addressId = rotation.addressId;
+    const intent = rotationIntent.start(addressId, rotation.chosen.slice(), buildGrouping(rotation));
+    setRotationStart({ addressId, status: 'sending', code: null });
+    command(intent).then(() => {
+      setRotationStart(NO_START);
+      // An unchanged plan is emptied, so that it cannot be started twice.
+      if (getState().rotation === rotation) setRotation(defaultRotation(addressId));
+      announce(t('rotation.started'));
+    }).catch((error) => {
+      setRotationStart({ addressId, status: 'error', code: codeOf(error) });
+    });
+  }
+
+  function refusalPanel(code, onRetry) {
+    if (code !== NO_ROOM_CODE) return errorPanel(code, onRetry);
+    return el('div', { class: 'panel panel-error', role: 'alert' }, [
+      el('p', { class: 'panel-text error-text', text: t('rotation.no_room') }),
+    ]);
+  }
+
   function renderPreview(contacts, preview) {
     const panel = el('div', { class: 'card preview-card' }, [
       el('h3', { class: 'card-title', text: t('rotation.preview_title') }),
@@ -212,11 +264,15 @@ export function createRotationScreen() {
         warningList,
       ]));
     }
-    const startButton = button(t('rotation.start'), { variant: 'primary', focus: 'rotation:start' });
-    startButton.setAttribute('aria-disabled', 'true');
-    startButton.setAttribute('aria-describedby', 'rotation-start-note');
-    panel.appendChild(el('div', { class: 'card-actions' }, [startButton]));
-    panel.appendChild(el('p', { id: 'rotation-start-note', class: 'hint-text', text: t('rotation.start_unavailable') }));
+    const sending = getState().rotationStart.status === 'sending';
+    panel.appendChild(el('div', { class: 'card-actions' }, [
+      button(t(sending ? 'rotation.starting' : 'rotation.start'), {
+        variant: 'primary',
+        focus: 'rotation:start',
+        busy: sending,
+        onClick: () => start(),
+      }),
+    ]));
     return panel;
   }
 
@@ -228,6 +284,9 @@ export function createRotationScreen() {
       clear(root);
       root.appendChild(screenTitle(t('screen.rotation.title')));
       root.appendChild(el('p', { class: 'hint-text', text: t('rotation.intro') }));
+      // Shown first and always: the plan below may have nothing left to offer.
+      const started = progress.render(state);
+      if (started) root.appendChild(started);
       if (addresses.status === 'loading') {
         root.appendChild(loadingPanel(t('addresses.loading')));
         return;
@@ -368,16 +427,21 @@ export function createRotationScreen() {
         root.appendChild(el('p', { class: 'field-error', role: 'alert', text: problem }));
       }
       const previewLoading = rotation.status === 'loading';
-      root.appendChild(el('div', { class: 'card-actions' }, [
-        button(previewLoading ? t('rotation.previewing') : t('rotation.preview'), {
-          variant: 'primary',
-          focus: 'rotation:preview',
-          busy: previewLoading,
-          onClick: () => requestPreview(),
-        }),
-      ]));
+      const previewButton = button(previewLoading ? t('rotation.previewing') : t('rotation.preview'), {
+        variant: 'primary',
+        focus: 'rotation:preview',
+        busy: previewLoading,
+        onClick: () => requestPreview(),
+      });
+      previewButton.classList.add('rotation-preview-button');
+      root.appendChild(el('div', { class: 'card-actions' }, [previewButton]));
       if (previewLoading) root.appendChild(loadingPanel(t('rotation.previewing')));
-      else if (rotation.status === 'error' && rotation.error) root.appendChild(errorPanel(rotation.error.code, () => requestPreview()));
+      else if (rotation.status === 'error' && rotation.error) root.appendChild(refusalPanel(rotation.error.code, () => requestPreview()));
+      const refused = state.rotationStart;
+      // No retry button: the user starts again from a preview.
+      if (refused.status === 'error' && refused.addressId === rotation.addressId) {
+        root.appendChild(refusalPanel(refused.code));
+      }
       if (rotation.preview) root.appendChild(renderPreview(contacts, rotation.preview));
       else if (rotation.status === 'idle') root.appendChild(emptyPanel(t('rotation.preview_empty')));
     });
