@@ -8,9 +8,10 @@
 //! that asked before, and the offered one is dialed where the current one does not answer or
 //! never greets. Only what the old key itself says drops it, a newer offer of it included.
 //!
-//! One follow runs per contact. A failed attempt is repeated with the pauses of dialing, a
-//! bounded number of times; a new signal starts the count again. While the own address is
-//! paused or not yet serving a follow waits for it to open.
+//! One follow runs per contact. A failed attempt is repeated with the pauses of dialing. With
+//! no saved offer it stops after a bounded number of times, and a new signal starts the count
+//! again; a saved offer is asked about for as long as the program runs. While the own address
+//! is paused or not yet serving a follow waits for it to open.
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
