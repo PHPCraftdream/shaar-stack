@@ -84,12 +84,15 @@ pub trait Net: Send + Sync + 'static {
 
     /// Brings one address up. It admits the keys of `allow` and hands their streams to
     /// `inbox`; a `start_paused` host admits nobody until [`Host::resume`].
+    /// `places` are keys of `allow`, at most 16, that get hole punching and Yggdrasil standby
+    /// before the others, most wanted first; empty names none.
     ///
     /// cancel-safe: NO: a dropped call asks what it started to stop and waits for nothing.
     fn start(
         &self,
         identity: Identity,
         allow: AllowList,
+        places: Vec<PeerKey>,
         start_paused: bool,
         inbox: Inbox<Self::Stream>,
     ) -> impl Future<Output = Result<Self::Host, SdkError>> + Send;

@@ -425,7 +425,7 @@ async fn host(net: &SdkNet, identity: &Identity, contact: PeerKey) -> SdkHost {
     let (sender, _) = mpsc::channel(1);
     let inbox = Inbox::new(state::AddressId::new(1), sender);
     let allow = AllowList::new([contact]).expect("the list is valid");
-    within(net.start(identity.clone(), allow, false, inbox))
+    within(net.start(identity.clone(), allow, Vec::new(), false, inbox))
         .await
         .expect("the host starts")
 }

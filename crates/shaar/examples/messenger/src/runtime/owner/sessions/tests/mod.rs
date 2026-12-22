@@ -390,7 +390,8 @@ async fn a_start_in_flight_is_not_dialed_from_and_a_pause_left_behind_is() {
     let (sender, _inbound) = mpsc::channel(1);
     let inbox = Inbox::new(HOME, sender);
     let net = Arc::clone(&owner.lifecycle.net);
-    let started = bounded(net.start(identity(0x75), AllowList::empty(), true, inbox)).await;
+    let started =
+        bounded(net.start(identity(0x75), AllowList::empty(), Vec::new(), true, inbox)).await;
     let host = Arc::new(started.expect("the host starts"));
     owner.lifecycle.hosts.insert(HOME, host);
 

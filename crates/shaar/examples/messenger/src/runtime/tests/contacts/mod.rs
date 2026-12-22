@@ -5,6 +5,7 @@
 
 mod admission;
 mod changes;
+mod places;
 mod preview;
 mod rotation;
 mod share;
@@ -276,7 +277,7 @@ async fn host_of(net: &ScriptNet, own: Identity, allow: &[PeerKey], paused: bool
     let (sender, _) = mpsc::channel(1);
     let inbox = Inbox::new(HOME, sender);
     let allow = AllowList::new(allow.iter().copied()).expect("the test list is valid");
-    within(net.start(own, allow, paused, inbox))
+    within(net.start(own, allow, Vec::new(), paused, inbox))
         .await
         .expect("the host starts")
 }

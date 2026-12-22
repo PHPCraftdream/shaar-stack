@@ -102,6 +102,7 @@ impl Net for SdkNet {
         &self,
         identity: Identity,
         allow: AllowList,
+        places: Vec<PeerKey>,
         start_paused: bool,
         inbox: Inbox<ServiceStream>,
     ) -> Result<SdkHost, SdkError> {
@@ -115,6 +116,7 @@ impl Net for SdkNet {
             Some(_) => builder.bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
             None => builder.network(self.network.clone()),
         };
+        builder = builder.fallback_priority(places);
         if start_paused {
             builder = builder.start_paused();
         }
