@@ -424,7 +424,7 @@ async fn a_failed_address_sits_out_one_attempt_and_only_under_a_punch_link() {
         );
         let mut seen = [0; 3];
         for count in &mut seen {
-            let deadline = Instant::now() + Duration::from_millis(300);
+            let deadline = Instant::now() + Duration::from_secs(1);
             let attempt = timeout(WAIT, dialer.dial(deadline))
                 .await
                 .expect("the attempt ends");
@@ -432,6 +432,9 @@ async fn a_failed_address_sits_out_one_attempt_and_only_under_a_punch_link() {
             *count = dialed.load(Ordering::SeqCst);
         }
         assert_eq!(seen, expected, "punching: {punching}");
+        // Only the attempt that had time to punch took an epoch.
+        let next = claim.link().next_epoch();
+        assert_eq!(next, if punching { 2 } else { 1 }, "punching: {punching}");
     }
     drop(stack);
     timeout(CLOSE_BUDGET, role_a.shutdown())

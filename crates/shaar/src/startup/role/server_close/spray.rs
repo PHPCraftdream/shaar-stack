@@ -187,6 +187,8 @@ pub(super) struct Spray<G: Ground> {
 }
 
 impl<G: Ground> Spray<G> {
+    /// A responder that knows nothing of its peer yet.
+    #[cfg(test)]
     pub(super) fn new(ground: G) -> Self {
         Self::recalling(ground, Memory::default())
     }
