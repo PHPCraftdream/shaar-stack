@@ -68,9 +68,12 @@ impl fmt::Display for ProbeError {
 
 impl std::error::Error for ProbeError {}
 
+/// Whether a probe request of a key is answered.
+type Answers = dyn Fn(&[u8; 32]) -> bool + Send + Sync;
+
 struct Shared {
     transport: YggTransport,
-    answers: Box<dyn Fn(&[u8; 32]) -> bool + Send + Sync>,
+    answers: Box<Answers>,
     pending: Mutex<Pending>,
     nonces: NonceSource,
     ignored: AtomicU64,
