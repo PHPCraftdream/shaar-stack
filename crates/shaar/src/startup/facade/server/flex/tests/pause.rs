@@ -18,8 +18,8 @@ use crate::{
 };
 
 use super::pause_fixture::{
-    assert_direct_refused, at_or_after_stopping, clean_shutdown, next_event,
-    pause_direct_identity, start_direct_with, wait_state,
+    assert_direct_refused, at_or_after_stopping, clean_shutdown, next_event, pause_direct_identity,
+    start_direct_with, wait_state,
 };
 
 #[tokio::test]

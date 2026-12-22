@@ -172,7 +172,10 @@ async fn two_composed_servers_keep_keys_allowlists_and_lifetimes_independent() {
     .await
     .expect("same-key start failure resolves");
     assert!(
-        matches!(duplicate_error, Err(SdkError::Address(AddressError::KeyInUse))),
+        matches!(
+            duplicate_error,
+            Err(SdkError::Address(AddressError::KeyInUse))
+        ),
         "expected the process-wide key lease refusal, got {duplicate_error:?}"
     );
     assert_eq!(

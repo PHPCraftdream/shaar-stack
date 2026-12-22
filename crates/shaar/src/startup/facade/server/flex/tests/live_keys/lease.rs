@@ -14,6 +14,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
 use tokio::time::timeout;
 
+use crate::ServingState;
 use crate::config::{Fallback, PublishAddress};
 use crate::identity::{Identity, PeerKey};
 use crate::native_discovery::runtime::owner::LoopbackPeer;
@@ -25,7 +26,6 @@ use crate::startup::facade::{
     RunningServer, SdkError, Server, ServerBuilder, ServiceStream,
 };
 use crate::startup::{StartupError, YggStartFailure};
-use crate::ServingState;
 
 fn lease_seed(tag: u8) -> [u8; 32] {
     let mut seed = [tag; 32];
@@ -158,7 +158,9 @@ fn run_child(name: &str, marker: &str) {
 #[tokio::test]
 async fn second_direct_server_same_key_is_refused_before_bind() {
     let server = start_pong(0x01, &[lease_key(0x02)]).await;
-    let taken = UdpSocket::bind(loopback()).await.expect("the taken port binds");
+    let taken = UdpSocket::bind(loopback())
+        .await
+        .expect("the taken port binds");
     assert_key_in_use(
         pong_builder(0x01, &[lease_key(0x02)]).bind(taken.local_addr().expect("the taken port")),
     );
@@ -204,7 +206,9 @@ async fn refused_second_start_leaves_first_server_and_budget_untouched() {
                         let _ = stream.shutdown().await;
                     }
                     drop(stream);
-                    done.send(()).await.expect("the test awaits the handler drop");
+                    done.send(())
+                        .await
+                        .expect("the test awaits the handler drop");
                 }
             })
             .budget(budget.clone(), 1),
@@ -219,7 +223,9 @@ async fn refused_second_start_leaves_first_server_and_budget_untouched() {
         .await
         .expect("readiness arrives in time")
         .expect("the handler signals readiness");
-    held.write_all(b"go").await.expect("the held stream is written");
+    held.write_all(b"go")
+        .await
+        .expect("the held stream is written");
     held.shutdown().await.expect("the held stream is shut down");
     assert_key_in_use(
         direct_builder(0x10, &[lease_key(0x11)])
@@ -232,7 +238,9 @@ async fn refused_second_start_leaves_first_server_and_budget_untouched() {
         Ok(Err(other)) => panic!("unexpected connect failure: {other:?}"),
         Err(_) => panic!("the refused connect does not resolve in time"),
     }
-    release_tx.send(()).expect("the handler waits for the release");
+    release_tx
+        .send(())
+        .expect("the handler waits for the release");
     drop(held);
     timeout(WAIT, done_rx.recv())
         .await
@@ -283,7 +291,9 @@ async fn one_per_key_spans_shapes() {
         Arc::new(AtomicUsize::new(0)),
     ))
     .await;
-    let taken = UdpSocket::bind(loopback()).await.expect("the taken port binds");
+    let taken = UdpSocket::bind(loopback())
+        .await
+        .expect("the taken port binds");
     assert_key_in_use(
         pong_builder(0x22, &[lease_key(0x23)]).bind(taken.local_addr().expect("the taken port")),
     );
@@ -330,21 +340,23 @@ async fn second_composed_same_key_is_refused_by_the_lease_not_ygg() {
 #[tokio::test]
 async fn lease_is_held_while_stopping_and_free_after_wait() {
     let (ready_tx, mut ready_rx) = tokio::sync::mpsc::channel(1);
-    let mut server = start_direct(
-        direct_builder(0x40, &[lease_key(0x41)])
-            .handler(move |_peer, mut stream: ServiceStream| {
-                let ready = ready_tx.clone();
-                async move {
-                    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-                    ready.send(release_tx).await.expect("the test awaits readiness");
-                    release_rx.await.expect("the test releases the handler");
-                    let mut request = Vec::new();
-                    let _ = stream.read_to_end(&mut request).await;
-                    let _ = stream.write_all(b"done").await;
-                    let _ = stream.shutdown().await;
-                }
-            }),
-    )
+    let mut server = start_direct(direct_builder(0x40, &[lease_key(0x41)]).handler(
+        move |_peer, mut stream: ServiceStream| {
+            let ready = ready_tx.clone();
+            async move {
+                let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+                ready
+                    .send(release_tx)
+                    .await
+                    .expect("the test awaits readiness");
+                release_rx.await.expect("the test releases the handler");
+                let mut request = Vec::new();
+                let _ = stream.read_to_end(&mut request).await;
+                let _ = stream.write_all(b"done").await;
+                let _ = stream.shutdown().await;
+            }
+        },
+    ))
     .await;
     let client = start_client(lease_identity(0x41), &server).await;
     let mut held = timeout(WAIT, client.connect())
@@ -355,7 +367,9 @@ async fn lease_is_held_while_stopping_and_free_after_wait() {
         .await
         .expect("readiness arrives in time")
         .expect("the handler signals readiness");
-    held.write_all(b"held").await.expect("the held stream is written");
+    held.write_all(b"held")
+        .await
+        .expect("the held stream is written");
     held.shutdown().await.expect("the held stream is shut down");
     let control = server.control();
     let mut status = control.status();
@@ -365,13 +379,18 @@ async fn lease_is_held_while_stopping_and_free_after_wait() {
             if *status.borrow_and_update() == ServingState::Stopping {
                 break;
             }
-            status.changed().await.expect("the control cell stays alive");
+            status
+                .changed()
+                .await
+                .expect("the control cell stays alive");
         }
     })
     .await
     .expect("Stopping arrives in time");
     assert_key_in_use(pong_builder(0x40, &[lease_key(0x41)]));
-    release_tx.send(()).expect("the handler waits for the release");
+    release_tx
+        .send(())
+        .expect("the handler waits for the release");
     timeout(WAIT, server.wait())
         .await
         .expect("the wait resolves in time")
@@ -404,7 +423,9 @@ async fn failed_start_releases_lease() {
     assert!(
         matches!(
             &failure,
-            Err(SdkError::Startup(StartupError::Ygg(YggStartFailure::KeyInUse)))
+            Err(SdkError::Startup(StartupError::Ygg(
+                YggStartFailure::KeyInUse
+            )))
         ),
         "the blocked transit owns the Ygg key, so the start must fail with Ygg KeyInUse"
     );
@@ -417,7 +438,10 @@ async fn failed_start_releases_lease() {
         let mut attempts = 0;
         loop {
             attempts += 1;
-            assert!(attempts < 5_000, "the same-key composed start retries too long");
+            assert!(
+                attempts < 5_000,
+                "the same-key composed start retries too long"
+            );
             let candidate = composed_builder(
                 0x50,
                 &[lease_key(0x51)],
@@ -425,7 +449,12 @@ async fn failed_start_releases_lease() {
                 fresh_port,
                 Arc::new(AtomicUsize::new(0)),
             );
-            match candidate.build().expect("the candidate builds").start().await {
+            match candidate
+                .build()
+                .expect("the candidate builds")
+                .start()
+                .await
+            {
                 Ok(server) => break server,
                 Err(SdkError::Address(AddressError::KeyInUse)) => {
                     tokio::time::sleep(Duration::from_millis(1)).await;
@@ -460,7 +489,9 @@ async fn dropped_start_future_releases_lease() {
                 attempts < 5_000,
                 "the release after the dropped start future is too slow"
             );
-            let candidate = pong_builder(0x60, &[]).build().expect("the candidate builds");
+            let candidate = pong_builder(0x60, &[])
+                .build()
+                .expect("the candidate builds");
             match candidate.start().await {
                 Ok(server) => break server,
                 Err(SdkError::Address(AddressError::KeyInUse)) => {
@@ -490,7 +521,9 @@ async fn dropped_handle_releases_lease() {
                 "the release after the dropped handle is too slow"
             );
             if *status.borrow_and_update() == ServingState::Stopped {
-                let candidate = pong_builder(0x70, &[]).build().expect("the candidate builds");
+                let candidate = pong_builder(0x70, &[])
+                    .build()
+                    .expect("the candidate builds");
                 match candidate.start().await {
                     Ok(server) => {
                         assert_eq!(*status.borrow(), ServingState::Stopped);
@@ -583,9 +616,7 @@ async fn a_sink_free_run_holds_the_key_until_it_is_dropped() {
             .expect("the Server builds")
             .run(std::future::pending()),
     );
-    let polled = run
-        .as_mut()
-        .poll(&mut Context::from_waker(Waker::noop()));
+    let polled = run.as_mut().poll(&mut Context::from_waker(Waker::noop()));
     assert!(polled.is_pending(), "{polled:?}");
     assert_key_in_use(pong_builder(0xA2, &[]));
     drop(run);

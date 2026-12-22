@@ -13,11 +13,11 @@ use tokio::time::timeout;
 use super::identity;
 use crate::config::{ConfigError, Fallback, PublishAddress, ValidationKind};
 use crate::network::{ForwardError, NetworkError, ServiceStream};
+use crate::startup::StartupError;
 use crate::startup::facade::{
     AddressError, AllowList, Client, Network, NetworkSpec, PeerKey, RunningClient, RunningServer,
     SdkError, Server, Service, StreamPath,
 };
-use crate::startup::StartupError;
 use shaar_ygg::{YggConfig, YggError, YggTransport};
 
 const WAIT: Duration = Duration::from_secs(20);

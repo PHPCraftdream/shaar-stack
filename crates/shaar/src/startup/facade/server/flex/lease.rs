@@ -41,9 +41,7 @@ pub enum AddressError {
 impl fmt::Display for AddressError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::KeyInUse => {
-                f.write_str("another live Server in this process holds this key")
-            }
+            Self::KeyInUse => f.write_str("another live Server in this process holds this key"),
         }
     }
 }
