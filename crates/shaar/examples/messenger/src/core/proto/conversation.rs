@@ -16,7 +16,8 @@ pub const MAX_OUTBOX_MESSAGES: usize = 256;
 pub const MAX_OUTBOX_BYTES: usize = 1024 * 1024;
 /// Bounded window of message ids remembered for duplicate suppression.
 pub const DEDUP_WINDOW: usize = 512;
-/// Control frames that one peer outbox can cause: Received and Read for each resent text.
+/// Control frames that one peer outbox can cause: Received and Read for each text it sends,
+/// whether it is new and then confirmed, or sent again.
 const PEER_CONTROL_RESERVE: usize = 2 * MAX_OUTBOX_MESSAGES;
 /// Queued control frames up to which the application's own Read marks are taken: Hello,
 /// the Read replay of a reconnect and 256 new marks.
@@ -49,7 +50,8 @@ pub enum ConversationState {
 pub enum ConversationEvent {
     /// The peer's Hello claim; display it, never trust it implicitly.
     PeerHello(Hello),
-    /// A new incoming text, already de-duplicated.
+    /// A new incoming text, already de-duplicated. It is acknowledged only after
+    /// [`Conversation::confirm_stored`]; until then a later stream delivers it again.
     Text(TextMessage),
     /// The peer acknowledged delivery of one of our texts.
     Received(MessageId),
@@ -121,6 +123,12 @@ struct OutboxEntry {
 struct SeenEntry {
     id: MessageId,
     read: bool,
+    /// The application keeps the text, so the peer may be told.
+    stored: bool,
+    /// A read mark refused for room, which the next connect sends.
+    owed: bool,
+    /// Delivered on the current stream.
+    reported: bool,
 }
 
 /// Pure conversation state: bounded outbox, resend flags, duplicate window and control queue.
@@ -217,7 +225,8 @@ impl Conversation {
         self.outbox.iter().any(|entry| !entry.sent)
     }
 
-    /// Attaches a stream: queues Hello, re-sends read receipts and marks every outbox text for resend.
+    /// Attaches a stream: queues Hello, re-sends the read receipts of stored texts and marks
+    /// every outbox text for resend.
     pub fn connect(&mut self) -> Result<(), ConversationError> {
         match self.state {
             ConversationState::Offline => {}
@@ -232,8 +241,10 @@ impl Conversation {
         self.control.clear();
         self.control
             .push_back(Frame::Hello(self.local_hello.clone()));
-        for entry in &self.seen {
-            if entry.read {
+        for entry in &mut self.seen {
+            entry.reported = false;
+            entry.read |= std::mem::take(&mut entry.owed);
+            if entry.stored && entry.read {
                 self.control.push_back(Frame::Read(entry.id));
             }
         }
@@ -283,8 +294,9 @@ impl Conversation {
         Ok(())
     }
 
-    /// Marks a received text as read and queues one Read acknowledgement; repeat calls are
-    /// no-ops. `Backpressure` is temporary: the mark is not taken, send it again later.
+    /// Marks a received text as read and queues one Read acknowledgement, for a text not
+    /// yet stored with its confirmation; repeat calls are no-ops. `Backpressure` is
+    /// temporary: send it again later, or the next connect sends it.
     pub fn mark_read(&mut self, id: MessageId) -> Result<(), ConversationError> {
         if self.state == ConversationState::Closed {
             return Err(ConversationError::Closed);
@@ -295,16 +307,43 @@ impl Conversation {
         if self.seen[index].read {
             return Ok(());
         }
-        if !self.attached() {
-            // The next connect replays it.
+        if !self.attached() || !self.seen[index].stored {
+            // The next connect or the confirmation sends it.
             self.seen[index].read = true;
             return Ok(());
         }
         if self.control.len() >= MARK_READ_LIMIT {
+            self.seen[index].owed = true;
             return Err(ConversationError::Backpressure);
         }
         self.seen[index].read = true;
         self.control.push_back(Frame::Read(id));
+        Ok(())
+    }
+
+    /// The application has stored the received text `id`: queues its Received
+    /// acknowledgement, and Read when it was read. Without a stream the peer is told when it
+    /// sends the text again. A repeated call does nothing.
+    pub fn confirm_stored(&mut self, id: MessageId) -> Result<(), ConversationError> {
+        if self.state == ConversationState::Closed {
+            return Err(ConversationError::Closed);
+        }
+        let attached = self.attached();
+        let Some(entry) = self.seen.iter_mut().find(|entry| entry.id == id) else {
+            return Err(ConversationError::UnknownMessage);
+        };
+        if std::mem::replace(&mut entry.stored, true) || !attached {
+            return Ok(());
+        }
+        let read = entry.read;
+        let needed = if read { 2 } else { 1 };
+        // A full queue drops the acknowledgement: the text sent again is answered.
+        if self.control.len().saturating_add(needed) <= MAX_PENDING_CONTROL {
+            self.control.push_back(Frame::Received(id));
+            if read {
+                self.control.push_back(Frame::Read(id));
+            }
+        }
         Ok(())
     }
 
@@ -345,6 +384,12 @@ impl Conversation {
                 }
                 let id = message.id();
                 if let Some(index) = self.seen.iter().position(|entry| entry.id == id) {
+                    // One not yet stored is not acknowledged, and whoever got it may have
+                    // dropped it: it is delivered again, once a stream.
+                    if !self.seen[index].stored {
+                        let told = std::mem::replace(&mut self.seen[index].reported, true);
+                        return Ok((!told).then_some(ConversationEvent::Text(message)));
+                    }
                     let already_read = self.seen[index].read;
                     let needed = if already_read { 2 } else { 1 };
                     if self.control.len().saturating_add(needed) > MAX_PENDING_CONTROL {
@@ -362,8 +407,13 @@ impl Conversation {
                 if self.seen.len() >= DEDUP_WINDOW {
                     let _ = self.seen.pop_front();
                 }
-                self.seen.push_back(SeenEntry { id, read: false });
-                self.control.push_back(Frame::Received(id));
+                self.seen.push_back(SeenEntry {
+                    id,
+                    read: false,
+                    stored: false,
+                    owed: false,
+                    reported: true,
+                });
                 Ok(Some(ConversationEvent::Text(message)))
             }
             Frame::Received(id) => {

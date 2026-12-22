@@ -11,6 +11,7 @@ mod tests;
 pub use history::{
     DeliveryState, Entry, History, HistoryError, MAX_CONVERSATION_BYTES, MAX_CONVERSATION_MESSAGES,
     MAX_HISTORY_BYTES, MAX_HISTORY_PENDING_BYTES, MAX_PENDING_BYTES, MAX_PENDING_MESSAGES,
+    MESSAGE_OVERHEAD_BYTES,
 };
 
 use std::collections::HashMap;
@@ -122,9 +123,10 @@ impl fmt::Debug for Saved {
     }
 }
 
-/// Where the secret keys of the addresses are kept. The store chooses the label.
+/// Where the secret keys of the addresses are kept. The store chooses the label: a name of its
+/// own, unique in the store.
 pub trait KeyStore: Send + Sync + 'static {
-    /// Generates and stores a new key, labelled `addr-` and 32 hex digits of its public key.
+    /// Generates and stores a new key under a new label.
     fn create(&self) -> impl Future<Output = Result<(KeyLabel, Identity), StoreError>> + Send;
 
     /// The key stored under `label`.
@@ -143,8 +145,19 @@ pub trait Journal: Send + Sync + 'static {
     /// takes no revision.
     fn append(&self, records: Vec<Record>) -> Revision;
 
-    /// The newest revision that is durably stored.
+    /// The newest revision that is durably stored. A closed channel means that the journal is
+    /// lost: nothing more becomes durable.
     fn durable(&self) -> watch::Receiver<Revision>;
+
+    /// Ends the journal and returns once it holds nothing any more, such as the lock of its
+    /// folder. One that holds nothing is only dropped.
+    fn finish(self) -> impl Future<Output = ()> + Send
+    where
+        Self: Sized,
+    {
+        drop(self);
+        std::future::ready(())
+    }
 }
 
 /// The user's choice of a picture file; the core never sees a path.
@@ -165,7 +178,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Keys kept in memory; they are gone when the program ends.
+/// Keys kept in memory; they are gone when the program ends. A label is `addr-` and 32 hex
+/// digits of the public key.
 #[derive(Default)]
 pub struct MemoryKeys {
     keys: Mutex<HashMap<String, Identity>>,

@@ -27,6 +27,7 @@ pub(super) type Chat = (AddressId, ContactId);
 pub(super) struct Ticket {
     request: RequestId,
     page: u64,
+    parked: bool,
 }
 
 /// An answer on its way out.
@@ -34,10 +35,11 @@ pub(super) enum Reply {
     /// The addresses as they are when the answer is written.
     Addresses,
     /// The contacts of one address, likewise.
-    #[expect(dead_code, reason = "the contacts leaf answers with it")]
     Contacts(AddressId),
     /// A body made when the command was handled.
     Body(EventBody),
+    /// The newest page of a conversation as it is when the answer is written.
+    Conversation(Chat),
 }
 
 /// The queues and marks of the output. The marks are sets, so a thing that changes twice
@@ -51,6 +53,8 @@ pub(super) struct Output {
     replies: VecDeque<(RequestId, Reply)>,
     /// Tickets not yet settled.
     owed: usize,
+    /// Of those, the ones that wait for the journal.
+    parked: usize,
     /// Codes to push, each once. They outlive a reload of the page.
     errors: VecDeque<ErrorCode>,
     /// The addresses changed.
@@ -78,9 +82,10 @@ impl Output {
         self.watched.clear();
     }
 
-    /// Whether another command may be read: the answers that wait are bounded.
+    /// Whether another command may be read: the answers that wait are bounded. Those that
+    /// wait for the journal do not count; the owner bounds them.
     pub(super) fn accepts_input(&self) -> bool {
-        self.replies.len() + self.owed < MAX_QUEUED_REPLIES
+        self.replies.len() + self.owed - self.parked < MAX_QUEUED_REPLIES
     }
 
     pub(super) fn ticket(&mut self, request: RequestId) -> Ticket {
@@ -88,12 +93,21 @@ impl Output {
         Ticket {
             request,
             page: self.page,
+            parked: false,
         }
+    }
+
+    /// The answer of this ticket waits for the journal from now on.
+    pub(super) fn park(&mut self, mut ticket: Ticket) -> Ticket {
+        self.parked += 1;
+        ticket.parked = true;
+        ticket
     }
 
     /// Ends the wait of a command; `None` when no page waits for its answer.
     pub(super) fn settle(&mut self, ticket: Ticket) -> Option<RequestId> {
         self.owed -= 1;
+        self.parked -= usize::from(ticket.parked);
         (self.ready && ticket.page == self.page).then_some(ticket.request)
     }
 
@@ -120,6 +134,13 @@ impl Output {
         self.states.retain(|(chat, _)| chat.0 != address);
         self.pages.retain(|chat| chat.0 != address);
         self.watched.retain(|chat| chat.0 != address);
+    }
+
+    /// Drops every mark of a conversation that is gone.
+    pub(super) fn forget_chat(&mut self, chat: Chat) {
+        self.states.retain(|(held, _)| *held != chat);
+        self.pages.remove(&chat);
+        self.watched.remove(&chat);
     }
 
     pub(super) fn has_work(&self) -> bool {
@@ -156,6 +177,12 @@ impl Output {
                 }
                 Reply::Contacts(address) => contacts_body(model, address),
                 Reply::Body(body) => body,
+                Reply::Conversation(chat) => {
+                    self.pages.remove(&chat);
+                    // The contact may have gone while the answer waited.
+                    newest_page(model, history, chat)
+                        .unwrap_or(EventBody::Error(ErrorCode::UnknownContact))
+                }
             };
             return Some(Event::answer(request, body));
         }

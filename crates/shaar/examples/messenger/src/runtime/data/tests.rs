@@ -1,6 +1,7 @@
-//! History and seam tests: every rule, each bound at its edge and one above, a seeded walk.
+//! History and seam tests: every rule, each bound at its edge and one above. `walk` covers
+//! a seeded sequence of operations.
 
-use std::collections::HashMap;
+mod walk;
 
 use shaar::PeerKey;
 
@@ -29,6 +30,12 @@ fn text(value: &str) -> MessageText {
 
 fn full() -> MessageText {
     text(&"a".repeat(TEXT_MAX_BYTES))
+}
+
+/// A text charged exactly the longest text's length, so that the bounds of all conversations
+/// divide evenly.
+fn even() -> MessageText {
+    text(&"a".repeat(TEXT_MAX_BYTES - MESSAGE_OVERHEAD_BYTES))
 }
 
 /// Sends message `number`; its time is the number too.
@@ -264,33 +271,34 @@ fn the_conversation_byte_bound_holds_exactly_and_evicts_one_above() {
 #[test]
 fn the_app_bound_evicts_from_the_largest_conversation() {
     let mut history = History::default();
-    let body = full();
+    let body = even();
     for conversation in 1..=8 {
         for number in 0..256 {
             let number = conversation * 1000 + number;
             receive(&mut history, conv(conversation), number, body.clone()).unwrap();
         }
     }
-    assert_eq!(history.bytes(), MAX_HISTORY_BYTES);
+    assert_eq!(history.charged_bytes(), MAX_HISTORY_BYTES);
     assert_eq!(numbers(&history, conv(1))[0], 1000);
 
     // All are equal: the lowest id gives way.
     receive(&mut history, conv(9), 9000, text("a")).unwrap();
     assert_eq!(numbers(&history, conv(1))[0], 1001);
-    assert_eq!(history.bytes(), MAX_HISTORY_BYTES - TEXT_MAX_BYTES + 1);
+    let one_small = MAX_HISTORY_BYTES - TEXT_MAX_BYTES + 1 + MESSAGE_OVERHEAD_BYTES;
+    assert_eq!(history.charged_bytes(), one_small);
     // Conversation 1 is no longer among the largest.
-    receive(&mut history, conv(9), 9001, full()).unwrap();
+    receive(&mut history, conv(9), 9001, even()).unwrap();
     assert_eq!(numbers(&history, conv(1))[0], 1001);
     assert_eq!(numbers(&history, conv(2))[0], 2001);
     assert_eq!(numbers(&history, conv(3))[0], 3000);
     assert_eq!(numbers(&history, conv(9)), [9000, 9001]);
-    assert!(history.bytes() <= MAX_HISTORY_BYTES);
+    assert!(history.charged_bytes() <= MAX_HISTORY_BYTES);
 }
 
 #[test]
 fn the_app_bound_passes_over_a_larger_conversation_that_is_all_pending() {
     let mut history = History::default();
-    let body = full();
+    let body = even();
     for conversation in 1..=4 {
         for number in 0..128 {
             let number = conversation * 1000 + number;
@@ -303,7 +311,7 @@ fn the_app_bound_passes_over_a_larger_conversation_that_is_all_pending() {
             receive(&mut history, conv(conversation), number, body.clone()).unwrap();
         }
     }
-    assert_eq!(history.bytes(), MAX_HISTORY_BYTES);
+    assert_eq!(history.charged_bytes(), MAX_HISTORY_BYTES);
     receive(&mut history, conv(21), 21_000, text("a")).unwrap();
     assert_eq!(numbers(&history, conv(5))[0], 5001);
     for conversation in 1..=4 {
@@ -354,20 +362,66 @@ fn the_pending_byte_bound_of_a_conversation_holds_exactly() {
 #[test]
 fn the_pending_byte_bound_of_the_app_holds_exactly() {
     let mut history = History::default();
-    let body = full();
+    let body = even();
     for conversation in 1..=4 {
         for number in 0..128 {
             let number = conversation * 1000 + number;
             send(&mut history, conv(conversation), number, body.clone()).unwrap();
         }
     }
-    assert_eq!(history.pending_bytes(), MAX_HISTORY_PENDING_BYTES);
+    assert_eq!(history.pending_charged_bytes(), MAX_HISTORY_PENDING_BYTES);
     let refused = Err(HistoryError::PendingFull);
     assert_eq!(send(&mut history, conv(5), 1, text("a")), refused);
     assert!(receive(&mut history, conv(5), 2, text("a")).is_some());
     history.advance(conv(1), id(1000), DeliveryState::Read);
-    assert!(send(&mut history, conv(5), 1, full()).unwrap().is_some());
+    assert!(send(&mut history, conv(5), 1, even()).unwrap().is_some());
     assert_eq!(send(&mut history, conv(5), 3, text("a")), refused);
+}
+
+#[test]
+fn tiny_messages_are_bounded_by_the_charge_of_each() {
+    let each = MESSAGE_OVERHEAD_BYTES + 1;
+    let mut history = History::default();
+    let held = (MAX_HISTORY_BYTES / each) as u64;
+    for number in 0..held {
+        receive(&mut history, conv(number / 1000 + 1), number, text("a")).unwrap();
+    }
+    assert_eq!(history.bytes() as u64, held);
+    receive(&mut history, conv(1000), held, text("a")).unwrap();
+    assert_eq!(history.bytes() as u64, held, "one gave way");
+    assert_eq!(numbers(&history, conv(1))[0], 1);
+    assert!(history.charged_bytes() <= MAX_HISTORY_BYTES);
+
+    let mut history = History::default();
+    let waiting = (MAX_HISTORY_PENDING_BYTES / each) as u64;
+    for number in 0..waiting {
+        let conversation = conv(number / 256 + 1);
+        send(&mut history, conversation, number, text("a")).unwrap();
+    }
+    assert_eq!(history.pending_bytes() as u64, waiting);
+    let refused = send(&mut history, conv(1000), waiting, text("a"));
+    assert_eq!(refused, Err(HistoryError::PendingFull));
+}
+
+#[test]
+fn an_evicted_conversation_gives_its_room_back() {
+    const CONVERSATIONS: u64 = 40;
+    let mut history = History::default();
+    let body = text(&"a".repeat(2000));
+    // Each fills up once; the app bound then cuts every one down to a fraction.
+    for conversation in 1..=CONVERSATIONS {
+        for number in 0..MAX_CONVERSATION_MESSAGES as u64 {
+            let number = conversation * 10_000 + number;
+            receive(&mut history, conv(conversation), number, body.clone()).unwrap();
+        }
+    }
+    for conversation in (1..=CONVERSATIONS).map(conv) {
+        let held = history.entries(conversation).count();
+        assert!(held < MAX_CONVERSATION_MESSAGES / 4, "{held}");
+        let (entries, ids) = history.room(conversation);
+        assert!(entries <= 4 * held, "{entries} for {held}");
+        assert!(ids <= 8 * held, "{ids} for {held}");
+    }
 }
 
 #[test]
@@ -381,6 +435,17 @@ fn removing_a_conversation_frees_its_bytes() {
     assert!(numbers(&history, CONV).is_empty());
     assert!(!history.has_pending(CONV));
     assert_eq!((history.bytes(), history.pending_bytes()), (5, 5));
+    assert_eq!(history.charged_bytes(), 5 + MESSAGE_OVERHEAD_BYTES);
+    assert_eq!(history.pending_charged_bytes(), 5 + MESSAGE_OVERHEAD_BYTES);
+}
+
+#[test]
+fn the_conversations_listed_are_those_that_hold_a_message() {
+    let mut history = History::default();
+    send(&mut history, conv(1), 1, text("a")).unwrap();
+    receive(&mut history, conv(2), 2, text("b"));
+    history.remove(conv(1));
+    assert_eq!(history.conversations().collect::<Vec<_>>(), [conv(2)]);
 }
 
 #[test]
@@ -412,178 +477,6 @@ fn replayed_records_give_the_same_history_and_a_retry_changes_nothing() {
     };
     let refused = replay.apply(Record::Appended(CONV, other));
     assert_eq!(refused, Err(HistoryError::IdTaken));
-}
-
-struct Rng(u64);
-
-impl Rng {
-    fn below(&mut self, bound: u64) -> u64 {
-        let mut x = self.0;
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        self.0 = x;
-        x.wrapping_mul(0x2545_F491_4F6C_DD1D) % bound
-    }
-
-    fn index(&mut self, length: usize) -> usize {
-        self.below(length as u64) as usize
-    }
-}
-
-/// Checks the bounds of one conversation and that no state went down; answers its bytes and
-/// pending bytes.
-fn check(
-    history: &History,
-    conversation: ConversationId,
-    states: &mut HashMap<(ConversationId, u64), DeliveryState>,
-) -> (usize, usize) {
-    let (mut count, mut bytes, mut pending, mut pending_bytes) = (0, 0, 0, 0);
-    for entry in history.entries(conversation) {
-        count += 1;
-        bytes += entry.text.len();
-        if entry.state == DeliveryState::Queued {
-            pending += 1;
-            pending_bytes += entry.text.len();
-        }
-        if let Some(before) = states.insert((conversation, entry.time), entry.state) {
-            assert!(entry.state >= before, "a state moved backwards");
-        }
-    }
-    assert!(count <= MAX_CONVERSATION_MESSAGES);
-    assert!(bytes <= MAX_CONVERSATION_BYTES);
-    assert!(pending <= MAX_PENDING_MESSAGES);
-    assert!(pending_bytes <= MAX_PENDING_BYTES);
-    (bytes, pending_bytes)
-}
-
-/// Every message id of a conversation, read through its pages from the newest back.
-fn paged(history: &History, conversation: ConversationId) -> Vec<bridge::MessageId> {
-    let mut all: Vec<bridge::MessageId> = Vec::new();
-    loop {
-        let page = page(history, conversation, all.first()).unwrap();
-        assert!(page.messages.len() <= bridge::MAX_PAGE_MESSAGES);
-        let more = page.has_more;
-        all.splice(0..0, page.messages.into_iter().map(|message| message.id));
-        if !more {
-            return all;
-        }
-    }
-}
-
-#[test]
-fn a_seeded_sequence_keeps_ranks_bounds_pending_texts_and_replay() {
-    const STEPS: u64 = 12_000;
-    const CONVERSATIONS: u64 = 12;
-    const SWEEP: u64 = 500;
-    const STATES: [DeliveryState; 4] = [
-        DeliveryState::Queued,
-        DeliveryState::Failed,
-        DeliveryState::Delivered,
-        DeliveryState::Read,
-    ];
-    let bodies = [text("hi"), text(&"b".repeat(TEXT_MAX_BYTES - 1)), full()];
-    let mut rng = Rng(0x5EED_0736);
-    let mut history = History::default();
-    let mut replay = History::default();
-    // Every message that was ever inserted, to collide with and to advance.
-    let mut known: Vec<(ConversationId, u64)> = Vec::new();
-    // The pending numbers that must be held, in order.
-    let mut waiting: HashMap<ConversationId, Vec<u64>> = HashMap::new();
-    let mut states = HashMap::new();
-    let mut fresh = 0;
-    let (mut refused, mut app_full, mut conversation_full) = (0, false, false);
-    for step in 1..=STEPS {
-        // Half of the traffic goes to one conversation, so its own bounds are reached.
-        let mut conversation = conv(if rng.below(2) == 0 {
-            1
-        } else {
-            2 + rng.below(CONVERSATIONS - 1)
-        });
-        let roll = rng.below(100);
-        let record = if rng.below(3000) == 0 {
-            waiting.remove(&conversation);
-            history.remove(conversation)
-        } else if roll < 80 {
-            // Mostly a fresh id; sometimes one still held, to collide with it.
-            fresh += 1;
-            let mut number = fresh;
-            if rng.below(10) == 0 && !known.is_empty() {
-                let (held_in, held) = known[rng.index(known.len())];
-                if history.entry(held_in, id(held)).is_some() {
-                    (conversation, number) = (held_in, held);
-                }
-            }
-            let body = bodies[match rng.below(16) {
-                0 => 0,
-                1..=7 => 1,
-                _ => 2,
-            }]
-            .clone();
-            if roll < 45 {
-                match send(&mut history, conversation, number, body) {
-                    Ok(record) => {
-                        if record.is_some() {
-                            waiting.entry(conversation).or_default().push(number);
-                        }
-                        record
-                    }
-                    Err(HistoryError::PendingFull) => {
-                        refused += 1;
-                        None
-                    }
-                    Err(HistoryError::IdTaken) => None,
-                }
-            } else {
-                receive(&mut history, conversation, number, body)
-            }
-        } else if known.is_empty() {
-            None
-        } else {
-            let (held_in, held) = known[rng.index(known.len())];
-            conversation = held_in;
-            let record = history.advance(held_in, id(held), STATES[rng.index(STATES.len())]);
-            if record.is_some()
-                && let Some(numbers) = waiting.get_mut(&held_in)
-            {
-                numbers.retain(|&number| number != held);
-            }
-            record
-        };
-        if let Some(Record::Appended(_, entry)) = &record {
-            known.push((conversation, entry.time));
-        }
-        if let Some(record) = record {
-            assert_eq!(replay.apply(record), Ok(()));
-        }
-
-        assert!(history.bytes() <= MAX_HISTORY_BYTES);
-        assert!(history.pending_bytes() <= MAX_HISTORY_PENDING_BYTES);
-        app_full |= history.bytes() + TEXT_MAX_BYTES > MAX_HISTORY_BYTES;
-        for other in (1..=CONVERSATIONS).map(conv) {
-            let expected = waiting.get(&other).map_or(&[][..], Vec::as_slice);
-            assert_eq!(pending(&history, other), expected, "step {step}");
-        }
-        let (bytes, _) = check(&history, conversation, &mut states);
-        conversation_full |= bytes + TEXT_MAX_BYTES > MAX_CONVERSATION_BYTES;
-
-        if step % SWEEP == 0 || step == STEPS {
-            let (mut bytes, mut pending_bytes) = (0, 0);
-            for other in (1..=CONVERSATIONS).map(conv) {
-                let held = check(&history, other, &mut states);
-                bytes += held.0;
-                pending_bytes += held.1;
-            }
-            assert_eq!(bytes, history.bytes(), "step {step}");
-            assert_eq!(pending_bytes, history.pending_bytes(), "step {step}");
-            assert!(replay == history, "step {step}");
-            let held: Vec<bridge::MessageId> = history.entries(CONV).map(|e| e.id.into()).collect();
-            assert_eq!(paged(&history, CONV), held, "step {step}");
-        }
-    }
-    assert!(refused > 0, "the pending bounds were never reached");
-    assert!(conversation_full, "no conversation reached its bound");
-    assert!(app_full, "the app bound was never reached");
 }
 
 #[test]

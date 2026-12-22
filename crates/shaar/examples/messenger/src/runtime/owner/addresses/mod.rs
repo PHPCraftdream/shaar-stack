@@ -1,5 +1,9 @@
-//! The addresses of the program: making, naming and removing them, and the place of their
-//! lifecycle.
+//! The addresses of the program: making, naming and removing them, and their lifecycle.
+//!
+//! An address that is not down is starting, up or stopping; `hosts` holds only those that are
+//! up.
+
+mod hosts;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -10,12 +14,30 @@ use tokio::sync::mpsc;
 
 use super::output::{Reply, Ticket};
 use super::{Env, Owner};
-use crate::bridge::{self, ErrorCode};
+use crate::bridge;
 use crate::core::DisplayName;
 use crate::core::contacts::{ContactId, ConversationId, KeyLabel};
 use crate::core::state::{AddressId, Command, MAX_ADDRESSES, Model, ModelError};
 use crate::runtime::data::{KeyStore, Record, StoreError};
-use crate::runtime::net::{Host, Inbound, Net};
+use crate::runtime::net::{Inbound, Net};
+
+/// An address that is not down.
+struct Live<H> {
+    /// Which start this is, so that a late word of an earlier host is told apart.
+    epoch: u64,
+    stage: Stage<H>,
+}
+
+enum Stage<H> {
+    /// The key is being loaded or the host started; `stop` once that is no longer wanted.
+    Starting { stop: bool },
+    /// The host is in `hosts`. The pause or resume numbered `toggle` is the latest one, and
+    /// while `busy` another is refused; a start's resume is busy only until the host opens.
+    Up { toggle: u64, busy: bool },
+    /// The host was asked to stop and is joined once nothing else holds it; `ended` when it
+    /// began to end on its own.
+    Stopping { host: Option<Arc<H>>, ended: bool },
+}
 
 /// What the owner keeps about its addresses beside the model.
 pub(super) struct Lifecycle<N: Net> {
@@ -23,14 +45,15 @@ pub(super) struct Lifecycle<N: Net> {
     next_id: u64,
     /// Keys being made for addresses that are not yet in the model.
     creating: usize,
-    #[expect(dead_code, reason = "the address lifecycle leaf starts hosts on it")]
     pub(super) net: Arc<N>,
     /// The host of every address that is up.
     pub(super) hosts: HashMap<AddressId, Arc<N::Host>>,
-    #[expect(
-        dead_code,
-        reason = "the address lifecycle leaf gives it to every host"
-    )]
+    /// Every address that is not down.
+    live: HashMap<AddressId, Live<N::Host>>,
+    /// Starts made so far.
+    starts: u64,
+    /// Likewise for pauses and resumes.
+    toggles: u64,
     inbound: mpsc::Sender<Inbound<N::Stream>>,
 }
 
@@ -41,6 +64,9 @@ impl<N: Net> Lifecycle<N> {
             creating: 0,
             net: Arc::new(net),
             hosts: HashMap::new(),
+            live: HashMap::new(),
+            starts: 0,
+            toggles: 0,
             inbound,
         }
     }
@@ -48,6 +74,10 @@ impl<N: Net> Lifecycle<N> {
     pub(super) fn load(&mut self, model: &Model) {
         let last = model.addresses().last().map_or(0, |found| found.id().get());
         self.next_id = last.saturating_add(1);
+    }
+
+    fn stage_mut(&mut self, address: AddressId) -> Option<&mut Stage<N::Host>> {
+        self.live.get_mut(&address).map(|live| &mut live.stage)
     }
 }
 
@@ -185,31 +215,5 @@ impl<E: Env> Owner<E> {
                 }
             },
         );
-    }
-
-    pub(super) fn start_address(&mut self, ticket: Ticket, _id: &bridge::AddressId) {
-        self.output.fail(ticket, ErrorCode::Unsupported);
-    }
-
-    pub(super) fn pause_address(&mut self, ticket: Ticket, _id: &bridge::AddressId) {
-        self.output.fail(ticket, ErrorCode::Unsupported);
-    }
-
-    pub(super) fn resume_address(&mut self, ticket: Ticket, _id: &bridge::AddressId) {
-        self.output.fail(ticket, ErrorCode::Unsupported);
-    }
-
-    pub(super) fn stop_address(&mut self, ticket: Ticket, _id: &bridge::AddressId) {
-        self.output.fail(ticket, ErrorCode::Unsupported);
-    }
-
-    /// Starts what a loaded model left running. No host is started yet.
-    pub(super) fn resume_addresses(&mut self) {}
-
-    /// Asks every host to stop, at shutdown.
-    pub(super) fn stop_addresses(&mut self) {
-        for host in self.lifecycle.hosts.values() {
-            Host::request_stop(host.as_ref());
-        }
     }
 }

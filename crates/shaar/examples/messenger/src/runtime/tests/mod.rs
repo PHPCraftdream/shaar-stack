@@ -2,7 +2,11 @@
 //! the SDK's loopback network and on the scripted one.
 
 mod addresses;
+mod contacts;
+mod loopback;
+mod messages;
 mod scripted;
+mod sessions;
 
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
@@ -124,6 +128,8 @@ struct TestJournal {
     durable: Mutex<Option<watch::Sender<Revision>>>,
     held: AtomicBool,
     unreadable: AtomicBool,
+    /// The end of the journal waits while this is true.
+    lingers: watch::Sender<bool>,
 }
 
 impl Default for TestJournal {
@@ -133,6 +139,7 @@ impl Default for TestJournal {
             durable: Mutex::new(Some(watch::Sender::new(0))),
             held: AtomicBool::new(false),
             unreadable: AtomicBool::new(false),
+            lingers: watch::Sender::new(false),
         }
     }
 }
@@ -146,6 +153,13 @@ impl TestJournal {
     fn release(&self) {
         self.held.store(false, SeqCst);
         let revision = self.revision();
+        if let Some(durable) = lock(&self.durable).as_ref() {
+            durable.send_replace(revision);
+        }
+    }
+
+    /// Makes the revisions up to `revision` durable; the journal goes on holding.
+    fn release_to(&self, revision: Revision) {
         if let Some(durable) = lock(&self.durable).as_ref() {
             durable.send_replace(revision);
         }
@@ -184,6 +198,12 @@ impl Journal for Arc<TestJournal> {
             Some(durable) => durable.subscribe(),
             None => watch::channel(0).1,
         }
+    }
+
+    async fn finish(self) {
+        let mut lingers = self.lingers.subscribe();
+        drop(self);
+        let _ = lingers.wait_for(|lingers| !*lingers).await;
     }
 }
 

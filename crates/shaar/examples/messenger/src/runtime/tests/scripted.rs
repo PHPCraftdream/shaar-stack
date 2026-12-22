@@ -185,9 +185,33 @@ impl ScriptNet {
         self.lock().publish(host, state);
     }
 
+    /// Cuts every live stream, as a lost network does.
+    pub(super) fn sever(&self) {
+        self.lock().cut(|_| true);
+    }
+
+    /// Makes the host of `host` admit `key` behind its owner's back, as a host does that
+    /// admitted a stream just before a block.
+    pub(super) fn force_allow(&self, host: PeerKey, key: PeerKey) {
+        if let Some(entry) = self.lock().hosts.get_mut(&host) {
+            entry.allow.insert(key);
+        }
+    }
+
     /// Every call so far, in order.
     pub(super) fn calls(&self) -> Vec<Call> {
         self.lock().calls.clone()
+    }
+
+    /// The keys the host of `host` admits now, in ascending order.
+    pub(super) fn allowed(&self, host: PeerKey) -> Vec<PeerKey> {
+        let script = self.lock();
+        let entry = script.hosts.get(&host).into_iter();
+        let mut keys: Vec<PeerKey> = entry
+            .flat_map(|entry| entry.allow.iter().copied())
+            .collect();
+        keys.sort_unstable();
+        keys
     }
 
     fn lock(&self) -> MutexGuard<'_, Script> {

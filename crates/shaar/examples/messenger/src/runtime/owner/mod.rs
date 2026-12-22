@@ -4,6 +4,10 @@
 //! spawned call comes back as a closure that the owner applies itself, and an effect that
 //! must follow a durable record waits in a queue for the journal. Each other module of this
 //! directory keeps its own state and handles its own commands.
+//!
+//! While the journal is far behind nothing new is taken on: a command that would add to it
+//! is refused and the sessions pass no event on. A stop, a pause, a block and a removal are
+//! never refused, and a lost journal is not waited for.
 
 mod addresses;
 mod contacts;
@@ -11,6 +15,9 @@ mod messages;
 mod output;
 mod sessions;
 mod share;
+
+#[cfg(test)]
+pub(super) use contacts::probe;
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -23,13 +30,14 @@ use self::addresses::Lifecycle;
 use self::contacts::ContactsState;
 use self::messages::MessagesState;
 use self::output::{Output, Reply, Ticket};
-use self::sessions::SessionsState;
+use self::sessions::{GOODBYE_BOUND, SessionsState};
 use self::share::ShareState;
 use super::data::{
     Clock, History, Journal, KeyStore, PicturePicker, Record, Revision, Saved, StoreError,
 };
-use super::net::Net;
-use super::{INBOUND_QUEUE, MAX_GATED_EFFECTS, NOTES_QUEUE, QrKeys};
+use super::link::Note;
+use super::net::{Inbound, Net};
+use super::{INBOUND_QUEUE, MAX_GATED_EFFECTS, MAX_UNSAVED, NOTES_QUEUE, QrKeys};
 use crate::bridge::{Action, ErrorCode, decode_command};
 use crate::core::state::Model;
 
@@ -50,6 +58,8 @@ impl<N: Net, K: KeyStore, J: Journal, P: PicturePicker, C: Clock> Env for (N, K,
     type Clock = C;
 }
 
+/// What the session tasks report on.
+type Notes = mpsc::Receiver<Note>;
 /// What the owner does with the result of a finished call.
 type Apply<E> = Box<dyn FnOnce(&mut Owner<E>) + Send>;
 /// What waits for a revision; `false` when the journal can no longer save it.
@@ -64,6 +74,8 @@ struct Owner<E: Env> {
     journal: E::Journal,
     /// The newest revision appended.
     revision: Revision,
+    /// The newest revision known to be durable.
+    saved: Revision,
     journal_lost: bool,
     /// False when the saved state could not be read: then nothing is changed or saved.
     loaded: bool,
@@ -89,34 +101,21 @@ pub(super) async fn run<N: Net, K: KeyStore, J: Journal, P: PicturePicker, C: Cl
     let (note_sender, mut notes) = mpsc::channel(NOTES_QUEUE);
     let mut durable = journal.durable();
     let saved = tokio::select! {
-        () = sink.closed() => return,
-        saved = journal.load() => saved,
+        () = sink.closed() => None,
+        saved = journal.load() => Some(saved),
     };
-    let mut owner = Owner::<(N, K, J, P, C)> {
-        model: Model::empty(),
-        history: History::default(),
-        output: Output::default(),
-        keys: Arc::new(keys),
-        qr,
-        journal,
-        revision: 0,
-        journal_lost: false,
-        loaded: false,
-        calls: JoinSet::new(),
-        gate: VecDeque::new(),
-        lifecycle: Lifecycle::new(net, inbound_sender),
-        contacts: ContactsState,
-        share: ShareState::new(picker),
-        messages: MessagesState::new(clock),
-        sessions: SessionsState::new(note_sender),
+    let Some(saved) = saved else {
+        return journal.finish().await;
     };
+    let seams = (net, keys, journal, picker, clock);
+    let mut owner = Owner::new(seams, inbound_sender, note_sender, qr);
     owner.load(saved);
     loop {
         let saved = *durable.borrow();
         owner.release_gate(saved);
         let due: Option<Instant> = owner.sessions.next_due();
-        // A journal that falls behind stops the input, so the gate stays bounded.
-        let reads = owner.output.accepts_input() && owner.gate.len() < MAX_GATED_EFFECTS;
+        // Not stopped by the journal: a block or a removal is always read.
+        let reads = owner.output.accepts_input();
         tokio::select! {
             () = sink.closed() => break,
             permit = sink.reserve(), if owner.output.has_work() => {
@@ -146,7 +145,26 @@ pub(super) async fn run<N: Net, K: KeyStore, J: Journal, P: PicturePicker, C: Cl
     }
     drop(sink);
     drop(input);
-    owner.close(durable).await;
+    drop(inbound);
+    // The rest of the owner, its key store among it, is gone by now.
+    let journal = owner.close(durable, notes).await;
+    journal.finish().await;
+}
+
+/// Whether a command takes on something new to save. A stop, a pause, a block, a removal
+/// and what only reads or marks are never refused.
+fn adds(action: &Action) -> bool {
+    matches!(
+        action,
+        Action::AddressCreate { .. }
+            | Action::AddressStart { .. }
+            | Action::AddressResume { .. }
+            | Action::AddressRename { .. }
+            | Action::ContactAdd { .. }
+            | Action::ContactRename { .. }
+            | Action::ContactAccept { .. }
+            | Action::SendText { .. }
+    )
 }
 
 /// The saved state as a model and its history.
@@ -157,6 +175,37 @@ fn restored(saved: Result<Saved, StoreError>) -> Result<(Model, History), ErrorC
         None => Model::empty(),
     };
     Ok((model, saved.history))
+}
+
+impl<N: Net, K: KeyStore, J: Journal, P: PicturePicker, C: Clock> Owner<(N, K, J, P, C)> {
+    /// An owner with nothing loaded yet.
+    fn new(
+        (net, keys, journal, picker, clock): (N, K, J, P, C),
+        inbound: mpsc::Sender<Inbound<N::Stream>>,
+        notes: mpsc::Sender<Note>,
+        qr: watch::Sender<QrKeys>,
+    ) -> Self {
+        let contacts = ContactsState::new(net.key_capacity());
+        Self {
+            model: Model::empty(),
+            history: History::default(),
+            output: Output::default(),
+            keys: Arc::new(keys),
+            qr,
+            journal,
+            revision: 0,
+            saved: 0,
+            journal_lost: false,
+            loaded: false,
+            calls: JoinSet::new(),
+            gate: VecDeque::new(),
+            lifecycle: Lifecycle::new(net, inbound),
+            contacts,
+            share: ShareState::new(picker),
+            messages: MessagesState::new(clock),
+            sessions: SessionsState::new(notes),
+        }
+    }
 }
 
 impl<E: Env> Owner<E> {
@@ -188,6 +237,9 @@ impl<E: Env> Owner<E> {
         let ticket = self.output.ticket(command.request_id);
         if !self.loaded {
             return self.output.fail(ticket, ErrorCode::Internal);
+        }
+        if self.behind() && adds(&command.action) {
+            return self.output.fail(ticket, ErrorCode::LimitExceeded);
         }
         match command.action {
             Action::PageReady => self.page_ready(ticket),
@@ -286,6 +338,18 @@ impl<E: Env> Owner<E> {
         });
     }
 
+    /// [`Owner::spawn`] for a call whose handler must run even when the call panics: it
+    /// then gets `lost`.
+    fn spawn_or<T: Send + 'static>(
+        &mut self,
+        call: impl Future<Output = T> + Send + 'static,
+        lost: impl FnOnce() -> T + Send + 'static,
+        then: impl FnOnce(&mut Self, T) + Send + 'static,
+    ) {
+        let guarded = async move { tokio::spawn(call).await.unwrap_or_else(|_| lost()) };
+        self.spawn(guarded, then);
+    }
+
     /// Runs `effect` once `revision`, the newest appended, is durable.
     fn after_durable(
         &mut self,
@@ -295,7 +359,15 @@ impl<E: Env> Owner<E> {
         self.gate.push_back((revision, Box::new(effect)));
     }
 
+    /// Whether the journal is so far behind that nothing new is taken on.
+    fn behind(&self) -> bool {
+        !self.journal_lost
+            && (self.revision.saturating_sub(self.saved) >= MAX_UNSAVED
+                || self.gate.len() >= MAX_GATED_EFFECTS)
+    }
+
     fn release_gate(&mut self, saved: Revision) {
+        self.saved = saved;
         while self
             .gate
             .front()
@@ -306,6 +378,8 @@ impl<E: Env> Owner<E> {
             };
             effect(self, revision <= saved);
         }
+        self.confirm_saved(saved);
+        self.sessions.set_hold(self.behind());
     }
 
     fn lose_journal(&mut self) {
@@ -322,15 +396,18 @@ impl<E: Env> Owner<E> {
     }
 
     /// Asks everything that waits to end, then finishes the calls in flight and the saving.
-    /// No call is aborted.
-    async fn close(mut self, mut durable: watch::Receiver<Revision>) {
+    /// No call is aborted. Gives back the journal and drops the rest.
+    async fn close(
+        mut self,
+        mut durable: watch::Receiver<Revision>,
+        mut notes: Notes,
+    ) -> E::Journal {
         self.share.stop();
         self.sessions.stop();
         self.stop_addresses();
+        let mut cut_at = Some(Instant::now() + GOODBYE_BOUND);
         loop {
-            while let Some(done) = self.calls.join_next().await {
-                self.finish(done);
-            }
+            self.finish_calls(&mut notes, &mut cut_at).await;
             let revision = self.revision;
             let lost = durable.wait_for(|saved| *saved >= revision).await.is_err();
             if lost {
@@ -340,6 +417,28 @@ impl<E: Env> Owner<E> {
             self.release_gate(saved);
             if self.calls.is_empty() && self.gate.is_empty() && self.revision == revision {
                 break;
+            }
+        }
+        self.journal
+    }
+
+    /// Finishes every call, the session tasks among them, and takes what those report.
+    /// Sessions that have not ended at `cut_at` are cut.
+    async fn finish_calls(&mut self, notes: &mut Notes, cut_at: &mut Option<Instant>) {
+        loop {
+            while let Ok(note) = notes.try_recv() {
+                self.on_note(note);
+            }
+            if self.calls.is_empty() {
+                break;
+            }
+            tokio::select! {
+                Some(done) = self.calls.join_next() => self.finish(done),
+                Some(note) = notes.recv() => self.on_note(note),
+                () = sleep_until(cut_at.unwrap_or_else(Instant::now)), if cut_at.is_some() => {
+                    *cut_at = None;
+                    self.sessions.cut_all();
+                }
             }
         }
     }

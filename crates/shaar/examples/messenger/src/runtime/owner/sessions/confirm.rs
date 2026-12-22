@@ -1,0 +1,104 @@
+//! Telling senders that their texts are stored. An acknowledgement follows the durable record
+//! of its text, and waits here for it: not in the gate, whose bound stops the page's input. A
+//! journal that is lost makes nothing durable, so then nothing more is acknowledged.
+
+use std::collections::{BTreeSet, HashMap, VecDeque};
+
+use super::super::{Env, Owner};
+use crate::core::contacts::ContactId;
+use crate::core::proto::{DEDUP_WINDOW, DriverCommand, MessageId};
+use crate::runtime::data::Revision;
+
+/// The received texts whose records are not yet durable.
+#[derive(Default)]
+pub(super) struct Unconfirmed {
+    /// Per contact by ascending revision, no more than a conversation remembers: an older
+    /// text sent again is delivered anew and confirmed then.
+    waiting: HashMap<ContactId, VecDeque<(Revision, MessageId)>>,
+    /// Each contact with something waiting, under the revision of its oldest.
+    order: BTreeSet<(Revision, ContactId)>,
+}
+
+impl Unconfirmed {
+    /// Revisions of one contact never fall.
+    pub(super) fn push(&mut self, contact: ContactId, revision: Revision, message: MessageId) {
+        let queue = self.waiting.entry(contact).or_default();
+        if queue.len() >= DEDUP_WINDOW
+            && let Some((oldest, _)) = queue.pop_front()
+        {
+            self.order.remove(&(oldest, contact));
+        }
+        queue.push_back((revision, message));
+        if let Some(&(first, _)) = queue.front() {
+            self.order.insert((first, contact));
+        }
+    }
+
+    /// The next text whose record is durable at `saved`.
+    pub(super) fn take(&mut self, saved: Revision) -> Option<(ContactId, MessageId)> {
+        let &(_, contact) = self.order.first().filter(|(first, _)| *first <= saved)?;
+        self.order.pop_first();
+        let queue = self.waiting.get_mut(&contact)?;
+        let (_, message) = queue.pop_front()?;
+        match queue.front() {
+            Some(&(next, _)) => {
+                self.order.insert((next, contact));
+            }
+            None => {
+                self.waiting.remove(&contact);
+            }
+        }
+        Some((contact, message))
+    }
+
+    /// Whether a text of the contact is not yet durable.
+    pub(super) fn waits(&self, contact: ContactId) -> bool {
+        self.waiting.contains_key(&contact)
+    }
+
+    pub(super) fn forget(&mut self, contact: ContactId) {
+        let queue = self.waiting.remove(&contact);
+        if let Some(&(first, _)) = queue.as_ref().and_then(VecDeque::front) {
+            self.order.remove(&(first, contact));
+        }
+    }
+}
+
+impl<E: Env> Owner<E> {
+    /// Confirms to their senders the texts whose records are durable at `saved`.
+    pub(in crate::runtime::owner) fn confirm_saved(&mut self, saved: Revision) {
+        while let Some((contact, message)) = self.sessions.unconfirmed.take(saved) {
+            if let Some(talk) = self.sessions.talks.get_mut(&contact) {
+                talk.keep_confirm(message);
+                self.confirms_ready(contact);
+            }
+        }
+    }
+
+    /// Hands the waiting confirmations to the live session, or to the conversation while no
+    /// task holds it. While a session is ending they wait.
+    pub(super) fn confirms_ready(&mut self, contact: ContactId) {
+        let Some(talk) = self.sessions.talks.get_mut(&contact) else {
+            return;
+        };
+        match (&mut talk.session, &mut talk.conversation) {
+            (None, Some(conversation)) => {
+                for message in talk.confirms.drain(..) {
+                    // Refused only for a text this conversation does not remember.
+                    let _ = conversation.confirm_stored(message);
+                }
+            }
+            (Some(session), _) if !session.ending => {
+                while let Some(&message) = talk.confirms.front() {
+                    let Ok(place) = session.commands.try_reserve() else {
+                        session.backlog = true;
+                        break;
+                    };
+                    place.send(DriverCommand::Stored(message));
+                    talk.confirms.pop_front();
+                }
+            }
+            _ => {}
+        }
+    }
+}
