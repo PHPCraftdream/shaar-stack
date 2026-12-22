@@ -70,6 +70,33 @@ pub(super) async fn bind(
     slots: Option<AdmissionSlots>,
     #[cfg(test)] native: Option<SocketAddr>,
 ) -> Result<SignaledEndpoint, NetworkError> {
+    let endpoint = open(
+        identity,
+        signaling,
+        allowlist,
+        limits,
+        slots,
+        #[cfg(test)]
+        native,
+    )
+    .await?;
+    // Cases of one process take the same ports of the fixed set (leaf SET-1b) one after another.
+    #[cfg(test)]
+    crate::startup::role::server_close::forget_punch_candidates_for_tests(
+        endpoint.local_addr().port(),
+    );
+    Ok(endpoint)
+}
+
+/// cancel-safe: NO — see [`bind`].
+async fn open(
+    identity: &Identity,
+    signaling: SocketAddr,
+    allowlist: Allowlist,
+    limits: Limits,
+    slots: Option<AdmissionSlots>,
+    #[cfg(test)] native: Option<SocketAddr>,
+) -> Result<SignaledEndpoint, NetworkError> {
     // Signaling and native authentication derive from the exact supplied list.
     #[cfg(test)]
     if let Some(native) = native {
@@ -105,5 +132,41 @@ impl super::SharedResourcesStart {
                 native_bind: Some(SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 0))),
             }),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+
+    use super::*;
+    use crate::startup::role::server_close::{
+        punch_candidates_for_tests, set_punch_candidates_for_tests,
+    };
+
+    /// Regression: the keys of two cases put the same port of the fixed set first, and the later
+    /// Server answered punches with the candidates of the earlier one: a direct path opened where
+    /// none was due.
+    #[tokio::test]
+    async fn a_bound_endpoint_drops_the_punch_candidates_of_an_earlier_holder_of_its_port() {
+        let reserved = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("a free port");
+        let native = reserved.local_addr().expect("its address");
+        set_punch_candidates_for_tests(native.port(), vec![native]);
+        drop(reserved);
+
+        let endpoint = bind(
+            &Identity::from_seed([0x9D; 32]),
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            Allowlist::new(&[]).expect("the empty allowlist is valid"),
+            Limits::default(),
+            None,
+            Some(native),
+        )
+        .await
+        .expect("the endpoint binds the released port");
+
+        assert_eq!(endpoint.local_addr(), native);
+        assert_eq!(punch_candidates_for_tests(native.port()), None);
+        endpoint.close().await.expect("the endpoint closes");
     }
 }
