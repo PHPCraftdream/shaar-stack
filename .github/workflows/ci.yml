@@ -17,17 +17,14 @@ on:
       p08_graph:
         description: Resolve and compile the reviewed P08 candidate graph without changing the product lock
         type: boolean
-        required: false
         default: false
       native_graph_resolve:
         description: Resolve a native graph candidate; candidate artifact is not acceptance
         type: boolean
-        required: false
         default: false
       precise_updates:
         description: Optional precise lock updates; entries are manifest|name@old|new
         type: string
-        required: false
         default: ''
 permissions:
   contents: read
@@ -119,7 +116,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: ${{ fromJSON(needs.plan.outputs.selection).full && matrix.os == 'windows-latest' && 150 || matrix.os == 'windows-latest' && 120 || 90 }}
+    timeout-minutes: ${{ fromJSON(needs.plan.outputs.selection).full && (matrix.os == 'windows-latest' && 170 || 110) || matrix.os == 'windows-latest' && 120 || 90 }}
     env:
       RUSTUP_TOOLCHAIN: "1.99.1"
       CI_TARGETS: ${{ needs.plan.outputs.targets }}
@@ -129,7 +126,6 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      # Pin the Python version for stability of the guard and its tests.
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.11"
@@ -508,7 +504,6 @@ jobs:
             target/noq-driver-archive/noq-proto/Cargo.lock
             ${{ runner.temp }}/shaar-driver-*.log
           if-no-files-found: warn
-      # --locked rejects mismatches with the lock graph without regenerating it.
       - name: cargo fmt
         if: fromJSON(needs.plan.outputs.selection).rust
         shell: bash
@@ -521,7 +516,8 @@ jobs:
         shell: bash
         run: |
           if ${{ fromJSON(needs.plan.outputs.selection).full }}; then
-            cargo clippy --workspace --all-targets --locked --features shaar/peer-probe -- -D warnings
+            cargo clippy --workspace --all-targets --locked --features shaar/peer-probe,shaar-server/unified -- -D warnings
+            cargo clippy --locked --target-dir target --manifest-path crates/shaar-ygg-core/Cargo.toml --all-targets -- -D warnings
           else
             bash .github/ci/product.sh lint
           fi
@@ -576,14 +572,16 @@ jobs:
         run: |
           set -euo pipefail
           log="$RUNNER_TEMP/shaar-test.log"
-          if cargo test --workspace --locked --features shaar/peer-probe >"$log" 2>&1; then
+          if cargo test --workspace --locked --features shaar/peer-probe,shaar-server/unified >"$log" 2>&1 &&
+            cargo test --locked --target-dir target --manifest-path crates/shaar-ygg-core/Cargo.toml >>"$log" 2>&1; then
             status=0
           else
             status=$?
           fi
           if ! python -I -X utf8 .github/scripts/scan_identity_output.py "$log"; then exit 1; fi
           cat "$log"
-          exit "$status"
+          if [[ "$status" -ne 0 ]]; then exit "$status"; fi
+          python -I .github/ci/run.py process-feedback
       - name: Verify locked native graph candidate
         if: fromJSON(needs.plan.outputs.selection).native_graph
         run: python -I .github/probes/native-graph/fixture/verify_once.py
@@ -614,7 +612,9 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: selected-tests-${{ matrix.os }}
-          path: target/ci-selected/
+          path: |
+            target/ci-selected/
+            target/ci-process/receipt.json
           if-no-files-found: error
       - name: Page logic tests
         if: fromJSON(needs.plan.outputs.selection).page
