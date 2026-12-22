@@ -662,6 +662,8 @@ class ControllerTests(unittest.TestCase):
                                "source_path": "/repo/crates/" + name + "/src/main.rs"} for name in ("shaar-server", "shaar-client")}
             products["shaar"] = {"executable": str(binary), "sha256": digest, "bytes": 6, "profile_test": False,
                                  "source_path": "/repo/crates/shaar-server/src/cli/shaar.rs", "features": ["unified"]}
+            products["shaar-peer-probe"] = {"executable": str(binary), "sha256": digest, "bytes": 6, "profile_test": False,
+                                            "source_path": "/repo/crates/shaar/probes/peer.rs", "features": ["peer-probe"]}
             products["identity-helper"] = {"executable": str(binary), "sha256": digest, "bytes": 6}
             manifest = {"source_revision": "a" * 40, "normal_native_gate_enabled": False, "products": products}
             self.assertEqual(set(controller.verify_products(manifest, "a" * 40)), set(products))
