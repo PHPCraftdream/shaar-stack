@@ -1,8 +1,10 @@
 //! The contact's side of a rotation (FLEX-L4c): ask the trusted old key whether
 //! it moved, check its proof, and send the signed acceptance only after the
 //! target admitted us. Every request goes over the control channel, so it takes
-//! no data session slot and touches no lane. Nothing is stored here.
+//! no data session slot and touches no lane. Nothing is stored here. Where direct
+//! is blocked, a key-only request goes over the Yggdrasil standby (PDN-6).
 
+mod route;
 #[cfg(test)]
 mod tests;
 
@@ -12,6 +14,7 @@ use std::time::Duration;
 
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 
+use self::route::{Route, Standby};
 use super::super::Domain;
 use super::desk::{MAX_PROOF_VALIDITY, acceptance_message, unix_now};
 use super::{KeyRotationProof, RotationError};
@@ -20,7 +23,6 @@ use crate::network::{
     Acceptance, Allowlist, Answer, Endpoint, FailureKind, Limits, NetworkError, Request,
     RotationOffer,
 };
-use crate::startup::facade::server::peer::Route;
 use crate::startup::facade::{Peer, PeerError, PeerTarget, SdkError};
 
 /// Most attempts of one request that [`refused_for_now`] lets through again.
@@ -32,6 +34,9 @@ const BACKOFF: Duration = Duration::from_millis(200);
 const EXCHANGE_BOUND: Duration = Duration::from_secs(20);
 /// The bound of one candidate address of a key-only destination.
 const CANDIDATE_BOUND: Duration = Duration::from_secs(10);
+/// With a standby: the longest that the record lookup, and then all native candidates
+/// together, may take before the standby's turn.
+const NATIVE_SHARE: Duration = Duration::from_secs(10);
 /// The longest wait for the drain of a direct request's own socket: more than the 3 s
 /// that iroh grants a closing endpoint, which a shorter wait would cut and log as an error.
 const CLOSE_BOUND: Duration = Duration::from_secs(5);
@@ -152,12 +157,20 @@ impl Peer {
     /// [`Peer::connect`] does. A failed check is `SdkError::Rotation`; a failure to ask
     /// is `SdkError::Network`, `Peer` or `Closed`.
     ///
+    /// Where the Server runs Yggdrasil in `standby` and does not refuse the key, a key-only
+    /// request whose native path fails goes over Yggdrasil (written, not yet run). The key
+    /// need not be allowed: its binding is held for this request alone and admits no data
+    /// and nothing inbound. A denial is final; a request that fails both ways after a lookup
+    /// without candidates answers as the lookup did (`SdkError::Peer`). The answering Server
+    /// must have a binding for this Peer's key, or the request times out.
+    ///
     /// Bounds: the lookup of a key-only destination 30 s, the request 20 s, a Direct
-    /// socket 20 s to bind and 5 s to close. The request is attempted up to four times,
-    /// and again only after the Server's capacity close (it holds one control connection
-    /// per contact and four in all) or a connection that closed under it. At most four
-    /// rotation requests of one Peer run at once; a further one waits for its turn, and
-    /// that wait is outside these bounds.
+    /// socket 20 s to bind and 5 s to close. With a standby the lookup has 10 s, then the
+    /// native candidates 10 s together and Yggdrasil the rest of the 20 s. The request is
+    /// attempted up to four times, and again only after the Server's capacity close (it
+    /// holds one control connection per contact and four in all) or a connection that closed
+    /// under it. At most four rotation requests of one Peer run at once; a further one
+    /// waits for its turn, and that wait is outside these bounds.
     /// cancel-safe: a dropped call changes nothing and leaves nothing running; the old
     /// address may keep this contact's control slot for a few seconds.
     pub async fn ask_rotation(&self, old: PeerTarget) -> Result<RotationNotice, SdkError> {
@@ -179,9 +192,10 @@ impl Peer {
     ///
     /// The first step shows that `target` answers under the offered key and admits this
     /// Peer to its control channel; it takes no data session and reaches no application
-    /// handler. It does not show data admission: the target may have no free session
-    /// slot, or still hold this contact as moved. To move back to such an address, its
-    /// owner must first remove the contact's key there and allow it again.
+    /// handler. The offered key need not be allowed first, over the standby either. The step
+    /// does not show data admission: the target may have no free session slot, or still hold
+    /// this contact as moved. To move back to such an address, its owner must first remove
+    /// the contact's key there and allow it again.
     ///
     /// Record `offer.target()` before this call, and try it if `old` later refuses
     /// data: the answer can be lost after the move was recorded, and `Refused` after a
@@ -250,11 +264,22 @@ impl Peer {
             Route::Direct(address) => {
                 from_own_socket(self.identity(), peer, *address, request).await
             }
-            Route::Native(dial, addresses) => {
-                walk(addresses, |address| {
+            Route::Native(dial, addresses, standby) => {
+                let native = walk(addresses, |address| {
                     persist(move || dial.control_exchange(peer, address, request))
-                })
-                .await
+                });
+                match standby {
+                    None => native.await,
+                    Some(Standby { dial: ygg, missed }) => {
+                        let standby = || persist(move || ygg.control_exchange(peer, request));
+                        match (or_stand_by(native, standby).await, *missed) {
+                            (Err(error), Some(miss)) if error != NetworkError::AccessDenied => {
+                                return Err(SdkError::Peer(miss));
+                            }
+                            (outcome, _) => outcome,
+                        }
+                    }
+                }
             }
         };
         answer.map_err(SdkError::Network)
@@ -344,6 +369,25 @@ where
         }
     }
     Err(failure)
+}
+
+/// `native` within [`NATIVE_SHARE`], then `standby` in what is left of
+/// [`EXCHANGE_BOUND`]; a denial is final.
+async fn or_stand_by<F>(
+    native: impl Future<Output = Result<Answer, NetworkError>>,
+    standby: impl FnOnce() -> F,
+) -> Result<Answer, NetworkError>
+where
+    F: Future<Output = Result<Answer, NetworkError>>,
+{
+    let deadline = Instant::now() + EXCHANGE_BOUND;
+    match timeout(NATIVE_SHARE, native).await {
+        Ok(outcome @ (Ok(_) | Err(NetworkError::AccessDenied))) => outcome,
+        _ => {
+            let outcome = timeout_at(deadline, standby()).await;
+            outcome.unwrap_or(Err(NetworkError::Deadline))
+        }
+    }
 }
 
 /// The exchange `send` makes, again after a pause while [`refused_for_now`]. Every

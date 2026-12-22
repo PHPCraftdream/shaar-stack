@@ -6,13 +6,13 @@ use futures::FutureExt;
 use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
+use super::super::route::Route;
 use super::super::verify_offer;
 use super::*;
 use crate::network::{
     Accepted, AdmissionGate, Allowlist, Answer, AnswerFuture, ControlContext, ControlSlots,
     Endpoint, Gone, Limits, NetworkError, Request, RotationAnswers, spawn_control,
 };
-use crate::startup::facade::server::peer::Route;
 use crate::{RotationError, RotationFailure};
 
 struct Fixed(Answer);
@@ -213,7 +213,7 @@ async fn a_fifth_rotation_request_of_a_peer_waits_for_a_slot() {
     )
     .await
     .expect("the client endpoint binds");
-    let route = Route::Native(endpoint.dial_handle(), Vec::new());
+    let route = Route::Native(endpoint.dial_handle(), Vec::new(), None);
     let ask_proof = Request::AskProof;
     let fifth = || me.request(cl_key(FIFTH), &route, &ask_proof);
     assert!(fifth().now_or_never().is_some(), "a free slot");

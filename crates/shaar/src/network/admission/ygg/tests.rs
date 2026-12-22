@@ -1,3 +1,4 @@
+use super::fallback::{Rejected, YggFallback};
 use super::*;
 use futures::{FutureExt, StreamExt};
 use iroh::endpoint::{PathEvent, PathEventStream, PathStats};
@@ -462,4 +463,52 @@ async fn inbound_tls_peer_not_in_allowlist_never_gets_session() {
     })
     .await
     .expect("inbound allowlist denial deadline");
+}
+
+#[tokio::test]
+async fn rejected_peer_returns_both_owners_for_joined_cleanup() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let local = identity(0xCA);
+        let allowed = identity(0xCB).transport_key().public();
+        let denied = identity(0xCC).transport_key().public();
+        let (transport, port) = listener(0xCA).await;
+        let bridge = YggBridge::new(transport, []);
+        let (endpoint, pump) = YggEndpoint::bind(
+            &local,
+            &bridge,
+            Allowlist::new(&[PeerKey::from_iroh(allowed)]).unwrap(),
+            Limits::new(1).unwrap(),
+        )
+        .await
+        .unwrap();
+        let address = endpoint.peer_address(&allowed).unwrap();
+        let rejected = match YggFallback::new(endpoint, pump, denied) {
+            Err(rejected) => rejected,
+            Ok(_) => panic!("forbidden fallback peer was accepted"),
+        };
+        let Rejected {
+            error,
+            mut endpoint,
+            mut pump,
+        } = *rejected;
+        assert!(matches!(error, NetworkError::AccessDenied));
+        assert_eq!(endpoint.slots.available_permits(), 1);
+        assert_eq!(
+            endpoint.carrier.authenticated_peer(&address).unwrap(),
+            *allowed.as_bytes()
+        );
+        endpoint.close(&mut pump).await.unwrap();
+        assert!(endpoint.carrier.authenticated_peer(&address).is_err());
+        bridge.close().await.unwrap();
+        let replacement = YggTransport::start(config(
+            0xCA,
+            vec![format!("tcp://127.0.0.1:{port}")],
+            vec![],
+        ))
+        .await
+        .unwrap();
+        replacement.close().await.unwrap();
+    })
+    .await
+    .expect("rejected fallback cleanup deadline");
 }
