@@ -249,3 +249,33 @@ async fn spawned_control_task_joins_and_stop_closes_the_connection() {
     .await
     .expect("serve-task stop deadline");
 }
+
+/// A Server runs for months: finished exchanges must not stay in its task set.
+#[tokio::test]
+async fn finished_tasks_leave_the_set_when_the_next_one_starts() {
+    timeout(WAIT, async {
+        let mut server = bind(1, &[key(2)], 1).await;
+        server.attach_control(context());
+        let server_key = server.id();
+        let mut harness = Harness::start(server);
+        let address = harness.address;
+        let client = bind(2, &[server_key], 1).await;
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..100 {
+            tasks.spawn(async {});
+        }
+        // One thread: every task queued before this one runs first.
+        tokio::task::yield_now().await;
+        let (answer, ()) = tokio::join!(
+            exchange_control(&client, server_key, address, &Request::AskProof),
+            serve_next(&mut harness, &mut tasks),
+        );
+        assert_eq!(answer, Ok(Answer::NoRotation));
+        assert_eq!(tasks.len(), 1, "only the task of this exchange is left");
+        join_tasks(&mut tasks).await;
+        client.close().await;
+        harness.shutdown().await;
+    })
+    .await
+    .expect("task set deadline");
+}
