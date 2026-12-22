@@ -1,5 +1,6 @@
 //! Every stop and every failed call while a store is made or its password changes.
 
+use std::cmp::Ordering;
 use std::io::ErrorKind;
 
 use super::{CHEAP, SNAPSHOT, copy, file, initialize, keys, made, opens, put, restarts};
@@ -30,6 +31,7 @@ fn assert_whole_or_absent(disk: &MemoryDisk) {
 /// What an earlier creation left when it stopped before its vault was published.
 fn unfinished() -> MemoryDisk {
     let disk = MemoryDisk::new();
+    put(&disk, Name::Creating, b"");
     put(&disk, Name::VaultNew, b"unfinished");
     put(&disk, SNAPSHOT, b"old");
     put(&disk, Name::Slot(Slot::B), b"old");
@@ -44,7 +46,8 @@ fn a_stop_while_a_store_is_made_leaves_it_whole_or_absent() {
             let disk = copy(&before);
             disk.stop_after(stop);
             let result = create(&disk, Some("pw"), CHEAP, |_| initialize(&disk));
-            assert_eq!(result.is_ok(), stop == calls, "stop {stop}");
+            // The last two calls remove the marker of a store that is already made.
+            assert_eq!(result.is_ok(), stop >= calls - 2, "stop {stop}");
             for after in restarts(&disk) {
                 assert_whole_or_absent(&after);
             }
@@ -55,19 +58,20 @@ fn a_stop_while_a_store_is_made_leaves_it_whole_or_absent() {
 #[test]
 fn a_failed_call_while_a_store_is_made_is_reported() {
     let calls = calls_to_create(&MemoryDisk::new());
+    // The folder sync after the rename; then the marker goes and the folder is synced.
+    let confirm = calls - 2;
     for nth in 1..=calls {
         let disk = MemoryDisk::new();
         disk.fail_nth(nth, ErrorKind::StorageFull);
         let result = create(&disk, Some("pw"), CHEAP, |_| initialize(&disk));
-        // Only the last call, the folder sync, comes after the rename.
-        let expected = if nth == calls {
-            OpenError::Unconfirmed
-        } else {
-            OpenError::Io
+        let expected = match nth.cmp(&confirm) {
+            Ordering::Less => Some(OpenError::Io),
+            Ordering::Equal => Some(OpenError::Unconfirmed),
+            Ordering::Greater => None,
         };
-        assert_eq!(result.unwrap_err(), expected, "call {nth}");
+        assert_eq!(result.err(), expected, "call {nth}");
         assert_eq!(file(&disk, Name::VaultNew), None);
-        assert_eq!(file(&disk, Name::Vault).is_some(), nth == calls);
+        assert_eq!(file(&disk, Name::Vault).is_some(), nth >= confirm);
         for after in restarts(&disk) {
             assert_whole_or_absent(&after);
         }

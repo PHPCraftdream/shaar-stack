@@ -14,11 +14,11 @@ use crate::store::disk::tests::TempFolder;
 use crate::store::disk::{Disk, KeyName, Name, RealDisk};
 use crate::store::keys::FileKeys;
 use crate::store::seal::Random;
-use crate::store::vault::{OpenError, change_password, create, unlock};
+use crate::store::vault::{OpenError, change_password};
 
 /// The store of `disk`, opened with `password`.
 fn open(disk: &MemoryDisk, password: &str) -> Store<MemoryDisk> {
-    Store::new(disk.clone(), unlock(disk, Some(password)).unwrap())
+    Store::unlock(disk.clone(), Some(password)).unwrap()
 }
 
 /// The keys of a new store on a new disk.
@@ -278,7 +278,7 @@ async fn the_lock_is_held_until_the_store_and_its_parts_are_gone() {
     let disk = made(Some("pw"));
     let store = open(&disk, "pw");
     let (one, two) = (store.keys(), store.keys());
-    let held = |disk: &MemoryDisk| unlock(disk, Some("pw")).err();
+    let held = |disk: &MemoryDisk| Store::unlock(disk.clone(), Some("pw")).err();
     drop(store);
     assert_eq!(held(&disk), Some(OpenError::InUse));
     drop(one);
@@ -315,16 +315,66 @@ async fn nothing_secret_is_shown() {
 #[tokio::test]
 async fn a_real_folder_keeps_keys_across_a_reopen() {
     let folder = TempFolder::new();
-    let disk = RealDisk::new(folder.state());
-    let unlocked = create(&disk, Some("pw"), CHEAP, |_| Ok(())).unwrap();
-    let keys = Store::new(disk, unlocked).keys();
+    let keys = Store::create(RealDisk::new(folder.state()), Some("pw"), CHEAP)
+        .unwrap()
+        .keys();
     let (label, identity) = keys.create().await.unwrap();
     drop(keys);
 
-    let disk = RealDisk::new(folder.state());
-    let unlocked = unlock(&disk, Some("pw")).unwrap();
-    let keys = Store::new(disk, unlocked).keys();
+    let keys = Store::unlock(RealDisk::new(folder.state()), Some("pw"))
+        .unwrap()
+        .keys();
     assert!(same(&keys.load(&label).await.unwrap(), &identity));
     assert_eq!(keys.delete(&label).await, Ok(()));
     assert_eq!(keys.load(&label).await.err(), Some(StoreError::Missing));
+}
+
+#[tokio::test]
+async fn a_repeated_delete_or_purge_makes_the_removal_durable() {
+    for purge in [false, true] {
+        let (disk, keys) = new_keys();
+        let (label, _) = keys.create().await.unwrap();
+        let remove = async || {
+            if purge {
+                keys.purge([&label])
+            } else {
+                keys.delete(&label).await
+            }
+        };
+        // The folder sync after the removal.
+        disk.fail_nth(2, ErrorKind::Other);
+        assert_eq!(remove().await, Err(StoreError::Failed));
+        assert_eq!(remove().await, Ok(()));
+        let after = disk.crash(Unsynced::Lost, Entries::Lost);
+        assert_eq!(file(&after, name(&label)), None, "purge {purge}");
+    }
+}
+
+/// A disk on which `change` has returned `Unconfirmed`: one of its calls was made to fail,
+/// whichever leaves it so.
+fn unconfirmed(base: &MemoryDisk, change: impl Fn(&MemoryDisk) -> Option<OpenError>) -> MemoryDisk {
+    let found = (1..64).find_map(|nth| {
+        let disk = copy(base);
+        disk.fail_nth(nth, ErrorKind::Other);
+        (change(&disk) == Some(OpenError::Unconfirmed)).then_some(disk)
+    });
+    found.expect("a call that leaves the change unconfirmed")
+}
+
+#[tokio::test]
+async fn keys_made_after_an_unconfirmed_change_survive_a_power_loss() {
+    let created = unconfirmed(&MemoryDisk::new(), |disk| {
+        Store::create(disk.clone(), Some("pw"), CHEAP).err()
+    });
+    let changed = unconfirmed(&made(Some("old")), |disk| {
+        change_password(disk, Some("old"), Some("pw"), CHEAP).err()
+    });
+    for disk in [created, changed] {
+        let keys = open(&disk, "pw").keys();
+        let (label, identity) = keys.create().await.unwrap();
+        for after in restarts(&disk) {
+            let keys = open(&after, "pw").keys();
+            assert!(same(&keys.load(&label).await.unwrap(), &identity));
+        }
+    }
 }

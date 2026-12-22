@@ -536,3 +536,93 @@ fn a_pipe_where_a_file_belongs_does_not_block() {
     assert_eq!(kind(disk.open(pipe)), Some(ErrorKind::InvalidData));
     assert_eq!(kind(disk.open_write(pipe)), Some(ErrorKind::InvalidData));
 }
+
+#[cfg(unix)]
+#[test]
+fn an_empty_folder_open_to_others_is_made_private_and_a_full_one_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let set = |path: &std::path::Path, mode| {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let mode = |path: &std::path::Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    // As a window leaves it, and as Android leaves the folder of an application.
+    for open in [0o755, 0o771] {
+        let folder = TempFolder::new();
+        let state = folder.state();
+        fs::create_dir(&state).unwrap();
+        set(&state, open);
+        let disk = RealDisk::new(state.clone());
+        assert_eq!(content(&disk, Name::Vault), None);
+        assert_eq!(mode(&state), open, "looking changes nothing");
+        drop(disk.lock().unwrap());
+        assert_eq!(mode(&state), 0o700);
+    }
+
+    let folder = TempFolder::new();
+    let state = folder.state();
+    fs::create_dir(&state).unwrap();
+    fs::write(state.join("other"), b"x").unwrap();
+    set(&state, 0o755);
+    let disk = RealDisk::new(state.clone());
+    assert_eq!(disk.lock().err(), Some(LockError::Insecure));
+    assert_eq!(mode(&state), 0o755);
+    assert_eq!(fs::read_dir(&state).unwrap().count(), 1, "nothing was made");
+}
+
+#[test]
+fn only_key_files_count_as_keys() {
+    let folder = TempFolder::new();
+    let disk = RealDisk::new(folder.state());
+    let _lock = disk.lock().unwrap();
+    let keys = folder.state().join("keys");
+    for other in [".nomedia", "Thumbs.db", "addr-short"] {
+        fs::write(keys.join(other), b"").unwrap();
+    }
+    assert!(disk.keys_empty().unwrap());
+    disk.write_new(key(), b"k").unwrap();
+    assert!(!disk.keys_empty().unwrap());
+}
+
+#[test]
+fn each_file_not_known_to_be_durable_has_an_outcome_of_its_own() {
+    let disk = MemoryDisk::new();
+    let (a, b) = (Name::Slot(Slot::A), Name::Slot(Slot::B));
+    for name in [a, b] {
+        disk.create_new(name).unwrap().write_at(0, b"x").unwrap();
+    }
+    disk.sync_dir(Dir::Root).unwrap();
+    let choices = disk.data_choices(&[Unsynced::Lost, Unsynced::Applied]);
+    let found: Vec<_> = choices
+        .iter()
+        .map(|data| {
+            let after = disk.crash_each(data, Entries::Lost);
+            [a, b].map(|name| content(&after, name).unwrap().len())
+        })
+        .collect();
+    assert_eq!(found, [[0, 0], [0, 1], [1, 0], [1, 1]]);
+}
+
+#[test]
+fn a_change_of_a_failed_folder_sync_may_be_kept_or_not() {
+    let disk = MemoryDisk::new();
+    disk.write_new(Name::Vault, b"v").unwrap();
+    disk.write_new(Name::VaultNew, b"w").unwrap();
+    disk.fail_nth(1, ErrorKind::Other);
+    assert!(disk.sync_dir(Dir::Root).is_err());
+    disk.sync_dir(Dir::Root).unwrap();
+    assert_eq!(disk.unsynced_entries(), 2);
+    let found = |disk: &MemoryDisk, mask| {
+        let after = disk.crash(Unsynced::Applied, Entries::Only(mask));
+        [Name::Vault, Name::VaultNew].map(|name| content(&after, name).is_some())
+    };
+    assert_eq!(found(&disk, 0b00), [false, false]);
+    assert_eq!(found(&disk, 0b01), [true, false]);
+    assert_eq!(found(&disk, 0b10), [false, true]);
+
+    // A later change of the same name that is synced settles it.
+    disk.remove(Name::Vault).unwrap();
+    disk.sync_dir(Dir::Root).unwrap();
+    assert_eq!(disk.unsynced_entries(), 1);
+    assert_eq!(found(&disk, 0b1), [false, true]);
+}

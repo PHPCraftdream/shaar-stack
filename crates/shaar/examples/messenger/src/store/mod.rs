@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use shaar::identity::KeyCost;
 
 use self::disk::Disk;
+use self::journal::slots::{self, Sealer};
 use self::keys::FileKeys;
 use self::vault::{OpenError, Unlocked};
 
@@ -34,9 +35,23 @@ struct Opened<D: Disk> {
 }
 
 impl<D: Disk> Store<D> {
-    /// The store of `disk`, with what [`vault::create`] or [`vault::unlock`] of that same disk
-    /// returned.
-    pub fn new(disk: D, unlocked: Unlocked<D::Lock>) -> Self {
+    /// Makes a store in the state folder of `disk`, with `password` or without any, and opens
+    /// it. After `Unconfirmed` the store is there: unlock it. Blocks.
+    pub fn create(disk: D, password: Option<&str>, cost: KeyCost) -> Result<Self, OpenError> {
+        let unlocked = vault::create(&disk, password, cost, |opened| {
+            Ok(slots::initialize(&disk, &Sealer::new(opened))?)
+        })?;
+        Ok(Self::over(disk, unlocked))
+    }
+
+    /// Opens the store of `disk`. `None` opens only a store made without a password, and a
+    /// password only one behind a password. Blocks.
+    pub fn unlock(disk: D, password: Option<&str>) -> Result<Self, OpenError> {
+        let unlocked = vault::unlock(&disk, password)?;
+        Ok(Self::over(disk, unlocked))
+    }
+
+    fn over(disk: D, unlocked: Unlocked<D::Lock>) -> Self {
         Self {
             opened: Arc::new(Opened {
                 disk,

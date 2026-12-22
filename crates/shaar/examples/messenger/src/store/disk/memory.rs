@@ -2,18 +2,21 @@
 //!
 //! Every file keeps its synced content and the changes made since; every folder its synced
 //! entries and the changes of them made since. [`MemoryDisk::crash`] is the disk a restart
-//! would find. A failed sync drops what was pending, as Linux may: it stays readable but a
-//! later sync does not make it durable. The changing calls (create, write, set length, sync,
-//! remove, rename, folder sync) are counted, so that a test can stop or fail any one of them.
+//! would find. A failed sync makes nothing durable, then or later, as Linux may: the content
+//! and the entries stay readable, and a stop may or may not keep them. The changing calls
+//! (create, write, set length, sync, remove, rename, folder sync) are counted, so that a test
+//! can stop or fail any one of them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use super::{Dir, Disk, DiskFile, LockError, Name};
 
-/// Most unsynced entry changes that [`MemoryDisk::entry_choices`] enumerates.
+/// Most open entry changes that [`MemoryDisk::entry_choices`] enumerates.
 const MAX_CHOSEN_CHANGES: usize = 12;
+/// Most ways that [`MemoryDisk::data_choices`] enumerates.
+const MAX_DATA_CHOICES: usize = 4096;
 
 /// What a stop leaves of the data that was not synced.
 #[derive(Clone, Copy, Debug)]
@@ -36,11 +39,23 @@ pub enum Unsynced {
 pub enum Entries {
     /// The synced entries: new files vanish, removed and renamed ones come back.
     Lost,
-    /// The synced entries and, of the unsynced changes in their order, those whose bit is set.
+    /// The synced entries and, of the changes not known to be durable in their order, those
+    /// whose bit is set.
     Only(u64),
     /// The entries as they are now.
     Kept,
 }
+
+/// A call that a test can put something in front of.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Call {
+    /// Opening this file for reading.
+    Open(Name),
+    /// Any rename.
+    Rename,
+}
+
+type Hook = Box<dyn FnOnce() + Send>;
 
 enum Change {
     Write { at: usize, data: Vec<u8> },
@@ -58,6 +73,21 @@ impl EntryChange {
     fn dir(&self) -> Dir {
         match self {
             Self::Create(name, _) | Self::Remove(name) | Self::Rename(_, name, _) => name.dir(),
+        }
+    }
+
+    /// The names it changes; one of them twice where it is only one.
+    fn names(&self) -> [Name; 2] {
+        match *self {
+            Self::Create(name, _) | Self::Remove(name) => [name, name],
+            Self::Rename(from, to, _) => [from, to],
+        }
+    }
+
+    fn inode(&self) -> Option<usize> {
+        match *self {
+            Self::Create(_, inode) | Self::Rename(_, _, inode) => Some(inode),
+            Self::Remove(_) => None,
         }
     }
 
@@ -85,6 +115,11 @@ struct Inode {
 }
 
 impl Inode {
+    /// Whether the content is not known to be on the disk.
+    fn unsettled(&self) -> bool {
+        !self.pending.is_empty() || self.now != self.synced
+    }
+
     fn after(&self, unsynced: Unsynced) -> Vec<u8> {
         match unsynced {
             Unsynced::Lost => self.synced.clone(),
@@ -131,7 +166,11 @@ struct State {
     files: Vec<Inode>,
     entries: BTreeMap<Name, usize>,
     synced: BTreeMap<Name, usize>,
+    /// Entry changes that the next folder sync makes durable.
     unsynced: Vec<EntryChange>,
+    /// Entry changes whose folder sync failed: no later sync makes them durable.
+    dropped: Vec<EntryChange>,
+    hooks: Vec<(Call, Hook)>,
     locked: bool,
     operations: u64,
     stop_at: Option<u64>,
@@ -183,6 +222,26 @@ impl State {
     fn change(&mut self, change: EntryChange) {
         change.apply(&mut self.entries);
         self.unsynced.push(change);
+    }
+
+    /// The entry changes a stop may or may not keep, the older ones first.
+    fn open_changes(&self) -> impl Iterator<Item = &EntryChange> {
+        self.dropped.iter().chain(&self.unsynced)
+    }
+
+    /// The files with content to choose: those some entry can still name.
+    fn unsettled(&self) -> Vec<usize> {
+        let named: BTreeSet<usize> = self
+            .entries
+            .values()
+            .chain(self.synced.values())
+            .copied()
+            .chain(self.open_changes().filter_map(EntryChange::inode))
+            .collect();
+        named
+            .into_iter()
+            .filter(|&inode| self.files[inode].unsettled())
+            .collect()
     }
 }
 
@@ -239,13 +298,13 @@ impl MemoryDisk {
         state.files.iter().map(written).max().unwrap_or(0)
     }
 
-    /// The unsynced changes of the folder entries.
+    /// The entry changes that a stop may or may not keep.
     pub fn unsynced_entries(&self) -> usize {
-        state(&self.shared).unsynced.len()
+        state(&self.shared).open_changes().count()
     }
 
-    /// Every way a stop can leave the folder entries: each subset of the unsynced changes,
-    /// and the entries as they are.
+    /// Every way a stop can leave the folder entries: each subset of those changes, and the
+    /// entries as they are.
     pub fn entry_choices(&self) -> impl Iterator<Item = Entries> + use<> {
         let changes = self.unsynced_entries();
         assert!(changes <= MAX_CHOSEN_CHANGES, "too many changes to choose");
@@ -254,29 +313,72 @@ impl MemoryDisk {
             .chain([Entries::Kept])
     }
 
+    /// Every way to give each file whose content is not known to be durable one of `kinds`,
+    /// for [`MemoryDisk::crash_each`].
+    pub fn data_choices(&self, kinds: &[Unsynced]) -> Vec<Vec<Unsynced>> {
+        let files = state(&self.shared).unsettled().len();
+        let mut choices = vec![Vec::new()];
+        for _ in 0..files {
+            assert!(
+                choices.len() * kinds.len() <= MAX_DATA_CHOICES,
+                "too many files to choose for"
+            );
+            choices = choices
+                .iter()
+                .flat_map(|chosen| {
+                    kinds.iter().map(move |&kind| {
+                        let mut longer = chosen.clone();
+                        longer.push(kind);
+                        longer
+                    })
+                })
+                .collect();
+        }
+        choices
+    }
+
     /// The disk a restart finds: a new one, unlocked, with everything on it durable.
     pub fn crash(&self, unsynced: Unsynced, entries: Entries) -> Self {
         let state = state(&self.shared);
-        let files = state.files.iter().map(|inode| {
-            let content = inode.after(unsynced);
-            Inode {
-                synced: content.clone(),
-                now: content,
-                pending: Vec::new(),
-            }
-        });
+        let files = state.files.iter().map(|inode| inode.after(unsynced));
+        Self::restarted(&state, files.collect(), entries)
+    }
+
+    /// As [`MemoryDisk::crash`], with what is left of each file chosen for itself: `data` is
+    /// one of [`MemoryDisk::data_choices`].
+    pub fn crash_each(&self, data: &[Unsynced], entries: Entries) -> Self {
+        let state = state(&self.shared);
+        let unsettled = state.unsettled();
+        assert_eq!(unsettled.len(), data.len(), "a choice for each such file");
+        let mut files: Vec<Vec<u8>> = state
+            .files
+            .iter()
+            .map(|inode| inode.synced.clone())
+            .collect();
+        for (&inode, &unsynced) in unsettled.iter().zip(data) {
+            files[inode] = state.files[inode].after(unsynced);
+        }
+        Self::restarted(&state, files, entries)
+    }
+
+    fn restarted(state: &State, files: Vec<Vec<u8>>, entries: Entries) -> Self {
         let mut kept = state.synced.clone();
         match entries {
             Entries::Lost => {}
             Entries::Kept => kept.clone_from(&state.entries),
             Entries::Only(mask) => {
-                for (bit, change) in state.unsynced.iter().take(64).enumerate() {
+                for (bit, change) in state.open_changes().take(64).enumerate() {
                     if (mask >> bit) & 1 == 1 {
                         change.apply(&mut kept);
                     }
                 }
             }
         }
+        let files = files.into_iter().map(|content| Inode {
+            synced: content.clone(),
+            now: content,
+            pending: Vec::new(),
+        });
         Self {
             shared: Arc::new(Mutex::new(State {
                 files: files.collect(),
@@ -284,6 +386,23 @@ impl MemoryDisk {
                 synced: kept,
                 ..State::default()
             })),
+        }
+    }
+
+    /// Runs `hook` once, just before the next `call`.
+    pub fn before(&self, call: Call, hook: impl FnOnce() + Send + 'static) {
+        state(&self.shared).hooks.push((call, Box::new(hook)));
+    }
+
+    fn run_hook(&self, call: Call) {
+        let hook = {
+            let mut state = state(&self.shared);
+            let at = state.hooks.iter().position(|(on, _)| *on == call);
+            at.map(|at| state.hooks.remove(at).1)
+        };
+        // Outside the guard: a hook uses the disk.
+        if let Some(hook) = hook {
+            hook();
         }
     }
 
@@ -421,6 +540,7 @@ impl Disk for MemoryDisk {
     }
 
     fn open(&self, name: Name) -> io::Result<MemoryFile> {
+        self.run_hook(Call::Open(name));
         let inode = state(&self.shared).inode(name)?;
         Ok(self.file(inode, false))
     }
@@ -439,6 +559,7 @@ impl Disk for MemoryDisk {
     }
 
     fn rename(&self, from: Name, to: Name) -> io::Result<()> {
+        self.run_hook(Call::Rename);
         let mut state = state(&self.shared);
         let inode = state.inode(from)?;
         state.step()?;
@@ -449,19 +570,30 @@ impl Disk for MemoryDisk {
     fn sync_dir(&self, dir: Dir) -> io::Result<()> {
         let mut state = state(&self.shared);
         let step = state.step();
-        // A failed sync drops the changes that it was to make durable.
-        let dropped = matches!(step, Ok(()) | Err(Fault { failed: true, .. }));
-        if dropped {
-            let State {
-                synced, unsynced, ..
-            } = &mut *state;
-            unsynced.retain(|change| {
-                let here = change.dir() == dir;
-                if here && step.is_ok() {
+        let State {
+            synced,
+            unsynced,
+            dropped,
+            ..
+        } = &mut *state;
+        if matches!(step, Ok(()) | Err(Fault { failed: true, .. })) {
+            let (here, elsewhere): (Vec<_>, Vec<_>) = std::mem::take(unsynced)
+                .into_iter()
+                .partition(|change| change.dir() == dir);
+            *unsynced = elsewhere;
+            if step.is_ok() {
+                for change in &here {
                     change.apply(synced);
                 }
-                !here
-            });
+                // A dropped change whose every name is durably changed again cannot return.
+                dropped.retain(|old| {
+                    !old.names()
+                        .iter()
+                        .all(|name| here.iter().any(|new| new.names().contains(name)))
+                });
+            } else {
+                dropped.extend(here);
+            }
         }
         step.map_err(io::Error::from)
     }

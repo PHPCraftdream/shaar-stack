@@ -9,6 +9,7 @@
 //! does not tell which published addresses the device owns.
 
 use std::fmt;
+use std::io;
 use std::sync::Arc;
 
 use shaar::identity::Identity;
@@ -72,11 +73,10 @@ impl<D: Disk> FileKeys<D> {
         }
         let mut result = Ok(());
         for name in names {
-            if disk.remove_if_present(Name::Key(name)).is_err() {
+            if remove_key(disk, name).is_err() {
                 result = Err(StoreError::Failed);
             }
         }
-        // Also for a file already gone: an earlier removal may not be durable yet.
         disk.sync_dir(Dir::Keys).map_err(failed)?;
         result
     }
@@ -109,10 +109,29 @@ impl<D: Disk> KeyStore for FileKeys<D> {
         let opened = Arc::clone(&self.opened);
         blocking(move || {
             let disk = &opened.disk;
-            disk.remove_if_present(Name::Key(name)).map_err(failed)?;
+            remove_key(disk, name).map_err(failed)?;
             disk.sync_dir(Dir::Keys).map_err(failed)
         })
         .await
+    }
+}
+
+/// Removes a key file; only `sync_dir` makes that durable. A file that is not there is made
+/// and removed again: the sync of an earlier removal may have failed, and a later sync writes
+/// the folder only if it changed again.
+fn remove_key<D: Disk>(disk: &D, name: KeyName) -> io::Result<()> {
+    let file = Name::Key(name);
+    match disk.remove(file) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            match disk.create_new(file) {
+                Ok(made) => drop(made),
+                // Another removal of the same label is at this point.
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+            disk.remove_if_present(file)
+        }
+        removed => removed,
     }
 }
 

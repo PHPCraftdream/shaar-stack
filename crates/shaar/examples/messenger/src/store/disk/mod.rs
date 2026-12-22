@@ -83,8 +83,10 @@ impl fmt::Debug for KeyName {
 pub enum Name {
     /// The password parameters and the sealed master key.
     Vault,
-    /// The next vault, only during its creation or a password change.
+    /// The next vault, only while it is being written.
     VaultNew,
+    /// There while a store is being made.
+    Creating,
     /// A journal slot.
     Slot(Slot),
     /// The key file of one address.
@@ -96,7 +98,7 @@ impl Name {
     pub fn dir(self) -> Dir {
         match self {
             Self::Key(_) => Dir::Keys,
-            Self::Vault | Self::VaultNew | Self::Slot(_) => Dir::Root,
+            Self::Vault | Self::VaultNew | Self::Creating | Self::Slot(_) => Dir::Root,
         }
     }
 }
@@ -198,7 +200,7 @@ pub trait Disk: Send + Sync + 'static {
     /// Makes the entries of a folder durable, where the system can (not on Windows).
     fn sync_dir(&self, dir: Dir) -> io::Result<()>;
 
-    /// Whether no key file, nor anything else, is in the `keys` folder.
+    /// Whether no key file is in the `keys` folder; other files there do not count.
     fn keys_empty(&self) -> io::Result<bool>;
 
     /// Reads a file from its start into `buf` and returns the length read, or `None` when
