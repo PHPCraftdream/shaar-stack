@@ -55,11 +55,13 @@ pub enum Command {
         contact: ContactId,
         trust: TrustState,
     },
-    /// Adds a non-current public key to an active contact.
+    /// Adds a non-current public key to a contact, also while it is redirected: it may
+    /// change its own key then.
     AddKey { contact: ContactId, key: PeerKey },
-    /// Makes one of an active contact's keys the current one.
+    /// Makes one of a contact's keys the current one, in any phase.
     SetCurrentKey { contact: ContactId, key: PeerKey },
-    /// Removes a non-current public key from an active contact.
+    /// Removes a non-current public key from a contact, in any phase: a full key set
+    /// must make room for a new key.
     RemoveKey { contact: ContactId, key: PeerKey },
     /// Sets how many keys one contact may hold: 1 to
     /// [`MAX_KEYS_PER_CONTACT`](crate::core::contacts::MAX_KEYS_PER_CONTACT), never below

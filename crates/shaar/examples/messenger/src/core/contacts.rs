@@ -475,6 +475,26 @@ impl Model {
         })
     }
 
+    /// The planner input that begins the offer to a redirecting contact again, for the
+    /// current key it has now: it is listed as active, else the planner refuses it as busy.
+    pub fn reoffer_input(&self, contact: ContactId) -> Result<RotationInput, ModelError> {
+        let Some(found) = self.contact(contact) else {
+            return Err(ModelError::UnknownContact(contact));
+        };
+        ensure(
+            found.phase() == ContactPhase::Redirecting,
+            ModelError::PhaseConflict(contact),
+        )?;
+        let mut input = self.rotation_input(found.address(), &[contact])?;
+        let key = found.keys().current();
+        for listed in &mut input.contacts {
+            if listed.key == key {
+                listed.state = ContactState::Active;
+            }
+        }
+        Ok(input)
+    }
+
     /// Restores one contact from a snapshot through the same rules as the commands.
     pub(crate) fn restore_contact(&mut self, contact: ContactSnapshot) -> Result<(), ModelError> {
         let Some((first, rest)) = contact.keys.split_first() else {

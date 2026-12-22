@@ -1,0 +1,335 @@
+//! Each row of reconciliation, then what lies outside the rows. `settle` also checks that a
+//! second run gives nothing.
+
+use shaar::{ContactState, Grouping, RotationBounds, RotationRequest, RotationTarget};
+
+use super::super::{Call, Progress, Steps, reconcile};
+use super::{
+    SOURCE, TARGET, THIRD, add_accepted, add_key, add_pending, at, cid, key, keys, own, redirect,
+    rotation, set_current, set_trust, settle, step, with_addresses,
+};
+use crate::core::contacts::{ContactPhase, TrustState};
+use crate::core::state::{Command, Model, ModelError};
+
+/// A source and a target; contact 1 on the source holds key 1.
+fn one_contact() -> Model {
+    let mut model = with_addresses(&[SOURCE, TARGET]);
+    add_accepted(&mut model, SOURCE, 1, 1);
+    model
+}
+
+fn begin() -> Command {
+    Command::BeginRedirect { contact: cid(1) }
+}
+
+fn end() -> Command {
+    Command::CancelRedirect { contact: cid(1) }
+}
+
+fn moved() -> Command {
+    Command::ConfirmRotation {
+        contact: cid(1),
+        target: at(TARGET),
+    }
+}
+
+fn cancel(id: u8, held: &[u64]) -> Call {
+    Call::Cancel {
+        rotation: [id; 16],
+        contacts: keys(held),
+    }
+}
+
+fn forget(id: u8) -> Call {
+    Call::Forget { rotation: [id; 16] }
+}
+
+fn reoffer(replaced: u64) -> Call {
+    Call::Reoffer {
+        contact: cid(1),
+        target: own(TARGET),
+        replaces: vec![([1; 16], key(replaced))],
+    }
+}
+
+fn steps(commands: Vec<Command>, calls: Vec<Call>) -> Steps {
+    Steps { commands, calls }
+}
+
+#[test]
+fn each_progress_state_gives_its_row() {
+    let open = (vec![begin()], vec![]);
+    let moving = (vec![begin(), moved()], vec![moved()]);
+    let back = (vec![], vec![end()]);
+    let table = [
+        (Progress::Planned, &open, OFFERING),
+        (Progress::Offered, &open, OFFERING),
+        (Progress::Moved, &moving, MOVED),
+        (Progress::MovedCut, &moving, MOVED),
+        (Progress::WindowClosed, &back, STAYS),
+        (Progress::Cancelled, &back, STAYS),
+        (Progress::Cut, &back, STAYS),
+    ];
+    for (progress, (from_active, from_redirecting), (address, phase)) in table {
+        for (redirected, expected) in [(false, from_active), (true, from_redirecting)] {
+            let mut model = one_contact();
+            if redirected {
+                redirect(&mut model, 1);
+            }
+            let mut rotations = vec![rotation(1, SOURCE, TARGET, &[(1, progress)])];
+            let found = settle(&mut model, &mut rotations);
+            assert_eq!(found, steps(expected.clone(), vec![]), "{progress:?}");
+            let record = model.contact(cid(1)).unwrap();
+            assert_eq!(record.address(), at(address), "{progress:?}");
+            assert_eq!(record.phase(), phase, "{progress:?}");
+        }
+    }
+}
+
+const OFFERING: (u64, ContactPhase) = (SOURCE, ContactPhase::Redirecting);
+const MOVED: (u64, ContactPhase) = (TARGET, ContactPhase::Active);
+const STAYS: (u64, ContactPhase) = (SOURCE, ContactPhase::Active);
+
+#[test]
+fn a_blocked_removed_or_unaccepted_contact_is_cancelled() {
+    for progress in [Progress::Planned, Progress::Offered] {
+        let mut blocked = one_contact();
+        set_trust(&mut blocked, 1, TrustState::Blocked);
+        let removed = with_addresses(&[SOURCE, TARGET]);
+        // Removed and added again by the user.
+        let mut added = with_addresses(&[SOURCE, TARGET]);
+        add_pending(&mut added, SOURCE, 1, 1);
+        for mut model in [blocked, removed, added] {
+            let mut rotations = vec![rotation(1, SOURCE, TARGET, &[(1, progress)])];
+            let found = settle(&mut model, &mut rotations);
+            assert_eq!(found, steps(vec![], vec![cancel(1, &[1])]));
+        }
+    }
+}
+
+#[test]
+fn a_blocked_contact_is_not_moved() {
+    let mut model = one_contact();
+    set_trust(&mut model, 1, TrustState::Blocked);
+    let mut rotations = vec![rotation(1, SOURCE, TARGET, &[(1, Progress::Moved)])];
+    assert_eq!(settle(&mut model, &mut rotations), Steps::default());
+}
+
+#[test]
+fn a_redirect_that_no_rotation_names_ends() {
+    let mut model = one_contact();
+    redirect(&mut model, 1);
+    let found = settle(&mut model, &mut Vec::new());
+    assert_eq!(found, steps(vec![end()], vec![]));
+}
+
+#[test]
+fn an_older_entry_does_not_undo_a_newer_one() {
+    for older in [Progress::Cancelled, Progress::WindowClosed] {
+        let mut model = one_contact();
+        add_key(&mut model, 1, 2);
+        set_current(&mut model, 1, 2);
+        let mut rotations = vec![
+            rotation(1, SOURCE, TARGET, &[(1, older)]),
+            rotation(2, SOURCE, TARGET, &[(2, Progress::Offered)]),
+            rotation(3, SOURCE, TARGET, &[(1, older)]),
+        ];
+        let found = settle(&mut model, &mut rotations);
+        assert_eq!(found, steps(vec![begin()], vec![]));
+    }
+}
+
+#[test]
+fn a_start_in_progress_is_left_alone() {
+    let mut model = with_addresses(&[SOURCE]);
+    add_accepted(&mut model, SOURCE, 1, 1);
+    let rotations = [rotation(1, SOURCE, TARGET, &[(1, Progress::Planned)])];
+    let found = reconcile(&model, &rotations, &[own(TARGET)]);
+    assert_eq!(found, Steps::default());
+    // The same record without the start is an orphan.
+    let found = reconcile(&model, &rotations, &[own(THIRD)]);
+    assert_eq!(found, steps(vec![], vec![cancel(1, &[1]), forget(1)]));
+}
+
+#[test]
+fn a_rotation_that_lost_its_target_before_any_move_is_dropped() {
+    for progress in [Progress::Planned, Progress::Offered, Progress::Cancelled] {
+        let mut model = with_addresses(&[SOURCE]);
+        add_accepted(&mut model, SOURCE, 1, 1);
+        redirect(&mut model, 1);
+        let mut rotations = vec![rotation(1, SOURCE, TARGET, &[(1, progress)])];
+        let found = settle(&mut model, &mut rotations);
+        let calls = match progress {
+            Progress::Cancelled => vec![forget(1)],
+            _ => vec![cancel(1, &[1]), forget(1)],
+        };
+        assert_eq!(found, steps(vec![end()], calls), "{progress:?}");
+        assert!(rotations.is_empty());
+    }
+}
+
+#[test]
+fn a_rotation_with_a_move_or_a_live_target_is_kept() {
+    // The target is gone, but the move is worth remembering.
+    let mut model = with_addresses(&[SOURCE]);
+    add_accepted(&mut model, SOURCE, 1, 1);
+    redirect(&mut model, 1);
+    let mut rotations = vec![rotation(1, SOURCE, TARGET, &[(1, Progress::Moved)])];
+    let found = settle(&mut model, &mut rotations);
+    assert_eq!(found, steps(vec![end()], vec![]));
+    // Cancelled by the user while its target is there.
+    let mut model = one_contact();
+    let mut rotations = vec![rotation(1, SOURCE, TARGET, &[(1, Progress::Cancelled)])];
+    assert_eq!(settle(&mut model, &mut rotations), Steps::default());
+}
+
+#[test]
+fn a_removed_source_cancels_what_is_open_and_forgets() {
+    let mut model = with_addresses(&[TARGET]);
+    let entries = [
+        (1, Progress::Offered),
+        (2, Progress::Moved),
+        (3, Progress::WindowClosed),
+    ];
+    let mut rotations = vec![rotation(1, SOURCE, TARGET, &entries)];
+    let found = settle(&mut model, &mut rotations);
+    assert_eq!(found, steps(vec![], vec![cancel(1, &[1]), forget(1)]));
+}
+
+#[test]
+fn a_move_that_the_model_would_refuse_is_not_made() {
+    let mut taken = one_contact();
+    add_accepted(&mut taken, TARGET, 9, 1);
+    let mut full = one_contact();
+    for index in 0..256 {
+        add_pending(&mut full, TARGET, 100 + index, 100 + index);
+    }
+    for mut model in [taken, full] {
+        redirect(&mut model, 1);
+        let mut rotations = vec![rotation(1, SOURCE, TARGET, &[(1, Progress::Moved)])];
+        assert_eq!(settle(&mut model, &mut rotations), Steps::default());
+    }
+}
+
+#[test]
+fn two_records_of_one_key_do_not_both_move_to_one_address() {
+    let mut model = with_addresses(&[SOURCE, TARGET, THIRD]);
+    add_accepted(&mut model, SOURCE, 1, 1);
+    add_accepted(&mut model, TARGET, 2, 1);
+    let mut rotations = vec![
+        rotation(1, SOURCE, THIRD, &[(1, Progress::Moved)]),
+        rotation(2, TARGET, THIRD, &[(1, Progress::Moved)]),
+    ];
+    let to_third = Command::ConfirmRotation {
+        contact: cid(1),
+        target: at(THIRD),
+    };
+    let found = settle(&mut model, &mut rotations);
+    assert_eq!(found, steps(vec![begin(), to_third], vec![]));
+}
+
+/// Contact 1 took key 2 while it was offered the move of key 1.
+fn changed_key(redirected: bool) -> Model {
+    let mut model = one_contact();
+    if redirected {
+        redirect(&mut model, 1);
+    }
+    add_key(&mut model, 1, 2);
+    set_current(&mut model, 1, 2);
+    model
+}
+
+#[test]
+fn a_contact_that_changed_its_key_is_offered_again() {
+    for (redirected, commands) in [(true, vec![]), (false, vec![begin()])] {
+        for progress in [Progress::Planned, Progress::Offered] {
+            let mut model = changed_key(redirected);
+            let mut rotations = vec![rotation(1, SOURCE, TARGET, &[(1, progress)])];
+            let found = settle(&mut model, &mut rotations);
+            assert_eq!(found, steps(commands.clone(), vec![reoffer(1)]));
+        }
+    }
+    // An offer of the current key that ran out is made again, too.
+    let mut model = changed_key(true);
+    let mut rotations = vec![
+        rotation(1, SOURCE, TARGET, &[(1, Progress::Offered)]),
+        rotation(2, SOURCE, TARGET, &[(2, Progress::WindowClosed)]),
+    ];
+    let found = settle(&mut model, &mut rotations);
+    assert_eq!(found, steps(vec![], vec![reoffer(1)]));
+}
+
+#[test]
+fn a_stale_offer_is_cancelled_once_the_current_key_is_covered() {
+    let cases = [
+        // Stopped between the new rotation and the cancel of the old one.
+        (Progress::Planned, vec![]),
+        (Progress::Offered, vec![]),
+        // The program removed the current key from the old address.
+        (Progress::Cut, vec![end()]),
+    ];
+    for (current, commands) in cases {
+        let mut model = changed_key(true);
+        let mut rotations = vec![
+            rotation(1, SOURCE, TARGET, &[(1, Progress::Offered)]),
+            rotation(2, SOURCE, TARGET, &[(2, current)]),
+        ];
+        let found = settle(&mut model, &mut rotations);
+        assert_eq!(found, steps(commands, vec![cancel(1, &[1])]), "{current:?}");
+    }
+}
+
+#[test]
+fn a_move_accepted_while_the_new_offer_is_open_moves_and_cancels_it() {
+    let mut model = changed_key(true);
+    let mut rotations = vec![
+        rotation(1, SOURCE, TARGET, &[(1, Progress::Moved)]),
+        rotation(2, SOURCE, TARGET, &[(2, Progress::Offered)]),
+    ];
+    let found = settle(&mut model, &mut rotations);
+    assert_eq!(found, steps(vec![moved()], vec![cancel(2, &[2])]));
+}
+
+#[test]
+fn the_planner_takes_a_redirected_contact_that_is_offered_again() {
+    let mut model = one_contact();
+    add_accepted(&mut model, SOURCE, 2, 3);
+    assert_eq!(
+        model.reoffer_input(cid(1)),
+        Err(ModelError::PhaseConflict(cid(1)))
+    );
+    assert_eq!(
+        model.reoffer_input(cid(9)),
+        Err(ModelError::UnknownContact(cid(9)))
+    );
+    redirect(&mut model, 1);
+    redirect(&mut model, 2);
+    add_key(&mut model, 1, 2);
+    set_current(&mut model, 1, 2);
+    let input = model.reoffer_input(cid(1)).unwrap();
+    assert_eq!(input.chosen(), &[key(2)]);
+    assert_eq!(input.contacts()[0].state, ContactState::Active);
+    assert_eq!(input.contacts()[1].state, ContactState::Redirecting);
+    let targets = [RotationTarget::Key(own(TARGET))];
+    let request = RotationRequest {
+        source: own(SOURCE),
+        contacts: input.contacts(),
+        chosen: input.chosen(),
+        grouping: Grouping::OneNewKey,
+        targets: &targets,
+        bounds: RotationBounds::DEFAULT,
+    };
+    assert!(shaar::plan_rotation(&request).is_ok());
+}
+
+#[test]
+fn a_snapshot_keeps_keys_changed_during_a_redirect() {
+    let mut model = changed_key(true);
+    let remove = Command::RemoveKey {
+        contact: cid(1),
+        key: key(1),
+    };
+    step(&mut model, remove);
+    assert_eq!(model.check(), Ok(()));
+    assert_eq!(Model::from_snapshot(model.snapshot()), Ok(model));
+}

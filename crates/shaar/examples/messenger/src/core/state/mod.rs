@@ -325,10 +325,6 @@ impl Model {
             }
             Command::AddKey { contact, key } => {
                 let found = self.contact_ref(contact)?;
-                ensure(
-                    found.phase() == ContactPhase::Active,
-                    ModelError::PhaseConflict(contact),
-                )?;
                 ensure(!self.is_own_key(key), ModelError::OwnKey)?;
                 let address = found.address();
                 let repeated = self.contacts.values().any(|other| {
@@ -342,10 +338,6 @@ impl Model {
                 Ok(vec![Change::ContactKeyAdded { contact, key }])
             }
             Command::RemoveKey { contact, key } => {
-                ensure(
-                    self.contact_ref(contact)?.phase() == ContactPhase::Active,
-                    ModelError::PhaseConflict(contact),
-                )?;
                 self.contact_mut(contact)?.keys_mut().remove(key)?;
                 Ok(vec![Change::ContactKeyRemoved { contact, key }])
             }
@@ -368,10 +360,6 @@ impl Model {
             }
             Command::SetCurrentKey { contact, key } => {
                 let found = self.contact_ref(contact)?;
-                ensure(
-                    found.phase() == ContactPhase::Active,
-                    ModelError::PhaseConflict(contact),
-                )?;
                 ensure(found.keys().contains(key), ModelError::UnknownKey)?;
                 if found.keys().current() == key {
                     return Ok(Vec::new());

@@ -521,22 +521,21 @@ fn rotation_phase_conflicts() {
         },
     );
     assert_eq!(error, conflict);
-    let error = refuse(
+    // The keys of a redirected contact may change.
+    step(
         &mut model,
         Command::AddKey {
             contact: cid(1),
             key: contact_key(2),
         },
     );
-    assert_eq!(error, conflict);
-    let error = refuse(
+    step(
         &mut model,
         Command::SetCurrentKey {
             contact: cid(1),
-            key: contact_key(1),
+            key: contact_key(2),
         },
     );
-    assert_eq!(error, conflict);
     step(&mut model, Command::CancelRedirect { contact: cid(1) });
     step(
         &mut model,
