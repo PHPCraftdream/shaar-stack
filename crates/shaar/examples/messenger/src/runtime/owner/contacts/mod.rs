@@ -456,11 +456,16 @@ impl<E: Env> Owner<E> {
         let Some(host) = self.lifecycle.hosts.get(&address) else {
             return;
         };
+        let source = self.model.address(address).map(|found| found.key());
         let given = self.lifecycle.given.entry(address).or_default();
         for &key in keys {
             match host.allow(key) {
                 Ok(()) => {
                     given.insert(key);
+                    // An offer open when the key left the list is not on the host any more.
+                    if let (Some(journal), Some(source)) = (&self.changes.journal, source) {
+                        journal.offer_again(source, key);
+                    }
                 }
                 // A closed host admits nobody: its successor starts from the model.
                 Err(AccessError::Closed) => {}

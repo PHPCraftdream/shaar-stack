@@ -58,6 +58,7 @@ const ALLOWED_FIELDS: &[&str] = &[
     "from_address_id",
     "to_address_id",
     "contact_ids",
+    "result",
 ];
 
 fn check_keys(value: &serde_json::Value) {
