@@ -388,7 +388,7 @@ let mut stream = running_client.connect().await?;      // AsyncRead + AsyncWrite
 | `AddressRegistry` | The Servers of one program, one per key, under one budget. It listens only. See [Several addresses in one program](#several-addresses-in-one-program). |
 | `Rotator` / `RotationHost` / `JournalSeal` | Moves chosen contacts of an address to new keys from a journal file, plain or sealed by the program. See [the rotation driver](#the-rotation-driver-rotator). |
 | `ProgramBudget` | Program-wide totals of streams and threads, shared by key weights. See [Program-wide stream budget](#program-wide-stream-budget). |
-| `Peer::start(server)` / `Peer::start_with_limit(server, destinations)` / `Peer` | Starts the supplied `Server` through the shared generation and keeps its identity privately (the second form sets the [destination limit](#bounds)); returns a `Peer` with `address()`, `local_addr()` (same meaning and `Option<SocketAddr>` shape as `RunningServer::local_addr`), `server_control()`, `resolve(&self, PeerKey) -> Result<Vec<PeerTarget>, SdkError>`, `connect(&self, PeerTarget)`, `forget(&self, PeerKey)`, `ask_rotation(&self, PeerTarget)` and `accept_rotation(&self, &VerifiedRotation, old, target)` (see [Rotating the contacts of an address](#rotating-the-contacts-of-an-address)), synchronous idempotent `request_stop()`, and resumable `wait()`. It dials and listens: how it opens, fails and stops is in [Messenger](#messenger-peer). |
+| `Peer::start(server)` / `Peer::start_with_limit(server, destinations)` / `Peer` | Starts the supplied `Server` through the shared generation and keeps its identity privately (the second form sets the [destination limit](#bounds)); returns a `Peer` with `address()`, `local_addr()` (same meaning and `Option<SocketAddr>` shape as `RunningServer::local_addr`), `server_control()`, `resolve(&self, PeerKey) -> Result<Vec<PeerTarget>, SdkError>`, `connect(&self, PeerTarget)`, `watch_path(&self, PeerKey)` (see [Messenger](#messenger-peer)), `forget(&self, PeerKey)`, `ask_rotation(&self, PeerTarget)` and `accept_rotation(&self, &VerifiedRotation, old, target)` (see [Rotating the contacts of an address](#rotating-the-contacts-of-an-address)), synchronous idempotent `request_stop()`, and resumable `wait()`. It dials and listens: how it opens, fails and stops is in [Messenger](#messenger-peer). |
 | `PeerTarget` | One destination: `PeerTarget::direct(PeerKey, SocketAddr)` or `From<(PeerKey, SocketAddr)>` (a Direct target with a stored address), or `PeerTarget::by_key(PeerKey)` (a key-only target accepted only by a composed Peer), with `key()` and `address() -> Option<SocketAddr>` (`None` for a key-only target). The same key reuses the existing lane; the first registered target wins. |
 | `PeerError` | The one typed carrier for Peer outcomes: `PeerError::LimitReached { limit }`, `PeerError::NotComposed` (a Direct Peer has no Mainline lookup), `PeerError::NotFound` (the key has no published address record), `PeerError::LookupFailed` (the lookup ended without an answer) and `PeerError::PeerDown` (a Direct destination could not be reached; Display `the destination peer could not be reached`; when: [Messenger](#messenger-peer)). The destination limit is produced before a destination Client is built or started. |
 | `SdkError::Peer(PeerError)` | The facade variant that carries a `PeerError`, so a Peer precondition refusal or a Direct destination that went away is told apart from a failed open. Its Display is `peer: ...`, and the typed error is available as `source()`. |
@@ -1152,6 +1152,25 @@ This Server must allow the destination as well: a key that was never added gets 
 may still be dialed natively. Removing or refusing the destination takes the standby from new
 streams; what already runs over it goes on until it ends, or `remove_key` with `CloseLive` closes it,
 as it does every session that this Server dialed over Yggdrasil.
+
+**Watching the path** (written, not yet run). `peer.watch_path(key)` returns
+`Option<tokio::sync::watch::Receiver<Option<StreamPath>>>`: which path a new stream to `key` would
+take now, without opening one. It is `None` without a key-only lane for `key` (no lane yet, a
+Direct lane, a forgotten one) and once the Peer or its Server was asked to stop; ask after a
+`connect`. The value is `None` while the lane holds no route: between a lost link and its
+replacement, or once the lane gave up dialing (attempts spent without a standby, or a refusal) until
+the next open, which may still dial one. A lane on the standby reports `Native`, with no further
+`connect`, once the direct path has returned and stayed up for 5 s. Streams already open never
+move: compare the value with the path of the stream you hold and reopen if you want to. The receiver
+keeps only the latest value and closes when the lane goes (`forget`, a stop); call `watch_path`
+again for a new lane. Inbound streams and Direct lanes have no path information here.
+
+```rust
+if let Some(mut paths) = peer.watch_path(key) {
+    // An error means the lane has gone.
+    paths.wait_for(|path| *path == Some(StreamPath::Native)).await?;
+}
+```
 
 **The first dial does not wait for the record** (written, not yet run). Where the lane can stand by,
 it is built at once and its lookup runs beside it, as the ordinary Client's does: the standby is

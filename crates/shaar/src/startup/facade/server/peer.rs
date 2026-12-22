@@ -63,7 +63,9 @@ use super::lane::{
 };
 use crate::identity::Identity;
 use crate::network::ForwardError;
-use crate::startup::facade::{OpenedStream, PeerKey, RunningServer, SdkError, ServerControl};
+use crate::startup::facade::{
+    OpenedStream, PeerKey, RunningServer, SdkError, ServerControl, StreamPath,
+};
 use crate::startup::role::LaneAddresses;
 use crate::startup::role::server::dispatch::attached::AttachedStack;
 
@@ -377,6 +379,7 @@ impl Peer {
         // A lane that ended is joined before its replacement starts.
         let _ = lane.joined().await;
         let (client, search) = self.build_lane_client(target).await?;
+        let paths = client.paths();
         let (opens, commands) = mpsc::channel(LANE_QUEUE);
         let (stop, stopped) = watch::channel(false);
         let server_stop = self.server_stop.clone();
@@ -387,7 +390,7 @@ impl Peer {
             .lock()
             .expect("the peer lane join lock")
             .replace(join);
-        let handle = LaneHandle { opens, stop };
+        let handle = LaneHandle { opens, stop, paths };
         lane.install(handle.clone());
         #[cfg(test)]
         lane.builds.fetch_add(1, Ordering::SeqCst);
@@ -396,6 +399,22 @@ impl Peer {
             let _ = handle.stop.send(true);
         }
         Ok(Some(handle))
+    }
+
+    /// Watches which path a new stream to `key` would take now: none while the lane holds
+    /// no route, which an open may still dial. `None` without a key-only lane for `key`, and
+    /// once this Peer or its Server was asked to stop. The value present at the call counts
+    /// as seen. The watch closes when the lane goes; streams already open never move.
+    pub fn watch_path(&self, key: PeerKey) -> Option<watch::Receiver<Option<StreamPath>>> {
+        if self.stop_asked() {
+            return None;
+        }
+        // Read under the map lock: a clone of the lane would count as its holder.
+        let lanes = self.lanes.lock().expect("the peer lane map lock");
+        let lane = lanes.by_key.get(&key).filter(|lane| !lane.is_retired())?;
+        let mut paths = lane.current()?.paths?;
+        paths.mark_unchanged();
+        Some(paths)
     }
 
     /// Joins a retired lane's task and frees its slot. The caller holds the

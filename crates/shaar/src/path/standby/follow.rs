@@ -289,11 +289,12 @@ where
         self.follow_observing_route(|_| {}).await
     }
 
-    /// Observes route withdrawal before replacement work starts.
+    /// Tells `observe` the kind of the held route, or none, whenever it may have changed:
+    /// a withdrawal before replacement work starts, a new route before it is returned.
     /// cancel-safe: yes — progress stays retained and observation commits synchronously.
     pub(crate) async fn follow_observing_route(
         &mut self,
-        mut observe: impl FnMut(bool),
+        mut observe: impl FnMut(Option<PathKind>),
     ) -> Result<PathKind, StandbyError> {
         if self.closed {
             return Err(StandbyError::Closed);
@@ -305,7 +306,7 @@ where
             self.step(event)?;
             self.tell_held()?;
             self.release_fallback()?;
-            observe(self.route_id().is_some());
+            observe(self.route_id().map(|(kind, _)| kind));
             if let Some(attempt) = self.start_work(Instant::now()) {
                 event = Event::AttemptFailed { attempt };
                 continue;

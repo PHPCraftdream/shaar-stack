@@ -465,8 +465,8 @@ where
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<PathKind, StandbyError>> + 'a>>
     {
         // Keep the full waiter alive: its owned timers must survive Pending polls.
-        Box::pin(self.follow_observing_route(move |present| {
-            if !present {
+        Box::pin(self.follow_observing_route(move |route| {
+            if route.is_none() {
                 *lease = None;
             }
         }))

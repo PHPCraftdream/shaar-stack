@@ -223,7 +223,7 @@ impl StreamPath {
         }
     }
 
-    const fn from_kind(kind: PathKind) -> Self {
+    pub(crate) const fn from_kind(kind: PathKind) -> Self {
         match kind {
             PathKind::Native => Self::Native,
             // The Yggdrasil standby keeps its historical label.
