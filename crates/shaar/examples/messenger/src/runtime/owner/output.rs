@@ -38,6 +38,8 @@ pub(super) enum Reply {
     Contacts(AddressId),
     /// A body made when the command was handled.
     Body(EventBody),
+    /// The newest page of a conversation as it is when the answer is written.
+    Conversation(Chat),
 }
 
 /// The queues and marks of the output. The marks are sets, so a thing that changes twice
@@ -156,6 +158,12 @@ impl Output {
                 }
                 Reply::Contacts(address) => contacts_body(model, address),
                 Reply::Body(body) => body,
+                Reply::Conversation(chat) => {
+                    self.pages.remove(&chat);
+                    // The contact may have gone while the answer waited.
+                    newest_page(model, history, chat)
+                        .unwrap_or(EventBody::Error(ErrorCode::UnknownContact))
+                }
             };
             return Some(Event::answer(request, body));
         }
