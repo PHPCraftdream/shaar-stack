@@ -7,6 +7,7 @@
 
 mod access;
 pub(in crate::startup::facade) mod desk;
+mod run;
 
 use std::fmt;
 
