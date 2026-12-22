@@ -279,10 +279,7 @@ impl YggEndpoint {
     /// Authenticates one completed handshake and routes it by ALPN; the
     /// session slot is charged only on the data path.
     fn finish_inbound(&self, outcome: super::HandshakeOutcome) -> Result<Accepted, NetworkError> {
-        let connection = match outcome.connection {
-            Ok(connection) => connection,
-            Err(failure) => return Err(failure.into()),
-        };
+        let connection = outcome.connection?;
         let peer = connection.remote_id();
         if !self.allowlist.contains(&PeerKey::from_iroh(peer)) {
             connection.close(VarInt::from_u32(ACCESS_DENIED), b"");

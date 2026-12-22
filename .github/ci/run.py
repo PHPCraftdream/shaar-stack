@@ -184,6 +184,8 @@ def tests(targets):
             raise ValueError("selected target compilation failed: " + spec["package"] + " "
                              + spec["kind"] + " " + spec["name"] + ": " + str(status))
         built.append((index, spec, arguments, executable(messages, spec)))
+    # A failed batch does not end the run: one red round names every failing case.
+    failures = []
     for index, spec, arguments, binary in built:
         prefix = directory / str(index)
         listing, status = capture([str(binary), "--list", "--format=terse"], prefix.with_suffix(".list.log"))
@@ -193,24 +195,30 @@ def tests(targets):
         if status:
             raise ValueError("ignored test listing failed")
         cases, skipped = selected_cases(listing, ignored, spec["filters"])
-        executed = []
+        executed, unverified, first_failure = [], [], 0
         for batch_index, (batch, alone) in enumerate(planned_batches(cases)):
             threads = ["--test-threads=1"] if alone else []
             output, status = capture(arguments + ["--", "--exact", "--color", "never", *threads, *batch],
                                      directory / f"{index}-run-{batch_index}.log")
             if status:
-                receipt.append({**spec, "status": "failed", "exit_code": status,
-                                "selected_cases": cases, "verified_passed": executed,
-                                "unverified_batch": batch, "ignored_not_executed": skipped})
-                (directory / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
-                raise ValueError("selected test cases failed; Cargo exit code: " + str(status))
+                unverified.extend(batch)
+                first_failure = first_failure or status
+                continue
             expected = "".join(name + ": test\n" for name in batch)
             VERIFY.verify({"selected": expected}, {"selected": (VERIFY.cargo_execution(output), status)}, "")
             executed.extend(batch)
-        if Counter(executed) != Counter(cases):
+        if Counter(executed + unverified) != Counter(cases):
             raise ValueError("selected and executed test inventories differ")
-        receipt.append({**spec, "executed": executed, "ignored_not_executed": skipped})
+        if unverified:
+            failures.append(first_failure)
+            receipt.append({**spec, "status": "failed", "exit_code": first_failure,
+                            "selected_cases": cases, "verified_passed": executed,
+                            "unverified_batch": unverified, "ignored_not_executed": skipped})
+        else:
+            receipt.append({**spec, "executed": executed, "ignored_not_executed": skipped})
         (directory / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+    if failures:
+        raise ValueError("selected test cases failed; Cargo exit code: " + str(failures[0]))
     if process_feedback_required(targets):
         # The selected unified bin target also runs the 13 ignored legacy+unified
         # process cases; without this the ordinary runner never executes them.

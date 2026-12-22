@@ -236,6 +236,35 @@ The Windows CI job takes about an hour per push. Rules carried forward:
 4. Right after the engineer commits a lane's output, the independent review lane and the lint round
    start together; review findings and lint errors are fixed in one commit before the next round.
 
+#### Lane pipeline, second review (2026-12-22)
+
+Measured on 2026-12-22: a leaf is written in 10 to 16 minutes, one lint round took 25 to 35 minutes and
+one CI round 60 to 95 minutes, so six written branches waited for one lint tree. A red CI round named one
+cause only, because the runner stopped at the first failed batch: the second round of the flex train hid a
+real defect (a full Server that a client dialed without end) behind a wrong test. Independent reviews that
+ran after the push found defects that a new round then had to carry. These rules replace items 1, 3 and 4
+of the review above:
+
+1. **One lint pass with the toolchain of CI.** The older local stable and the newer nightly are not run
+   anymore. The pass checks the library first, so a broken library fails in a few minutes, and then all
+   targets with `--keep-going`, all packages of a train in one call.
+2. **Formatting does not wait for the lint tree.** `rustfmt` of the CI toolchain runs directly on the
+   changed files of a branch, before each commit.
+3. **A red CI round runs every batch and every target** and then fails, so it names all failing cases.
+4. **Review before the first push.** A leaf goes write, commit, independent review and the engineer's
+   reading at the same time, repair, and only then into a train.
+5. **A train, not a queue.** At most two trains are open: one in CI and one that collects finished leaves.
+   A leaf is not linted or pushed alone. New write lanes start only while fewer than six written leaves
+   wait for their first compiler; until then lanes review or design.
+6. **CI time is work time for the goals.** While a train is in CI, the machine is free for the builds and
+   the preparation that goals 1 and 2 of the north star need.
+7. **The task list shows leaves, not umbrellas.** A leaf is in progress only while someone works on it;
+   a written leaf waits for its train and is completed by the merge. Completed tasks are deleted at the
+   next review.
+8. **A question to the owner blocks only if its default cannot be undone** (licences, deletion, the
+   phone, money). Every other question gets the recommended default, is recorded, and stays open to
+   correction.
+
 ### 6.4. Bounded delivery commitment after the second process review
 
 The immediate outcome and the D1 sequencing of the second process review (items 1 and 2) are archived in [the development plan records](history/plan-records/development.md). Rules carried forward: a new proof mechanism is justified only by a specific unmet case, and source integration and accepted process acceptance are separate milestones.
