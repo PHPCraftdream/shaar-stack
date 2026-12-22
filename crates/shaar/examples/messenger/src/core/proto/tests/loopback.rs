@@ -2,19 +2,21 @@
 //!
 //! This is a library test so the package's CI library selection runs it.
 
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use shaar::identity::Identity;
-use shaar::startup::facade::{Peer, PeerTarget};
-use shaar::{AllowList, Framed, PeerKey, Server, ServiceStream};
+use shaar::network::NetworkError;
+use shaar::startup::facade::{Peer, PeerError, PeerTarget};
+use shaar::{AllowList, Framed, OpenedStream, PeerKey, SdkError, Server, ServiceStream};
 use tokio::io::AsyncWriteExt;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 
 use crate::core::DisplayName;
 use crate::core::proto::{
-    Conversation, ConversationEvent, DriverCommand, Frame, MAX_FRAME_BYTES, MessageId, MessageText,
-    SessionEnd, TimestampHint, drive,
+    Conversation, ConversationEvent, Dialer, DriverCommand, Frame, MAX_FRAME_BYTES, MessageId,
+    MessageText, SessionEnd, TimestampHint, connect_contact, drive,
 };
 
 const WAIT: Duration = Duration::from_secs(20);
@@ -294,6 +296,162 @@ async fn two_peers_exchange_hello_multilingual_text_and_resend_without_duplicate
         panic!("B received a duplicate text or unexpected event: {event:?}");
     }
     drop(conversation_b);
+
+    peer_a.request_stop();
+    peer_b.request_stop();
+    timeout(WAIT, peer_a.wait())
+        .await
+        .expect("A Peer joins in time")
+        .expect("A Peer joins cleanly");
+    timeout(WAIT, peer_b.wait())
+        .await
+        .expect("B Peer joins in time")
+        .expect("B Peer joins cleanly");
+}
+
+/// Direct targets behind the [`Dialer`]: by-key targets need a composed Peer.
+struct ByAddress<'a> {
+    peer: &'a Peer,
+    addresses: [(PeerKey, SocketAddr); 2],
+}
+
+impl Dialer for ByAddress<'_> {
+    type Stream = OpenedStream;
+
+    async fn open(&self, key: PeerKey) -> Result<OpenedStream, SdkError> {
+        let (_, address) = self
+            .addresses
+            .iter()
+            .find(|(known, _)| *known == key)
+            .expect("a dialed key has an address");
+        self.peer.connect(PeerTarget::direct(key, *address)).await
+    }
+
+    async fn release(&self, key: PeerKey) -> Result<(), SdkError> {
+        self.peer.forget(key).await.map(|_| ())
+    }
+}
+
+#[tokio::test]
+async fn a_contact_with_a_dead_first_key_is_reached_by_the_second_and_gets_the_queued_text() {
+    let identity_a = marked_identity(*b"mPoC", 3);
+    let identity_b = marked_identity(*b"mPoD", 4);
+    let key_a = PeerKey::of(&identity_a);
+    let key_b = PeerKey::of(&identity_b);
+    // Nobody holds this key: its address answers with another one.
+    let dead = PeerKey::of(&marked_identity(*b"mPoE", 5));
+    let name_a = DisplayName::new("Ada").expect("display name A");
+    let name_b = DisplayName::new("Dana").expect("display name B");
+
+    let (accepted_a_tx, _accepted_a_rx) = mpsc::channel(CHANNEL);
+    let (accepted_b_tx, mut accepted_b_rx) = mpsc::channel(CHANNEL);
+    let mut peer_a = start_peer(identity_a.clone(), vec![key_b], accepted_a_tx).await;
+    let mut peer_b = start_peer(identity_b.clone(), vec![key_a], accepted_b_tx).await;
+    let address_b = peer_b
+        .local_addr()
+        .expect("a Direct Peer has a bound loopback address");
+
+    let mut conversation_a = Conversation::new(&identity_a, name_a, dead);
+    let mut conversation_b = Conversation::new(&identity_b, name_b, key_a);
+    let id = MessageId::from_bytes([0x44; 16]);
+    let time_hint = TimestampHint::from_unix_seconds(1_700_000_000);
+    conversation_a
+        .enqueue_text(id, time_hint, message_text("queued before the walk"))
+        .expect("the queued text fits");
+
+    let dialer = ByAddress {
+        peer: &peer_a,
+        addresses: [(dead, address_b), (key_b, address_b)],
+    };
+    let (_keep, stop) = oneshot::channel();
+    // The dead dial may spend the Client's three attempts.
+    let connected = timeout(WAIT * 3, connect_contact(&dialer, &[dead, key_b], stop))
+        .await
+        .expect("the walk ends in time")
+        .expect("the second key answers");
+    assert_eq!(connected.key, key_b);
+    assert_eq!(connected.failed.len(), 1);
+    assert_eq!(connected.failed[0].key, dead);
+    assert!(
+        matches!(
+            connected.failed[0].error,
+            SdkError::Peer(PeerError::PeerDown) | SdkError::Network(NetworkError::PeerMismatch)
+        ),
+        "unexpected failure of the dead key: {}",
+        connected.failed[0].error
+    );
+    let stream_a = connected.stream.into_stream();
+    let stream_b = timeout(WAIT, accepted_b_rx.recv())
+        .await
+        .expect("accepted stream arrives in time")
+        .expect("B's handler delivers the stream");
+
+    conversation_a
+        .retarget(&identity_a, connected.key)
+        .expect("the conversation is offline");
+    let (a_cmd_tx, mut a_cmd_rx) = mpsc::channel(CHANNEL);
+    let (_b_cmd_tx, mut b_cmd_rx) = mpsc::channel(CHANNEL);
+    let (a_evt_tx, mut a_evt_rx) = mpsc::channel(CHANNEL);
+    let (b_evt_tx, mut b_evt_rx) = mpsc::channel(CHANNEL);
+    let a_task = tokio::spawn(async move {
+        let result = drive(&mut conversation_a, stream_a, &mut a_cmd_rx, &a_evt_tx).await;
+        (conversation_a, result)
+    });
+    let b_task = tokio::spawn(async move {
+        drive(&mut conversation_b, stream_b, &mut b_cmd_rx, &b_evt_tx).await
+    });
+
+    for expected_text in [false, true] {
+        let event = timeout(WAIT, b_evt_rx.recv())
+            .await
+            .expect("B's event arrives in time")
+            .expect("B's event channel stays open");
+        match event {
+            ConversationEvent::PeerHello(hello) if !expected_text => {
+                assert!(hello.card().verify(key_b));
+            }
+            ConversationEvent::Text(message) if expected_text => {
+                assert_eq!(message.id(), id);
+                assert_eq!(message.text().as_str(), "queued before the walk");
+            }
+            other => panic!("unexpected B event: {other:?}"),
+        }
+    }
+    for expected_ack in [false, true] {
+        let event = timeout(WAIT, a_evt_rx.recv())
+            .await
+            .expect("A's event arrives in time")
+            .expect("A's event channel stays open");
+        match event {
+            ConversationEvent::PeerHello(hello) if !expected_ack => {
+                assert_eq!(hello.card().key(), key_b);
+            }
+            ConversationEvent::Received(received) if expected_ack => assert_eq!(received, id),
+            other => panic!("unexpected A event: {other:?}"),
+        }
+    }
+
+    timeout(WAIT, a_cmd_tx.send(DriverCommand::Bye))
+        .await
+        .expect("Bye command send is bounded")
+        .expect("A's command channel is open");
+    let (conversation_a, result_a) = timeout(WAIT, a_task)
+        .await
+        .expect("A's driver task joins in time")
+        .expect("A's driver task does not panic");
+    assert!(
+        matches!(&result_a, Ok(SessionEnd::Closed)),
+        "A finished with Closed: {result_a:?}"
+    );
+    assert_eq!(conversation_a.outbox_len(), 0);
+    let result_b = timeout(WAIT, b_task)
+        .await
+        .expect("B's driver task joins in time")
+        .expect("B's driver task does not panic");
+    assert!(
+        matches!(&result_b, Ok(SessionEnd::PeerBye)),
+        "B finished with PeerBye: {result_b:?}"
+    );
 
     peer_a.request_stop();
     peer_b.request_stop();

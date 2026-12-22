@@ -1,6 +1,6 @@
 use crate::core::DisplayName;
 use crate::core::contacts::{
-    ContactId, ConversationId, KeyLabel, MAX_CONTACTS_PER_ADDRESS, MAX_KEYS_PER_CONTACT, TrustState,
+    ContactId, ConversationId, DEFAULT_KEY_LIMIT, KeyLabel, MAX_CONTACTS_PER_ADDRESS, TrustState,
 };
 use crate::core::state::{AddressId, Change, Command, MAX_ADDRESSES, Model, ModelError, RunState};
 use shaar::identity::Identity;
@@ -382,7 +382,7 @@ fn unknown_key_and_key_bounds() {
     }
     assert_eq!(
         model.contact(cid(1)).unwrap().keys().key_count(),
-        MAX_KEYS_PER_CONTACT
+        DEFAULT_KEY_LIMIT
     );
     let error = refuse(
         &mut model,

@@ -1,0 +1,130 @@
+//! The closed command and change sets of the model.
+
+use shaar::{PeerKey, ServingState};
+
+use super::{AddressId, RunState};
+use crate::core::DisplayName;
+use crate::core::contacts::{ContactId, ContactPhase, ConversationId, KeyLabel, TrustState};
+
+/// One intent applied to the model by [`Model::apply`](super::Model::apply).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Command {
+    /// Adds an address in the stopped state with no contacts.
+    AddAddress {
+        id: AddressId,
+        label: DisplayName,
+        key: PeerKey,
+        key_label: KeyLabel,
+    },
+    /// Changes the display label of an address.
+    RenameAddress {
+        address: AddressId,
+        label: DisplayName,
+    },
+    /// Sets the run state the user wants for an address.
+    SetWanted {
+        address: AddressId,
+        wanted: RunState,
+    },
+    /// Records the serving state observed from an address's Server.
+    ObserveServing {
+        address: AddressId,
+        serving: ServingState,
+    },
+    /// Removes a stopped address and every contact of it.
+    RemoveAddress { address: AddressId },
+    /// Adds a pending contact with one current key to an address.
+    AddContact {
+        id: ContactId,
+        address: AddressId,
+        conversation: ConversationId,
+        name: DisplayName,
+        key: PeerKey,
+    },
+    /// Changes the display name of a contact.
+    RenameContact {
+        contact: ContactId,
+        name: DisplayName,
+    },
+    /// Removes one contact that is not being redirected; its ids and keys become free and
+    /// every other contact stays. The model holds no messages: the caller drops the
+    /// contact's conversation, so its unsent texts are discarded on purpose and never sent.
+    RemoveContact { contact: ContactId },
+    /// Changes the trust state of an active contact; the state cannot move back to pending.
+    SetTrust {
+        contact: ContactId,
+        trust: TrustState,
+    },
+    /// Adds a non-current public key to an active contact.
+    AddKey { contact: ContactId, key: PeerKey },
+    /// Makes one of an active contact's keys the current one.
+    SetCurrentKey { contact: ContactId, key: PeerKey },
+    /// Removes a non-current public key from an active contact.
+    RemoveKey { contact: ContactId, key: PeerKey },
+    /// Sets how many keys one contact may hold: 1 to
+    /// [`MAX_KEYS_PER_CONTACT`](crate::core::contacts::MAX_KEYS_PER_CONTACT), never below
+    /// the keys a contact already holds.
+    SetKeyLimit { limit: usize },
+    /// Starts redirecting an accepted active contact.
+    BeginRedirect { contact: ContactId },
+    /// Abandons a redirect and returns the contact to the active phase.
+    CancelRedirect { contact: ContactId },
+    /// Confirms a rotation: moves a redirecting contact to the target address, where it is
+    /// active again and keeps its conversation id.
+    ConfirmRotation {
+        contact: ContactId,
+        target: AddressId,
+    },
+}
+
+/// One fact that changed in the model, returned by [`Model::apply`](super::Model::apply) in a
+/// fixed order.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Change {
+    /// An address was added.
+    AddressAdded { address: AddressId },
+    /// An address label changed.
+    AddressRenamed { address: AddressId },
+    /// The wanted run state of an address changed.
+    AddressWanted {
+        address: AddressId,
+        wanted: RunState,
+    },
+    /// The observed serving state of an address changed.
+    AddressServing {
+        address: AddressId,
+        serving: ServingState,
+    },
+    /// A stopped address and its contacts were removed.
+    AddressRemoved { address: AddressId },
+    /// A contact was added.
+    ContactAdded { contact: ContactId },
+    /// A contact name changed.
+    ContactRenamed { contact: ContactId },
+    /// A contact trust state changed.
+    ContactTrust {
+        contact: ContactId,
+        trust: TrustState,
+    },
+    /// A non-current key was added to a contact.
+    ContactKeyAdded { contact: ContactId, key: PeerKey },
+    /// The current key of a contact changed.
+    ContactCurrentKey { contact: ContactId, key: PeerKey },
+    /// A non-current key was removed from a contact.
+    ContactKeyRemoved { contact: ContactId, key: PeerKey },
+    /// The key limit of the model changed.
+    KeyLimit { limit: usize },
+    /// A contact entered another rotation phase on its address.
+    ContactPhase {
+        contact: ContactId,
+        phase: ContactPhase,
+    },
+    /// A confirmed rotation moved a contact to another address, where it is active again.
+    ContactMoved {
+        contact: ContactId,
+        from: AddressId,
+        to: AddressId,
+    },
+    /// A contact was removed, alone or with its address.
+    ContactRemoved { contact: ContactId },
+}

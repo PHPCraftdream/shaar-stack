@@ -17,8 +17,10 @@ use super::state::{
     Snapshot, ensure,
 };
 
-/// Most public keys one contact may hold.
-pub const MAX_KEYS_PER_CONTACT: usize = 8;
+/// Keys one contact may hold unless the model's key limit is set otherwise.
+pub const DEFAULT_KEY_LIMIT: usize = 8;
+/// Hard maximum of the model's key limit.
+pub const MAX_KEYS_PER_CONTACT: usize = 16;
 /// Most contacts one address may hold.
 pub const MAX_CONTACTS_PER_ADDRESS: usize = 256;
 /// Longest allowed key-store label, in characters.
@@ -156,16 +158,18 @@ impl ContactPhase {
 /// Why a public-key set was refused; the rejected key is never echoed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ContactKeysError {
-    /// The set would hold more than [`MAX_KEYS_PER_CONTACT`] keys.
+    /// The set would hold more keys than the model's key limit.
     TooManyKeys,
     /// The key is already one of the set's keys.
     DuplicateKey,
     /// The key is not one of the set's keys.
     UnknownKey,
+    /// The current key cannot be removed.
+    CurrentKey,
 }
 
-/// The public keys of one contact: one to [`MAX_KEYS_PER_CONTACT`] distinct keys, one of
-/// them current.
+/// The public keys of one contact: distinct keys, at least one and at most the model's key
+/// limit, one of them current.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ContactKeys {
     keys: Vec<PeerKey>,
@@ -200,15 +204,42 @@ impl ContactKeys {
         self.keys.contains(&key)
     }
 
-    /// Adds a non-current key: a repeated key is refused before the key bound.
-    pub(crate) fn add(&mut self, key: PeerKey) -> Result<(), ContactKeysError> {
+    /// The order in which to dial the contact: the current key, then the others newest
+    /// first, each once. Only keys that were added to the set, nothing derived.
+    pub fn dial_order(&self) -> Vec<PeerKey> {
+        let mut order = Vec::with_capacity(self.keys.len());
+        order.push(self.current);
+        order.extend(
+            self.keys
+                .iter()
+                .rev()
+                .copied()
+                .filter(|key| *key != self.current),
+        );
+        order
+    }
+
+    /// Adds a non-current key: a repeated key is refused before the key limit.
+    pub(crate) fn add(&mut self, key: PeerKey, limit: usize) -> Result<(), ContactKeysError> {
         if self.contains(key) {
             return Err(ContactKeysError::DuplicateKey);
         }
-        if self.keys.len() >= MAX_KEYS_PER_CONTACT {
+        if self.keys.len() >= limit {
             return Err(ContactKeysError::TooManyKeys);
         }
         self.keys.push(key);
+        Ok(())
+    }
+
+    /// Removes a non-current key; the others keep their order.
+    pub(crate) fn remove(&mut self, key: PeerKey) -> Result<(), ContactKeysError> {
+        let Some(index) = self.keys.iter().position(|held| *held == key) else {
+            return Err(ContactKeysError::UnknownKey);
+        };
+        if key == self.current {
+            return Err(ContactKeysError::CurrentKey);
+        }
+        self.keys.remove(index);
         Ok(())
     }
 
@@ -221,10 +252,10 @@ impl ContactKeys {
         Ok(())
     }
 
-    /// Whether the invariants hold: one to eight keys, all distinct, current included.
-    pub(crate) fn is_valid(&self) -> bool {
+    /// Whether the invariants hold: one to `limit` keys, all distinct, current included.
+    pub(crate) fn is_valid(&self, limit: usize) -> bool {
         let count = self.keys.len();
-        (1..=MAX_KEYS_PER_CONTACT).contains(&count)
+        (1..=limit).contains(&count)
             && self.keys.contains(&self.current)
             && self
                 .keys
@@ -491,6 +522,10 @@ impl Model {
             self.addresses().count() <= MAX_ADDRESSES,
             ModelError::Invariant("address count exceeds the bound"),
         )?;
+        ensure(
+            (1..=MAX_KEYS_PER_CONTACT).contains(&self.key_limit()),
+            ModelError::Invariant("the key limit is out of range"),
+        )?;
         let mut own_keys: BTreeSet<PeerKey> = BTreeSet::new();
         let mut labels: BTreeSet<&str> = BTreeSet::new();
         for address in self.addresses() {
@@ -519,7 +554,7 @@ impl Model {
                 ModelError::Invariant("address contact count exceeds the bound"),
             )?;
             ensure(
-                contact.keys().is_valid(),
+                contact.keys().is_valid(self.key_limit()),
                 ModelError::Invariant("a contact key set is invalid"),
             )?;
             for key in contact.keys().keys() {
@@ -563,6 +598,7 @@ impl Model {
         let contacts = self.raw_contacts().map(Contact::snapshot).collect();
         Snapshot {
             version: SNAPSHOT_VERSION,
+            key_limit: self.key_limit(),
             addresses,
             contacts,
         }
@@ -578,6 +614,10 @@ impl Model {
             return Err(ModelError::SnapshotVersion);
         }
         let mut model = Self::empty();
+        // The limit first, so every contact is restored under it.
+        model.apply(Command::SetKeyLimit {
+            limit: snapshot.key_limit,
+        })?;
         for address in snapshot.addresses {
             model.apply(Command::AddAddress {
                 id: address.id,

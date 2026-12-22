@@ -488,3 +488,107 @@ fn a_bye_keeps_unsent_texts_and_the_duplicate_window_for_the_next_session() {
         );
     }
 }
+
+#[test]
+fn retarget_is_refused_while_attached_or_closed_and_needs_the_new_peers_card() {
+    let local = identity(*b"pStR", 1);
+    let old = identity(*b"pStR", 2);
+    let new_key = PeerKey::of(&identity(*b"pStR", 3));
+    let local_key = PeerKey::of(&local);
+    let mut conversation = Conversation::new(&local, display("Ada"), PeerKey::of(&old));
+    let hello = conversation.local_hello().clone();
+    let busy = Err(ConversationError::AlreadyConnected);
+
+    conversation.connect().expect("connect");
+    assert_eq!(conversation.retarget(&local, new_key), busy);
+    conversation
+        .receive(hello_frame(&old, local_key))
+        .expect("hello");
+    assert_eq!(conversation.retarget(&local, new_key), busy);
+    conversation.say_bye().expect("say bye");
+    assert_eq!(conversation.retarget(&local, new_key), busy);
+    assert_eq!(conversation.local_hello(), &hello);
+    assert!(conversation.peer_hello().is_some());
+
+    conversation.disconnect();
+    conversation.connect().expect("second connect");
+    assert_eq!(
+        conversation.receive(Frame::Received(id(1))),
+        Err(ConversationError::UnexpectedFrame)
+    );
+    assert_eq!(
+        conversation.retarget(&local, new_key),
+        Err(ConversationError::Closed)
+    );
+    assert_eq!(conversation.local_hello(), &hello);
+
+    conversation.reopen();
+    conversation.retarget(&local, new_key).expect("offline");
+    conversation.connect().expect("third connect");
+    assert_eq!(
+        conversation.receive(hello_frame(&old, local_key)),
+        Err(ConversationError::CardNotForUs),
+        "the old key is not the peer any more"
+    );
+}
+
+#[test]
+fn retarget_signs_for_the_new_key_and_keeps_the_outbox_and_the_seen_ids() {
+    let local = identity(*b"pStT", 1);
+    let old = identity(*b"pStT", 2);
+    let new = identity(*b"pStT", 3);
+    let local_key = PeerKey::of(&local);
+    let (old_key, new_key) = (PeerKey::of(&old), PeerKey::of(&new));
+    let mut conversation = Conversation::new(&local, display("Ada"), old_key);
+    conversation.connect().expect("first connect");
+    conversation
+        .receive(hello_frame(&old, local_key))
+        .expect("old hello");
+    conversation
+        .receive(text_frame(id(1), "in"))
+        .expect("text is delivered");
+    conversation.mark_read(id(1)).expect("read");
+    conversation
+        .enqueue_text(id(2), time(1), text("out"))
+        .expect("text is queued");
+    while conversation.next_outbound().is_some() {}
+    conversation.disconnect();
+    let old_hello = conversation.local_hello().clone();
+    assert!(old_hello.card().verify(old_key));
+
+    conversation.retarget(&local, new_key).expect("offline");
+    assert_eq!(conversation.state(), ConversationState::Offline);
+    assert_eq!(conversation.peer_hello(), None);
+    assert_eq!(conversation.outbox_len(), 1);
+    assert_eq!(conversation.outbox_bytes(), 3);
+    let hello = conversation.local_hello().clone();
+    assert_eq!(hello.display_name(), old_hello.display_name());
+    assert_eq!(hello.card().key(), local_key);
+    assert!(hello.card().verify(new_key));
+    assert!(!hello.card().verify(old_key));
+    assert!(!old_hello.card().verify(new_key));
+
+    conversation.connect().expect("second connect");
+    conversation
+        .receive(hello_frame(&new, local_key))
+        .expect("new hello");
+    assert_eq!(
+        conversation.receive(text_frame(id(1), "in")),
+        Ok(None),
+        "the resent text is still a duplicate"
+    );
+    let mut sent = Vec::new();
+    while let Some(frame) = conversation.next_outbound() {
+        sent.push(frame);
+    }
+    assert_eq!(
+        sent,
+        [
+            Frame::Hello(hello),
+            Frame::Read(id(1)),
+            Frame::Received(id(1)),
+            Frame::Read(id(1)),
+            text_frame(id(2), "out"),
+        ]
+    );
+}

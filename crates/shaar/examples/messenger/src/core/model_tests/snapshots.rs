@@ -4,7 +4,7 @@ use super::errors::{
     ADDRESS_A, accept, add_address, add_contact, addr_key, cid, contact_key, conv, label, name,
     want,
 };
-use crate::core::contacts::{ContactPhase, ContactSnapshot, TrustState};
+use crate::core::contacts::{ContactPhase, ContactSnapshot, DEFAULT_KEY_LIMIT, TrustState};
 use crate::core::state::{
     AddressId, AddressSnapshot, Model, ModelError, RunState, SNAPSHOT_VERSION, Snapshot,
 };
@@ -138,6 +138,7 @@ fn from_snapshot_refuses_duplicate_addresses() {
     let pair_case = |pair: [AddressSnapshot; 2]| {
         Model::from_snapshot(Snapshot {
             version: SNAPSHOT_VERSION,
+            key_limit: DEFAULT_KEY_LIMIT,
             addresses: pair.to_vec(),
             contacts: vec![],
         })

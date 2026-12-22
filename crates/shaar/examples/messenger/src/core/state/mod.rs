@@ -4,17 +4,24 @@
 //! Every change goes through [`Model::apply`], which validates a command completely before
 //! mutating anything, so a refused command leaves the model unchanged. The invariant check
 //! and the snapshot conversion live in the contact module. A snapshot carries public keys
-//! and key-store labels only, never a seed.
+//! and key-store labels only, never a seed. The command and change sets live in `command`,
+//! the refusals in `error`.
+
+mod command;
+mod error;
+
+pub use command::{Change, Command};
+pub use error::ModelError;
+pub(crate) use error::ensure;
 
 use std::collections::BTreeMap;
-use std::fmt;
 
 use shaar::{PeerKey, ServingState};
 
 use super::DisplayName;
 use super::contacts::{
-    Contact, ContactId, ContactKeysError, ContactPhase, ContactSnapshot, ConversationId, KeyLabel,
-    MAX_CONTACTS_PER_ADDRESS, TrustState,
+    Contact, ContactId, ContactPhase, ContactSnapshot, DEFAULT_KEY_LIMIT, KeyLabel,
+    MAX_CONTACTS_PER_ADDRESS, MAX_KEYS_PER_CONTACT, TrustState,
 };
 
 /// Most addresses one model may hold.
@@ -108,15 +115,22 @@ impl Address {
 pub struct Model {
     addresses: BTreeMap<AddressId, Address>,
     contacts: BTreeMap<ContactId, Contact>,
+    key_limit: usize,
 }
 
 impl Model {
-    /// An empty model with no addresses and no contacts.
+    /// An empty model with no addresses, no contacts and the default key limit.
     pub fn empty() -> Self {
         Self {
             addresses: BTreeMap::new(),
             contacts: BTreeMap::new(),
+            key_limit: DEFAULT_KEY_LIMIT,
         }
+    }
+
+    /// Most public keys one contact may hold in this model.
+    pub fn key_limit(&self) -> usize {
+        self.key_limit
     }
 
     /// Every address, in ascending [`AddressId`] order.
@@ -323,8 +337,34 @@ impl Model {
                         && other.keys().contains(key)
                 });
                 ensure(!repeated, ModelError::DuplicateKey)?;
-                self.contact_mut(contact)?.keys_mut().add(key)?;
+                let limit = self.key_limit;
+                self.contact_mut(contact)?.keys_mut().add(key, limit)?;
                 Ok(vec![Change::ContactKeyAdded { contact, key }])
+            }
+            Command::RemoveKey { contact, key } => {
+                ensure(
+                    self.contact_ref(contact)?.phase() == ContactPhase::Active,
+                    ModelError::PhaseConflict(contact),
+                )?;
+                self.contact_mut(contact)?.keys_mut().remove(key)?;
+                Ok(vec![Change::ContactKeyRemoved { contact, key }])
+            }
+            Command::SetKeyLimit { limit } => {
+                ensure(
+                    (1..=MAX_KEYS_PER_CONTACT).contains(&limit),
+                    ModelError::InvalidKeyLimit,
+                )?;
+                if self.key_limit == limit {
+                    return Ok(Vec::new());
+                }
+                ensure(
+                    self.contacts
+                        .values()
+                        .all(|contact| contact.keys().key_count() <= limit),
+                    ModelError::TooManyKeys,
+                )?;
+                self.key_limit = limit;
+                Ok(vec![Change::KeyLimit { limit }])
             }
             Command::SetCurrentKey { contact, key } => {
                 let found = self.contact_ref(contact)?;
@@ -400,246 +440,6 @@ impl Model {
     }
 }
 
-/// One intent applied to the model by [`Model::apply`].
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum Command {
-    /// Adds an address in the stopped state with no contacts.
-    AddAddress {
-        id: AddressId,
-        label: DisplayName,
-        key: PeerKey,
-        key_label: KeyLabel,
-    },
-    /// Changes the display label of an address.
-    RenameAddress {
-        address: AddressId,
-        label: DisplayName,
-    },
-    /// Sets the run state the user wants for an address.
-    SetWanted {
-        address: AddressId,
-        wanted: RunState,
-    },
-    /// Records the serving state observed from an address's Server.
-    ObserveServing {
-        address: AddressId,
-        serving: ServingState,
-    },
-    /// Removes a stopped address and every contact of it.
-    RemoveAddress { address: AddressId },
-    /// Adds a pending contact with one current key to an address.
-    AddContact {
-        id: ContactId,
-        address: AddressId,
-        conversation: ConversationId,
-        name: DisplayName,
-        key: PeerKey,
-    },
-    /// Changes the display name of a contact.
-    RenameContact {
-        contact: ContactId,
-        name: DisplayName,
-    },
-    /// Removes one contact that is not being redirected; its ids and keys become free and
-    /// every other contact stays. The model holds no messages: the caller drops the
-    /// contact's conversation, so its unsent texts are discarded on purpose and never sent.
-    RemoveContact { contact: ContactId },
-    /// Changes the trust state of an active contact; the state cannot move back to pending.
-    SetTrust {
-        contact: ContactId,
-        trust: TrustState,
-    },
-    /// Adds a non-current public key to an active contact.
-    AddKey { contact: ContactId, key: PeerKey },
-    /// Makes one of an active contact's keys the current one.
-    SetCurrentKey { contact: ContactId, key: PeerKey },
-    /// Starts redirecting an accepted active contact.
-    BeginRedirect { contact: ContactId },
-    /// Abandons a redirect and returns the contact to the active phase.
-    CancelRedirect { contact: ContactId },
-    /// Confirms a rotation: moves a redirecting contact to the target address, where it is
-    /// active again and keeps its conversation id.
-    ConfirmRotation {
-        contact: ContactId,
-        target: AddressId,
-    },
-}
-
-/// One fact that changed in the model, returned by [`Model::apply`] in a fixed order.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum Change {
-    /// An address was added.
-    AddressAdded { address: AddressId },
-    /// An address label changed.
-    AddressRenamed { address: AddressId },
-    /// The wanted run state of an address changed.
-    AddressWanted {
-        address: AddressId,
-        wanted: RunState,
-    },
-    /// The observed serving state of an address changed.
-    AddressServing {
-        address: AddressId,
-        serving: ServingState,
-    },
-    /// A stopped address and its contacts were removed.
-    AddressRemoved { address: AddressId },
-    /// A contact was added.
-    ContactAdded { contact: ContactId },
-    /// A contact name changed.
-    ContactRenamed { contact: ContactId },
-    /// A contact trust state changed.
-    ContactTrust {
-        contact: ContactId,
-        trust: TrustState,
-    },
-    /// A non-current key was added to a contact.
-    ContactKeyAdded { contact: ContactId, key: PeerKey },
-    /// The current key of a contact changed.
-    ContactCurrentKey { contact: ContactId, key: PeerKey },
-    /// A contact entered another rotation phase on its address.
-    ContactPhase {
-        contact: ContactId,
-        phase: ContactPhase,
-    },
-    /// A confirmed rotation moved a contact to another address, where it is active again.
-    ContactMoved {
-        contact: ContactId,
-        from: AddressId,
-        to: AddressId,
-    },
-    /// A contact was removed, alone or with its address.
-    ContactRemoved { contact: ContactId },
-}
-
-/// Why a command, a snapshot or a model invariant was refused; a payload is an id or a state
-/// value, never key material or echoed input.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum ModelError {
-    /// The model already holds [`MAX_ADDRESSES`] addresses.
-    TooManyAddresses,
-    /// The address already holds 256 contacts.
-    TooManyContacts,
-    /// No address has this id.
-    UnknownAddress(AddressId),
-    /// An address with this id already exists.
-    DuplicateAddressId(AddressId),
-    /// Another address already uses this public key.
-    DuplicateAddressKey,
-    /// Another address already uses this key-store label.
-    DuplicateKeyLabel,
-    /// The address is not stopped and cannot be removed.
-    AddressLive,
-    /// No contact has this id.
-    UnknownContact(ContactId),
-    /// A contact with this id already exists.
-    DuplicateContactId(ContactId),
-    /// Another contact already uses this conversation id.
-    DuplicateConversation(ConversationId),
-    /// The key is an own address key or a contact key where the other is required.
-    OwnKey,
-    /// The key is repeated in the contact or in another contact of the same address.
-    DuplicateKey,
-    /// A contact must hold at least one public key.
-    NoKeys,
-    /// A contact holds at most 8 public keys.
-    TooManyKeys,
-    /// The key is not one of the contact's keys.
-    UnknownKey,
-    /// The contact does not belong to the given address.
-    ContactNotOnAddress {
-        contact: ContactId,
-        address: AddressId,
-    },
-    /// The contact is not accepted.
-    ContactNotAccepted(ContactId),
-    /// The contact's trust state cannot move to the requested one.
-    InvalidTrust { from: TrustState, to: TrustState },
-    /// The contact's rotation phase does not allow this command.
-    PhaseConflict(ContactId),
-    /// The target address is the contact's current address.
-    SameAddress,
-    /// The snapshot version is not the supported one.
-    SnapshotVersion,
-    /// A model invariant does not hold; the static text names it.
-    Invariant(&'static str),
-}
-
-impl fmt::Display for ModelError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::TooManyAddresses => f.write_str("the model holds the maximum of 32 addresses"),
-            Self::TooManyContacts => f.write_str("the address holds the maximum of 256 contacts"),
-            Self::UnknownAddress(id) => write!(f, "no address has id {}", id.get()),
-            Self::DuplicateAddressId(id) => {
-                write!(f, "an address with id {} already exists", id.get())
-            }
-            Self::DuplicateAddressKey => {
-                f.write_str("another address already uses this public key")
-            }
-            Self::DuplicateKeyLabel => {
-                f.write_str("another address already uses this key-store label")
-            }
-            Self::AddressLive => f.write_str("the address is not stopped and cannot be removed"),
-            Self::UnknownContact(id) => write!(f, "no contact has id {}", id.get()),
-            Self::DuplicateContactId(id) => {
-                write!(f, "a contact with id {} already exists", id.get())
-            }
-            Self::DuplicateConversation(id) => {
-                write!(
-                    f,
-                    "another contact already uses conversation id {}",
-                    id.get()
-                )
-            }
-            Self::OwnKey => f.write_str("a key is an own address key or a contact key"),
-            Self::DuplicateKey => {
-                f.write_str("the key is repeated in the contact or in its address")
-            }
-            Self::NoKeys => f.write_str("a contact must hold at least one public key"),
-            Self::TooManyKeys => f.write_str("a contact holds at most 8 public keys"),
-            Self::UnknownKey => f.write_str("the key is not one of the contact's keys"),
-            Self::ContactNotOnAddress { contact, address } => write!(
-                f,
-                "contact {} does not belong to address {}",
-                contact.get(),
-                address.get()
-            ),
-            Self::ContactNotAccepted(id) => write!(f, "contact {} is not accepted", id.get()),
-            Self::InvalidTrust { from, to } => {
-                write!(f, "a contact cannot move from {from} trust to {to} trust")
-            }
-            Self::PhaseConflict(id) => write!(
-                f,
-                "the rotation phase of contact {} does not allow this command",
-                id.get()
-            ),
-            Self::SameAddress => f.write_str("the target address is the contact's current address"),
-            Self::SnapshotVersion => {
-                f.write_str("the snapshot version is not the supported version")
-            }
-            Self::Invariant(reason) => write!(f, "model invariant violated: {reason}"),
-        }
-    }
-}
-
-impl std::error::Error for ModelError {}
-
-impl From<ContactKeysError> for ModelError {
-    fn from(error: ContactKeysError) -> Self {
-        match error {
-            ContactKeysError::TooManyKeys => Self::TooManyKeys,
-            ContactKeysError::DuplicateKey => Self::DuplicateKey,
-            ContactKeysError::UnknownKey => Self::UnknownKey,
-        }
-    }
-}
-
-/// Returns `Ok(())` when `condition` holds and `Err(error)` otherwise.
-pub(crate) fn ensure(condition: bool, error: ModelError) -> Result<(), ModelError> {
-    if condition { Ok(()) } else { Err(error) }
-}
-
 /// One address in a [`Snapshot`], as a plain value with a public key and a key-store label
 /// only.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -661,6 +461,8 @@ pub struct AddressSnapshot {
 pub struct Snapshot {
     /// The layout version; must equal [`SNAPSHOT_VERSION`].
     pub version: u16,
+    /// Most public keys one contact may hold.
+    pub key_limit: usize,
     /// Every address, in ascending id order.
     pub addresses: Vec<AddressSnapshot>,
     /// Every contact, in ascending id order.

@@ -156,6 +156,31 @@ impl Conversation {
         }
     }
 
+    /// Points the conversation at another key of the same contact, while offline: signs the
+    /// card for the new receiver and forgets the peer's Hello. The outbox and the window of
+    /// seen ids stay.
+    pub fn retarget(
+        &mut self,
+        identity: &Identity,
+        peer: PeerKey,
+    ) -> Result<(), ConversationError> {
+        match self.state {
+            ConversationState::Offline => {}
+            ConversationState::Closed => return Err(ConversationError::Closed),
+            ConversationState::AwaitingHello
+            | ConversationState::Active
+            | ConversationState::Leaving => {
+                return Err(ConversationError::AlreadyConnected);
+            }
+        }
+        let name = self.local_hello.display_name().clone();
+        self.local_key = PeerKey::of(identity);
+        self.local_hello = Hello::new(name, IdentityCard::new(identity, peer));
+        self.peer = peer;
+        self.peer_hello = None;
+        Ok(())
+    }
+
     /// The local Hello sent on every attached stream.
     pub fn local_hello(&self) -> &Hello {
         &self.local_hello
