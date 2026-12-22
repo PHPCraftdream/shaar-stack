@@ -125,6 +125,11 @@ impl Bindings {
         self.lock().dial_only.iter().map(|claim| claim.0).collect()
     }
 
+    /// Whether a control request holds a claim on `peer` now.
+    pub(super) fn is_dial_only(&self, peer: &[u8; 32]) -> bool {
+        self.lock().dial_only.iter().any(|claim| claim.0 == *peer)
+    }
+
     /// Notes a connection of `peer`, which keeps its binding until it has closed.
     pub(super) fn carry(&self, peer: [u8; 32], connection: Connection) {
         if !self.0.followed.load(Ordering::Acquire) {
@@ -291,8 +296,9 @@ impl YggDial {
 
     /// One control request to `peer` over its binding, claimed for this call alone. The claim
     /// admits nothing: no data dial goes to the key, and nothing inbound from it is served
-    /// unless the Server admits it. A refused key is `AccessDenied`, every binding in use
-    /// `Capacity`. A binding that is still opening is waited for, so the caller bounds the call.
+    /// unless the Server admits it. No binding for a refused key, or with every binding in
+    /// use, is `Capacity`: a limit of this side, never a denial of the destination. A binding
+    /// that is still opening is waited for, so the caller bounds the call.
     /// cancel-safe: NO — a request already sent may be acted on; the claim is released.
     pub(crate) async fn control_exchange(
         &self,
@@ -300,7 +306,7 @@ impl YggDial {
         request: &Request,
     ) -> Result<Answer, NetworkError> {
         if !self.may_ask(peer) {
-            return Err(NetworkError::AccessDenied);
+            return Err(NetworkError::Capacity);
         }
         let _claim = self.bindings.claim_dial_only(*peer.as_bytes());
         let address = self.address(peer.as_bytes()).await?;

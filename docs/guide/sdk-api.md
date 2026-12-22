@@ -891,41 +891,54 @@ for another own key, old key or target), `TargetUnreachable`, `TargetDenied`, `S
 or withdrawn: ask again), `Refused`, `WindowClosed` and `NoRotation`. A failure to reach the old
 address is `SdkError::Network`, `Peer` or `Closed`. The acceptance may then have been recorded:
 call `accept_rotation` again with the same offer; a recorded acceptance is answered again, also
-after the window, without another run of the confirmation hook.
+after the window, without another run of the confirmation hook. The repeat needs the old address
+to answer and, over the Yggdrasil standby below, to still hold a binding for this Peer.
 
 Both calls use the routes of `connect` (a socket of their own for a Direct target, the live
 Server's native stack for a key-only one), take no data session slot and leave lanes and their
 streams alone. They never punch.
 
 **Over the Yggdrasil standby** (written, not yet run). Where the Server runs Yggdrasil in
-`standby`, a key-only control request whose native path fails goes over Yggdrasil, so a key
-change goes through while direct is blocked:
+`standby`, a key-only control request also goes over Yggdrasil once the native path has failed
+or has had 10 s, so a key change goes through while direct is blocked. The native path, the
+record lookup included, goes on as it would without a standby, and the first answer or denial
+wins.
 
 - The destination, the offered key included, **need not be allowed** first. The request holds
   an Yggdrasil binding of that key for itself alone and drops it when it ends. The binding
   admits nothing: no data is dialed to a key that is not allowed, and no session or control
-  connection from it is accepted or reaches a handler. While it is held, the holder of that
-  key can start handshakes that are then refused, and it learns that this Peer dialed it.
+  connection from it is accepted or reaches a handler. While it is held, a handshake of that
+  key is refused before it takes a place among the pending ones, and the holder of the key
+  learns that this Peer dialed it.
 - A key that the own Server refuses (`KeyAccess::Refused`) gets no binding: the request stays
   native. A denial by the destination is final on either path.
 - The answering Server must run `standby` and hold a binding for this Peer's key (a
-  [fallback place](#fallback-places), or its own lane to this key); otherwise the request
+  [fallback place](#fallback-places), or its own lane to this key); otherwise the standby
   times out.
 - The request binding takes one of the 16 [bindings](#fallback-places): after the admitted
   lanes and the live connections, before the idle place holders, one of which it may displace
-  until it ends. With all 16 in use, the request gets none.
+  until it ends. With all 16 in use, the request gets none and only the native path is left.
 - Data does not follow: a lane still needs the destination allowed. If the answer to an
-  acceptance is lost and the old key is gone, nothing can be fetched from the new key over
-  the standby while it is not allowed; calling `accept_rotation` again still works.
+  acceptance is lost, calling `accept_rotation` again with the same offer learns the outcome
+  only while both hold: the old address still answers, and over the standby it still has a
+  binding for this Peer's key. A moved contact ranks last for a
+  [fallback place](#fallback-places), so an old Server with more than 16 Active keys usually
+  drops that binding once the control connection has closed, and the repeat over the standby
+  times out. If the old address is gone, nothing can be fetched from the new key over the
+  standby while it is not allowed.
 
 A `signal` Server and a Direct target have no such fallback.
 
-Bounds per destination: a key lookup 30 s, the request 20 s, a Direct socket 20 s
-to bind and 5 s to close. With a standby the lookup has 10 s, and one that finds nothing, fails
-or takes longer leaves the request to Yggdrasil; the native candidates then have 10 s together
-and Yggdrasil the rest of the 20 s. A request that fails both ways after such a lookup answers
-`PeerError::NotFound` or `LookupFailed` (a target of `accept_rotation`:
-`RotationFailure::TargetUnreachable`).
+Bounds per destination: a key lookup 30 s, the request 20 s, a Direct socket 20 s to bind and
+5 s to close. With a standby, Yggdrasil starts when the native path fails, or 10 s after the
+request began, and ends 20 s after it began; a slow lookup, or one that waits for its turn, is
+still used if Yggdrasil fails. When both fail, the error is `PeerError::NotFound` or
+`LookupFailed` (a target of `accept_rotation`: `RotationFailure::TargetUnreachable`) if the
+lookup gave no candidate and Yggdrasil did not reach the destination; `SdkError::Closed` after
+a stop; else the error of the Yggdrasil path, such as `NetworkError::Capacity` when this side
+had no binding to give. An `accept_rotation` that answers any of these may have been recorded.
+With a standby the record lookup is part of the request, so it holds one of the four request
+turns below while it runs.
 
 A request is attempted up to four times, and again only after the Server's capacity close (it
 holds one control connection per contact and four in all) or a connection that closed under it;
@@ -1500,7 +1513,7 @@ The bounds an embedding program can meet, in this one table. "Setting" names wha
 | Queued opens of one `Peer` lane | 8 | — | the open waits |
 | Held sessions of one by-key lane | 2, the standby included | — | the oldest is given up and its streams are cut |
 | Rotation requests of one `Peer` at once | 4 | — | the request waits |
-| Rotation request by key with a Yggdrasil standby: lookup; native candidates; request | 10 s; 10 s together; 20 s (written, not yet run) | the caller's own timeout around the call | Yggdrasil takes over; the lookup's `PeerError` if both fail after a lookup without candidates |
+| Rotation request by key with a Yggdrasil standby: native path alone; end of the standby | 10 s; 20 s (written, not yet run) | the caller's own timeout around the call | Yggdrasil starts beside the native path, which keeps its own bounds; the lookup's `PeerError` if the lookup gave no candidate and Yggdrasil reached nobody |
 | By-key record lookup; route wait; Direct connect | 30 s; 20 s; 3 attempts of 12 s | the caller's own timeout around the call | `PeerError::LookupFailed`; `ForwardError::Deadline`; a `Peer` answers `PeerDown` |
 | Local forwards and queued opens of a `RunningClient` | 16; 8 | — | waits |
 | Server event channel | 16 | — | `Lagged`; `state()` stays right |

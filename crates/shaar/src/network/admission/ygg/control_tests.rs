@@ -241,6 +241,14 @@ async fn ygg_endpoint_serves_control_and_data_on_both_alpns() {
     .expect("control-and-data deadline");
 }
 
+/// Refused before the handshake, so no close code of an authenticated peer arrives.
+fn refused_unparked(error: NetworkError) -> bool {
+    matches!(
+        error,
+        NetworkError::Connect { .. } | NetworkError::Handshake { .. }
+    )
+}
+
 #[tokio::test]
 async fn a_dial_only_binding_admits_no_control_and_no_data_from_its_key() {
     tokio::time::timeout(Duration::from_secs(60), async {
@@ -262,14 +270,17 @@ async fn a_dial_only_binding_admits_no_control_and_no_data_from_its_key() {
                 transport,
                 &request,
             );
-            let (asked, accepted) = tokio::join!(asking, fix.server.accept_any());
-            assert!(matches!(accepted, Err(NetworkError::AccessDenied)));
-            assert_eq!(asked, Err(NetworkError::AccessDenied));
+            let asked = tokio::select! {
+                asked = asking => asked,
+                _ = fix.server.accept_any() => panic!("a dial-only key is not served"),
+            };
+            assert!(asked.is_err_and(refused_unparked));
 
-            let (connected, accepted) =
-                tokio::join!(fix.client.connect(server), fix.server.accept_any());
-            assert!(matches!(accepted, Err(NetworkError::AccessDenied)));
-            drop(connected);
+            let connected = tokio::select! {
+                connected = fix.client.connect(server) => connected,
+                _ = fix.server.accept_any() => panic!("a dial-only key is not served"),
+            };
+            assert!(connected.is_err_and(refused_unparked));
             let dialed = dial.connect(client).await;
             assert!(matches!(dialed, Err(NetworkError::AccessDenied)));
 
@@ -289,6 +300,50 @@ async fn a_dial_only_binding_admits_no_control_and_no_data_from_its_key() {
     })
     .await
     .expect("dial-only admission deadline");
+}
+
+/// Regression: the handshakes of a key that only a request reaches once filled the pending
+/// ones of the admitted keys.
+#[tokio::test]
+async fn a_dial_only_key_takes_no_pending_place_until_it_is_admitted() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let mut fix = pair(0xFC, 0xFB, 2).await;
+        let (client, server) = (fix.client.id(), fix.server.id());
+        let follower = follow_without_client(&fix).await;
+        let dial = fix.server.dial_handle();
+        let parked = fix.server.parked_for_tests();
+        let case = async {
+            let claim = fix.server.bindings.claim_dial_only(*client.as_bytes());
+            until(|| dial.is_bound(client)).await;
+            let connected = tokio::select! {
+                connected = fix.client.connect(server) => connected,
+                _ = fix.server.accept_any() => panic!("a dial-only key is not served"),
+            };
+            assert!(connected.is_err_and(refused_unparked));
+            assert!(!parked.has_changed().expect("the endpoint lives"), "parked");
+
+            // Admitted, the same key is served while the request still holds its claim.
+            fix.server
+                .allowlist
+                .allow(PeerKey::from_iroh(client))
+                .expect("allowed");
+            let (connected, accepted) =
+                tokio::join!(fix.client.connect(server), fix.server.accept_any());
+            assert!(matches!(accepted, Ok(Accepted::Data(_))));
+            assert!(connected.is_ok());
+            assert!(parked.has_changed().expect("the endpoint lives"), "parked");
+            drop(claim);
+        };
+        tokio::select! {
+            () = case => {}
+            result = fix.client_pump.run() => panic!("client writer stopped: {result:?}"),
+            result = fix.server_pump.run() => panic!("server writer stopped: {result:?}"),
+        }
+        drop(dial);
+        close(fix, follower).await;
+    })
+    .await
+    .expect("dial-only pending deadline");
 }
 
 #[tokio::test]
@@ -351,8 +406,9 @@ async fn a_refused_key_gets_no_dial_only_binding() {
             .expect("refused");
         until(|| !dial.is_bound(client)).await;
         assert!(!dial.may_ask(client_key));
+        // A limit of this side: the destination denied nothing.
         let asked = dial.control_exchange(client_key, &Request::AskProof).await;
-        assert_eq!(asked, Err(NetworkError::AccessDenied));
+        assert_eq!(asked, Err(NetworkError::Capacity));
         assert!(!dial.is_bound(client));
         drop(claim);
         // An absent key is not a refused one.

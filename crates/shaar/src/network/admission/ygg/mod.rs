@@ -234,6 +234,11 @@ impl YggEndpoint {
                 }
                 incoming = self.inner.accept() => match incoming {
                     Some(incoming) => {
+                        // It takes no pending place from the admitted keys.
+                        if self.dialed_only(&incoming.remote_addr()) {
+                            incoming.refuse();
+                            continue;
+                        }
                         // Read-only: a full data pool offers control alone, and
                         // with nothing free the attempt is refused before any
                         // handshake work.
@@ -271,6 +276,17 @@ impl YggEndpoint {
                 },
             }
         }
+    }
+
+    /// Whether `source` is a key that is bound for a control request of this side alone:
+    /// claimed for it and not admitted.
+    fn dialed_only(&self, source: &IncomingAddr) -> bool {
+        let IncomingAddr::Custom(address) = source else {
+            return false;
+        };
+        self.carrier.authenticated_peer(address).is_ok_and(|key| {
+            self.bindings.is_dial_only(&key) && !self.allowlist.contains_bytes(&key)
+        })
     }
 
     /// Authenticates one completed handshake and routes it by ALPN; the
