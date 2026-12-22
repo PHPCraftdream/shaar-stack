@@ -544,14 +544,16 @@ async fn the_gate_drops_the_offers_of_a_key_that_is_not_active() {
     wait_taken(&in_tx).await;
     allowlist.set_access(key, KeyAccess::Active).unwrap();
     in_tx.send(offer(2)).await.unwrap();
-    assert_eq!(answer(out_rx.recv().await).epoch, 2);
+    let sent = timeout(Duration::from_secs(1), out_rx.recv()).await;
+    assert_eq!(answer(sent.expect("an Answer")).epoch, 2);
 
     allowlist.remove(key, false).unwrap();
     in_tx.send(offer(3)).await.unwrap();
     wait_taken(&in_tx).await;
     allowlist.allow(key).unwrap();
     in_tx.send(offer(4)).await.unwrap();
-    assert_eq!(answer(out_rx.recv().await).epoch, 4);
+    let sent = timeout(Duration::from_secs(1), out_rx.recv()).await;
+    assert_eq!(answer(sent.expect("an Answer")).epoch, 4);
 
     drop(in_tx);
     let rest = timeout(Duration::from_secs(1), out_rx.recv()).await;

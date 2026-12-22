@@ -1,15 +1,16 @@
 //! The fallback places of a live table: the keys that get punch, Yggdrasil and
 //! carrier resources. Native QUIC and the control channel check the whole table
 //! and need no place. Those resources are built at the start and stay until the
-//! Server stops (a removed or refused key gets nothing through them): a key that
-//! got none (also one added at run time) stays native only, while a start key
-//! that held a place keeps them when removed and allowed again.
+//! Server stops; a removed or refused key gets no handshake or answer through
+//! them, though its carrier link still comes up. A key that got none (also one
+//! added at run time) stays native only, while a start key that held a place
+//! keeps them when removed and allowed again.
 
 use std::sync::PoisonError;
 
 use tokio::sync::watch;
 
-use super::{Allowlist, KeyAccess};
+use super::{Allowlist, Entry, KeyAccess};
 use crate::identity::PeerKey;
 
 /// How many keys hold a place: the peer bound of the Yggdrasil adapter, which
@@ -48,6 +49,7 @@ impl Allowlist {
             return;
         }
         let mut table = self.table.write().unwrap_or_else(PoisonError::into_inner);
+        let before = by_rank(&table.entries);
         let shift = named.len() as u64;
         for entry in &mut table.entries {
             entry.rank += shift;
@@ -58,7 +60,9 @@ impl Allowlist {
                 table.entries[at].rank = rank as u64;
             }
         }
-        table.changed();
+        if by_rank(&table.entries) != before {
+            table.changed();
+        }
     }
 
     /// A counter that rises once for each effective change of the keys, their
@@ -70,4 +74,14 @@ impl Allowlist {
         let table = self.table.read().unwrap_or_else(PoisonError::into_inner);
         table.generation.subscribe()
     }
+}
+
+/// The keys of `entries` in rank order; ranks are distinct.
+fn by_rank(entries: &[Entry]) -> Vec<PeerKey> {
+    let mut ranked: Vec<(u64, PeerKey)> = entries
+        .iter()
+        .map(|entry| (entry.rank, entry.key))
+        .collect();
+    ranked.sort_unstable();
+    ranked.into_iter().map(|(_, key)| key).collect()
 }

@@ -415,7 +415,8 @@ Two limits are deliberate: (a) on a Server with a network, a key that got no
 included) is served over native QUIC and the control channel only; (b) a removed
 key loses its sessions at once with `CloseLive` and gets no new one, but what was
 built for it at the start (punch worker, Yggdrasil binding, carrier entry) lives
-until the Server stops and [serves it nothing](#removal-at-once).
+until the Server stops and [admits it to nothing](#removal-at-once), though its
+relay carrier link still comes up.
 
 #### Fallback places
 
@@ -462,8 +463,10 @@ gets no punch or trial Answer, no new probe burst or trial (a queued one is
 dropped as it would start) and no Yggdrasil probe reply. What already runs is not
 aborted: a burst or a birthday trial keeps probing to its own bound, and the
 session of a trial hit is refused. A datagram whose send was already under way
-when the call was made may still leave. Allowing the key again serves it again
-through what was built at the start.
+when the call was made may still leave. On a Server with a pinned relay the key's
+relay carrier link still comes up, because the carrier admits the peers it was
+built with; every handshake on that link is refused. Allowing the key again
+serves it again through what was built at the start.
 
 A paused Server looks to a client like an unknown or removed key: it refuses new
 sessions with the same access-denied close code and adds no wire message, ALPN

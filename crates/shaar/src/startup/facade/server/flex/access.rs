@@ -114,7 +114,9 @@ impl ServerControl {
     /// interrupted. A later [`Self::allow_key`] admits the key again, also for
     /// a handshake that began before the removal. What was built for the key
     /// at the start (signaling peer, punch workers, Yggdrasil binding) lives
-    /// until the Server stops and serves it nothing: once the call has
+    /// until the Server stops. Its relay carrier link still comes up (the
+    /// carrier admits the peers it was built with), but every handshake on it is
+    /// refused, and nothing else serves the key: once the call has
     /// returned there is no punch or trial Answer, no new burst or trial and
     /// no Yggdrasil probe reply. A burst or trial already running is not
     /// aborted, and a datagram whose send was under way may still leave.

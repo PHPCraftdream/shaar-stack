@@ -217,8 +217,14 @@ fn a_moved_contact_holds_a_place_only_when_one_is_left_over() {
 fn named_keys_take_the_first_places_in_the_order_given() {
     let keys = sorted_keys(19);
     let table = Allowlist::live(&keys[..18], 19, key(200), None).expect("live table builds");
+    let changes = table.changes();
+    table.prioritize(&[keys[0], keys[1]]);
+    assert_eq!(*changes.borrow(), 0, "the order was that already");
     // A repeated name counts once; a name the table does not hold is skipped.
-    table.prioritize(&[keys[17], keys[16], keys[18], keys[17]]);
+    let names = [keys[17], keys[16], keys[18], keys[17]];
+    table.prioritize(&names);
+    table.prioritize(&names);
+    assert_eq!(*changes.borrow(), 1, "one change of the order, then none");
     let expected: Vec<PeerKey> = [keys[17], keys[16]]
         .into_iter()
         .chain(keys[..14].iter().copied())

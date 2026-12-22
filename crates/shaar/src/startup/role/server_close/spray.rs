@@ -51,6 +51,12 @@ pub(super) trait Ground: Send + 'static {
     /// The public IPv4 address of this device, from the host's DHT observation (leaf BDAY-1b-4b).
     fn public_ip(&self) -> Option<Ipv4Addr>;
 
+    /// Whether the peer may still be served: a peer refused while the endpoint was
+    /// being learned gets no Answer, and nothing is booked for it.
+    fn admitted(&self) -> bool {
+        true
+    }
+
     /// The hard side of an agreement with `peer`, to its end; a hit is dialed back to the peer.
     fn run_hard(
         &self,
@@ -244,6 +250,10 @@ impl<G: Ground> Spray<G> {
             self.drop_offer("endpoint");
             return true;
         };
+        // Refused during that wait: no cooldown, no cached Answer, the socket is dropped.
+        if !self.ground.admitted() {
+            return true;
+        }
         let side = Side {
             role: Role::Easy,
             address: endpoint,

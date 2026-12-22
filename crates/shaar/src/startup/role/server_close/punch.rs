@@ -254,6 +254,10 @@ impl<G: Ground> Ground for Gated<G> {
         self.trial(self.inner.run(agreement, port))
     }
 
+    fn admitted(&self) -> bool {
+        self.admits()
+    }
+
     fn public_ip(&self) -> Option<std::net::Ipv4Addr> {
         self.inner.public_ip()
     }
@@ -346,9 +350,8 @@ fn spawn_responder(
     parts.punch_task = Some(task);
 }
 
-/// Drives one punch worker per link together with the burst loop: the future ends when EVERY
-/// worker has ended AND the burst loop has ended. Shared by the Yggdrasil and the carrier
-/// responders, which differ only in the links they hand over.
+/// Drives one punch worker per link together with the burst loop. Shared by the
+/// Yggdrasil and the carrier responders, which differ only in the links they hand over.
 pub(super) async fn drive_links<L, P>(
     channels: Vec<([u8; 32], L)>,
     provider: P,
@@ -361,11 +364,10 @@ pub(super) async fn drive_links<L, P>(
     L: PunchLink + Send + Sync + 'static,
     P: Fn() -> Vec<SocketAddr> + Clone + Send + 'static,
 {
-    let (batches, batch_rx) = mpsc::channel::<OfferBatch>(BATCH_CHANNEL_CAPACITY);
     // Production burst: runs the sequential probe burst through the
     // cloned probe handle (cloning keeps the socket alive; the responder
     // is aborted and joined before the composition closes the endpoint).
-    let burst = rechecked(members.clone(), move |batch: OfferBatch| {
+    let burst = move |batch: OfferBatch| {
         let probes = probes.clone();
         async move {
             let Ok(peer) = PublicKey::from_bytes(&batch.peer) else {
@@ -373,17 +375,38 @@ pub(super) async fn drive_links<L, P>(
             };
             punch::probe_burst(&probes, peer, &batch.candidates, batch.burst, "server").await;
         }
-    });
-    // One owned worker per channel, driven concurrently together with the
-    // burst loop; the task ends when EVERY worker has ended AND the burst
-    // loop has ended (the burst loop ends once every worker dropped its
-    // batch sender).
+    };
+    let ground = move |key| Real {
+        sink: sink.clone(),
+        resources: resources.clone(),
+        nodes: nodes.clone(),
+        peer: key,
+    };
+    drive_workers(channels, provider, members, ground, burst).await;
+}
+
+/// The workers and the burst loop of [`drive_links`], with every link, trial and
+/// queued burst gated by `members`; `ground` gives the trial of one peer and
+/// `burst` probes. The future ends when EVERY worker has ended AND the burst loop
+/// has ended (the burst loop ends once every worker dropped its batch sender).
+pub(super) async fn drive_workers<L, P, G, F, Fut>(
+    channels: Vec<([u8; 32], L)>,
+    provider: P,
+    members: Allowlist,
+    ground: impl Fn(PublicKey) -> G,
+    burst: F,
+) where
+    L: PunchLink + Send + Sync + 'static,
+    P: Fn() -> Vec<SocketAddr> + Clone + Send + 'static,
+    G: Ground,
+    F: Fn(OfferBatch) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let (batches, batch_rx) = mpsc::channel::<OfferBatch>(BATCH_CHANNEL_CAPACITY);
+    // One owned worker per channel, driven concurrently together with the burst loop.
     let mut items: Vec<Pin<Box<dyn std::future::Future<Output = ()> + Send>>> = channels
         .into_iter()
         .filter_map(|(peer, channel)| {
-            let provider = provider.clone();
-            let resources = resources.clone();
-            let nodes = nodes.clone();
             // Fail closed (B1): a channel whose bytes are not a valid key serves punches but no
             // birthday trial, so the easy side can never accept an unbound identity.
             let key = match PublicKey::from_bytes(&peer) {
@@ -392,23 +415,15 @@ pub(super) async fn drive_links<L, P>(
             };
             Some(Box::pin(serve_peer_with(
                 peer,
-                provider,
+                provider.clone(),
                 batches.clone(),
                 Gated::new(channel, members.clone(), peer),
-                Some(Spray::new(Gated::new(
-                    Real {
-                        sink: sink.clone(),
-                        resources,
-                        nodes,
-                        peer: key,
-                    },
-                    members.clone(),
-                    peer,
-                ))),
+                Some(Spray::new(Gated::new(ground(key), members.clone(), peer))),
             ))
                 as Pin<Box<dyn std::future::Future<Output = ()> + Send>>)
         })
         .collect();
+    let burst = rechecked(members.clone(), burst);
     items.push(Box::pin(run_batches(batch_rx, burst)));
     loop {
         if items.len() == 1 {
@@ -449,7 +464,7 @@ async fn serve_peer<L, P>(
 
 /// [`serve_peer`] with the birthday trial (leaf BDAY-1b): a datagram of the trial is handled by
 /// `spray` first, anything else is read as a punch message as before.
-async fn serve_peer_with<L, P, G>(
+pub(super) async fn serve_peer_with<L, P, G>(
     peer: [u8; 32],
     provider: P,
     batches: mpsc::Sender<OfferBatch>,
