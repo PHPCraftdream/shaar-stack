@@ -6,7 +6,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use shaar::identity::Identity;
 use shaar::network::{ForwardError, NetworkError};
-use shaar::{AllowList, Peer, PeerKey, PeerTarget, RotationOffer, SdkError, Server, ServiceStream};
+use shaar::{
+    AllowList, FrameReader, Peer, PeerKey, PeerTarget, RotationOffer, SdkError, Server,
+    ServiceStream,
+};
 use tokio::sync::{mpsc, watch};
 
 use super::super::{App, identity, key, within};
@@ -17,7 +20,8 @@ use crate::bridge::{
 use crate::core::DisplayName;
 use crate::core::contacts::{self, ConversationId, Offered, TrustState};
 use crate::core::proto::{
-    Conversation, ConversationEvent, DriverCommand, MessageId, MessageText, TimestampHint, drive,
+    Conversation, ConversationEvent, DriverCommand, MAX_FRAME_BYTES, MessageId, MessageText,
+    TimestampHint, drive,
 };
 use crate::core::state;
 use crate::runtime::net::Directory;
@@ -558,7 +562,12 @@ async fn an_offered_key_is_tried_when_the_current_one_opens_and_never_greets() {
 
     let mut app = home.boot();
     app.send(Action::PageReady);
-    drop(within(old.streams.recv()).await.expect("dialed"));
+    // Dropped once the runtime has greeted on it, so that its open has ended.
+    let stream = within(old.streams.recv()).await.expect("dialed");
+    let mut greeted = FrameReader::with_max(stream, MAX_FRAME_BYTES);
+    let read = within(greeted.recv_into(&mut Vec::new())).await;
+    assert!(matches!(read, Ok(true)), "no greeting: {read:?}");
+    drop(greeted);
     let _greeted = new.talk(own).await;
     assert_eq!(followed(&mut app).await, followed_first());
     within(app.handle.shutdown()).await;

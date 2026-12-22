@@ -49,8 +49,14 @@ fn key(case: u8, index: u8) -> PeerKey {
     PeerKey::of(&identity(case, index))
 }
 
-async fn within<T>(step: impl Future<Output = T>) -> T {
-    timeout(WAIT, step).await.expect("the step ends in time")
+/// A late step is named by the line that waited for it.
+#[track_caller]
+fn within<F: Future>(step: F) -> impl Future<Output = F::Output> {
+    let at = std::panic::Location::caller();
+    async move {
+        let done = timeout(WAIT, step).await;
+        done.unwrap_or_else(|late| panic!("the step at {at} did not end in time: {late}"))
+    }
 }
 
 /// Lets every task do all it can; only for a case with a paused clock.

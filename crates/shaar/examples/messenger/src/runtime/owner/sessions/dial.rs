@@ -361,9 +361,16 @@ impl<E: Env> Owner<E> {
                     // The walk kept the lane of the key it halted at: nobody needs it.
                     WalkError::Halted {
                         at,
-                        cause: Halt::Error(_),
+                        cause: Halt::Error(cause),
                         ..
-                    } => self.release(contact, address, vec![at]),
+                    } => {
+                        // The far side took the stream and reset it before its answer was
+                        // read: it opened and never greeted, so the offered key is tried.
+                        if matches!(cause, SdkError::Forward(ForwardError::StreamReset)) {
+                            self.ungreeted(contact, at);
+                        }
+                        self.release(contact, address, vec![at]);
+                    }
                     _ => self.sessions.free_lane(contact),
                 }
             }
