@@ -7,7 +7,9 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::net::Wire;
 use crate::core::contacts::ContactId;
-use crate::core::proto::{Conversation, ConversationEvent, DriverCommand, drive};
+use crate::core::proto::{
+    Conversation, ConversationEvent, ConversationState, DriverCommand, DriverError, drive,
+};
 
 /// Events of one stream that wait to be passed on.
 const EVENTS_QUEUE: usize = 16;
@@ -23,8 +25,9 @@ pub(super) struct SessionId {
 /// What a session tells the owner.
 pub(super) enum Note {
     Event(SessionId, ConversationEvent),
-    /// The stream is gone; the conversation is offline and ready for the next one.
-    Ended(SessionId, Box<Conversation>),
+    /// The stream is gone; the conversation is offline and ready for the next one. `true`
+    /// when the peer broke the protocol.
+    Ended(SessionId, Box<Conversation>, bool),
 }
 
 /// Runs one session until the stream ends, or until `cut` is sent or dropped.
@@ -37,6 +40,7 @@ pub(super) async fn run<S: Wire>(
     notes: mpsc::Sender<Note>,
 ) {
     let (events, mut reported) = mpsc::channel(EVENTS_QUEUE);
+    let mut end = None;
     {
         let mut driver = std::pin::pin!(drive(&mut conversation, stream, &mut commands, &events));
         loop {
@@ -45,11 +49,16 @@ pub(super) async fn run<S: Wire>(
                 // Dropping the driver drops the stream with whatever it was writing.
                 _ = &mut cut => break,
                 Some(event) = reported.recv() => tell(&notes, Note::Event(id, event)).await,
-                // Why it ended makes no difference to what follows.
-                _ = &mut driver => break,
+                done = &mut driver => {
+                    end = Some(done);
+                    break;
+                }
             }
         }
     }
+    // Why it ended matters only when the peer broke the protocol.
+    let broke = conversation.state() == ConversationState::Closed
+        || matches!(end, Some(Err(DriverError::Conversation(_))));
     // A dropped driver has not detached, and a violation leaves the conversation closed.
     conversation.disconnect();
     conversation.reopen();
@@ -72,7 +81,7 @@ pub(super) async fn run<S: Wire>(
     while let Ok(event) = reported.try_recv() {
         tell(&notes, Note::Event(id, event)).await;
     }
-    tell(&notes, Note::Ended(id, conversation)).await;
+    tell(&notes, Note::Ended(id, conversation, broke)).await;
 }
 
 async fn tell(notes: &mpsc::Sender<Note>, note: Note) {

@@ -13,7 +13,7 @@ use shaar::startup::facade::PeerError;
 use shaar::{AllowList, SdkError, ServingState};
 use tokio::sync::watch;
 
-use super::dial::hopeless;
+use super::dial::{Verdict, verdict};
 use super::*;
 use crate::bridge::{self, Action, Command as PageCommand, RequestId, encode_command};
 use crate::core::contacts::{ConversationId, KeyLabel};
@@ -121,6 +121,8 @@ fn session(owner: &mut Owner<Seams>, room: usize) -> mpsc::Receiver<DriverComman
         dialed: false,
         ending: false,
         greeted: false,
+        parted: false,
+        used: tokio::time::Instant::now(),
         handed: HashSet::new(),
         backlog: false,
     });
@@ -300,10 +302,11 @@ async fn what_the_driver_never_took_goes_to_the_next_stream() {
     drop(place.send(DriverCommand::MarkRead(mid(1))));
     bounded(task).await.expect("the session ends");
 
-    let Some(Note::Ended(ended, mut back)) = bounded(reported.recv()).await else {
+    let Some(Note::Ended(ended, mut back, broke)) = bounded(reported.recv()).await else {
         panic!("the session reports its end");
     };
     assert_eq!(ended, id);
+    assert!(!broke);
     back.connect().expect("it is offline again");
     assert!(matches!(back.next_outbound(), Some(Frame::Hello(_))));
     assert!(matches!(back.next_outbound(), Some(Frame::Read(read)) if read == mid(1)));
@@ -412,27 +415,39 @@ fn a_key_ranks_by_its_place_in_the_order_of_dialing() {
 }
 
 #[test]
-fn only_what_a_retry_cannot_help_is_hopeless() {
-    for error in [
-        SdkError::Network(NetworkError::AccessDenied),
-        SdkError::Forward(ForwardError::AccessDenied),
-        SdkError::Forward(ForwardError::InvalidTarget),
-        SdkError::Network(NetworkError::InvalidAddress),
-        SdkError::Peer(PeerError::NotComposed),
-        SdkError::Setup("missing"),
+fn each_failure_says_what_a_retry_can_do() {
+    for (error, expected) in [
+        (
+            SdkError::Network(NetworkError::AccessDenied),
+            Verdict::Refused,
+        ),
+        (
+            SdkError::Forward(ForwardError::AccessDenied),
+            Verdict::Refused,
+        ),
+        (
+            SdkError::Forward(ForwardError::InvalidTarget),
+            Verdict::Never,
+        ),
+        (
+            SdkError::Network(NetworkError::InvalidAddress),
+            Verdict::Never,
+        ),
+        (SdkError::Peer(PeerError::NotComposed), Verdict::Never),
+        (SdkError::Setup("missing"), Verdict::Never),
+        (SdkError::Peer(PeerError::NotFound), Verdict::Retry),
+        (SdkError::Peer(PeerError::PeerDown), Verdict::Retry),
+        (SdkError::Peer(PeerError::LookupFailed), Verdict::Retry),
+        (
+            SdkError::Network(NetworkError::PeerMismatch),
+            Verdict::Retry,
+        ),
+        (
+            SdkError::Forward(ForwardError::LimitReached),
+            Verdict::Retry,
+        ),
+        (SdkError::Closed, Verdict::Retry),
     ] {
-        assert!(hopeless(&error), "{error}");
-    }
-    for error in [
-        SdkError::Peer(PeerError::NotFound),
-        SdkError::Peer(PeerError::PeerDown),
-        SdkError::Peer(PeerError::LookupFailed),
-        SdkError::Network(NetworkError::PeerMismatch),
-        SdkError::Network(NetworkError::Deadline),
-        SdkError::Forward(ForwardError::Capacity),
-        SdkError::Forward(ForwardError::LimitReached),
-        SdkError::Closed,
-    ] {
-        assert!(!hopeless(&error), "{error}");
+        assert_eq!(verdict(&error), expected, "{error}");
     }
 }

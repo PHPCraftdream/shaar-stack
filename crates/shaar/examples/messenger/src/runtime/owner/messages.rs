@@ -276,6 +276,12 @@ impl<E: Env> Owner<E> {
         })
     }
 
+    /// Whether a read mark of the contact waits for a session.
+    pub(super) fn has_receipts(&self, contact: ContactId) -> bool {
+        let waiting = self.messages.receipts.get(&contact);
+        waiting.is_some_and(|receipts| !receipts.is_empty())
+    }
+
     /// Takes the oldest read mark that no session has taken.
     pub(super) fn next_receipt(&mut self, contact: ContactId) -> Option<MessageId> {
         self.messages.receipts.get_mut(&contact)?.pop_front()

@@ -3,6 +3,7 @@
 
 mod addresses;
 mod contacts;
+mod loopback;
 mod messages;
 mod scripted;
 mod sessions;

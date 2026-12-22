@@ -185,6 +185,20 @@ async fn a_release_that_panics_frees_the_contact() {
 }
 
 #[tokio::test]
+async fn a_key_being_freed_is_not_dialed_until_it_is() {
+    let (mut owner, _) = broken(false).await;
+    // An earlier contact with Bob's key, removed: its lane is still being freed.
+    let key = PeerKey::of(&identity(0x72));
+    owner.release(ContactId::new(9), HOME, vec![key]);
+    owner.wake_talk(BOB);
+    assert_eq!(owner.calls.len(), 1, "no walk beside the release");
+    let done = bounded(owner.calls.join_next()).await;
+    owner.finish(done.expect("the release is a call"));
+    let talk = owner.sessions.talks.get(&BOB).expect("Bob has a talk");
+    assert!(matches!(talk.dial, Dial::Walking(_)));
+}
+
+#[tokio::test]
 async fn a_session_that_panics_ends_without_its_conversation() {
     let (mut owner, _) = broken(false).await;
     owner.admit(Inbound {
