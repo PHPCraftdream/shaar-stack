@@ -1,7 +1,9 @@
 # FLEX and messenger design record (2026-12-21)
 
-Status: designs written by read-only lanes (no command was run by them, no test was executed); leaves P0 and L0 are
-delivered, the rest is design only. Every name in sections 2 to 5 is a PROPOSAL until its leaf lands. Scenario step
+Status: the designs were written by read-only lanes (no command was run by them, no test was executed). Since then the
+SDK leaves of section 6 are delivered and their cases ran in ordinary CI (runs 51078813595, 51090330484 and
+51108188583); the messenger application is built as a library without a window. Sections 2 to 5 keep the wording of the
+design: where the code or `docs/guide/sdk-api.md` differs, they are right. Scenario step
 advanced: 6 of the end-to-end scenario (an embedded Server hands the stream to one in-process handler), for a messenger
 that holds several addresses. Owner words: the rows of 2026-12-21 of the [decision log](../../north-star.md).
 Claims marked OBSERVED were read from the code of `main` by the lane; designs and leaf sizes are INFERRED and unproven.
@@ -21,7 +23,8 @@ A messenger application (the reference consumer of the SDK, the only GUI allowed
 
 ## 2. Model (OBSERVED gaps, PROPOSED shape)
 
-OBSERVED: `Identity` had no public sign or verify; allow lists and admission are immutable once a Server starts;
+OBSERVED at the time of the design: `Identity` had no public sign or verify; allow lists and admission were immutable
+once a Server started;
 stopping a Server is terminal and couples admission, publication and live sessions; two composed Servers can run
 side by side, but the same key twice is refused only by the Yggdrasil key claim, and there is no registry.
 
@@ -116,35 +119,36 @@ record per live address; redirecting contacts per address 64/256; contacts per r
   message, ALPN or close code) and refuses the key on every path for new sessions; `KeepLive` and `Refused` leave live
   sessions running; registration happens only at the single ingress under the same lock as removal, so whoever takes
   the lock second decides and a parked or resumed hit session of a removed key never comes back. All three calls work
-  while `Paused` and return `Closed` after `Stopping` or `Stopped`. Two limits remain: on a Server with a network, a
-  new key added at run time is served over native QUIC only until a restart; a removed key keeps its start-time punch
-  worker and Yggdrasil binding until the Server stops, so allowing it again uses them [security review].
-  L3c-1a (written, not yet run) lifts the composed limit from 16 to 256 allowed keys and gives punch, Yggdrasil and the
+  while `Paused` and return `Closed` after `Stopping` or `Stopped`. L3b alone left two limits on a Server with a
+  network (a key added at run time had native QUIC only until a restart; a removed key kept its start-time punch worker
+  and Yggdrasil binding); L3c-2 (the punch links follow the live table on a relay-less Server) and L3c-4 (the Yggdrasil
+  bindings follow it) lift them, and a pinned relay still builds its carrier once [security review].
+  L3c-1a lifts the composed limit from 16 to 256 allowed keys and gives punch, Yggdrasil and the
   relay carrier to 16 fallback places; a key without a place has native QUIC and the control channel only, and a punch
   or Yggdrasil dial of it times out without a typed refusal. A host that prepares a new address should therefore put
   its contacts into the Server's start list and name them.
-  L3c-1b (written, not yet run): a removed or refused key gets no punch Answer, new burst or Pong once the call has
-  returned (running trials are not aborted); `ServerBuilder::fallback_priority` names the holders of the places; the
+  L3c-1b: a removed or refused key gets no punch Answer, new burst or Pong once the call has
+  returned (since L3c-2 a relay-less Server also aborts the key's running trial); `ServerBuilder::fallback_priority` names the holders of the places; the
   live table publishes a change counter for the leaves that follow it.
 - L4 control ALPN, on-demand proof, idempotent confirmation [security review]. L4a (transport and wire) is delivered.
-  L4b (server side: `Offered` and `Moved`, the proof on demand, the durable confirmation hook, restore before start) is
-  written, not yet run. L4c (client side: `Peer::ask_rotation` and `Peer::accept_rotation`, the proof checks, the
-  target admission probe over the control ALPN before the acceptance) is written, not yet run; `RunningClient` has
+  L4b (server side: `Offered` and `Moved`, the proof on demand, the durable confirmation hook, restore before start)
+  and L4c (client side: `Peer::ask_rotation` and `Peer::accept_rotation`, the proof checks, the
+  target admission probe over the control ALPN before the acceptance) are delivered; `RunningClient` has
   neither call; one `Peer` runs at most four rotation requests at once. The server takes a first acceptance only before
   the window end; a resent one of a moved contact is answered `Accepted`, and a moved contact is given a proof, also
-  later. L6 contacts, multi-key dialing, identity card;
-  L7 pure planner; L8 executor, journal and loopback integration; L9 bounds as settings, guide and example.
+  later. L6 contacts, multi-key dialing, identity card (built in the messenger example);
+  L7 pure planner (delivered); L8 executor, journal and loopback integration; L9 bounds as settings, guide and example.
   L8 is split. L8a (the pure journal), L8b (the journal file and its single owner) and L8c (the driver: the
   `Rotator` with its `RotationHost`, the publish gate, the view, a lost answer marked moved on the live Server,
-  the Direct loopback case) are written, not yet run. L8c also adds to the journal the key a plan named for a
-  group, and makes a repeated `resume` answer `Ok` only for a published record. After the review of L8c (written, not yet run): a cut concerns the old key
+  the Direct loopback case) are delivered. L8c also adds to the journal the key a plan named for a
+  group, and makes a repeated `resume` answer `Ok` only for a published record. After the review of L8c: a cut concerns the old key
   only, so a contact cut after it moved stays one of its target's; the publish gate is bounded above the
   publisher's own bound; a `resume` with no address to publish fails. L8d (the publish gate of a
-  composed target on a DHT fixture, `rotation/driver/tests/composed.rs`) is written, not yet run.
+  composed target on a DHT fixture, `rotation/driver/tests/composed.rs`) is delivered.
   L9 is split (2026-12-22). L9a (`Peer` and its companions at the crate root, `AllowList::MAX_ENTRIES`, the live
   limits in the planner), L9b (`Peer::start_with_limit`, 1 to 32 destinations, 16 by default), L9c (the example
   `crates/shaar/examples/contacts.rs`: keys, contacts, a rotation of one contact, a restart) and L9d (the SDK guide
-  walkthrough and one table of bounds) are written, not yet run. With them a Direct lane whose session was closed
+  walkthrough and one table of bounds) are delivered. With them a Direct lane whose session was closed
   as denied ends, answers the denial and is rebuilt by the next open. L9e (a registry that hands out dialing
   addresses) is dropped (2026-12-22): one `Peer` per address covers it, and it advances no scenario step.
 - Messenger key change (2026-12-22), written with both sides: the changing side and the contact that follows.
@@ -154,7 +158,7 @@ record per live address; redirecting contacts per address 64/256; contacts per r
   success by the new one; a contact that is let back gets its open offer again, since the SDK drops the offer of a
   removed key; there is no let back for a contact that has moved. Remaining: an accepted contact can still name a
   key whose owner also admits us (a countersignature of the target is a later protocol change). The SDK calls for the
-  two gaps the reviews found, `Rotator::lift_cut` and `Rotator::reapply`, are written, not yet run; a contact that was
+  two gaps the reviews found, `Rotator::lift_cut` and `Rotator::reapply`, are delivered; a contact that was
   cut after it had moved stays final.
 - L5 was split (2026-12-22) into L5a, DELIVERED: the process-wide key lease (one live facade Server per key in the
   process, `AddressError::KeyInUse` refused before any bind, generation claim or budget side effect, released by the role
@@ -174,7 +178,7 @@ open) and its native clipboard needs `clipboard-win` and `error-code` (BSL-1.0, 
 the same two crates unconditionally; Slint's licences are not allowed; `tauri` 2 pulls five MPL-2.0 crates (`cssparser`,
 `cssparser-macros`, `dtoa-short`, `selectors`, `option-ext`).
 
-Proposed: the system web view driven directly by `wry` 0.58.2 (2026-11-26) with `tao` 0.38.0 (2026-11-24), without a
+Proposed, and not built yet (the messenger package depends on neither crate): the system web view driven directly by `wry` 0.58.2 (2026-11-26) with `tao` 0.38.0 (2026-11-24), without a
 framework. An approximate walk of the crates.io dependency data for Windows x86_64 found 78 crates, every licence inside the
 allow list and every version older than 7 days; the exact locked graph, notices and advisories are proved by the first
 application leaf in CI. The same interface may serve Android through its system web view. NOT verified: presence of the
@@ -198,7 +202,7 @@ and `docs/guide/` are full at 7 items and get no new entry). No licence exceptio
 
 ## 9. What was not verified
 
-No leaf of sections 2 to 7 beyond P0 and L0 was built, compiled or run. The behavior of withdraw followed by republish on the
-publisher loop was only read, not exercised; duplicate same-key native Servers are not proven refused. Line counts of the
+The window of section 7 is not built. Withdraw followed by republish and the refusal of a second same-key Server of one
+process, both open at the time of the design, are now covered by CI cases over fixtures. Line counts of the design
 lanes are the last line the file reader showed, not `wc`. Resource use and fairness of many live addresses, real DHT behavior
 and Windows scheduling were not observed.
