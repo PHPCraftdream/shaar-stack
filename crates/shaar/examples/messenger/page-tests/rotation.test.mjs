@@ -250,8 +250,11 @@ test('a pause or a stop says what it holds up', (context) => {
     t('rotation.note.target_waits'),
   ].map((text) => says(root, text));
   const both = [member('1', 'offered'), member('2', 'moved')];
+  // The planning form above keeps its own note about the address it plans from.
+  const onCard = () => says(byClass(root, 'rotation-card'), t('rotation.old_key_note'));
   show('serving', 'serving', both);
   assert.deepEqual(notes(), [false, false, false, false]);
+  assert.ok(onCard());
   show('paused', 'serving', both);
   assert.deepEqual(notes(), [true, false, false, false]);
   show('stopped', 'serving', both);
@@ -259,7 +262,7 @@ test('a pause or a stop says what it holds up', (context) => {
   const name = isolate('N1');
   assert.ok(says(root, t('rotation.progress.offered_held', { name })));
   assert.ok(!says(root, t('rotation.progress.offered', { name })));
-  assert.ok(!says(root, t('rotation.old_key_note')), 'a stopped address does not keep working');
+  assert.ok(!onCard(), 'a stopped address does not keep working');
   show('serving', 'stopped', both);
   assert.deepEqual(notes(), [false, false, true, true]);
   show('serving', 'paused', [member('1', 'offered')]);
