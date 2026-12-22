@@ -1,10 +1,10 @@
 //! The type-erased route handle and standby owner seam of the retained client role, the
-//! native socket and attached-lane seams, the punch phase and the fallback dialers (moved out
-//! of `dialers.rs`, which holds the native dial sequence).
+//! native socket seam, the punch phase and the fallback dialers (moved out of `dialers.rs`,
+//! which holds the native dial sequence). What a lane knows and asks of its lookups is in
+//! `lane`.
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use iroh_base::PublicKey;
@@ -24,6 +24,9 @@ use crate::network::{
 };
 use crate::path::{DialError, Dialer, PathKind, Route, StandbyError, StandbyOwner};
 use crate::startup::role::server_close::DeskLink;
+
+mod lane;
+pub(crate) use lane::{LaneAddresses, LaneDial, PhaseRefusals, Refreshes};
 
 /// The native socket a `NativeDialer` works over: the Client's own endpoint, or the dial
 /// handle that a live Server lends to its attached role, which has no signaling carrier.
@@ -104,158 +107,6 @@ impl NativePort for NativeDial {
 
     fn carrier(&self) -> Option<&Arc<SignaledEndpoint>> {
         None
-    }
-}
-
-/// The candidate addresses of a lane: those of its record lookup, awaited by the first native
-/// attempts while it still runs, or, for a lane whose lookup found none, those that a later
-/// lookup finds. Clones share them.
-#[derive(Clone)]
-pub(crate) struct LaneAddresses {
-    /// `None` while the lane's first lookup runs.
-    known: tokio::sync::watch::Sender<Option<Arc<[SocketAddr]>>>,
-    /// A native attempt found none and asks for a lookup.
-    wanted: Arc<tokio::sync::Notify>,
-}
-
-impl From<Vec<SocketAddr>> for LaneAddresses {
-    fn from(addresses: Vec<SocketAddr>) -> Self {
-        let lane = Self::looking();
-        lane.found(addresses);
-        lane
-    }
-}
-
-impl LaneAddresses {
-    /// Those of a lane that is built while its record lookup still runs.
-    pub(crate) fn looking() -> Self {
-        Self {
-            known: tokio::sync::watch::Sender::new(None),
-            wanted: Arc::default(),
-        }
-    }
-
-    /// Takes the answer of a lookup, empty for one that found nothing.
-    pub(crate) fn found(&self, addresses: Vec<SocketAddr>) {
-        self.known.send_replace(Some(addresses.into()));
-    }
-
-    /// Whether no address is known, not yet or not at all.
-    pub(crate) fn is_missing(&self) -> bool {
-        self.known.borrow().as_ref().is_none_or(|a| a.is_empty())
-    }
-
-    /// Resolves once the first lookup has answered. cancel-safe: YES — it only watches.
-    async fn answered(&self) {
-        // The sender lives in `self`: the wait cannot fail.
-        let _ = self.known.subscribe().wait_for(Option::is_some).await;
-    }
-
-    /// Adds the known addresses to `candidates`, waiting until `budget` for a first lookup
-    /// that still runs; with none, asks for another lookup. `false` when the first lookup had
-    /// not answered.
-    pub(crate) async fn list(&self, candidates: &mut Vec<SocketAddr>, budget: Instant) -> bool {
-        let mut answer = self.known.subscribe();
-        let _ = timeout_at(budget, answer.wait_for(Option::is_some)).await;
-        let known = self.known.borrow();
-        match known.as_deref() {
-            None | Some([]) => self.wanted.notify_one(),
-            Some(known) => candidates.extend_from_slice(known),
-        }
-        known.is_some()
-    }
-
-    /// Runs the lookups that attempts ask for, one at a time and each only `pause` after the
-    /// one before, until addresses are known. cancel-safe: YES — a dropped lookup frees what
-    /// it holds.
-    pub(crate) async fn find<F>(&self, pause: Duration, mut lookup: impl FnMut() -> F)
-    where
-        F: std::future::Future<Output = Option<Vec<SocketAddr>>>,
-    {
-        while self.is_missing() {
-            tokio::time::sleep(pause).await;
-            self.wanted.notified().await;
-            if self.is_missing()
-                && let Some(found) = lookup().await
-            {
-                self.found(found);
-            }
-        }
-    }
-}
-
-/// What the attached role gives its dialer: the addresses of the lane, listed again at every
-/// attempt and never looked up here, and where a refusal is told.
-pub(crate) struct LaneDial {
-    pub(crate) addresses: LaneAddresses,
-    pub(crate) refusals: tokio::sync::watch::Sender<Option<NetworkError>>,
-    /// The peer ended a link of this dialer with its access denial: it dials no more.
-    pub(crate) denied: bool,
-    /// The last attempt listed its candidates once the lane's lookup had answered, or that
-    /// answer has been announced since ([`Self::record_arrived`]).
-    pub(crate) informed: bool,
-}
-
-impl LaneDial {
-    /// Resolves once when the lookup answers after an attempt that listed without it, so that
-    /// the owner dials at once (leaf PDN-3). cancel-safe: YES — the mark changes only as this
-    /// resolves.
-    pub(crate) async fn record_arrived(&mut self) {
-        if self.informed {
-            return std::future::pending().await;
-        }
-        self.addresses.answered().await;
-        self.informed = true;
-    }
-
-    /// Tells the role at once what no later candidate or attempt can help.
-    pub(crate) fn tell(&self, error: NetworkError) {
-        self.refusals.send_replace(Some(error));
-    }
-
-    /// A lost link that the peer ended with its access denial.
-    pub(crate) fn lost(&mut self, link: &Session) {
-        if link.is_denied() {
-            self.denied = true;
-            self.tell(NetworkError::AccessDenied);
-        }
-    }
-
-    /// The refusals of one candidate phase.
-    pub(crate) fn phase(&self) -> PhaseRefusals {
-        PhaseRefusals {
-            refusals: self.refusals.clone(),
-            full: Arc::new(AtomicBool::new(false)),
-        }
-    }
-}
-
-/// The refusals of the candidates of one attempt: a denial and a closed endpoint are told at
-/// once, a full pool only after every candidate ended without a session, since one of the
-/// others may still connect.
-#[derive(Clone)]
-pub(crate) struct PhaseRefusals {
-    refusals: tokio::sync::watch::Sender<Option<NetworkError>>,
-    full: Arc<AtomicBool>,
-}
-
-impl PhaseRefusals {
-    /// The failure of one candidate.
-    pub(crate) fn candidate(&self, error: NetworkError) {
-        match error {
-            NetworkError::AccessDenied | NetworkError::Closed => {
-                self.refusals.send_replace(Some(error));
-            }
-            NetworkError::Capacity => self.full.store(true, Ordering::Release),
-            _ => {}
-        }
-    }
-
-    /// The end of the candidate list.
-    pub(crate) fn ended(&self, connected: bool) {
-        if !connected && self.full.load(Ordering::Acquire) {
-            self.refusals.send_replace(Some(NetworkError::Capacity));
-        }
     }
 }
 
