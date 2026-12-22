@@ -146,7 +146,7 @@ record per live address; redirecting contacts per address 64/256; contacts per r
   `crates/shaar/examples/contacts.rs`: keys, contacts, a rotation of one contact, a restart) and L9d (the SDK guide
   walkthrough and one table of bounds) are written, not yet run. With them a Direct lane whose session was closed
   as denied ends, answers the denial and is rebuilt by the next open. L9e (a registry that hands out dialing
-  addresses) is not written and waits for the owner.
+  addresses) is dropped (2026-12-22): one `Peer` per address covers it, and it advances no scenario step.
 - L5 was split (2026-12-22) into L5a, DELIVERED: the process-wide key lease (one live facade Server per key in the
   process, `AddressError::KeyInUse` refused before any bind, generation claim or budget side effect, released by the role
   task tail before `wait()`/`shutdown()` return, also on failed/dropped/panicked starts) and L5b: the thin
