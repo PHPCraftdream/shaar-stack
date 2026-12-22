@@ -43,8 +43,9 @@ impl Directory {
 /// [`Net`] over the SDK.
 #[derive(Clone)]
 pub struct SdkNet {
-    /// `None` is the composed public network.
+    /// `None` is a composed network: `network`.
     directory: Option<Directory>,
+    network: Network,
     /// `None` keeps no rotations.
     shelf: Option<Arc<Shelf>>,
 }
@@ -54,6 +55,7 @@ impl SdkNet {
     pub fn public() -> Self {
         Self {
             directory: None,
+            network: Network::Public,
             shelf: None,
         }
     }
@@ -62,7 +64,17 @@ impl SdkNet {
     pub fn direct(directory: Directory) -> Self {
         Self {
             directory: Some(directory),
+            network: Network::Public,
             shelf: None,
+        }
+    }
+
+    /// A composed network of one's own hosts and peers: for tests.
+    #[cfg(test)]
+    pub(crate) fn custom(spec: shaar::NetworkSpec) -> Self {
+        Self {
+            network: Network::Custom(spec),
+            ..Self::public()
         }
     }
 
@@ -101,7 +113,7 @@ impl Net for SdkNet {
         );
         let mut builder = match self.directory {
             Some(_) => builder.bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
-            None => builder.network(Network::Public),
+            None => builder.network(self.network.clone()),
         };
         if start_paused {
             builder = builder.start_paused();
