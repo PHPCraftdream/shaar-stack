@@ -32,6 +32,9 @@
 //! whose destination went away answers [`PeerError::PeerDown`] and is rebuilt
 //! on the next open.
 //!
+//! A Peer also asks a destination whether it moved to another key and accepts that
+//! move (`flex::rotation::client`), over the same routes and outside the lanes.
+//!
 //! Error selection: the Peer-level outcomes (the destination limit, a Direct
 //! Peer asked to resolve, a lookup without a record and a lookup that ended
 //! without an answer) share ONE carried type, [`PeerError`], reachable as
@@ -56,7 +59,7 @@ use super::lane::{
 use crate::identity::Identity;
 use crate::native_discovery::RecordError;
 use crate::native_discovery::runtime::owner::{LOOKUP_BOUND, ResolveError, RuntimeError};
-use crate::network::ForwardError;
+use crate::network::{ForwardError, NativeDial};
 use crate::startup::facade::{OpenedStream, PeerKey, RunningServer, SdkError, ServerControl};
 use crate::startup::role::server::dispatch::attached::AttachedStack;
 use iroh_base::EndpointId;
@@ -143,6 +146,15 @@ impl From<(PeerKey, SocketAddr)> for PeerTarget {
     fn from((key, address): (PeerKey, SocketAddr)) -> Self {
         Self::direct(key, address)
     }
+}
+
+/// How a control request reaches a destination: the route a data dial of it takes.
+pub(in crate::startup::facade) enum Route {
+    /// From a socket of its own to this address, as a Direct lane dials.
+    Direct(SocketAddr),
+    /// The record candidates through the live Server's native stack, as a key-only
+    /// lane dials.
+    Native(NativeDial, Vec<SocketAddr>),
 }
 
 /// One started Server acting as a messenger peer.
@@ -387,6 +399,29 @@ impl Peer {
             )) => Err(SdkError::Peer(PeerError::NotFound)),
             Err(_) => Err(SdkError::Peer(PeerError::LookupFailed)),
         }
+    }
+
+    /// The route of a control request to `target`, refusing what `connect` refuses: a
+    /// stopped Peer and a key-only target of a Direct Peer. A key-only target costs one
+    /// record lookup. cancel-safe: NO — cancellation abandons the lookup.
+    pub(in crate::startup::facade) async fn route(
+        &self,
+        target: PeerTarget,
+    ) -> Result<Route, SdkError> {
+        if self.stopping.load(Ordering::SeqCst) {
+            return Err(SdkError::Closed);
+        }
+        if let Some(address) = target.address() {
+            return Ok(Route::Direct(address));
+        }
+        let addresses = self.resolve_addresses(target.key()).await?;
+        let stack = self.stack.as_ref().ok_or(SdkError::Closed)?;
+        Ok(Route::Native(stack.dial.clone(), addresses))
+    }
+
+    /// The identity this Peer dials and signs with.
+    pub(in crate::startup::facade) fn identity(&self) -> &Identity {
+        &self.identity
     }
 
     /// Asks the Server and every destination Client to stop, synchronously and

@@ -351,3 +351,4 @@ async fn peer_away_and_back_rebuilds_the_direct_lane() {
 }
 
 mod key_only;
+mod rotation;

@@ -222,7 +222,7 @@ impl Endpoint {
     /// The native dial handle of a live endpoint (MES-1a): the socket clone, local address, ONE
     /// admission pool and custom-transport view, without taking the endpoint. As with the probe
     /// handle, close does not depend on remaining clones.
-    pub(in crate::network) fn dial_handle(&self) -> super::signaling::NativeDial {
+    pub(crate) fn dial_handle(&self) -> super::signaling::NativeDial {
         super::signaling::NativeDial::new(
             self.inner.clone(),
             self.address,

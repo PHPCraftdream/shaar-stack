@@ -9,8 +9,9 @@ use tokio::sync::watch;
 use crate::{
     identity::Identity,
     network::{
-        ALPN, AdmissionSlots, Allowlist, Endpoint, Limits, NetworkError, Session,
+        ALPN, AdmissionSlots, Allowlist, Answer, Endpoint, Limits, NetworkError, Request, Session,
         admission::{dial_address, dial_route},
+        session::control::exchange,
     },
 };
 
@@ -213,6 +214,21 @@ impl NativeDial {
             TransportAddr::Ip(address),
         )
         .await
+    }
+
+    /// One control request to `peer` at `address` (FLEX-L4c) under the dial-address
+    /// policy, with TLS pinned to `peer`; no session slot is taken.
+    /// cancel-safe: NO — a request already sent may be acted on.
+    pub(crate) async fn control_exchange(
+        &self,
+        peer: PeerKey,
+        address: SocketAddr,
+        request: &Request,
+    ) -> Result<Answer, NetworkError> {
+        if !dial_address(address) {
+            return Err(NetworkError::InvalidAddress);
+        }
+        exchange(&self.inner, peer, TransportAddr::Ip(address), request).await
     }
 }
 

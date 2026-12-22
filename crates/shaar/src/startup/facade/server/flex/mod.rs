@@ -26,6 +26,7 @@ pub use planner::{
     Contact, ContactState, Grouping, PlanError, RotationBounds, RotationGroup, RotationPlan,
     RotationRequest, RotationTarget, plan_rotation,
 };
+pub use rotation::client::{RotationFailure, RotationNotice, VerifiedRotation};
 pub use rotation::desk::RotationConfirm;
 pub use rotation::{KeyRotationProof, RotationError};
 

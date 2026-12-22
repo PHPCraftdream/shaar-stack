@@ -25,7 +25,7 @@ use super::super::{Domain, Signature};
 /// refusal still reaches it.
 pub(in crate::startup::facade) const CONFIRM_BOUND: Duration = Duration::from_secs(3);
 const DEFAULT_PROOF_VALIDITY: Duration = Duration::from_secs(5 * 60);
-const MAX_PROOF_VALIDITY: Duration = Duration::from_secs(60 * 60);
+pub(super) const MAX_PROOF_VALIDITY: Duration = Duration::from_secs(60 * 60);
 /// The first byte of an accepted-rotation message under [`Domain::Control`].
 const ACCEPTANCE_KIND: u8 = 2;
 

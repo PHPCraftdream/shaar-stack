@@ -115,7 +115,9 @@ record per live address; redirecting contacts per address 64/256; contacts per r
   worker and Yggdrasil binding until the Server stops [security review].
 - L4 control ALPN, on-demand proof, idempotent confirmation [security review]. L4a (transport and wire) is delivered.
   L4b (server side: `Offered` and `Moved`, the proof on demand, the durable confirmation hook, restore before start) is
-  written, not yet run. L4c (client side) is not started. The server takes a first acceptance only before the window
+  written, not yet run. L4c (client side: `Peer::ask_rotation` and `Peer::accept_rotation`, the proof checks, the
+  target admission probe over the control ALPN before the acceptance) is written, not yet run; `RunningClient` has
+  neither call. The server takes a first acceptance only before the window
   end; a resent one of a moved contact is answered `Accepted` also later. L6 contacts, multi-key dialing, identity card;
   L7 pure planner; L8 executor, journal and loopback integration; L9 bounds as settings, guide and example.
 - L5 was split (2026-12-22) into L5a, DELIVERED: the process-wide key lease (one live facade Server per key in the
