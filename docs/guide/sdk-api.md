@@ -932,13 +932,15 @@ A `signal` Server and a Direct target have no such fallback.
 Bounds per destination: a key lookup 30 s, the request 20 s, a Direct socket 20 s to bind and
 5 s to close. With a standby, Yggdrasil starts when the native path fails, or 10 s after the
 request began, and ends 20 s after it began; a slow lookup, or one that waits for its turn, is
-still used if Yggdrasil fails. When both fail, the error is `PeerError::NotFound` or
-`LookupFailed` (a target of `accept_rotation`: `RotationFailure::TargetUnreachable`) if the
-lookup gave no candidate and Yggdrasil did not reach the destination; `SdkError::Closed` after
-a stop; else the error of the Yggdrasil path, such as `NetworkError::Capacity` when this side
-had no binding to give. An `accept_rotation` that answers any of these may have been recorded.
-With a standby the record lookup is part of the request, so it holds one of the four request
-turns below while it runs.
+still used if Yggdrasil fails. The destination holds one control connection per contact, so
+Yggdrasil may shut a native candidate out: candidates that met a capacity close beside it and
+all failed are walked once more after it has failed, within another 20 s. When both fail, the
+error is `PeerError::NotFound` or `LookupFailed` (a target of `accept_rotation`:
+`RotationFailure::TargetUnreachable`) if the lookup gave no candidate and Yggdrasil did not
+reach the destination; `SdkError::Closed` after a stop; else the error of the Yggdrasil path,
+such as `NetworkError::Capacity` when this side had no binding to give. An `accept_rotation`
+that answers any of these may have been recorded. With a standby the record lookup is part of
+the request, so it holds one of the four request turns below while it runs.
 
 A request is attempted up to four times, and again only after the Server's capacity close (it
 holds one control connection per contact and four in all) or a connection that closed under it;

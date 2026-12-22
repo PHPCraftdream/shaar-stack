@@ -11,8 +11,10 @@ mod tests;
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use tokio::sync::Notify;
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 
 use self::route::Route;
@@ -169,12 +171,13 @@ impl Peer {
     ///
     /// Bounds: the lookup of a key-only destination 30 s, the request 20 s, a Direct
     /// socket 20 s to bind and 5 s to close. Yggdrasil ends 20 s after the request began,
-    /// beside the lookup where that one is still running. The request is attempted up to
-    /// four times, and again only after the Server's capacity close (it holds one control
-    /// connection per contact and four in all) or a connection that closed under it. At
-    /// most four rotation requests of one Peer run at once; a further one waits for its
-    /// turn, and that wait is outside these bounds. With a standby the lookup is part of
-    /// the request and of its turn.
+    /// beside the lookup where that one is still running. Native candidates that met a
+    /// capacity close beside it and all failed are walked once more after it has failed,
+    /// within another 20 s. The request is attempted up to four times, and again only after
+    /// the Server's capacity close (it holds one control connection per contact and four in
+    /// all) or a connection that closed under it. At most four rotation requests of one Peer
+    /// run at once; a further one waits for its turn, and that wait is outside these bounds.
+    /// With a standby the lookup is part of the request and of its turn.
     /// cancel-safe: a dropped call changes nothing and leaves nothing running; the old
     /// address may keep this contact's control slot for a few seconds.
     pub async fn ask_rotation(&self, old: PeerTarget) -> Result<RotationNotice, SdkError> {
@@ -278,11 +281,13 @@ impl Peer {
             }
             Route::StandBy(dial, ygg) => {
                 let lookup = self.resolve_addresses(peer, false);
-                let native = found_then_walked(lookup, |address| {
+                let send = |address: SocketAddr| {
                     persist(move || dial.control_exchange(peer, address, request))
-                });
+                };
+                let rival = Rival::default();
+                let native = found_then_walked(lookup, send, &rival);
                 let standby = || persist(move || ygg.control_exchange(peer, request));
-                return or_stand_by(native, standby, || self.stop_asked()).await;
+                return or_stand_by(native, standby, &rival, || self.stop_asked()).await;
             }
         };
         answer.map_err(SdkError::Network)
@@ -374,16 +379,44 @@ where
     Err(failure)
 }
 
-/// The record candidates of `lookup`, then the [`walk`] over them.
+/// What the native path knows of the standby beside it.
+#[derive(Default)]
+struct Rival {
+    started: AtomicBool,
+    failed: Notify,
+}
+
+/// The record candidates of `lookup`, then the [`walk`] over them. A capacity close met
+/// once the standby runs may mean that the standby holds the one control connection of this
+/// contact, so a walk that fails after one runs once more when the standby has failed.
 async fn found_then_walked<F, Fut>(
     lookup: impl Future<Output = Result<Vec<SocketAddr>, SdkError>>,
     send: F,
+    rival: &Rival,
 ) -> Result<Answer, SdkError>
 where
     F: Fn(SocketAddr) -> Fut,
     Fut: Future<Output = Result<Answer, NetworkError>>,
 {
     let addresses = lookup.await?;
+    let crowded = AtomicBool::new(false);
+    let watched = |address| {
+        let (sent, crowded) = (send(address), &crowded);
+        async move {
+            let outcome = sent.await;
+            let closed = matches!(&outcome, Err(error) if refused_for_now(*error));
+            if closed && rival.started.load(Ordering::Relaxed) {
+                crowded.store(true, Ordering::Relaxed);
+            }
+            outcome
+        }
+    };
+    let first = walk(&addresses, watched).await;
+    let denied = matches!(&first, Err(NetworkError::AccessDenied));
+    if first.is_ok() || denied || !crowded.load(Ordering::Relaxed) {
+        return first.map_err(SdkError::Network);
+    }
+    rival.failed.notified().await;
     walk(&addresses, send).await.map_err(SdkError::Network)
 }
 
@@ -394,6 +427,7 @@ where
 async fn or_stand_by<F>(
     native: impl Future<Output = Result<Answer, SdkError>>,
     standby: impl FnOnce() -> F,
+    rival: &Rival,
     stopped: impl FnOnce() -> bool,
 ) -> Result<Answer, SdkError>
 where
@@ -407,6 +441,7 @@ where
         Ok(decided) => return decided,
         Err(_) => None,
     };
+    rival.started.store(true, Ordering::Relaxed);
     let mut beside = pin!(timeout_at(deadline, standby()));
     let failure = loop {
         tokio::select! {
@@ -419,7 +454,10 @@ where
                 Err(NetworkError::AccessDenied) => {
                     return Err(SdkError::Network(NetworkError::AccessDenied));
                 }
-                Err(error) => break error,
+                Err(error) => {
+                    rival.failed.notify_one();
+                    break error;
+                }
             },
         }
     };

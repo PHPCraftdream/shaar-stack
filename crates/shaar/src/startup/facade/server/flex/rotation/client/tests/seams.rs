@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use tokio::time::{Instant, sleep};
 
-use super::super::{found_then_walked, or_stand_by, persist, target_failure, walk};
+use super::super::{Rival, found_then_walked, or_stand_by, persist, target_failure, walk};
 use crate::RotationFailure;
 use crate::network::{Answer, FailureKind, NetworkError};
 use crate::startup::facade::{PeerError, SdkError};
@@ -100,10 +100,11 @@ async fn the_standby_starts_after_the_native_path_has_failed_or_had_its_share() 
         asked.set(asked.get() + 1);
         ready(Outcome::Ok(Answer::NoRotation))
     };
-    let answered = or_stand_by(ready(Ok(Answer::Accepted)), standby, || false).await;
+    let answer = ready(Ok(Answer::Accepted));
+    let answered = or_stand_by(answer, standby, &Rival::default(), || false).await;
     assert!(matches!(answered, Ok(Answer::Accepted)), "{answered:?}");
     let refused = Err(SdkError::Network(NetworkError::AccessDenied));
-    let denied = or_stand_by(ready(refused), standby, || false).await;
+    let denied = or_stand_by(ready(refused), standby, &Rival::default(), || false).await;
     assert!(
         matches!(denied, Err(SdkError::Network(NetworkError::AccessDenied))),
         "a denial is final: {denied:?}"
@@ -111,20 +112,21 @@ async fn the_standby_starts_after_the_native_path_has_failed_or_had_its_share() 
     assert_eq!(asked.get(), 0);
 
     let started = Instant::now();
-    let failed = or_stand_by(ready(missed()), standby, || false).await;
+    let failed = or_stand_by(ready(missed()), standby, &Rival::default(), || false).await;
     assert!(matches!(failed, Ok(Answer::NoRotation)), "{failed:?}");
     assert!(took(started, Duration::ZERO));
     assert_eq!(asked.get(), 1);
 
     // A silent native path: the standby starts at 10 s and answers beside it.
     let started = Instant::now();
-    let outcome = or_stand_by(pending(), standby, || false).await;
+    let outcome = or_stand_by(pending(), standby, &Rival::default(), || false).await;
     assert!(matches!(outcome, Ok(Answer::NoRotation)), "{outcome:?}");
     assert!(took(started, Duration::from_secs(10)));
 
     // A silent standby ends 20 s after the request began.
     let started = Instant::now();
-    let outcome = or_stand_by(ready(missed()), pending::<Outcome>, || false).await;
+    let rival = Rival::default();
+    let outcome = or_stand_by(ready(missed()), pending::<Outcome>, &rival, || false).await;
     assert!(
         matches!(outcome, Err(SdkError::Peer(PeerError::NotFound))),
         "{outcome:?}"
@@ -136,17 +138,19 @@ async fn the_standby_starts_after_the_native_path_has_failed_or_had_its_share() 
 #[tokio::test(start_paused = true)]
 async fn a_silent_first_candidate_does_not_hide_the_second_beside_a_standby() {
     let both = vec![candidate(1), candidate(2)];
-    let native = found_then_walked(ready(Ok(both)), |to| async move {
+    let rival = Rival::default();
+    let send = |to: SocketAddr| async move {
         if to == candidate(1) {
             pending::<Outcome>().await
         } else {
             sleep(Duration::from_secs(2)).await;
             Ok(Answer::Accepted)
         }
-    });
+    };
+    let native = found_then_walked(ready(Ok(both)), send, &rival);
     let standby = || ready(Outcome::Err(NetworkError::Deadline));
     let started = Instant::now();
-    let outcome = or_stand_by(native, standby, || false).await;
+    let outcome = or_stand_by(native, standby, &rival, || false).await;
     assert!(matches!(outcome, Ok(Answer::Accepted)), "{outcome:?}");
     assert!(took(started, Duration::from_secs(12)));
 }
@@ -159,17 +163,83 @@ async fn a_slow_lookup_is_still_used_beside_a_standby_that_failed() {
         sleep(Duration::from_secs(45)).await;
         Ok::<_, SdkError>(vec![candidate(1)])
     };
-    let native = found_then_walked(lookup, |_| ready(Outcome::Ok(Answer::Accepted)));
+    let rival = Rival::default();
+    let send = |_: SocketAddr| ready(Outcome::Ok(Answer::Accepted));
+    let native = found_then_walked(lookup, send, &rival);
     let asked = Cell::new(None);
     let standby = || {
         asked.set(Some(started.elapsed()));
         ready(Outcome::Err(NetworkError::Capacity))
     };
-    let outcome = or_stand_by(native, standby, || false).await;
+    let outcome = or_stand_by(native, standby, &rival, || false).await;
     assert!(matches!(outcome, Ok(Answer::Accepted)), "{outcome:?}");
     assert!(took(started, Duration::from_secs(45)));
     let at = asked.get().expect("the standby ran beside the lookup");
     assert!(at >= Duration::from_secs(10) && at < Duration::from_secs(11));
+}
+
+/// Regression: the standby took the one control connection of the contact from a working
+/// candidate, then failed, and the request failed with direct working.
+#[tokio::test(start_paused = true)]
+async fn a_candidate_that_the_standby_shut_out_is_walked_again_once_the_standby_failed() {
+    let held = Cell::new(false);
+    let attempts = Cell::new(0);
+    let (held, attempts) = (&held, &attempts);
+    // The second candidate reaches a Server that holds one control connection.
+    let send = |to: SocketAddr| {
+        persist(move || async move {
+            if to == candidate(1) {
+                return pending::<Outcome>().await;
+            }
+            sleep(Duration::from_millis(100)).await;
+            attempts.set(attempts.get() + 1);
+            if held.get() {
+                Err(NetworkError::Protocol)
+            } else {
+                Ok(Answer::Accepted)
+            }
+        })
+    };
+    let rival = Rival::default();
+    let both = vec![candidate(1), candidate(2)];
+    let native = found_then_walked(ready(Ok(both)), send, &rival);
+    // It takes the connection first, and its answer is then lost.
+    let standby = || async move {
+        held.set(true);
+        sleep(Duration::from_secs(5)).await;
+        held.set(false);
+        Outcome::Err(NetworkError::Deadline)
+    };
+    let started = Instant::now();
+    let outcome = or_stand_by(native, standby, &rival, || false).await;
+    assert!(matches!(outcome, Ok(Answer::Accepted)), "{outcome:?}");
+    assert_eq!(attempts.get(), 5, "four beside the standby, one after it");
+    // The standby fails at 15 s; the walk again waits out the silent candidate.
+    assert!(took(started, Duration::from_millis(25_100)));
+}
+
+/// A capacity close before the standby started is not of its making: no second walk.
+#[tokio::test(start_paused = true)]
+async fn a_capacity_close_before_the_standby_is_not_walked_again() {
+    let attempts = Cell::new(0);
+    let attempts = &attempts;
+    let send = |_: SocketAddr| {
+        persist(move || {
+            attempts.set(attempts.get() + 1);
+            ready(Outcome::Err(NetworkError::Protocol))
+        })
+    };
+    let rival = Rival::default();
+    let native = found_then_walked(ready(Ok(vec![candidate(1)])), send, &rival);
+    let standby = || ready(Outcome::Err(NetworkError::Deadline));
+    let started = Instant::now();
+    let outcome = or_stand_by(native, standby, &rival, || false).await;
+    assert!(
+        matches!(outcome, Err(SdkError::Network(NetworkError::Deadline))),
+        "{outcome:?}"
+    );
+    assert_eq!(attempts.get(), 4);
+    assert!(took(started, Duration::from_millis(1400)));
 }
 
 /// Regression: local failures and a stop were once reported as the lookup's miss.
@@ -184,7 +254,8 @@ async fn only_a_destination_that_was_not_reached_is_reported_as_the_lookups_miss
             kind: FailureKind::Other,
         },
     ] {
-        let outcome = or_stand_by(ready(missed()), || ready(Outcome::Err(error)), || false).await;
+        let standby = || ready(Outcome::Err(error));
+        let outcome = or_stand_by(ready(missed()), standby, &Rival::default(), || false).await;
         assert!(
             matches!(outcome, Err(SdkError::Peer(PeerError::NotFound))),
             "{error:?}: {outcome:?}"
@@ -195,20 +266,21 @@ async fn only_a_destination_that_was_not_reached_is_reported_as_the_lookups_miss
         NetworkError::Closed,
         NetworkError::Protocol,
     ] {
-        let outcome = or_stand_by(ready(missed()), || ready(Outcome::Err(error)), || false).await;
+        let standby = || ready(Outcome::Err(error));
+        let outcome = or_stand_by(ready(missed()), standby, &Rival::default(), || false).await;
         assert!(
             matches!(&outcome, Err(SdkError::Network(kept)) if *kept == error),
             "{error:?}: {outcome:?}"
         );
     }
     let denial = || ready(Outcome::Err(NetworkError::AccessDenied));
-    let denied = or_stand_by(ready(missed()), denial, || true).await;
+    let denied = or_stand_by(ready(missed()), denial, &Rival::default(), || true).await;
     assert!(
         matches!(denied, Err(SdkError::Network(NetworkError::AccessDenied))),
         "a denial over the standby stays one: {denied:?}"
     );
     let unreached = || ready(Outcome::Err(NetworkError::Deadline));
-    let stopped = or_stand_by(ready(missed()), unreached, || true).await;
+    let stopped = or_stand_by(ready(missed()), unreached, &Rival::default(), || true).await;
     assert!(matches!(stopped, Err(SdkError::Closed)), "{stopped:?}");
 
     // A binding that the own Server does not give is no denial of the destination.
