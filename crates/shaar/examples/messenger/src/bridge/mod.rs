@@ -16,6 +16,7 @@
 
 pub mod codec;
 pub mod commands;
+pub mod convert;
 pub mod events;
 pub mod view;
 
@@ -26,6 +27,7 @@ pub use codec::{
     MAX_DEPTH, MAX_MESSAGE_BYTES, decode_command, decode_event, encode_command, encode_event,
     escape_for_script,
 };
+pub use convert::conversation_page;
 pub use commands::{Action, Command, Grouping};
 pub use events::{Event, EventBody};
 pub use view::{

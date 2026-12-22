@@ -5,14 +5,14 @@ use std::fmt;
 use serde::ser::{Serialize, Serializer};
 
 use crate::bridge::ErrorCode;
-use crate::core::DisplayName;
+use crate::core::{DisplayName, proto};
 
 /// Longest accepted identifier in bytes.
 pub const ID_MAX_BYTES: usize = 64;
 /// Longest accepted share code text in bytes.
 pub const SHARE_CODE_MAX_BYTES: usize = 128;
 /// Longest accepted message text in bytes.
-pub const MESSAGE_TEXT_MAX_BYTES: usize = 8192;
+pub const MESSAGE_TEXT_MAX_BYTES: usize = proto::TEXT_MAX_BYTES;
 /// Longest accepted fingerprint text in bytes.
 pub const FINGERPRINT_MAX_BYTES: usize = 128;
 /// Most addresses in one snapshot.
@@ -96,6 +96,25 @@ id_newtype!(
     MessageId
 );
 
+impl AddressId {
+    pub(crate) fn from_number(number: u64) -> Self {
+        Self(number.to_string())
+    }
+}
+
+impl ContactId {
+    pub(crate) fn from_number(number: u64) -> Self {
+        Self(number.to_string())
+    }
+}
+
+impl MessageId {
+    /// Wraps an identifier the core has formatted.
+    pub(crate) fn from_valid(text: String) -> Self {
+        Self(text)
+    }
+}
+
 /// A share code text from the page or for the page, trimmed and bounded.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct ShareCodeText(String);
@@ -162,24 +181,24 @@ impl MessageText {
         Ok(Self(candidate))
     }
 
+    /// Wraps a text that the conversation protocol has checked.
+    pub(crate) fn from_valid(text: String) -> Self {
+        Self(text)
+    }
+
     /// The message text.
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
 
-// Bidirectional controls are kept: a peer may send them, and refusing them here
-// would lose the message. The page isolates every message, so they stay inside it.
+// The rules of the conversation protocol, so every text of a peer can be shown.
+// Bidirectional controls are kept: the page isolates every message.
 fn validate_message_text(candidate: &str) -> Result<(), ErrorCode> {
-    if candidate.is_empty() || candidate.len() > MESSAGE_TEXT_MAX_BYTES {
-        return Err(ErrorCode::InvalidField);
+    match proto::check_text(candidate) {
+        Ok(_) => Ok(()),
+        Err(_) => Err(ErrorCode::InvalidField),
     }
-    for character in candidate.chars() {
-        if character.is_control() && character != '\n' && character != '\t' {
-            return Err(ErrorCode::InvalidField);
-        }
-    }
-    Ok(())
 }
 
 impl fmt::Display for MessageText {

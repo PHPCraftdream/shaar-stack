@@ -292,9 +292,11 @@ fn text_rejects_bounds_controls_utf8_and_shapes() {
     let bidi_text = message_text(bidi);
     assert_eq!(bidi_text.as_str(), bidi);
     assert!(bidi_text.has_bidi_controls());
-    let empty = MessageText::new("").expect("empty text is legal");
-    assert!(empty.is_empty());
-    assert_eq!(empty.len(), 0);
+    assert_eq!(MessageText::new(""), Err(ProtocolError::TextEmpty));
+    assert_eq!(
+        Frame::decode(&raw_text(0, &[])),
+        Err(ProtocolError::TextEmpty)
+    );
 
     assert_eq!(Frame::decode(&[0x01, 0x02]), Err(ProtocolError::Truncated));
     let mut short: Vec<u8> = vec![0x01, 0x02];

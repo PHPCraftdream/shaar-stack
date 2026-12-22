@@ -64,6 +64,8 @@ pub enum ProtocolError {
     InvalidKey,
     /// The name is not a valid [`DisplayName`].
     DisplayName(DisplayNameError),
+    /// The message text is empty.
+    TextEmpty,
     /// The text contains a control character other than newline or tab.
     TextControl,
 }
@@ -85,6 +87,7 @@ impl fmt::Display for ProtocolError {
                 formatter.write_str("identity card key is not an Ed25519 public key")
             }
             Self::DisplayName(error) => write!(formatter, "display name is invalid: {error}"),
+            Self::TextEmpty => formatter.write_str("text is empty"),
             Self::TextControl => formatter.write_str("text contains a forbidden control character"),
         }
     }
@@ -105,6 +108,7 @@ impl std::error::Error for ProtocolError {
             | Self::TrailingBytes
             | Self::InvalidUtf8
             | Self::InvalidKey
+            | Self::TextEmpty
             | Self::TextControl => None,
         }
     }
@@ -150,25 +154,24 @@ pub struct MessageText {
 }
 
 impl MessageText {
-    /// Validates `text`: at most 8 KiB, no control characters except `\n` and `\t`.
-    /// Bidirectional controls are kept and reported by [`MessageText::has_bidi_controls`].
+    /// Validates `text`: not empty, at most 8 KiB, no control characters except `\n` and
+    /// `\t`. Bidirectional controls are kept and reported by
+    /// [`MessageText::has_bidi_controls`].
     pub fn new(text: &str) -> Result<Self, ProtocolError> {
-        if text.len() > TEXT_MAX_BYTES {
-            return Err(ProtocolError::TextTooLong);
-        }
-        let mut bidi_controls = false;
-        for character in text.chars() {
-            if character.is_control() && character != '\n' && character != '\t' {
-                return Err(ProtocolError::TextControl);
-            }
-            if is_bidi_control(character) {
-                bidi_controls = true;
-            }
-        }
+        let bidi_controls = check_text(text)?;
         Ok(Self {
             text: text.to_owned(),
             bidi_controls,
         })
+    }
+
+    /// Wraps a text that [`check_text`] has accepted.
+    pub(crate) fn from_valid(text: String) -> Self {
+        let bidi_controls = text.chars().any(is_bidi_control);
+        Self {
+            text,
+            bidi_controls,
+        }
     }
 
     /// The text.
@@ -176,20 +179,34 @@ impl MessageText {
         &self.text
     }
 
-    /// The text length in UTF-8 bytes.
+    /// The text length in UTF-8 bytes, never zero.
+    #[expect(clippy::len_without_is_empty, reason = "an empty text is refused")]
     pub fn len(&self) -> usize {
         self.text.len()
-    }
-
-    /// Whether the text is empty.
-    pub fn is_empty(&self) -> bool {
-        self.text.is_empty()
     }
 
     /// Whether the text carries bidirectional override or isolate controls.
     pub fn has_bidi_controls(&self) -> bool {
         self.bidi_controls
     }
+}
+
+/// The rules of a message text; answers whether it carries bidirectional controls.
+pub(crate) fn check_text(text: &str) -> Result<bool, ProtocolError> {
+    if text.is_empty() {
+        return Err(ProtocolError::TextEmpty);
+    }
+    if text.len() > TEXT_MAX_BYTES {
+        return Err(ProtocolError::TextTooLong);
+    }
+    let mut bidi_controls = false;
+    for character in text.chars() {
+        if character.is_control() && character != '\n' && character != '\t' {
+            return Err(ProtocolError::TextControl);
+        }
+        bidi_controls |= is_bidi_control(character);
+    }
+    Ok(bidi_controls)
 }
 
 fn is_bidi_control(character: char) -> bool {

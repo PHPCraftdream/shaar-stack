@@ -61,6 +61,12 @@ pub fn escape_for_script(json: &str) -> String {
     escaped
 }
 
+/// The size of a value in its escaped form, for a collection that is filled by bytes.
+pub(crate) fn encoded_len<T: Serialize>(value: &T) -> Result<usize, ErrorCode> {
+    let json = serde_json::to_string(value).map_err(|_| ErrorCode::Internal)?;
+    Ok(escape_for_script(&json).len())
+}
+
 fn encode_value<T: Serialize>(value: &T) -> Result<String, ErrorCode> {
     let json = serde_json::to_string(value).map_err(|_| ErrorCode::Internal)?;
     let escaped = escape_for_script(&json);

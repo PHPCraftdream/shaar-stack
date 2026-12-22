@@ -13,6 +13,7 @@ pub use conversation::{
     MAX_OUTBOX_BYTES, MAX_OUTBOX_MESSAGES, MAX_PENDING_CONTROL,
 };
 pub use driver::{DriverCommand, DriverError, SessionEnd, drive};
+pub(crate) use wire::check_text;
 pub use wire::{
     CARD_BYTES, Frame, Hello, IdentityCard, MAX_DISPLAY_NAME_BYTES, MAX_FRAME_BYTES,
     MESSAGE_ID_BYTES, MessageId, MessageText, PROTOCOL_VERSION, ProtocolError, TEXT_MAX_BYTES,

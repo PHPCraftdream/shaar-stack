@@ -339,6 +339,10 @@ async fn bye_with_peer_frames_in_flight_ends_closed() {
             Some(ConversationEvent::PeerHello(_))
         ));
 
+        // Once the whole Hello is here, the long text already holds the writer.
+        let mut reader = FrameReader::with_max(read_b, MAX_FRAME_BYTES);
+        let mut inbound = Vec::new();
+        assert!(reader.recv_into(&mut inbound).await.expect("A's hello"));
         cmd_tx
             .send(DriverCommand::Bye)
             .await
@@ -358,8 +362,6 @@ async fn bye_with_peer_frames_in_flight_ends_closed() {
                 .expect("the leaving side still reads");
         }
 
-        let mut reader = FrameReader::with_max(read_b, MAX_FRAME_BYTES);
-        let mut inbound = Vec::new();
         let mut last = None;
         while reader.recv_into(&mut inbound).await.expect("whole frames") {
             last = Frame::decode(&inbound).expect("frame decodes");
