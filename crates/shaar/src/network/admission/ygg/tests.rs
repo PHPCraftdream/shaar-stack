@@ -4,8 +4,15 @@ use iroh::endpoint::{PathEvent, PathEventStream, PathStats};
 use shaar_ygg::{YggConfig, YggError, YggTransport};
 use std::net::TcpListener;
 
+/// The `yadm` prefix plus `tag`: a transport claims its key process-wide.
+fn fixture_seed(tag: u8) -> [u8; 32] {
+    let mut seed = [tag; 32];
+    seed[..4].copy_from_slice(b"yadm");
+    seed
+}
+
 pub(super) fn identity(seed: u8) -> Identity {
-    Identity::from_seed([seed; 32])
+    Identity::from_seed(fixture_seed(seed))
 }
 
 pub(super) fn key(seed: u8) -> iroh_base::PublicKey {
@@ -14,7 +21,7 @@ pub(super) fn key(seed: u8) -> iroh_base::PublicKey {
 
 pub(super) fn config(seed: u8, listen: Vec<String>, peers: Vec<String>) -> YggConfig {
     YggConfig {
-        seed: [seed; 32],
+        seed: fixture_seed(seed),
         listen,
         peers,
         allowed_public_keys: Vec::new(),

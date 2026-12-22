@@ -288,10 +288,11 @@ impl<D: Disk> Writer<D> {
 
     /// Writes the taken appends, numbered one after another up to `newest`.
     fn save(&mut self, taken: &mut Vec<Vec<Record>>, newest: Revision) -> Result<(), LogError> {
-        let mut revision = newest - taken.len() as Revision;
+        // Counts the append before the current one.
+        let before = newest - taken.len() as Revision;
         let mut batch = Batch::default();
         let mut removed = false;
-        for records in taken.drain(..) {
+        for (revision, records) in (before..).zip(taken.drain(..)) {
             let changes = self.mirror.append(records)?;
             if !batch.push(&changes) {
                 self.flush(mem::take(&mut batch))?;
@@ -302,7 +303,6 @@ impl<D: Disk> Writer<D> {
                 }
             }
             removed |= changes.removes();
-            revision += 1;
         }
         self.flush(batch)?;
         self.durable.send_replace(newest);
