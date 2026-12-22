@@ -139,6 +139,8 @@ impl Effects for Arc<Answering> {
     fn remove(&self, _: PeerKey, _: PeerKey, _: SessionClose) -> Result<(), AccessError> {
         self.answer().map_or(Ok(()), |(_, error)| Err(error))
     }
+
+    fn moved(&self, _: PeerKey, _: PeerKey, _: RotationOffer) {}
 }
 
 #[tokio::test]

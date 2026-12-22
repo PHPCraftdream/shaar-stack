@@ -79,6 +79,10 @@ pub(in crate::startup::facade) struct RotationSettings {
     pub(in crate::startup::facade) proof_validity: Duration,
     /// Rotations recorded before a restart.
     pub(in crate::startup::facade) restored: Vec<(PeerKey, RotationOffer, RotationPhase)>,
+    /// The rotations of a `Rotator` journal, restored for the listed contacts only.
+    pub(in crate::startup::facade) recorded: Vec<(PeerKey, RotationOffer, RotationPhase)>,
+    /// Hard-cut contacts, kept out of the allow list at build.
+    pub(in crate::startup::facade) cut: Vec<PeerKey>,
 }
 
 impl Default for RotationSettings {
@@ -87,6 +91,8 @@ impl Default for RotationSettings {
             confirm: None,
             proof_validity: DEFAULT_PROOF_VALIDITY,
             restored: Vec::new(),
+            recorded: Vec::new(),
+            cut: Vec::new(),
         }
     }
 }
@@ -294,13 +300,13 @@ struct Leader<'a> {
 impl Leader<'_> {
     fn settle(mut self, confirmed: bool) -> Answer {
         self.settled = true;
-        let current = self
+        let moved = self
             .contacts
             .finish_confirmation(&self.contact, &self.flight, confirmed);
-        let answer = match (current, confirmed) {
-            (false, _) => Answer::Stale,
-            (true, true) => Answer::Accepted,
-            (true, false) => Answer::Refused,
+        let answer = match moved {
+            None => Answer::Stale,
+            Some(true) => Answer::Accepted,
+            Some(false) => Answer::Refused,
         };
         self.flight.send_replace(Some(answer));
         answer

@@ -102,7 +102,9 @@ pub(crate) type Flight = Arc<watch::Sender<Option<Answer>>>;
 enum State {
     Offered,
     Confirming(Flight),
-    Moved,
+    /// Holds the confirmation that the durable record overtook, so that its end
+    /// still answers for a moved contact.
+    Moved(Option<Flight>),
 }
 
 struct Slot {
@@ -123,7 +125,7 @@ impl Rotations {
         matches!(
             self.0.get(contact),
             Some(Slot {
-                state: State::Moved,
+                state: State::Moved(_),
                 ..
             })
         )
@@ -190,7 +192,7 @@ impl Allowlist {
             match slot.state {
                 State::Offered => {}
                 State::Confirming(_) => return Err(RotationOfferError::Confirming),
-                State::Moved => return Err(RotationOfferError::Accepted),
+                State::Moved(_) => return Err(RotationOfferError::Accepted),
             }
         }
         if !open {
@@ -220,7 +222,7 @@ impl Allowlist {
         }
         let state = match phase {
             RotationPhase::Offered => State::Offered,
-            RotationPhase::Moved => State::Moved,
+            RotationPhase::Moved => State::Moved(None),
         };
         table.rotations.0.insert(contact, Slot { offer, state });
         Ok(())
@@ -245,7 +247,7 @@ impl Allowlist {
                 Ok(())
             }
             State::Confirming(_) => Err(RotationOfferError::Confirming),
-            State::Moved => Err(RotationOfferError::Accepted),
+            State::Moved(_) => Err(RotationOfferError::Accepted),
         }
     }
 
@@ -255,7 +257,7 @@ impl Allowlist {
         let slot = table.rotations.0.get(contact)?;
         let phase = match slot.state {
             State::Offered | State::Confirming(_) => RotationPhase::Offered,
-            State::Moved => RotationPhase::Moved,
+            State::Moved(_) => RotationPhase::Moved,
         };
         Some((slot.offer, phase))
     }
@@ -278,7 +280,7 @@ impl Allowlist {
             return Confirmation::Settled(Answer::Stale);
         }
         match slot.state {
-            State::Moved => Confirmation::Settled(Answer::Accepted),
+            State::Moved(_) => Confirmation::Settled(Answer::Accepted),
             State::Confirming(ref flight) => Confirmation::Follow(flight.subscribe()),
             State::Offered if now >= slot.offer.window_end => {
                 Confirmation::Settled(Answer::WindowClosed)
@@ -291,26 +293,56 @@ impl Allowlist {
         }
     }
 
-    /// Ends the confirmation `flight`: the contact is moved when `confirmed`, else it stays
-    /// offered. `false` when that rotation is gone (its key was removed).
+    /// Moves `contact` because the application's durable record says it moved to
+    /// `offer`, whatever the window: only an offer of the same id and target, not yet
+    /// moved, changes; a repeat does nothing.
+    pub(crate) fn mark_moved(&self, contact: &PeerKey, offer: &RotationOffer) {
+        let mut table = self.rotation_table();
+        let Some(slot) = table.rotations.0.get_mut(contact) else {
+            return;
+        };
+        if !slot.offer.same_rotation(offer) {
+            return;
+        }
+        let overtaken = match &slot.state {
+            State::Offered => None,
+            State::Confirming(flight) => Some(Arc::clone(flight)),
+            State::Moved(_) => return,
+        };
+        slot.state = State::Moved(overtaken);
+    }
+
+    /// Ends the confirmation `flight`: the contact is moved when `confirmed` or when the
+    /// record moved it meanwhile, else it stays offered. Answers whether it is moved;
+    /// `None` when that rotation is gone (its key was removed).
     pub(crate) fn finish_confirmation(
         &self,
         contact: &PeerKey,
         flight: &Flight,
         confirmed: bool,
-    ) -> bool {
+    ) -> Option<bool> {
         let mut table = self.rotation_table();
-        match table.rotations.0.get_mut(contact) {
-            Some(slot) if matches!(&slot.state, State::Confirming(held) if Arc::ptr_eq(held, flight)) =>
-            {
-                slot.state = if confirmed {
-                    State::Moved
-                } else {
-                    State::Offered
-                };
-                true
-            }
-            _ => false,
-        }
+        let slot = table.rotations.0.get_mut(contact)?;
+        let by_record = match &slot.state {
+            State::Confirming(held) if Arc::ptr_eq(held, flight) => false,
+            State::Moved(Some(held)) if Arc::ptr_eq(held, flight) => true,
+            _ => return None,
+        };
+        let moved = confirmed || by_record;
+        // Releases the flight, so that a dropped confirmation closes its channel.
+        slot.state = if moved {
+            State::Moved(None)
+        } else {
+            State::Offered
+        };
+        Some(moved)
+    }
+
+    /// The Server's own key, when the table was built with one.
+    pub(crate) fn own_key(&self) -> Option<PeerKey> {
+        self.table
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .own
     }
 }

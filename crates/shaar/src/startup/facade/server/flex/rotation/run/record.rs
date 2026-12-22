@@ -135,6 +135,8 @@ impl std::error::Error for JournalError {}
 pub(super) struct Group {
     /// Absent until the rotation is offered.
     pub(super) target: Option<PeerKey>,
+    /// The key the plan named for this group; absent for a fresh one.
+    pub(super) expected: Option<PeerKey>,
     pub(super) contacts: BTreeMap<PeerKey, MemberState>,
 }
 
@@ -192,6 +194,18 @@ impl Rotation {
     fn check(&self) -> Result<(), JournalError> {
         let offered = self.groups.iter().any(|group| group.target.is_some());
         for (index, group) in self.groups.iter().enumerate() {
+            if let Some(expected) = group.expected {
+                self.check_target(expected)?;
+                if self.groups[..index]
+                    .iter()
+                    .any(|earlier| earlier.expected == Some(expected))
+                {
+                    return Err(JournalError::RepeatedTarget);
+                }
+                if group.target.is_some_and(|target| target != expected) {
+                    return Err(JournalError::Stale);
+                }
+            }
             if let Some(target) = group.target {
                 self.check_target(target)?;
                 if self.groups[..index]
@@ -267,6 +281,8 @@ struct RotationText<T> {
 struct GroupText<T> {
     #[serde(skip_serializing_if = "Option::is_none")]
     target: Option<T>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expected: Option<T>,
     contacts: Vec<ContactText<T>>,
 }
 
@@ -297,6 +313,7 @@ impl Journal {
                     .iter()
                     .map(|group| GroupText {
                         target: group.target.as_ref().map(|key| Hex(key.as_bytes())),
+                        expected: group.expected.as_ref().map(|key| Hex(key.as_bytes())),
                         contacts: group
                             .contacts
                             .iter()
@@ -393,6 +410,7 @@ fn read_rotation(text: &RotationText<String>) -> Result<Rotation, JournalError> 
     let mut groups: Vec<Group> = Vec::with_capacity(text.groups.len());
     for group in &text.groups {
         let target = group.target.as_deref().map(parse_key).transpose()?;
+        let expected = group.expected.as_deref().map(parse_key).transpose()?;
         let mut contacts = BTreeMap::new();
         for entry in &group.contacts {
             let key = parse_key(&entry.key)?;
@@ -404,7 +422,11 @@ fn read_rotation(text: &RotationText<String>) -> Result<Rotation, JournalError> 
                 return Err(JournalError::RepeatedContact);
             }
         }
-        groups.push(Group { target, contacts });
+        groups.push(Group {
+            target,
+            expected,
+            contacts,
+        });
     }
     let rotation = Rotation {
         source,

@@ -127,6 +127,11 @@ record per live address; redirecting contacts per address 64/256; contacts per r
   the window end; a resent one of a moved contact is answered `Accepted`, and a moved contact is given a proof, also
   later. L6 contacts, multi-key dialing, identity card;
   L7 pure planner; L8 executor, journal and loopback integration; L9 bounds as settings, guide and example.
+  L8 is split. L8a (the pure journal), L8b (the journal file and its single owner) and L8c (the driver: the
+  `Rotator` with its `RotationHost`, the publish gate, the view, a lost answer marked moved on the live Server,
+  the Direct loopback case) are written, not yet run. L8c also adds to the journal the key a plan named for a
+  group, and makes a repeated `resume` answer `Ok` only for a published record. L8d (the publish gate of a
+  composed target on a DHT fixture) is not written.
 - L5 was split (2026-12-22) into L5a, DELIVERED: the process-wide key lease (one live facade Server per key in the
   process, `AddressError::KeyInUse` refused before any bind, generation claim or budget side effect, released by the role
   task tail before `wait()`/`shutdown()` return, also on failed/dropped/panicked starts) and L5b: the thin

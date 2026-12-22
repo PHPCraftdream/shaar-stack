@@ -1,6 +1,6 @@
 # Public SDK API (`shaar` crate)
 
-The crate is `publish = false` and lives in this workspace. Add it as a path dependency of a crate in the same workspace; a detached consumer workspace additionally needs the product root's patch entries and the prepared source trees (see the recipe below). The supported embedding surface is the facade described in "The facade (crate root)" plus the lower layers documented in the sections below (`shaar::identity` with `provision`, `shaar::config`, `shaar::network` and `shaar::startup`); signatures are taken from the source. The `pub` names listed in the deliberate allowlist below are exactly the public root declarations of `crates/shaar/src/lib.rs` (four public modules and 67 root re-exports); the structural checker compares the two on every CI run. `AllowAction` and `allowlist_command` are public only for the workspace products and are `#[doc(hidden)]`. The CLI commands, diagnostic formatters and NAT/port-measurement helpers remain public for the workspace products; they are not part of the supported embedding surface. Exceptions from the facade, still supported: `LogSink` is a supported facade alias, and signature companions such as `StreamHandler` and `YggStartFailure` are supported because they occur in the public signatures of the composed roles. The two binaries are the reference callers: `crates/shaar-server/src/main.rs`, `crates/shaar-client/src/main.rs`, and the public-API integration tests `crates/shaar/tests/sdk_network.rs`.
+The crate is `publish = false` and lives in this workspace. Add it as a path dependency of a crate in the same workspace; a detached consumer workspace additionally needs the product root's patch entries and the prepared source trees (see the recipe below). The supported embedding surface is the facade described in "The facade (crate root)" plus the lower layers documented in the sections below (`shaar::identity` with `provision`, `shaar::config`, `shaar::network` and `shaar::startup`); signatures are taken from the source. The `pub` names listed in the deliberate allowlist below are exactly the public root declarations of `crates/shaar/src/lib.rs` (four public modules and 79 root re-exports); the structural checker compares the two on every CI run. `AllowAction` and `allowlist_command` are public only for the workspace products and are `#[doc(hidden)]`. The CLI commands, diagnostic formatters and NAT/port-measurement helpers remain public for the workspace products; they are not part of the supported embedding surface. Exceptions from the facade, still supported: `LogSink` is a supported facade alias, and signature companions such as `StreamHandler` and `YggStartFailure` are supported because they occur in the public signatures of the composed roles. The two binaries are the reference callers: `crates/shaar-server/src/main.rs`, `crates/shaar-client/src/main.rs`, and the public-API integration tests `crates/shaar/tests/sdk_network.rs`.
 
 ```text
 shaar-root-declarations
@@ -27,10 +27,13 @@ export startup::facade::BudgetError
 export startup::facade::Client
 export startup::facade::ClientBuilder
 export startup::facade::Contact
+export startup::facade::ContactProgress
 export startup::facade::ContactState
 export startup::facade::ControlError
 export startup::facade::DEFAULT_LIVE_LIMIT
 export startup::facade::Domain
+export startup::facade::GroupFailure
+export startup::facade::GroupStatus
 export startup::facade::Grouping
 export startup::facade::HARD_LIVE_LIMIT
 export startup::facade::Handler
@@ -51,13 +54,19 @@ export startup::facade::RotationConfirm
 export startup::facade::RotationError
 export startup::facade::RotationFailure
 export startup::facade::RotationGroup
+export startup::facade::RotationHost
 export startup::facade::RotationNotice
 export startup::facade::RotationOffer
 export startup::facade::RotationOfferError
 export startup::facade::RotationPhase
 export startup::facade::RotationPlan
 export startup::facade::RotationRequest
+export startup::facade::RotationStage
+export startup::facade::RotationStatus
 export startup::facade::RotationTarget
+export startup::facade::RotationView
+export startup::facade::Rotator
+export startup::facade::RotatorError
 export startup::facade::RunningClient
 export startup::facade::RunningServer
 export startup::facade::SdkError
@@ -72,6 +81,9 @@ export startup::facade::SessionClose
 export startup::facade::ShareCodeError
 export startup::facade::Signature
 export startup::facade::StreamPath
+export startup::facade::TargetFailure
+export startup::facade::TargetRequest
+export startup::facade::TargetServer
 export startup::facade::VerifiedRotation
 export startup::facade::allowlist_command hidden
 export startup::facade::plan_rotation
@@ -339,8 +351,10 @@ is final and later calls change nothing.
   the withdraw or republish, so dropping the future does not cancel it; if the
   future is dropped before the command is queued (the bounded command queue is
   full), the state and gate stay committed and a repeated `pause` or `resume`
-  repeats the publication request (a repeated `resume` on a healthy `Serving`
-  Server is a no-op). Their error is
+  repeats the publication request. A repeated `resume` on a `Serving` Server is
+  `Ok` only when its record is published: it waits for a publication that runs
+  or waits, tries a failed one again at once, and answers without a publication
+  only after a successful one. Their error is
   `ControlError` (`Closed` after a stop, `Superseded` when a later pause
   overtook a resume, `State(ServingState)` while still `Starting`, and
   `Publication(PublicationFailure)` with `Closed`, `Timeout` or `Failed`) and
@@ -418,8 +432,8 @@ no handle to resume with, so it refuses a start-paused Server with
 ### Rotating the contacts of an address
 
 A Server moves chosen contacts to another of the application's keys one by one. The Server
-side is below, then the contact's side. The application starts and publishes the Server of the
-target key itself.
+side is below, then the contact's side, then the `Rotator`, which drives the Server side from a
+journal file. The application starts and publishes the Server of the target key itself.
 
 - `ServerBuilder::rotation_confirm(hook)` installs the `RotationConfirm` hook, implemented for
   every `Fn(PeerKey, RotationOffer) -> impl Future<Output = bool>`. It records durably that the
@@ -513,6 +527,75 @@ denial are final. At most four rotation requests of one `Peer` run at once, so t
 contacts together does not use up the connections of the Server's endpoint; a further one waits
 for its turn, it does not fail, and that wait is outside the bounds above. A dropped call leaves
 nothing running; the Server may keep the contact's control slot for a few seconds.
+
+#### The rotation driver (`Rotator`)
+
+Written, not yet run: no build or test of it has been executed.
+
+`Rotator` moves chosen contacts of a source address to new keys and records every step. It
+replaces the calls above for a program: the hook, `offer_rotation` and `restore_rotation`.
+
+Who keeps what. The SDK keeps the journal, the order of the steps, the state of each contact and
+the confirmation hook. The application keeps the journal path, the seeds of the new keys, builds
+and stops the Servers, owns the contact lists and decides every cut and every retirement. It
+answers through `RotationHost`:
+
+- `source(key) -> Option<ServerControl>`: the running Server of `key`. It is called from the
+  SDK's tasks, so it returns at once, does not panic and does not call the `Rotator`.
+- `target(TargetRequest { label, expected, contacts }) -> Future<Result<TargetServer { key,
+  control }, TargetFailure>>`: the started Server of one group's new key. The same `label`
+  (`r{rotation id in hex}-{group}`) always names the same key: store the seed under it before
+  returning, and reuse a Server that already runs. `expected` is the key the Server must have,
+  when the plan named one or it was offered already. `contacts` are the ones to put into its
+  allow list. The future is dropped after 60 s, or with the call, and asked again later.
+
+The calls:
+
+- `Rotator::open(path, host).await` opens or starts the journal. `<path>.lock` keeps a second
+  `Rotator` out (`RotatorError::Locked`); on a platform without file locks that rule is the
+  application's. An invalid journal is refused and left as it is.
+- `attach(builder).await -> ServerBuilder` installs the confirmation hook, restores the offered
+  and moved contacts that are in the builder's allow list, and keeps the hard-cut contacts out
+  of that list. Call it for every start of a source, just before the start.
+- `begin(plan_rotation(..)?, window).await -> [u8; 16]` records the plan; nothing is offered.
+- `advance(id).await` asks for the target of every group, admits the group's contacts on it and
+  passes the publish gate: `resume` of the target, at most 30 s, `Ok` only when its record is
+  published (it also reopens a paused target). Only when every group passed, all offers are
+  recorded in one write and given to the source. Otherwise nobody is offered, the call is
+  `RotatorError::Targets` and the view names each failed group (`GroupFailure`): repeat the
+  call, or cancel the group's contacts and the rest go on. Later calls see that the targets of
+  offered, moved and cut contacts are served with the recorded keys and offer the open offers
+  again; a target with another key is a failure and never replaces the recorded one. A second
+  `advance` of the same id at the same time is `Busy`; other rotations pass.
+- `cancel(id, &contacts).await` withdraws planned and offered contacts and returns the positions
+  of the moved and cut ones, which stay. While the source confirms an acceptance the call
+  repeats for about 5 s.
+- `cut(id, contact, SessionClose).await` is the hard cut: recorded, then `remove_key` on the
+  source, and kept out by `attach` at every later start.
+- `forget(id).await` drops a finished rotation. Its moved and cut contacts are no longer
+  restored or kept out, so take them out of the source's contact list first.
+- `watch()` gives the `RotationView`: per rotation its stage (`Planned`, `Offered`,
+  `Finished`), per group the target key and the last failure, per contact its
+  `ContactProgress`, and whether the source or a target is down. It is published at every change
+  of the journal and every advance. A stopped Server is noticed at the next of those, or at the
+  next call of `watch()`.
+- `close().await` ends the journal and releases the file, also while a Server still holds the
+  hook; that Server then refuses every acceptance.
+
+After a restart of the application: `open`; `advance` every rotation that is not finished or has
+a moved contact; start each source through `attach`; then `advance` the same rotations again.
+
+A move is the contact's consent once it is recorded. When the answer of the hook is lost (the
+3 s bound, a stop of the call), the journal tells the running source that the contact moved, so
+a retry is accepted also after the window.
+
+Limits of this version: the gate of a composed target relies on the publication of its own
+record and has not been proven on a DHT fixture; a target's contact that was admitted at run
+time is served over native QUIC only until the target restarts with it in its start list;
+merging into an existing address is not offered as a feature (a plan may name a key, and the
+host then serves that key); no countersignature; nothing is retired automatically; a `cancel` or `cut` between `attach` and the start of the source is
+not applied to that start (the acceptance of a cancelled contact is still refused; repeat the
+`cut`).
 
 ### Messenger (`Peer`)
 

@@ -345,10 +345,16 @@ pub(crate) async fn maintain(
                     publication.record_composition(&next);
                     publication.force(next);
                     resume_waiters.push(reply);
-                } else if !resume_waiters.is_empty() {
-                    resume_waiters.push(reply);
-                } else {
+                } else if resume_waiters.is_empty()
+                    && !publication.active()
+                    && publication.latest().is_none()
+                {
                     let _ = reply.send(Ok(()));
+                } else {
+                    // Nothing proves a record yet: a flight runs or waits, or the last
+                    // one failed and is tried again now.
+                    publication.retry_elapsed();
+                    resume_waiters.push(reply);
                 }
             }
             #[cfg(test)]

@@ -51,6 +51,7 @@ enum Seen {
     Offer(PeerKey, PeerKey, RotationId, PeerKey, u64),
     Withdraw(PeerKey, PeerKey, RotationId),
     Remove(PeerKey, PeerKey, bool),
+    Moved(PeerKey, PeerKey, RotationId, PeerKey),
 }
 
 #[derive(Default)]
@@ -139,6 +140,10 @@ impl World {
                     Some((_, _, MemberState::Cancelled))
                 )
             }
+            Seen::Moved(source, contact, id, target) => matches!(
+                entry(id, source, contact),
+                Some((Some(held), _, MemberState::Moved)) if held == target
+            ),
             Seen::Remove(source, contact, _) => journal
                 .rotations
                 .keys()
@@ -235,6 +240,20 @@ impl Effects for Arc<World> {
         self.effect(Seen::Remove(source, contact, closed))
             .then_some(())
             .ok_or(AccessError::UnknownKey)
+    }
+
+    /// No step of its own: a live Server's state dies with the process anyway.
+    fn moved(&self, source: PeerKey, contact: PeerKey, offer: RotationOffer) {
+        let seen = Seen::Moved(source, contact, offer.rotation_id, offer.target);
+        let justified = self.justifies(seen);
+        let mut trace = self.lock();
+        if trace.dead {
+            return;
+        }
+        if !justified || trace.unsynced {
+            trace.unjustified.push(seen);
+        }
+        trace.effects.insert(seen);
     }
 }
 
@@ -349,7 +368,7 @@ async fn scenario(crash: Option<(usize, bool)>) -> (String, BTreeSet<Seen>, usiz
 async fn a_crash_at_any_step_and_a_repeat_reach_the_uncrashed_end() {
     let (text, effects, steps) = scenario(None).await;
     assert_eq!(steps, STEPS);
-    assert_eq!(effects.len(), 6);
+    assert_eq!(effects.len(), 7);
     for step in 0..steps {
         for performed in [false, true] {
             let (crashed_text, crashed_effects, _) = scenario(Some((step, performed))).await;

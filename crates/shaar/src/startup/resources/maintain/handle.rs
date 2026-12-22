@@ -229,8 +229,10 @@ impl PublicationControl {
     }
 
     /// Resumes publication: the maintenance task forces a fresh publication
-    /// from its current inputs and resolves with the publish result. Idempotent:
-    /// when publication is not withheld it is a no-op that resolves `Ok`.
+    /// from its current inputs and resolves with the publish result. When it is
+    /// not withheld, `Ok` still means that the last publication succeeded: a
+    /// running or waiting one is awaited, and a failed one is tried again at
+    /// once; only an idle, published loop answers without a publication.
     pub(crate) async fn resume(&self) -> Result<(), PublicationControlError> {
         self.request(MaintenanceCommand::Resume).await
     }

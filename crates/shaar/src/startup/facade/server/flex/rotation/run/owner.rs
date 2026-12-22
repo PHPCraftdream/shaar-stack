@@ -15,7 +15,7 @@ use tokio::task::JoinHandle;
 
 use super::super::desk::Clock;
 use super::file::{Disk, FileError, JournalFile, Step};
-use super::record::{Journal, JournalError, RotationId};
+use super::record::{Journal, JournalError, MemberState, RotationId};
 use crate::identity::PeerKey;
 use crate::network::{RotationOffer, RotationOfferError};
 use crate::{AccessError, RotationConfirm, RotationPlan, SessionClose};
@@ -48,6 +48,13 @@ pub(crate) trait Effects: Send + 'static {
         contact: PeerKey,
         close: SessionClose,
     ) -> Result<(), AccessError>;
+
+    /// The record says durably that `contact` moved: the live Server is told, so a
+    /// lost answer of the hook strands nobody.
+    fn moved(&self, source: PeerKey, contact: PeerKey, offer: RotationOffer);
+
+    /// The record was written and is now `journal`.
+    fn committed(&self, _journal: &Arc<Journal>) {}
 }
 
 /// Why a Server refused an effect.
@@ -135,6 +142,8 @@ enum Command {
     Snapshot {
         reply: oneshot::Sender<Arc<Journal>>,
     },
+    /// Ends the owner also while hooks still hold handles.
+    Close,
 }
 
 /// The way to the owner task. A command is queued at the first poll of its call
@@ -263,6 +272,13 @@ impl JournalHandle {
         }
     }
 
+    /// Asks the owner to end after the commands queued before this one; from then on
+    /// every command and hook is refused.
+    pub(crate) async fn stop(&self) {
+        // A failed send means that the owner is already gone.
+        let _ = self.commands.send(Command::Close).await;
+    }
+
     /// Queues a command without waiting.
     fn submit<T>(
         &self,
@@ -299,6 +315,9 @@ struct Owner {
 impl Owner {
     async fn run(mut self, mut commands: mpsc::Receiver<Command>) {
         while let Some(command) = commands.recv().await {
+            if matches!(command, Command::Close) {
+                break;
+            }
             self.handle(command).await;
             if commands.is_closed() {
                 break;
@@ -332,7 +351,11 @@ impl Owner {
                 reply,
             } => {
                 let next = self.journal.accept(source, contact, id, target, now);
-                let _ = reply.send(self.commit(next).await);
+                let done = self.commit(next).await;
+                if done.is_ok() {
+                    self.confirm_moved(source, contact, id);
+                }
+                let _ = reply.send(done);
             }
             Command::Cancel {
                 id,
@@ -370,6 +393,8 @@ impl Owner {
             Command::Snapshot { reply } => {
                 let _ = reply.send(Arc::clone(&self.journal));
             }
+            // Taken by `run`.
+            Command::Close => {}
         }
     }
 
@@ -386,6 +411,7 @@ impl Owner {
             Ok(Ok(())) => {
                 self.journal = next;
                 self.unsettled = false;
+                self.effects.committed(&self.journal);
                 Ok(())
             }
             Ok(Err(error)) => {
@@ -397,6 +423,18 @@ impl Owner {
                 self.unsettled = true;
                 Err(RunError::Writer)
             }
+        }
+    }
+
+    /// Tells the Server of `source` the recorded move of `contact`.
+    fn confirm_moved(&self, source: PeerKey, contact: PeerKey, id: RotationId) {
+        let Some(rotation) = self.journal.rotations.get(&id) else {
+            return;
+        };
+        if let Some((group, MemberState::Moved)) = rotation.member(&contact)
+            && let Some(offer) = rotation.offer(id, group)
+        {
+            self.effects.moved(source, contact, offer);
         }
     }
 

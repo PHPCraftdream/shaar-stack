@@ -13,11 +13,6 @@
 //! entry in the same step, so one source never holds two entries of a contact
 //! that are not cancelled.
 
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the L8c host does not use the journal yet")
-)]
-
 mod file;
 mod owner;
 mod record;
@@ -27,14 +22,15 @@ mod tests;
 use std::collections::HashMap;
 use std::fmt;
 
-use record::{
-    Group, Hex, Journal, JournalError, MAX_ENTRIES, MAX_ROTATIONS, MemberState, Rotation,
-    RotationId,
-};
+use record::{Group, Hex, MAX_ENTRIES, MAX_ROTATIONS, MemberState, Rotation};
 
-use crate::RotationPlan;
+pub(super) use file::{FileError, SystemDisk};
+pub(super) use owner::{EffectError, Effects, JournalHandle, QUEUE, RunError};
+pub(super) use record::{Journal, JournalError, RotationId};
+
 use crate::identity::PeerKey;
 use crate::network::{RotationOffer, RotationPhase};
+use crate::{RotationPlan, RotationTarget};
 
 /// The longest window a Server takes.
 const MAX_WINDOW_SECONDS: u64 = 30 * 24 * 60 * 60;
@@ -80,6 +76,29 @@ impl fmt::Debug for Served {
     }
 }
 
+/// One rotation as the driver reads it.
+pub(crate) struct Outline {
+    pub(crate) source: PeerKey,
+    pub(crate) not_after: u64,
+    pub(crate) groups: Vec<OutlineGroup>,
+}
+
+/// The keys of one group: the one the rotation was offered with, and the one its
+/// plan named.
+#[derive(Clone, Copy)]
+pub(crate) struct OutlineGroup {
+    pub(crate) target: Option<PeerKey>,
+    pub(crate) expected: Option<PeerKey>,
+}
+
+/// The key a plan names for `group`; none for a fresh one.
+fn named(group: &crate::RotationGroup) -> Option<PeerKey> {
+    match group.target() {
+        RotationTarget::Key(key) => Some(key),
+        RotationTarget::Fresh => None,
+    }
+}
+
 /// The key-store label of the target of one group; derived, not stored.
 pub(crate) fn target_label(id: &RotationId, group: usize) -> String {
     format!("r{}-{group}", Hex(id))
@@ -114,7 +133,8 @@ impl Rotation {
     /// Whether this rotation is what `begin` would make of `plan`.
     fn is_request(&self, plan: &RotationPlan, not_after: u64) -> bool {
         let same = |(held, planned): (&Group, &crate::RotationGroup)| {
-            held.contacts.len() == planned.contacts().len()
+            held.expected == named(planned)
+                && held.contacts.len() == planned.contacts().len()
                 && planned
                     .contacts()
                     .iter()
@@ -192,6 +212,7 @@ impl Journal {
             .iter()
             .map(|group| Group {
                 target: None,
+                expected: named(group),
                 contacts: group
                     .contacts()
                     .iter()
@@ -250,6 +271,9 @@ impl Journal {
             }
             let target = given.ok_or(JournalError::MissingTarget)?;
             rotation.check_target(target)?;
+            if group.expected.is_some_and(|expected| expected != target) {
+                return Err(JournalError::Stale);
+            }
             if groups[..index]
                 .iter()
                 .any(|earlier| earlier.target == Some(target))
@@ -425,6 +449,34 @@ impl Journal {
             }
         }
         served
+    }
+
+    /// Whether `id` names a rotation of the record.
+    pub(crate) fn holds(&self, id: RotationId) -> bool {
+        self.rotations.contains_key(&id)
+    }
+
+    /// The ids of the rotations, in order.
+    pub(crate) fn ids(&self) -> impl Iterator<Item = RotationId> {
+        self.rotations.keys().copied()
+    }
+
+    /// The source, window end and group keys of `id`.
+    pub(crate) fn outline(&self, id: RotationId) -> Option<Outline> {
+        let rotation = self.rotations.get(&id)?;
+        let groups = rotation
+            .groups
+            .iter()
+            .map(|group| OutlineGroup {
+                target: group.target,
+                expected: group.expected,
+            })
+            .collect();
+        Some(Outline {
+            source: rotation.source,
+            not_after: rotation.not_after,
+            groups,
+        })
     }
 
     /// Group index, contact and status of every entry of `id`; empty when unknown.

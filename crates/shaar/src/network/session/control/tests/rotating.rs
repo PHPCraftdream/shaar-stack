@@ -171,13 +171,52 @@ fn a_confirmation_blocks_changes_and_a_removal_drops_the_state() {
         assert_eq!(phase(&table, CONTACT), Some(RotationPhase::Offered));
         table.remove(key(CONTACT), close_live).expect("removed");
         assert_eq!(phase(&table, CONTACT), None);
-        assert!(
-            !table.finish_confirmation(&key(CONTACT), &flight, true),
+        assert_eq!(
+            table.finish_confirmation(&key(CONTACT), &flight, true),
+            None,
             "the confirmed rotation is gone"
         );
         table.allow(key(CONTACT)).expect("re-added");
         assert_eq!(phase(&table, CONTACT), None, "a re-added key starts clean");
     }
+}
+
+#[test]
+fn a_recorded_move_marks_only_the_same_offer_and_outlives_its_confirmation() {
+    let table = table();
+    let current = offer(1, TARGET, NOW + 60);
+    table.mark_moved(&key(CONTACT), &current);
+    assert_eq!(phase(&table, CONTACT), None, "no offer, nothing to mark");
+    table
+        .offer_rotation(key(CONTACT), current, NOW)
+        .expect("offered");
+    table.mark_moved(&key(CONTACT), &offer(2, TARGET, NOW + 60));
+    table.mark_moved(&key(CONTACT), &offer(1, 8, NOW + 60));
+    assert_eq!(phase(&table, CONTACT), Some(RotationPhase::Offered));
+    // From Offered, also after the window: a later acceptance is settled.
+    table.mark_moved(&key(CONTACT), &current);
+    table.mark_moved(&key(CONTACT), &current);
+    assert_eq!(phase(&table, CONTACT), Some(RotationPhase::Moved));
+    assert!(matches!(
+        table.begin_confirmation(&key(CONTACT), &current, NOW + 90),
+        Confirmation::Settled(Answer::Accepted)
+    ));
+
+    // From Confirming: the hook's late refusal does not undo the record.
+    let other = offer(3, TARGET, NOW + 60);
+    table
+        .offer_rotation(key(OTHER), other, NOW)
+        .expect("offered");
+    let Confirmation::Lead(flight, _) = table.begin_confirmation(&key(OTHER), &other, NOW) else {
+        panic!("the first acceptance leads");
+    };
+    table.mark_moved(&key(OTHER), &other);
+    assert_eq!(phase(&table, OTHER), Some(RotationPhase::Moved));
+    assert_eq!(
+        table.finish_confirmation(&key(OTHER), &flight, false),
+        Some(true)
+    );
+    assert_eq!(phase(&table, OTHER), Some(RotationPhase::Moved));
 }
 
 #[test]

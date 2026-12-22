@@ -202,8 +202,40 @@ impl ServerBuilder {
         self
     }
 
+    /// What a `Rotator` keeps for this Server: its confirmation hook, the recorded
+    /// rotations and the hard-cut contacts.
+    pub(in crate::startup::facade) fn rotation_records(
+        mut self,
+        hook: impl RotationConfirm,
+        recorded: Vec<(PeerKey, RotationOffer, RotationPhase)>,
+        cut: Vec<PeerKey>,
+    ) -> Self {
+        self.rotation.recorded = recorded;
+        self.rotation.cut = cut;
+        self.rotation_confirm(hook)
+    }
+
+    /// Takes the cut contacts out of the allow list and restores the recorded
+    /// rotations of the contacts that stay in it.
+    fn apply_records(&mut self) {
+        let RotationSettings {
+            recorded,
+            cut,
+            restored,
+            ..
+        } = &mut self.rotation;
+        if !cut.is_empty() {
+            let kept = self.allow.keys().iter().copied();
+            self.allow = AllowList::new(kept.filter(|key| !cut.contains(key)))
+                .expect("a subset of a valid list is valid");
+        }
+        let allow = &self.allow;
+        restored.extend(recorded.drain(..).filter(|(key, ..)| allow.contains(key)));
+    }
+
     /// Validates everything and builds the Server; nothing is bound or contacted yet.
-    pub fn build(self) -> Result<Server, SdkError> {
+    pub fn build(mut self) -> Result<Server, SdkError> {
+        self.apply_records();
         if self.address_key.is_some() && self.address_key_file.is_some() {
             return Err(SdkError::Setup(
                 "address_key and address_key_file cannot both be set",
