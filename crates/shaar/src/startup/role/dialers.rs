@@ -31,7 +31,7 @@ use crate::startup::resources::{HeldLookup, SharedResources};
 use crate::startup::role::server_close::DeskLink;
 
 use super::client::candidates::{candidate_is_local, dial_candidate_list, without_failed};
-use super::client::route_link::{DialLink, punch_round};
+use super::client::route_link::{DialLink, negotiation_target, punch_round};
 pub(crate) use super::client::route_link::{
     ErasedClientOwner, LaneAddresses, LaneDial, LaneYgg, MissingYggDialer, NativePort, RouteLink,
     YggDialer,
@@ -248,13 +248,13 @@ impl<P: NativePort> NativeDialer<P> {
             events.record_trace("resolve-entry", None);
         }
         let listed = self.candidates.len();
-        let observation = if let Some(lane) = &self.lane {
+        let observation = if let Some(lane) = &mut self.lane {
             // The lane's one lookup is the only one: nothing shrinks the list for good or looks
             // the record up again. A silent public address takes a whole attempt, so with a punch
             // link the next attempt leaves it out and punches; the one after dials it again.
             self.candidates.clear();
             let by = resolve_budget(Instant::now(), deadline, self.punch.is_some());
-            lane.addresses.list(&mut self.candidates, by).await;
+            lane.informed = lane.addresses.list(&mut self.candidates, by).await;
             if self.punch.is_some() {
                 self.candidates
                     .retain(|a| candidate_is_local(*a) || !self.failed.contains(a));
@@ -325,14 +325,6 @@ impl<P: NativePort> NativeDialer<P> {
         self.lease = Some(lease);
         Ok(())
     }
-}
-
-/// L0 seam: the relay negotiation target of one attempt. `None` — no relay
-/// is configured, so the negotiation phase does not exist for this dialer
-/// and the attempt ends typed instead of dialing unconfigured
-/// infrastructure or hanging.
-fn negotiation_target(relay: &Option<(RelayAddr, RelayOperations)>) -> Option<RelayAddr> {
-    relay.as_ref().map(|(relay_addr, _)| *relay_addr)
 }
 
 impl<P: NativePort> Dialer for NativeDialer<P> {
@@ -629,6 +621,10 @@ impl<P: NativePort> Dialer for NativeDialer<P> {
             Ok(Err(_)) => Err(DialError),
             Err(_) => Err(DialError),
         }
+    }
+
+    fn informed(&self) -> bool {
+        self.lane.as_ref().is_none_or(|lane| lane.informed)
     }
 
     /// A session of a birthday-trial hit waits in the mailbox (leaf BDAY-6b): the owner dials at

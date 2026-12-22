@@ -15,7 +15,7 @@ use super::super::owner::Dialer;
 #[cfg(test)]
 use super::NativeObservation;
 use super::side::{Done, Evidence, Outcome, State, evidence, finished};
-use super::{Cmd, StandbyError, StandbyOwner};
+use super::{Cmd, HOLD_BOUND, StandbyError, StandbyOwner};
 
 /// Route identity: kind and generation of the held link of that kind.
 type RouteId = Option<(PathKind, u64)>;
@@ -86,9 +86,10 @@ where
         Ok(())
     }
 
-    /// Tells the policy of a fallback link that was held back, after the end of the first
-    /// native attempt was told.
+    /// Tells the policy of a fallback link that was held back, once the hold is over, after
+    /// what ended it was told.
     fn tell_held(&mut self) -> Result<(), StandbyError> {
+        self.hold &= Instant::now() < self.started + HOLD_BOUND;
         if !self.hold && std::mem::take(&mut self.untold) && self.fallback.link.is_some() {
             self.step(Event::BackupReady {
                 backup: BackupId::YGGDRASIL,
@@ -130,7 +131,6 @@ where
                     || !self.policy.accepts_attempt(cmd.attempt, self.millis(now))
                 {
                     self.native_missing = true;
-                    self.hold = false;
                     return Some(cmd.attempt);
                 }
                 #[cfg(test)]
@@ -148,15 +148,18 @@ where
             } else if self.fallback_wanted() && self.fallback.pause_until.is_none_or(|at| now >= at)
             {
                 self.fallback.pause_until = None;
-                let limit = now + Duration::from_millis(self.config.attempt_timeout);
-                self.fallback.start_dial(0, limit);
+                // While held, the fallback leaves the native path its room.
+                if !self.hold || self.fallback.idle_dialer().is_some_and(|d| d.spare()) {
+                    let limit = now + Duration::from_millis(self.config.attempt_timeout);
+                    self.fallback.start_dial(0, limit);
+                }
             }
         }
         None
     }
 
     /// The next time something can change without new evidence: the policy's
-    /// wakeup or the end of the fallback retry pause.
+    /// wakeup, the end of the fallback retry pause or that of the hold.
     fn wake_at(&self) -> Option<Instant> {
         let policy = self.policy.next_wakeup().map(|at| self.instant(at));
         let pause =
@@ -165,10 +168,8 @@ where
             } else {
                 None
             };
-        match (policy, pause) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        let held = self.hold.then(|| self.started + HOLD_BOUND);
+        [policy, pause, held].into_iter().flatten().min()
     }
 
     fn on_native(&mut self, done: Done<D>) -> Event {
@@ -177,6 +178,7 @@ where
             outcome,
             attempt,
         } = done;
+        let informed = dialer.informed();
         self.native.state = State::Idle(dialer);
         self.ready_seen = false;
         let accepted = self
@@ -184,8 +186,9 @@ where
             .accepts_attempt(attempt, self.millis(Instant::now()));
         // An install clears it; a cancelled task tells nothing.
         if !matches!(outcome, Outcome::Cancelled) {
-            self.hold = false;
-            self.native_missing = !matches!(outcome, Outcome::Dialed(Ok(_)) if accepted);
+            let up = matches!(outcome, Outcome::Dialed(Ok(_)) if accepted);
+            self.native_missing = !up;
+            self.hold &= !up && !informed;
         }
         match outcome {
             Outcome::Dialed(Ok(link)) if accepted => {

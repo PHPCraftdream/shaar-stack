@@ -34,6 +34,8 @@ pub(super) struct Search {
     lookup: Option<Looking>,
     missed: Option<PeerError>,
     routed: bool,
+    /// An open was answered without a route.
+    failed: bool,
 }
 
 /// The running lookup of a [`Search`].
@@ -46,6 +48,7 @@ impl Search {
             lookup: Some(lookup),
             missed: None,
             routed: false,
+            failed: false,
         }
     }
 
@@ -76,6 +79,16 @@ impl Search {
         self.routed = true;
     }
 
+    pub(super) fn open_failed(&mut self) {
+        self.failed = true;
+    }
+
+    /// Whether an open was already answered without a route and the lookup has since found no
+    /// record: a typed refusal does not wait for the lookup.
+    pub(super) fn failed_without_record(&self) -> bool {
+        self.failed && self.missed().is_some()
+    }
+
     /// Why the lookup gave none, for a lane that has had no route.
     pub(super) fn missed(&self) -> Option<PeerError> {
         self.missed.filter(|_| !self.routed)
@@ -87,17 +100,21 @@ impl Search {
     }
 }
 
-/// Whether an open failed for want of a route.
-pub(super) fn no_route(error: &SdkError) -> bool {
+/// Whether an open ended because no path answered: the record may change that.
+pub(super) fn unanswered(error: &SdkError) -> bool {
     matches!(
         error,
-        SdkError::Forward(
-            ForwardError::PathUnavailable
-                | ForwardError::Deadline
-                | ForwardError::AccessDenied
-                | ForwardError::Capacity
-        )
+        SdkError::Forward(ForwardError::PathUnavailable | ForwardError::Deadline)
     )
+}
+
+/// Whether an open failed without a route: unanswered, or refused with a typed answer.
+pub(super) fn no_route(error: &SdkError) -> bool {
+    let refused = matches!(
+        error,
+        SdkError::Forward(ForwardError::AccessDenied | ForwardError::Capacity)
+    );
+    refused || unanswered(error)
 }
 
 /// What an open of a lane that goes for want of a record answers: the lookup's own answer,
@@ -188,8 +205,12 @@ mod tests {
         assert!(!search.is_looking() && !search.found() && search.forsaken());
         assert_eq!(search.missed(), Some(PeerError::NotFound));
         assert!(futures::poll!(Box::pin(search.answered())).is_pending());
+        assert!(!search.failed_without_record());
+        search.open_failed();
+        assert!(search.failed_without_record());
         search.route_found();
         assert!(search.missed().is_none() && !search.forsaken());
+        assert!(!search.failed_without_record());
 
         let lookup = std::future::ready(Ok(vec![SocketAddr::from(([127, 0, 0, 1], 9))]));
         let mut search = Search::new(addresses, Box::pin(lookup));
@@ -208,7 +229,7 @@ mod tests {
         }
         for refusal in [ForwardError::AccessDenied, ForwardError::Capacity] {
             let error = SdkError::Forward(refusal);
-            assert!(no_route(&error));
+            assert!(no_route(&error) && !unanswered(&error), "answered at once");
             let answer = unfound_answer(&error, missed);
             assert!(matches!(answer, SdkError::Forward(kept) if kept == refusal));
         }

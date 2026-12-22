@@ -1,0 +1,145 @@
+// The first open of a lane that is built while its record lookup still runs (PDN-3): the
+// standby is dialed beside native, and native keeps its priority. The case is the lookup: it
+// hands the lane the record when it chooses. Included into a module of
+// `attached_role_cases.rs`, so no inner doc comment is allowed here.
+
+use crate::startup::facade::OpenedStream;
+use crate::startup::role::dialers::LaneAddresses;
+
+use super::lane_cases::stopped;
+
+use super::standby_cases::{
+    LIMIT, Standing, closed, key_of, seed, standing, transit_closed, until,
+};
+use super::*;
+
+/// The keys, the two Servers and A's lane to B, which knows no address yet.
+async fn looking_lane(
+    tags: (u8, u8),
+    transit_tag: u8,
+) -> (
+    Standing,
+    Standing,
+    AttachedClient,
+    LaneAddresses,
+    YggTransport,
+) {
+    let (key_a, key_b) = (key_of(tags.0), key_of(tags.1));
+    let (transit, port) = transit_listener(seed(transit_tag)).await;
+    let of_a = Allowlist::new(&[key_b]).expect("A's allowlist builds");
+    let of_b = Allowlist::new(&[key_a]).expect("B's allowlist builds");
+    let a = standing(tags.0, port, of_a).await;
+    let b = standing(tags.1, port, of_b).await;
+    let stack_a = a.role.attached_stack().expect("A's attach stack");
+    let record = LaneAddresses::looking();
+    let lane = AttachedClient::start(stack_a, key_a, key_b, record.clone());
+    let lane = timeout(WAIT, lane)
+        .await
+        .expect("the attached role starts within the budget")
+        .expect("the attached role starts");
+    (a, b, lane, record, transit)
+}
+
+/// The path of an open, and its exact exchange.
+async fn exchanged_over(opened: OpenedStream, own: PeerKey) -> StreamPath {
+    let path = opened.path();
+    let mut stream = opened.into_stream();
+    let io = async {
+        stream.write_all(b"first").await.expect("request write");
+        stream.shutdown().await.expect("request finish");
+        let mut reply = Vec::new();
+        stream.read_to_end(&mut reply).await.expect("reply read");
+        reply
+    };
+    let reply = timeout(WAIT, io).await.expect("the exchange finishes");
+    assert_eq!(
+        reply,
+        format!("{own}|first").into_bytes(),
+        "an exact payload"
+    );
+    path
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_record_that_arrives_after_the_first_attempt_still_gives_the_native_path() {
+    let (mut a, mut b, mut to_b, record, transit) = looking_lane((41, 43), 42).await;
+    let key_a = key_of(41);
+    {
+        let mut shutdown_a = std::pin::pin!(std::future::pending::<()>());
+        let mut shutdown_b = std::pin::pin!(std::future::pending::<()>());
+        let mut run_a = std::pin::pin!(a.role.run(&mut shutdown_a));
+        let mut run_b = std::pin::pin!(b.role.run(&mut shutdown_b));
+        let case = async {
+            let path = {
+                let mut open = std::pin::pin!(to_b.open());
+                // The first attempt holds a slot beside the standby's, then lets it go.
+                let first_ended = async {
+                    until("native and standby dial", || {
+                        a.slots.available_permits() == LIMIT - 2
+                    })
+                    .await;
+                    until("the first attempt ends", || {
+                        a.slots.available_permits() == LIMIT - 1
+                    })
+                    .await;
+                };
+                tokio::select! {
+                    _ = &mut open => panic!("the open waits for the native path"),
+                    () = first_ended => {}
+                }
+                record.found(vec![b.gate.address]);
+                let opened = timeout(OPEN_BOUND, open)
+                    .await
+                    .expect("the open answers within the bound")
+                    .expect("the lane reaches B");
+                exchanged_over(opened, key_a).await
+            };
+            assert_eq!(path, StreamPath::Native, "the direct path has priority");
+            stopped(&mut to_b).await;
+        };
+        driving(run_a.as_mut(), driving(run_b.as_mut(), case)).await;
+    }
+    closed(a).await;
+    closed(b).await;
+    transit_closed(transit).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_standby_leaves_the_last_slot_to_the_native_path() {
+    let (mut a, mut b, mut to_b, record, transit) = looking_lane((45, 47), 46).await;
+    let key_a = key_of(45);
+    let taken: Vec<_> = (1..LIMIT)
+        .map(|_| a.slots.try_admit().expect("a free slot"))
+        .collect();
+    {
+        let mut shutdown_a = std::pin::pin!(std::future::pending::<()>());
+        let mut shutdown_b = std::pin::pin!(std::future::pending::<()>());
+        let mut run_a = std::pin::pin!(a.role.run(&mut shutdown_a));
+        let mut run_b = std::pin::pin!(b.role.run(&mut shutdown_b));
+        let case = async {
+            let path = {
+                let mut open = std::pin::pin!(to_b.open());
+                let last_taken = until("the last slot is taken", || {
+                    a.slots.available_permits() == 0
+                });
+                tokio::select! {
+                    _ = &mut open => panic!("the open waits for the native path"),
+                    () = last_taken => {}
+                }
+                record.found(vec![b.gate.address]);
+                let opened = timeout(OPEN_BOUND, open)
+                    .await
+                    .expect("the open answers within the bound")
+                    .expect("the lane reaches B");
+                exchanged_over(opened, key_a).await
+            };
+            assert_eq!(path, StreamPath::Native, "native had the slot");
+            stopped(&mut to_b).await;
+        };
+        driving(run_a.as_mut(), driving(run_b.as_mut(), case)).await;
+    }
+    drop(taken);
+    closed(a).await;
+    closed(b).await;
+    transit_closed(transit).await;
+}

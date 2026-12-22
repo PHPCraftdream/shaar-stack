@@ -60,6 +60,14 @@ async fn a_first_dial_with_an_unreachable_dht_stands_by_and_later_goes_native() 
         transit_port,
     );
     let mut peer_a = started(a_server).await;
+    // The Yggdrasil routes between the two nodes are up before the dial is timed.
+    let composition = peer_a.composition().expect("a composed Peer");
+    let reached = composition.ygg_bridge_probe_for_tests(*key(B).as_bytes(), WAIT);
+    timeout(WAIT, reached)
+        .await
+        .expect("the probe ends in time")
+        .expect("B answers over Yggdrasil");
+    drop(composition);
 
     // Nothing answers the lookup: the standby does not wait for it, so the first dial is
     // inside the failover criterion of 10 s.
@@ -271,6 +279,51 @@ async fn first_dials_that_find_nothing_free_their_place_and_are_not_sticky() {
 
     stop(&mut peer_a).await;
     stop(&mut peer_b).await;
+    timeout(WAIT, transit.close())
+        .await
+        .expect("the transit closes in time")
+        .expect("the transit closes");
+    drop(bootstrap);
+}
+
+#[tokio::test]
+async fn two_first_dials_that_are_both_given_up_leave_no_place_taken() {
+    const A: u8 = 220;
+    const ABSENT: u8 = 221;
+    const NEXT: u8 = 222;
+    let (bootstrap, bootstrap_address) = bootstrap_loopback().await;
+    let (transit, transit_port) = super::super::local_transit_listener_seed(transit_seed(63)).await;
+    let (a_probe, _a_signal) = Probe::new(None);
+    let a_server = composed_server_in(
+        Fallback::Standby,
+        A,
+        vec![key(ABSENT)],
+        a_probe,
+        bootstrap_address,
+        transit_port,
+    );
+    let mut peer_a = timeout(WAIT, Peer::start_with_limit(a_server, 1))
+        .await
+        .expect("the composed Peer A starts in time")
+        .expect("the composed Peer A starts");
+
+    // One open runs and one waits behind it; their caller gives both up.
+    let given_up = timeout(Duration::from_secs(2), async {
+        tokio::join!(
+            peer_a.connect(PeerTarget::by_key(key(ABSENT))),
+            peer_a.connect(PeerTarget::by_key(key(ABSENT))),
+        )
+    })
+    .await;
+    assert!(given_up.is_err(), "no open ends so soon: {given_up:?}");
+    let freed = async {
+        while peer_a.reserve_destination(key(NEXT)).is_err() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    timeout(WAIT, freed).await.expect("the place is free again");
+
+    stop(&mut peer_a).await;
     timeout(WAIT, transit.close())
         .await
         .expect("the transit closes in time")

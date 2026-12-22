@@ -8,11 +8,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use iroh_base::PublicKey;
+use shaar_p2p::RelayAddr;
 use tokio::time::{Instant, timeout_at};
 
 use crate::identity::PeerKey;
 use crate::native_discovery::runtime::owner::RuntimeError;
 use crate::network::observe::{ResolveObservation, RoutePath, client_route, elapsed_ms, emit};
+use crate::network::signaling::RelayOperations;
 use crate::network::signaling::punch::{
     self, EndReason, PunchChannel, PunchLink, PunchMessage, ScanEpoch, SendError,
 };
@@ -144,14 +146,17 @@ impl LaneAddresses {
     }
 
     /// Adds the known addresses to `candidates`, waiting until `budget` for a first lookup
-    /// that still runs; with none, asks for another lookup.
-    pub(crate) async fn list(&self, candidates: &mut Vec<SocketAddr>, budget: Instant) {
+    /// that still runs; with none, asks for another lookup. `false` when the first lookup had
+    /// not answered.
+    pub(crate) async fn list(&self, candidates: &mut Vec<SocketAddr>, budget: Instant) -> bool {
         let mut answer = self.known.subscribe();
         let _ = timeout_at(budget, answer.wait_for(Option::is_some)).await;
-        match self.known.borrow().as_deref() {
+        let known = self.known.borrow();
+        match known.as_deref() {
             None | Some([]) => self.wanted.notify_one(),
             Some(known) => candidates.extend_from_slice(known),
         }
+        known.is_some()
     }
 
     /// Runs the lookups that attempts ask for, one at a time and each only `pause` after the
@@ -180,6 +185,8 @@ pub(crate) struct LaneDial {
     pub(crate) refusals: tokio::sync::watch::Sender<Option<NetworkError>>,
     /// The peer ended a link of this dialer with its access denial: it dials no more.
     pub(crate) denied: bool,
+    /// The last attempt listed its candidates once the lane's lookup had answered.
+    pub(crate) informed: bool,
 }
 
 impl LaneDial {
@@ -232,6 +239,16 @@ impl PhaseRefusals {
             self.refusals.send_replace(Some(NetworkError::Capacity));
         }
     }
+}
+
+/// L0 seam: the relay negotiation target of one attempt. `None` — no relay
+/// is configured, so the negotiation phase does not exist for this dialer
+/// and the attempt ends typed instead of dialing unconfigured
+/// infrastructure or hanging.
+pub(in crate::startup::role) fn negotiation_target(
+    relay: &Option<(RelayAddr, RelayOperations)>,
+) -> Option<RelayAddr> {
+    relay.as_ref().map(|(relay_addr, _)| *relay_addr)
 }
 
 /// The punch link of a dialer: the Client's own registration, or a lane's claim on the
@@ -540,6 +557,11 @@ impl LaneYgg {
 
 impl Dialer for LaneYgg {
     type Link = Session;
+
+    /// A free slot beside the one of this dial, for the native attempt.
+    fn spare(&self) -> bool {
+        self.dial.as_ref().is_some_and(|dial| dial.free_slots() > 1)
+    }
 
     /// One bounded dial, which also waits for the binding of the key. A key that this Server
     /// does not admit fails at once. cancel-safe: NO — the handshake may complete after

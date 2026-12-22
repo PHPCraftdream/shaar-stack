@@ -119,6 +119,7 @@ impl AttachedRole {
                 addresses: addresses.clone(),
                 refusals: report.clone(),
                 denied: false,
+                informed: false,
             };
             // A link per owner; the claim goes with the builder, when the role ends.
             let punch = claim.as_ref().map(DeskClaim::link);

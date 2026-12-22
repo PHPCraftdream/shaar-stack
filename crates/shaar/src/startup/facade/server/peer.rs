@@ -651,6 +651,13 @@ impl Peer {
         self.stack.as_ref().map(|stack| stack.gate.attach())
     }
 
+    /// The composition of this Peer's Server (test seam only).
+    #[cfg(test)]
+    pub(crate) fn composition(&self) -> Option<crate::startup::resources::SharedResources> {
+        let server = self.server.as_ref();
+        server.and_then(RunningServer::resources).cloned()
+    }
+
     /// The number of registered destinations (test oracle only).
     #[cfg(test)]
     pub(crate) fn destination_count(&self) -> usize {

@@ -195,6 +195,11 @@ impl YggDial {
         self.bindings.claim(*peer.as_bytes())
     }
 
+    /// The free session slots of the pool that a dial takes one of.
+    pub(crate) fn free_slots(&self) -> usize {
+        self.slots.available_permits()
+    }
+
     /// Whether the Server admits `peer` now; a key that it does not has no standby.
     pub(crate) fn admits(&self, peer: PeerKey) -> bool {
         self.allowlist.contains(&peer)

@@ -30,7 +30,7 @@ use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::task::{JoinError, JoinHandle};
 use tokio::time::Instant;
 
-use super::attached::{AttachedClient, Search, no_route, unfound_answer};
+use super::attached::{AttachedClient, Search, no_route, unanswered, unfound_answer};
 use crate::identity::Identity;
 use crate::native_discovery::RecordError;
 use crate::native_discovery::runtime::owner::{
@@ -535,7 +535,7 @@ async fn open_beside(
                 search.route_found();
                 false
             }
-            Err(error) => search.is_looking() && no_route(error),
+            Err(error) => search.is_looking() && unanswered(error),
         };
         if too_early {
             search.answered().await;
@@ -545,6 +545,15 @@ async fn open_beside(
         }
         return outcome;
     }
+}
+
+/// Ends a lane that is to hold no place (`gone`) once no caller waits for it.
+fn leave(gone: bool, commands: &mpsc::Receiver<OpenReply>, lane: &Weak<Lane>) -> bool {
+    let leaves = gone && commands.is_empty();
+    if leaves && let Some(lane) = lane.upgrade() {
+        lane.unfound();
+    }
+    leaves
 }
 
 /// Owns one started destination client: opens streams in arrival order, answers
@@ -570,11 +579,22 @@ pub(super) async fn run_lane(
                     Some(search) => search.answered().await,
                     None => std::future::pending().await,
                 }
-            } => continue,
+            } => {
+                // An open was answered before the lookup found no record.
+                let gone = search.as_ref().is_some_and(Search::failed_without_record);
+                if leave(gone, &commands, &lane) {
+                    break;
+                }
+                continue;
+            }
         };
         let Some(mut reply) = command else { break };
         // A caller that gave up while its open waited costs nothing.
         if reply.is_closed() {
+            let gone = search.as_ref().is_some_and(Search::forsaken);
+            if leave(gone, &commands, &lane) {
+                break;
+            }
             continue;
         }
         let outcome = tokio::select! {
@@ -587,10 +607,8 @@ pub(super) async fn run_lane(
         };
         let Some(outcome) = outcome else {
             // A first dial that its caller gave up holds no place without a record.
-            if commands.is_empty() && search.as_ref().is_some_and(Search::forsaken) {
-                if let Some(lane) = lane.upgrade() {
-                    lane.unfound();
-                }
+            let gone = search.as_ref().is_some_and(Search::forsaken);
+            if leave(gone, &commands, &lane) {
                 break;
             }
             continue;
@@ -617,6 +635,9 @@ pub(super) async fn run_lane(
             Err(error) => {
                 let missed = search.as_ref().and_then(Search::missed);
                 let Some(missed) = missed.filter(|_| no_route(&error)) else {
+                    if let Some(search) = search.as_mut().filter(|_| no_route(&error)) {
+                        search.open_failed();
+                    }
                     let _ = reply.send(Err(error));
                     continue;
                 };

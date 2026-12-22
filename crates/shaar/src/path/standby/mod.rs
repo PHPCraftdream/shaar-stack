@@ -85,6 +85,10 @@ struct Cmd {
     deadline: Instant,
 }
 
+/// The longest a held-back fallback waits for the native path, counted from the owner's start,
+/// so that a first open still ends within the failover criterion of 10 s.
+const HOLD_BOUND: Duration = Duration::from_secs(7);
+
 pub(crate) struct StandbyOwner<D, F>
 where
     D: Dialer + 'static,
@@ -103,7 +107,7 @@ where
     on_demand: bool,
     /// The last native attempt failed, or the native link was lost.
     native_missing: bool,
-    /// The first native attempt has not ended: the policy is not told of the fallback yet.
+    /// The native path has not had its first answer: the policy is not told of the fallback.
     hold: bool,
     /// A fallback link came up while held.
     untold: bool,
@@ -167,8 +171,9 @@ where
     }
 
     /// For an on-demand owner that knows no address yet: the fallback is dialed beside the
-    /// first native attempt, and carries payload only once that attempt has ended, so that a
-    /// native path that answers it comes first.
+    /// first native attempts, while it leaves them room ([`Dialer::spare`]), and carries
+    /// payload only once native has had its chance: it is up, a dial that had what it needs
+    /// ([`Dialer::informed`]) has ended, or [`HOLD_BOUND`] has passed.
     pub(crate) fn before_native(mut self) -> Self {
         self.native_missing = true;
         self.hold = true;

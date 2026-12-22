@@ -12,7 +12,7 @@ use super::lane_cases::{started, stopped};
 use super::*;
 
 /// The session limit of every Server here.
-const LIMIT: usize = 8;
+pub(super) const LIMIT: usize = 8;
 
 /// The bound of a wait that a close frame ends. A lost one leaves it to the idle timeout of
 /// a Yggdrasil session, about 30 s, so the bound is above it; a large transfer of a debug
@@ -20,28 +20,28 @@ const LIMIT: usize = 8;
 const LONG: Duration = WAIT.saturating_mul(3);
 
 /// The seeds of this file alone: an Yggdrasil key is used once in the test process.
-fn seed(tag: u8) -> [u8; 32] {
+pub(super) fn seed(tag: u8) -> [u8; 32] {
     let mut seed = [tag; 32];
     seed[..4].copy_from_slice(b"pdn3");
     seed
 }
 
-fn key_of(tag: u8) -> PeerKey {
+pub(super) fn key_of(tag: u8) -> PeerKey {
     PeerKey::of(&Identity::from_seed(seed(tag)))
 }
 
 /// One composed Server in `standby`, with the gate that stands for its native path.
-struct Standing {
-    role: ServerRole,
+pub(super) struct Standing {
+    pub(super) role: ServerRole,
     config: ServerConfig,
-    gate: NativeGate,
+    pub(super) gate: NativeGate,
     hits: Arc<AtomicUsize>,
-    slots: AdmissionSlots,
+    pub(super) slots: AdmissionSlots,
     _silent: std::net::UdpSocket,
     _bootstrap: std::net::UdpSocket,
 }
 
-async fn standing(tag: u8, transit_port: u16, allow: Allowlist) -> Standing {
+pub(super) async fn standing(tag: u8, transit_port: u16, allow: Allowlist) -> Standing {
     let hits = Arc::new(AtomicUsize::new(0));
     let handler = replying_handler(Arc::clone(&hits));
     standing_with(tag, transit_port, allow, handler, hits).await
@@ -94,7 +94,7 @@ async fn standing_with(
     }
 }
 
-async fn closed(mut server: Standing) {
+pub(super) async fn closed(mut server: Standing) {
     timeout(CLOSE_BUDGET, server.role.shutdown())
         .await
         .expect("the Server closes within the budget")
@@ -103,7 +103,7 @@ async fn closed(mut server: Standing) {
     server.gate.stop().await;
 }
 
-async fn transit_closed(transit: YggTransport) {
+pub(super) async fn transit_closed(transit: YggTransport) {
     timeout(CLOSE_BUDGET, transit.close())
         .await
         .expect("the transit closes within the budget")
@@ -140,7 +140,7 @@ async fn echoed(client: &AttachedClient, own: PeerKey) -> StreamPath {
 }
 
 /// Polls a condition that announces nothing, under the bound.
-async fn until(what: &str, holds: impl Fn() -> bool) {
+pub(super) async fn until(what: &str, holds: impl Fn() -> bool) {
     let held = async {
         while !holds() {
             tokio::time::sleep(Duration::from_millis(20)).await;

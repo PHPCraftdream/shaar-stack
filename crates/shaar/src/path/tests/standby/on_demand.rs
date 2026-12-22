@@ -96,3 +96,59 @@ async fn before_native_a_first_attempt_that_succeeds_comes_first() {
         "no standby beside native"
     );
 }
+
+/// [`on_demand`] before the native path has answered, over dialers that `shape` prepares.
+fn before_native(
+    native: &[Dial],
+    fallback: &[Dial],
+    shape: impl FnOnce(FakeDial, FakeDial) -> (FakeDial, FakeDial),
+) -> Rig {
+    let events = Events::default();
+    let start = tokio::time::Instant::now();
+    let (native, native_log) = FakeDial::new("native closed", native, &events, start);
+    let (fallback, fallback_log) = FakeDial::new("fallback closed", fallback, &events, start);
+    let (native, fallback) = shape(native, fallback);
+    let mut rig = rig_with(
+        (native, native_log),
+        (fallback, fallback_log),
+        events,
+        Mode::Standby,
+        roomy(),
+    );
+    rig.owner = rig.owner.on_demand().before_native();
+    rig
+}
+
+/// Turns red if a dial that had nothing to start from ends the hold, and the fallback takes
+/// the route from the native path that the next dial reaches.
+#[tokio::test(start_paused = true)]
+async fn a_dial_that_had_nothing_to_start_from_keeps_the_hold() {
+    let mut rig = before_native(
+        &[Dial::Fail, Dial::Up(None)],
+        &[Dial::Up(None)],
+        |native, fallback| (native.uninformed(1), fallback),
+    );
+    assert_eq!(rig.owner.follow().await, Ok(PathKind::Native));
+    assert_eq!(ms(rig.start), 5, "the second dial");
+}
+
+/// Turns red if a hold that no dial ends outlasts its bound of 7 s.
+#[tokio::test(start_paused = true)]
+async fn the_hold_ends_at_its_bound() {
+    let mut rig = before_native(&[], &[Dial::Up(None)], |native, fallback| {
+        (native.uninformed(usize::MAX), fallback)
+    });
+    assert_eq!(rig.owner.follow().await, Ok(PathKind::Yggdrasil));
+    assert_eq!(ms(rig.start), 7_000);
+}
+
+/// Turns red if a held fallback is dialed without room beside the native path, or is not
+/// dialed once the hold is over.
+#[tokio::test(start_paused = true)]
+async fn a_held_fallback_without_room_is_dialed_only_after_the_hold() {
+    let mut rig = before_native(&[Dial::Hang], &[Dial::Up(None)], |native, fallback| {
+        (native, fallback.crowded())
+    });
+    assert_eq!(rig.owner.follow().await, Ok(PathKind::Yggdrasil));
+    assert_eq!(rig.fallback_dials(), [(30, 60)]);
+}

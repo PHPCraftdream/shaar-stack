@@ -1076,11 +1076,14 @@ as it does every session that this Server dialed over Yggdrasil.
 **The first dial does not wait for the record** (written, not yet run). Where the lane can stand by,
 it is built at once and its lookup runs beside it, as the ordinary Client's does: the standby is
 dialed beside the first native attempt, which waits for the record at most 1 s where it can punch
-and 3 s otherwise. A native path that answers that attempt comes first; else the open goes over
-Yggdrasil, whose address follows from the key, once the attempt has ended (within 3 s), also while
-the DHT cannot be reached at all. A record that arrives later serves the later attempts, and the
-native path takes over as above. An open that finds no route before the lookup has answered waits
-for it and, with addresses, dials once more. A lookup that finds no record (`NotFound`) or ends
+and 3 s otherwise. The direct path has priority: the standby carries nothing until native is up, or
+an attempt that began with the answer of the lookup (the record's addresses, or none) has ended, or
+7 s have passed since the open began, so that the first open still ends within 10 s where the path
+is blocked, also while the DHT cannot be reached at all. Until then the standby is dialed only
+while a session slot stays free beside it for the native attempt. A record that arrives later serves
+the later attempts, and the native path takes over as above. An open that no path answered before
+the lookup has answered waits for it and, with addresses, dials once more; a denial or a full pool
+is answered at once. A lookup that finds no record (`NotFound`) or ends
 without an answer (`LookupFailed`) does not fail a dial that the standby serves: while its native
 attempts go on, such a lane looks the record up again, 10 s after the last lookup ended, each walk
 bounded by 10 s and only when no other lookup of the Peer has the turn. When the first dial of such

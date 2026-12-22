@@ -137,6 +137,7 @@ async fn two_lanes_that_allow_each_other_punch_at_once_and_echo_on_native() {
         addresses: Vec::new().into(),
         refusals: tokio::sync::watch::channel(None).0,
         denied: false,
+        informed: false,
     };
     let dialer = NativeDialer::attached(
         stack_a.dial.clone(),
@@ -325,6 +326,7 @@ fn public_lane() -> LaneDial {
         addresses: vec![PUBLIC].into(),
         refusals: tokio::sync::watch::channel(None).0,
         denied: false,
+        informed: false,
     }
 }
 
