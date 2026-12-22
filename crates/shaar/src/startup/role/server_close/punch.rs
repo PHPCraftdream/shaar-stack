@@ -123,7 +123,7 @@ pub(in crate::startup::role) fn spawn_responders(
     // Live-role invariant (B1): the hit sessions of the composition share the already-bound
     // admission pool of the live native endpoint. A second pool here would let hits through past
     // the role's real capacity, so a live server without its endpoint fails loudly instead.
-    // The handover holds a clone of the ROLE's own immutable allowlist (the
+    // The handover holds a clone of the ROLE's own live allowlist (the
     // same allocation the dispatcher ingress authenticates against), so the
     // hit endpoints it binds never rebuild a separate storage per open.
     let pool = parts

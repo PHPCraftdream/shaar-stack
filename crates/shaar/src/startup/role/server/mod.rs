@@ -322,7 +322,7 @@ impl ServerRole {
                     let keys: Vec<PeerKey> = self.allowlist.keys().collect();
                     let mut plan = preflight_server(&self.config, &self.identity, &keys)?;
                     plan.install_in_memory_address_key(self.address_key.as_ref());
-                    // The Server shares its pool and exact immutable allowlist across endpoints.
+                    // The Server shares its pool and one live allowlist across endpoints.
                     let start = SharedResourcesStart::start_shared_with_allowlist(
                         &self.identity,
                         &plan,
@@ -605,7 +605,7 @@ impl ServerRole {
         }
         let budget = parts.budget.clone();
         // The single ingress provenance of this Server: its local key, the
-        // exact bound pool the sessions are served through, the immutable
+        // exact bound pool the sessions are served through, the live
         // allowed-key storage and the live-session pool bound, with the
         // configured Target-or-Handler selection and the budget gate.
         let slots = parts
