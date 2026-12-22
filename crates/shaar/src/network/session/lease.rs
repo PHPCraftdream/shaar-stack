@@ -93,6 +93,15 @@ impl Registry {
             .is_ok()
     }
 
+    /// Whether `key` has an entry whose connection is still open. An entry of a closed
+    /// connection only waits for its lease to drop: a peer that has its answer may come
+    /// back before that.
+    pub(in crate::network) fn has_open(&self, key: &PeerKey) -> bool {
+        self.sessions
+            .iter()
+            .any(|live| live.key == *key && live.handle.close_reason().is_none())
+    }
+
     /// The number of registered live sessions.
     #[cfg(test)]
     pub(in crate::network) fn len(&self) -> usize {
@@ -139,5 +148,27 @@ impl Drop for SessionLease {
     fn drop(&mut self) {
         let mut table = self.table.write().unwrap_or_else(PoisonError::into_inner);
         table.unregister_session(self.id);
+    }
+}
+
+/// The registration of one admitted control connection in the live allowlist
+/// table. The lease lives with its control connection and unregisters the
+/// connection when it drops, idempotently.
+pub(crate) struct ControlLease {
+    table: Arc<RwLock<Table>>,
+    id: u64,
+}
+
+impl ControlLease {
+    /// The lease of the control connection `id` registered in `table`.
+    pub(in crate::network) fn new(table: Arc<RwLock<Table>>, id: u64) -> Self {
+        Self { table, id }
+    }
+}
+
+impl Drop for ControlLease {
+    fn drop(&mut self) {
+        let mut table = self.table.write().unwrap_or_else(PoisonError::into_inner);
+        table.unregister_control(self.id);
     }
 }

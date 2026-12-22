@@ -31,6 +31,7 @@ use super::pause_fixture::{
     native_client_of, pause_transit_seed, start_composed_recording, start_direct_with, wait_state,
 };
 
+mod control;
 mod sessions;
 
 fn live_seed(tag: u8) -> [u8; 32] {

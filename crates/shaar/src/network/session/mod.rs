@@ -10,6 +10,11 @@ pub(crate) const ACCESS_DENIED: u32 = 1;
 
 mod lease;
 
+// The FLEX-L4a control channel: most items are now live; the remaining
+// client-only items carry their own per-item expects.
+pub(crate) mod control;
+
+pub(crate) use lease::ControlLease;
 pub(in crate::network) use lease::Registry;
 pub(crate) use lease::SessionLease;
 
