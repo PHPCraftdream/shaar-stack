@@ -122,8 +122,8 @@ impl fmt::Display for WalkError {
 impl std::error::Error for WalkError {}
 
 /// Whether another key of the same contact may still answer after `error`. Every error not
-/// listed here halts the walk, and a halted walk releases nothing more: a full budget keeps
-/// its lane.
+/// listed here halts the walk, but for a stream reset at a later key; a halted walk releases
+/// nothing more: a full budget keeps its lane.
 fn tries_next(error: &SdkError) -> bool {
     matches!(
         error,
@@ -197,7 +197,11 @@ async fn walk<D: Dialer>(
                 });
             }
             Step::Opened(Err(error)) => {
-                if !tries_next(&error) {
+                // A reset halts at the first key, the current one: the caller acts on that.
+                // At a later key it says nothing of the keys after it.
+                let reset_later =
+                    index > 0 && matches!(error, SdkError::Forward(ForwardError::StreamReset));
+                if !(reset_later || tries_next(&error)) {
                     return Err(WalkError::Halted {
                         at: key,
                         cause: Halt::Error(error),
