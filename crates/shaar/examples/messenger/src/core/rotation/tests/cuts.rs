@@ -153,7 +153,13 @@ fn a_contact_let_back_is_not_marked_again() {
         };
         lift(&mut model, 1);
         let found = settle(&mut model, &mut first(progress));
-        assert!(found.is_empty(), "{progress:?}");
+        assert!(found.commands.is_empty(), "{progress:?}");
+        // A lifted cut alone is not worth remembering; a move is.
+        let calls = match progress {
+            Progress::Cut => vec![Call::Forget { rotation: [1; 16] }],
+            _ => vec![],
+        };
+        assert_eq!(found.calls, calls, "{progress:?}");
         assert_eq!(on(&model, &first(progress), SOURCE), keys(&[1, 2, 11]));
     }
 }

@@ -79,6 +79,11 @@ impl<E: Env> Owner<E> {
         chosen: Vec<bridge::ContactId>,
         grouping: Grouping,
     ) {
+        if let Some(contact) = self.kept_out(address, &chosen) {
+            return self
+                .output
+                .refuse_contact(ticket, ErrorCode::ContactKeptOut, contact);
+        }
         match self.previewed(address, &chosen, &grouping) {
             Ok(view) => {
                 let body = EventBody::RotationPreview(view);
@@ -96,6 +101,11 @@ impl<E: Env> Owner<E> {
         chosen: Vec<bridge::ContactId>,
         grouping: Grouping,
     ) {
+        if let Some(contact) = self.kept_out(address, &chosen) {
+            return self
+                .output
+                .refuse_contact(ticket, ErrorCode::ContactKeptOut, contact);
+        }
         let choice = match self.checked(address, &chosen, grouping) {
             Ok(choice) => choice,
             Err(code) => return self.output.fail(ticket, code),
@@ -112,6 +122,28 @@ impl<E: Env> Owner<E> {
             || Err(StoreError::Failed),
             move |owner: &mut Self, made| owner.keys_made(ticket, choice, made),
         );
+    }
+
+    /// A chosen contact whose key the journal still records as cut from the address: it
+    /// begins no change with it, also after a let back. A choice that does not name the
+    /// address and its contacts is left to the other checks.
+    fn kept_out(
+        &self,
+        address: &bridge::AddressId,
+        chosen: &[bridge::ContactId],
+    ) -> Option<ContactId> {
+        let address = AddressId::try_from(address).ok()?;
+        let cut = self
+            .changes
+            .recorded_cuts(self.model.address(address)?.key());
+        chosen
+            .iter()
+            .filter_map(|id| ContactId::try_from(id).ok())
+            .find(|&id| {
+                self.model.contact(id).is_some_and(|found| {
+                    found.address() == address && cut.contains(&found.keys().current())
+                })
+            })
     }
 
     fn previewed(

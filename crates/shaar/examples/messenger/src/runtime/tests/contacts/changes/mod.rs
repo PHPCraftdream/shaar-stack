@@ -9,7 +9,8 @@ mod presence;
 mod retire;
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use std::sync::{Arc, Mutex, mpsc as std_mpsc};
 
 use shaar::identity::Identity;
 use shaar::network::{ForwardError, NetworkError};
@@ -19,7 +20,7 @@ use shaar::{
 use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
 
-use super::super::{App, TestJournal, TestKeys, key, within};
+use super::super::{App, TestJournal, TestKeys, key, lock, within};
 use super::rotation::{Folder, app_of, dialed, gone, net_over, raw_peer};
 use super::{accept, add, named, page_address, page_contact, put};
 use crate::bridge::{
@@ -37,6 +38,44 @@ struct Plain;
 
 impl JournalSeal for Plain {
     fn seal(&self, plain: &[u8]) -> Option<Vec<u8>> {
+        Some(plain.to_vec())
+    }
+
+    fn open(&self, sealed: &[u8]) -> Option<Vec<u8>> {
+        Some(sealed.to_vec())
+    }
+}
+
+/// A journal seal that holds every write after the first `passing` ones until the case drops
+/// the sender it got.
+struct Gate {
+    writes: AtomicU64,
+    passing: u64,
+    entered: mpsc::UnboundedSender<()>,
+    release: Mutex<std_mpsc::Receiver<()>>,
+}
+
+impl Gate {
+    /// The seal, the word that a write is held and the sender that lets all go.
+    fn new(passing: u64) -> (Self, mpsc::UnboundedReceiver<()>, std_mpsc::Sender<()>) {
+        let (entered, writing) = mpsc::unbounded_channel();
+        let (release, released) = std_mpsc::channel();
+        let gate = Self {
+            writes: AtomicU64::new(0),
+            passing,
+            entered,
+            release: Mutex::new(released),
+        };
+        (gate, writing, release)
+    }
+}
+
+impl JournalSeal for Gate {
+    fn seal(&self, plain: &[u8]) -> Option<Vec<u8>> {
+        if self.writes.fetch_add(1, SeqCst) >= self.passing {
+            let _ = self.entered.send(());
+            let _ = lock(&self.release).recv();
+        }
         Some(plain.to_vec())
     }
 
@@ -400,7 +439,12 @@ fn again(folder: &Folder, directory: &Directory) -> App {
 
 /// Sends a command and takes events up to its answer.
 async fn answer_of(app: &mut App, action: Action) -> EventBody {
-    let request: RequestId = app.send(action);
+    let request = app.send(action);
+    answer_to(app, request).await
+}
+
+/// Takes events up to the answer of a command that was sent.
+async fn answer_to(app: &mut App, request: RequestId) -> EventBody {
     within(async {
         loop {
             let text = app.handle.recv().await.expect("the runtime is up");
@@ -445,7 +489,18 @@ fn run_over(
     keys: &Arc<TestKeys>,
     journal: &Arc<TestJournal>,
 ) -> App {
-    let net = SdkNet::direct(directory.clone()).with_rotations(folder.0.join("rotations"), Plain);
+    run_with(folder, directory, keys, journal, Plain)
+}
+
+/// [`run_over`] with a seal of the case's own.
+fn run_with(
+    folder: &Folder,
+    directory: &Directory,
+    keys: &Arc<TestKeys>,
+    journal: &Arc<TestJournal>,
+    seal: impl JournalSeal,
+) -> App {
+    let net = SdkNet::direct(directory.clone()).with_rotations(folder.0.join("rotations"), seal);
     let handle = Runtime::start(
         net,
         Arc::clone(keys),

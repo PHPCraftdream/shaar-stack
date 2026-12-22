@@ -158,6 +158,8 @@ fn touch_error_code(code: ErrorCode) -> &'static str {
         | ErrorCode::RotationRefused
         | ErrorCode::TooManyRunning
         | ErrorCode::ContactMovedAway
+        | ErrorCode::ContactHasMoved
+        | ErrorCode::ContactKeptOut
         | ErrorCode::Unsupported
         | ErrorCode::Internal => code.as_str(),
     }
@@ -210,7 +212,8 @@ fn touch_event_body(body: &EventBody) -> &'static str {
         | EventBody::ContactFollowed(_)
         | EventBody::ShareCode(_)
         | EventBody::ShareImported(_)
-        | EventBody::Error(_) => "event",
+        | EventBody::Error(_)
+        | EventBody::ContactError { .. } => "event",
     }
 }
 
@@ -333,6 +336,8 @@ fn public_types_have_no_secret_fields_by_construction() {
         ErrorCode::RotationRefused,
         ErrorCode::TooManyRunning,
         ErrorCode::ContactMovedAway,
+        ErrorCode::ContactHasMoved,
+        ErrorCode::ContactKeptOut,
         ErrorCode::Unsupported,
         ErrorCode::Internal,
     ];
@@ -554,6 +559,13 @@ fn public_types_have_no_secret_fields_by_construction() {
         Event::answer(request_id.clone(), EventBody::ShareCode(share_code_view)),
         Event::push(EventBody::ShareImported(share_imported_view)),
         Event::answer_error(request_id.clone(), ErrorCode::UnknownAddress),
+        Event::answer(
+            request_id.clone(),
+            EventBody::ContactError {
+                code: ErrorCode::ContactKeptOut,
+                contact_id: contact_id.clone(),
+            },
+        ),
         Event::push_error(ErrorCode::Internal),
     ];
     for event in &events {

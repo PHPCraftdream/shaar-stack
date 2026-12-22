@@ -1,4 +1,5 @@
 import {
+  KEPT_OUT_CODE,
   NO_ROOM_CODE,
   applyEvent,
   command,
@@ -17,6 +18,7 @@ import {
   el,
   emptyPanel,
   errorPanel,
+  isolate,
   loadingPanel,
   paint,
   peerText,
@@ -200,7 +202,8 @@ export function createRotationScreen() {
       if (getState().rotation === asked) applyEvent(event);
     }).catch((error) => {
       if (getState().rotation !== asked) return;
-      setRotation(Object.assign({}, asked, { status: 'error', error: { code: codeOf(error) } }));
+      const refused = { code: codeOf(error), contactId: error.contactId };
+      setRotation(Object.assign({}, asked, { status: 'error', error: refused }));
     });
   }
 
@@ -218,14 +221,24 @@ export function createRotationScreen() {
       if (getState().rotation === rotation) setRotation(defaultRotation(addressId));
       announce(t('rotation.started'));
     }).catch((error) => {
-      setRotationStart({ addressId, status: 'error', code: codeOf(error) });
+      setRotationStart({ addressId, status: 'error', code: codeOf(error), contactId: error.contactId });
     });
   }
 
-  function refusalPanel(code, onRetry) {
-    if (code !== NO_ROOM_CODE) return errorPanel(code, onRetry);
+  /* What the core says of a refused plan in words of its own; `contacts` names the one a
+     refusal is about. */
+  function refusalText(refused, contacts) {
+    if (refused.code === NO_ROOM_CODE) return t('rotation.no_room');
+    if (refused.code !== KEPT_OUT_CODE) return null;
+    const found = contacts.find((contact) => contact.id === refused.contactId);
+    return found && found.name ? t('rotation.kept_out', { name: isolate(found.name) }) : null;
+  }
+
+  function refusalPanel(refused, contacts, onRetry) {
+    const text = refusalText(refused, contacts);
+    if (text === null) return errorPanel(refused.code, onRetry);
     return el('div', { class: 'panel panel-error', role: 'alert' }, [
-      el('p', { class: 'panel-text error-text', text: t('rotation.no_room') }),
+      el('p', { class: 'panel-text error-text', text }),
     ]);
   }
 
@@ -436,11 +449,13 @@ export function createRotationScreen() {
       previewButton.classList.add('rotation-preview-button');
       root.appendChild(el('div', { class: 'card-actions' }, [previewButton]));
       if (previewLoading) root.appendChild(loadingPanel(t('rotation.previewing')));
-      else if (rotation.status === 'error' && rotation.error) root.appendChild(refusalPanel(rotation.error.code, () => requestPreview()));
+      else if (rotation.status === 'error' && rotation.error) {
+        root.appendChild(refusalPanel(rotation.error, contacts, () => requestPreview()));
+      }
       const refused = state.rotationStart;
       // No retry button: the user starts again from a preview.
       if (refused.status === 'error' && refused.addressId === rotation.addressId) {
-        root.appendChild(refusalPanel(refused.code));
+        root.appendChild(refusalPanel(refused, contacts));
       }
       if (rotation.preview) root.appendChild(renderPreview(contacts, rotation.preview));
       else if (rotation.status === 'idle') root.appendChild(emptyPanel(t('rotation.preview_empty')));

@@ -100,6 +100,8 @@ export const ERROR_KEYS = {
   'rotation_refused': 'error.rotation_refused',
   'too_many_running': 'error.too_many_running',
   'contact_moved_away': 'error.contact_moved_away',
+  'contact_has_moved': 'error.contact_has_moved',
+  'contact_kept_out': 'error.contact_kept_out',
   'unsupported': 'error.unsupported',
   'internal': 'error.internal',
   'timeout': 'error.timeout',

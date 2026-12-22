@@ -150,6 +150,24 @@ test('a refusal for lack of room is said in words and nothing is sent again by i
   assert.ok(!says(root, t('rotation.no_room')));
 });
 
+test('a contact who is kept out is named, at the preview and at the start', async (context) => {
+  const { root } = await readyToStart(context, '25');
+  const refusal = { type: 'error', code: 'contact_kept_out', contact_id: '1' };
+  const named = t('rotation.kept_out', { name: isolate('N1') });
+  byFocus(root, 'rotation:start').click();
+  await answer(lastSent('rotation_start'), refusal);
+  assert.ok(says(root, named));
+  choose(root, '2');
+  assert.ok(!says(root, named));
+  byFocus(root, 'rotation:preview').click();
+  await answer(lastSent('rotation_preview'), refusal);
+  assert.ok(says(root, named));
+  // Without a contact that is listed, the general text stands.
+  byFocus(root, 'rotation:preview').click();
+  await answer(lastSent('rotation_preview'), { type: 'error', code: 'contact_kept_out' });
+  assert.ok(says(root, t('error.contact_kept_out')));
+});
+
 test('another refusal of a start shows its own text', async (context) => {
   const { root } = await readyToStart(context, '13');
   byFocus(root, 'rotation:start').click();
@@ -188,7 +206,7 @@ test('every state of a contact has its sentence and its actions', (context) => {
     ['window_closed', 'window_closed', ['again', 'retire']],
     ['cancelled', 'cancelled', []],
     ['cut', 'retired', ['let_back']],
-    ['moved_cut', 'moved_retired', ['let_back']],
+    ['moved_cut', 'moved_retired', []],
     ['a_later_state', 'unknown', []],
   ];
   for (const [progress, phase, actions] of cases) {

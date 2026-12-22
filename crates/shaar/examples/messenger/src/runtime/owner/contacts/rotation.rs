@@ -8,7 +8,7 @@
 //! journal cannot be opened, or is missing although the model expects one, nothing is read
 //! or reconciled, the hosts admit by the model alone and the commands are refused.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::time::Duration;
 
 use shaar::{PeerKey, RotationPlan, RotatorError};
@@ -18,7 +18,7 @@ use super::super::{Env, Owner};
 use crate::bridge::ErrorCode;
 use crate::core::contacts::{Contact, ContactId};
 use crate::core::rotation::{Admission, Call, Progress, RotationFacts, reconcile};
-use crate::core::state::{AddressId, Change, Command, Model};
+use crate::core::state::{AddressId, Change, Command, CutState, Model};
 use crate::runtime::net::{Net, RotationId, Rotations, ViewChanges};
 
 /// How long the contacts have to accept a move.
@@ -152,9 +152,57 @@ impl KeyChanges {
         self.entries(has_moved).any(|entry| entry == (source, key))
     }
 
+    /// The source and key of the accepted moves of `keys` that are moves of the record on
+    /// `here`: begun there and still to be applied, or leading there. Another contact of an
+    /// address may hold one of the keys; its moves are not these.
+    fn moves_of(&self, here: PeerKey, keys: &[PeerKey]) -> Vec<(PeerKey, PeerKey)> {
+        let mut moves = Vec::new();
+        for found in &self.facts {
+            for group in &found.groups {
+                let Some(target) = group.target else {
+                    continue;
+                };
+                let taken = group.contacts.iter();
+                let taken =
+                    taken.filter(|(key, progress)| has_moved(*progress) && keys.contains(key));
+                moves.extend(taken.map(|&(key, _)| (found.source, target, key)));
+            }
+        }
+        let mut leading = BTreeSet::from([here]);
+        loop {
+            let before = leading.len();
+            for &(source, target, _) in &moves {
+                if leading.contains(&target) {
+                    leading.insert(source);
+                }
+            }
+            if leading.len() == before {
+                break;
+            }
+        }
+        let own = moves
+            .into_iter()
+            .filter(|&(source, target, _)| source == here || leading.contains(&target));
+        own.map(|(source, _, key)| (source, key)).collect()
+    }
+
+    /// Whether the rotation `id` has an entry whose cut the user lifted.
+    fn lifts(&self, id: RotationId, model: &Model) -> bool {
+        self.find(id).is_some_and(|found| {
+            let source = model
+                .addresses()
+                .find(|address| address.key() == found.source);
+            source.is_some_and(|source| {
+                let mut entries = found.groups.iter().flat_map(|group| &group.contacts);
+                entries
+                    .any(|&(key, _)| model.cut_state(source.id(), key) == Some(CutState::LetBack))
+            })
+        })
+    }
+
     /// The keys that the journal records as cut from `source`: its attach leaves them out
     /// of a start.
-    fn recorded_cuts(&self, source: PeerKey) -> Vec<PeerKey> {
+    pub(super) fn recorded_cuts(&self, source: PeerKey) -> Vec<PeerKey> {
         self.entries(was_cut)
             .filter(|entry| entry.0 == source)
             .map(|entry| entry.1)
@@ -171,23 +219,35 @@ fn later(delay: &mut Duration) -> Instant {
 /// One call of the journal, with what it takes.
 enum Work {
     Cancel(RotationId, Vec<PeerKey>),
-    Cut(RotationId, PeerKey),
+    /// With the address of the source, when the model has it.
+    Cut(RotationId, PeerKey, Option<AddressId>),
     Forget(RotationId),
     Reoffer(RotationPlan, Vec<(RotationId, PeerKey)>),
 }
 
-/// Makes the calls in their order; gives the ones that failed and the rotations begun.
-async fn run(journal: Rotations, work: Vec<(Call, Work)>) -> (Vec<Call>, Vec<RotationId>) {
-    let mut failed = Vec::new();
-    let mut begun = Vec::new();
+/// What a batch of calls did.
+#[derive(Default)]
+struct Ran {
+    failed: Vec<Call>,
+    begun: Vec<RotationId>,
+    /// The cuts that were asked, each with its source address.
+    cut: Vec<(AddressId, PeerKey)>,
+}
+
+/// Makes the calls in their order.
+async fn run(journal: Rotations, work: Vec<(Call, Work)>) -> Ran {
+    let mut ran = Ran::default();
     for (call, work) in work {
         let done = match work {
             Work::Cancel(id, contacts) => journal.cancel(id, &contacts).await.map(drop),
-            Work::Cut(id, contact) => journal.cut(id, contact).await,
+            Work::Cut(id, contact, source) => {
+                ran.cut.extend(source.map(|source| (source, contact)));
+                journal.cut(id, contact).await
+            }
             Work::Forget(id) => journal.forget(id).await,
             Work::Reoffer(plan, replaces) => match journal.begin(plan, WINDOW).await {
                 Ok(id) => {
-                    begun.push(id);
+                    ran.begun.push(id);
                     let mut done = Ok(());
                     for (replaced, contact) in replaces {
                         done = done.and(journal.cancel(replaced, &[contact]).await.map(drop));
@@ -198,10 +258,10 @@ async fn run(journal: Rotations, work: Vec<(Call, Work)>) -> (Vec<Call>, Vec<Rot
             },
         };
         if done.is_err() {
-            failed.push(call);
+            ran.failed.push(call);
         }
     }
-    (failed, begun)
+    ran
 }
 
 impl<E: Env> Owner<E> {
@@ -270,10 +330,16 @@ impl<E: Env> Owner<E> {
         steps
             .calls
             .retain(|call| !self.changes.failed.contains(call));
-        // A cut is asked of the journal only once its mark is saved.
+        // A cut is asked of the journal only once its mark is saved, and a rotation that a
+        // let back frees is dropped only once that is saved: without it the mark would
+        // stand and nothing would be left to lift it by.
         if self.revision > self.saved {
             let count = steps.calls.len();
-            steps.calls.retain(|call| !matches!(call, Call::Cut { .. }));
+            steps.calls.retain(|call| match call {
+                Call::Cut { .. } => false,
+                Call::Forget { rotation } => !self.changes.lifts(*rotation, &self.model),
+                _ => true,
+            });
             if steps.calls.len() < count {
                 self.after_durable(self.revision, |owner: &mut Self, saved| {
                     if saved {
@@ -344,10 +410,13 @@ impl<E: Env> Owner<E> {
         let Some(keys) = keys else {
             return false;
         };
-        let left: Vec<(AddressId, PeerKey)> = self
-            .changes
-            .entries(has_moved)
-            .filter(|(_, key)| keys.contains(*key))
+        let here = self.model.contact(contact).map(Contact::address);
+        let Some(here) = here.and_then(|here| self.model.address(here)) else {
+            return false;
+        };
+        let moves = self.changes.moves_of(here.key(), keys.keys());
+        let left: Vec<(AddressId, PeerKey)> = moves
+            .into_iter()
             .filter_map(|(source, key)| {
                 let mut addresses = self.model.addresses();
                 let address = addresses.find(|address| address.key() == source)?;
@@ -364,6 +433,18 @@ impl<E: Env> Owner<E> {
         }
         self.output.rotations |= changed;
         changed
+    }
+
+    /// A cut of the journal reaches the host of its source whenever it is made, also when
+    /// the user lifted it meanwhile: such a key is taken as not given, so that the next
+    /// look admits it anew.
+    pub(super) fn after_cuts(&mut self, source: AddressId, keys: &[PeerKey]) {
+        let lifted: Vec<PeerKey> = keys
+            .iter()
+            .copied()
+            .filter(|&key| !self.model.is_cut(source, key))
+            .collect();
+        self.shut_out(source, &lifted);
     }
 
     /// The journal's attach left the keys it records as cut out of the start of the host of
@@ -411,7 +492,13 @@ impl<E: Env> Owner<E> {
     fn work(&self, call: &Call) -> Option<Work> {
         Some(match call {
             Call::Cancel { rotation, contacts } => Work::Cancel(*rotation, contacts.clone()),
-            Call::Cut { rotation, contact } => Work::Cut(*rotation, *contact),
+            Call::Cut { rotation, contact } => {
+                let source = self.changes.find(*rotation).and_then(|found| {
+                    let mut addresses = self.model.addresses();
+                    addresses.find(|address| address.key() == found.source)
+                });
+                Work::Cut(*rotation, *contact, source.map(|source| source.id()))
+            }
             Call::Forget { rotation } => Work::Forget(*rotation),
             Call::Reoffer {
                 contact,
@@ -421,9 +508,9 @@ impl<E: Env> Owner<E> {
         })
     }
 
-    fn calls_made(&mut self, done: Option<(Vec<Call>, Vec<RotationId>)>) {
+    fn calls_made(&mut self, done: Option<Ran>) {
         self.changes.calling = false;
-        let Some((failed, begun)) = done else {
+        let Some(Ran { failed, begun, cut }) = done else {
             // The batch panicked: looked at again after a pause, not at once.
             self.changes.call_due = Some(later(&mut self.changes.call_delay));
             return self.output.error(ErrorCode::Internal);
@@ -433,6 +520,9 @@ impl<E: Env> Owner<E> {
         } else {
             self.changes.failed.extend(failed);
             self.changes.call_due = Some(later(&mut self.changes.call_delay));
+        }
+        for (address, key) in cut {
+            self.after_cuts(address, &[key]);
         }
         self.rotations_changed();
         for id in begun {

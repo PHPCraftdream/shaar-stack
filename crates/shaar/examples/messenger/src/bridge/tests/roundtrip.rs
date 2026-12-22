@@ -515,6 +515,20 @@ fn round_trips_the_events_of_a_key_change() {
 }
 
 #[test]
+fn an_error_about_a_contact_names_it() {
+    let event = Event::answer(
+        request_id(),
+        EventBody::ContactError {
+            code: ErrorCode::ContactKeptOut,
+            contact_id: contact_id(),
+        },
+    );
+    let expected = r#"{"id":"r1","type":"error","code":"contact_kept_out","contact_id":"c1"}"#;
+    assert_eq!(encode_event(&event).unwrap(), expected);
+    assert_eq!(decode_event(expected).unwrap(), event);
+}
+
+#[test]
 fn round_trips_every_message_state_of_the_update_event() {
     let states = [
         (MessageState::Queued, "queued"),
@@ -548,6 +562,8 @@ fn round_trips_the_codes_of_the_runtime() {
         (ErrorCode::StartFailed, "start_failed"),
         (ErrorCode::TooManyRunning, "too_many_running"),
         (ErrorCode::ContactMovedAway, "contact_moved_away"),
+        (ErrorCode::ContactHasMoved, "contact_has_moved"),
+        (ErrorCode::ContactKeptOut, "contact_kept_out"),
     ];
     for (code, text) in codes {
         let answered = format!(r#"{{"id":"r1","type":"error","code":"{text}"}}"#);

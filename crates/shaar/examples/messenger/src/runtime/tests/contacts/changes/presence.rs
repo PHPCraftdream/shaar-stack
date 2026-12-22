@@ -12,7 +12,9 @@ use super::{
     Offers, Scene, accept_move, again, done, left, moved, offer_to, offered, redirecting, refusal,
     rotation_start, run_over, running, served_by, until,
 };
-use crate::bridge::{Action, AddressId, AddressState, ErrorCode, EventBody, Grouping};
+use crate::bridge::{
+    Action, AddressId, AddressState, ErrorCode, EventBody, Grouping, RotationProgress,
+};
 use crate::core::contacts::{self, TrustState};
 use crate::core::state::{self, RunState};
 use crate::runtime::net::Directory;
@@ -21,6 +23,16 @@ use crate::runtime::net::Directory;
 fn shows(body: &EventBody, id: &AddressId, state: AddressState) -> bool {
     matches!(body, EventBody::Addresses(view)
         if view.addresses.iter().any(|found| found.id == *id && found.state == state))
+}
+
+/// Whether the changes show an open offer.
+fn has_offer(body: &EventBody) -> bool {
+    let EventBody::Rotations(view) = body else {
+        return false;
+    };
+    let groups = view.items.iter().flat_map(|item| &item.groups);
+    let mut members = groups.flat_map(|group| &group.contacts);
+    members.any(|member| member.progress == RotationProgress::Offered)
 }
 
 /// Asks until the offer is there: a call that opens the way may still run.
@@ -90,8 +102,14 @@ async fn a_paused_or_stopped_target_is_offered_once_it_runs() {
         let [source, target] = begun(&folder, contact, 2, wanted).await;
         let directory = Directory::default();
         let mut app = again(&folder, &directory);
+        // Its host has to be there before it can be resumed.
+        let held = match wanted {
+            RunState::Paused => AddressState::Paused,
+            _ => AddressState::Stopped,
+        };
         until(&mut app, |body| {
             shows(body, &page_address(1), AddressState::Serving)
+                && shows(body, &page_address(2), held)
         })
         .await;
         let peer = raw_peer(case, 11, source).await;
@@ -113,11 +131,18 @@ async fn a_paused_or_stopped_source_keeps_its_offers() {
     let [source, target] = begun(&folder, contact, 1, RunState::Paused).await;
     let directory = Directory::default();
     let mut app = again(&folder, &directory);
-    offered(&mut app, 1).await;
+    let home = page_address(1);
+    // The offer is recorded and the paused host is there, in either order.
+    let (mut paused, mut open) = (false, false);
+    until(&mut app, |body| {
+        paused |= shows(body, &home, AddressState::Paused);
+        open |= has_offer(body);
+        paused && open
+    })
+    .await;
     let peer = raw_peer(133, 11, source).await;
     let asked = within(peer.ask_rotation(dialed(&directory, source))).await;
     assert!(asked.is_err(), "a paused address takes no question");
-    let home = page_address(1);
     let resume = Action::AddressResume {
         address_id: home.clone(),
     };

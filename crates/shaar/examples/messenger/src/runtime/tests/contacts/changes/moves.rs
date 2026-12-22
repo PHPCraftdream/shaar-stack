@@ -1,19 +1,19 @@
 //! A key change of the running program: who moves where, what goes with them, and what a
 //! shutdown in the middle leaves.
 
-use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
-use std::sync::{Arc, Mutex, mpsc as std_mpsc};
+use std::sync::Arc;
+use std::sync::atomic::Ordering::SeqCst;
 
-use shaar::{JournalSeal, PeerKey};
+use shaar::PeerKey;
 use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
 
-use super::super::super::{App, Node, TestJournal, TestKeys, identity, key, lock, start, within};
+use super::super::super::{Node, TestJournal, TestKeys, identity, key, start, within};
 use super::super::rotation::{Folder, WINDOW, dialed, free, gone, opened, plan, raw_peer};
 use super::super::{decoded, named, page_address, page_contact, put, saved};
 use super::{
-    Plain, Scene, accept_move, all_serving, page, redirecting, rotation_start, run_over, running,
-    served_by, until,
+    Gate, Plain, Scene, accept_move, all_serving, page, redirecting, rotation_start, run_over,
+    run_with, running, served_by, until,
 };
 use crate::bridge::{
     self, Action, Command, ErrorCode, EventBody, Grouping, MessageState, RequestId,
@@ -23,9 +23,8 @@ use crate::core::DisplayName;
 use crate::core::contacts::{KeyLabel, TrustState};
 use crate::core::proto::{self, Conversation, ConversationEvent, DriverCommand, drive};
 use crate::core::state::{self, Model};
-use crate::runtime::Runtime;
 use crate::runtime::data::Journal as _;
-use crate::runtime::data::{MemoryClock, MemoryPicker, Record};
+use crate::runtime::data::Record;
 use crate::runtime::net::{Directory, SdkNet};
 use crate::runtime::owner::probe::Bench;
 
@@ -264,27 +263,6 @@ async fn a_contact_that_dials_before_its_move_is_applied_is_not_turned_away() {
     within(rotations.close()).await;
 }
 
-/// Holds every write after the first until the case drops the other end.
-struct Gate {
-    writes: AtomicU64,
-    entered: mpsc::UnboundedSender<()>,
-    release: Mutex<std_mpsc::Receiver<()>>,
-}
-
-impl JournalSeal for Gate {
-    fn seal(&self, plain: &[u8]) -> Option<Vec<u8>> {
-        if self.writes.fetch_add(1, SeqCst) > 0 {
-            let _ = self.entered.send(());
-            let _ = lock(&self.release).recv();
-        }
-        Some(plain.to_vec())
-    }
-
-    fn open(&self, sealed: &[u8]) -> Option<Vec<u8>> {
-        Some(sealed.to_vec())
-    }
-}
-
 #[tokio::test]
 async fn a_shutdown_during_an_advance_ends_cleanly() {
     let folder = Folder::new();
@@ -298,29 +276,9 @@ async fn a_shutdown_during_an_advance_ends_cleanly() {
     })
     .await;
     let source = PeerKey::of(&own[0]);
-    let (entered, mut writing) = mpsc::unbounded_channel();
-    let (release, released) = std_mpsc::channel::<()>();
-    let gate = Gate {
-        writes: AtomicU64::new(0),
-        entered,
-        release: Mutex::new(released),
-    };
-    let file = folder.0.join("rotations");
-    let lock_file = file.with_file_name("rotations.lock");
-    let net = SdkNet::direct(directory.clone()).with_rotations(file, gate);
-    let handle = Runtime::start(
-        net,
-        Arc::clone(&keys),
-        Arc::clone(&journal),
-        MemoryPicker::default(),
-        MemoryClock::default(),
-    );
-    let mut app = App {
-        handle,
-        keys,
-        journal,
-        sent: 0,
-    };
+    let (gate, mut writing, release) = Gate::new(1);
+    let lock_file = folder.0.join("rotations.lock");
+    let mut app = run_with(&folder, &directory, &keys, &journal, gate);
     app.send(Action::PageReady);
     until(&mut app, |body| all_serving(body, 1)).await;
     let peer = raw_peer(106, 11, source).await;

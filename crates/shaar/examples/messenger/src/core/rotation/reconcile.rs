@@ -6,9 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use shaar::PeerKey;
 
-use super::{Progress, Records, RotationFacts, RotationId, own_addresses};
+use super::{Admission, Progress, Records, RotationFacts, RotationId, own_addresses};
 use crate::core::contacts::{ContactId, ContactPhase, MAX_CONTACTS_PER_ADDRESS, TrustState};
-use crate::core::state::{AddressId, Command, Model};
+use crate::core::state::{AddressId, Command, CutState, Model};
 
 /// One call the `Rotator` still needs.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -98,6 +98,7 @@ struct Seen {
 pub fn reconcile(model: &Model, rotations: &[RotationFacts], starting: &[PeerKey]) -> Steps {
     let own = own_addresses(model);
     let records = Records::of(model);
+    let admission = Admission::new(model, rotations);
     let mut seen: BTreeMap<ContactId, Seen> = BTreeMap::new();
     let mut cancels: BTreeMap<RotationId, BTreeSet<PeerKey>> = BTreeMap::new();
     let started = |rotation: &RotationFacts| {
@@ -114,13 +115,22 @@ pub fn reconcile(model: &Model, rotations: &[RotationFacts], starting: &[PeerKey
         let Some(&source) = own.get(&rotation.source) else {
             continue;
         };
-        for &(key, progress) in rotation.groups.iter().flat_map(|group| &group.contacts) {
+        let entries = rotation.groups.iter().flat_map(|group| {
+            group
+                .contacts
+                .iter()
+                .map(move |entry| (group.target, entry))
+        });
+        for (target, &(key, progress)) in entries {
             // A move of a contact that is blocked or gone by now is cut from the old
-            // address: the acceptance overtook the cancel.
-            let abandoned = progress == Progress::Moved
-                && records
-                    .holding(key)
-                    .all(|record| record.trust() == TrustState::Blocked);
+            // address: the acceptance overtook the cancel. Only the records that this
+            // move concerns are asked, not another contact that holds the key.
+            let abandoned = progress == Progress::Moved && {
+                let here = records.get(source, key).into_iter();
+                let on = target.into_iter();
+                let mut concerned = here.chain(on.flat_map(|to| admission.moved_on(to, key)));
+                concerned.all(|record| record.trust() == TrustState::Blocked)
+            };
             if !(matches!(progress, Progress::Cut | Progress::MovedCut) || abandoned)
                 || model.cut_state(source, key).is_some()
                 || marking.contains(&(key, source))
@@ -309,19 +319,30 @@ pub fn reconcile(model: &Model, rotations: &[RotationFacts], starting: &[PeerKey
         }
     }
     // Nothing is worth remembering of a removed source, or of entries that are all cancelled
-    // and that no cut keeps: the user may still let a cut contact back.
+    // and that no cut keeps: the user may still let a cut contact back. One that was let
+    // back holds its key as cut in the journal, which would refuse it every later change:
+    // its rotation is dropped once no other entry is worth remembering either.
     let forgets: Vec<Call> = rotations
         .iter()
         .filter(|rotation| {
             let cancelled = cancels.get(&rotation.id);
-            let mut entries = rotation.groups.iter().flat_map(|group| &group.contacts);
+            let entries = || rotation.groups.iter().flat_map(|group| &group.contacts);
             let source = own.get(&rotation.source).copied();
             !started(rotation)
                 && source.is_none_or(|source| {
-                    entries.all(|(key, progress)| {
-                        !marked(source, *key)
-                            && (*progress == Progress::Cancelled
-                                || cancelled.is_some_and(|keys| keys.contains(key)))
+                    let lifted =
+                        |key: PeerKey| model.cut_state(source, key) == Some(CutState::LetBack);
+                    let freed =
+                        entries().any(|&(key, progress)| progress == Progress::Cut && lifted(key));
+                    entries().all(|&(key, progress)| {
+                        !marked(source, key)
+                            && match progress {
+                                Progress::Cancelled => true,
+                                Progress::Cut => lifted(key),
+                                // Its offer ran out: nothing of it is lost with a let back.
+                                Progress::WindowClosed if freed => true,
+                                _ => cancelled.is_some_and(|keys| keys.contains(&key)),
+                            }
                     })
                 })
         })

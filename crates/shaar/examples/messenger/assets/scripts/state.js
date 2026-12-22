@@ -9,6 +9,7 @@ export const rotationIntent = {
   letBack: (addressId, contactId) => ({ cmd: 'rotation_let_back', address_id: addressId, contact_id: contactId }),
 };
 export const NO_ROOM_CODE = 'too_many_running';
+export const KEPT_OUT_CODE = 'contact_kept_out';
 const PHASES = {
   planned: 'preparing',
   offered: 'offered',

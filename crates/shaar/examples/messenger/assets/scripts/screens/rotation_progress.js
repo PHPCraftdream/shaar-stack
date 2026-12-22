@@ -18,8 +18,8 @@ const ACTIONS = {
   offered: ['cancel', 'retire'],
   window_closed: ['again', 'retire'],
   moved: ['retire'],
+  // A contact that had moved is not let back: the old address has nothing to give it.
   retired: ['let_back'],
-  moved_retired: ['let_back'],
 };
 
 function formatDate(seconds) {

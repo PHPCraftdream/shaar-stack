@@ -14,8 +14,8 @@ use super::super::rotation::{
 };
 use super::super::{page_address, page_contact, put, saved};
 use super::{
-    accept_move, again, all_serving, host, left, moved, offered, redirecting, refused_by, run_over,
-    running, served_by, until,
+    Gate, accept_move, again, all_serving, host, left, moved, offered, redirecting, refused_by,
+    run_over, run_with, running, served_by, until,
 };
 use crate::bridge::{Action, ContactState, ErrorCode, EventBody, Grouping};
 use crate::core::contacts::TrustState;
@@ -200,6 +200,40 @@ async fn a_move_that_only_the_journal_has_is_made_at_the_start_and_told_again() 
     drop(served_by(&peer, dialed(&directory, target)).await);
     refused_by(&peer, dialed(&directory, source)).await;
     gone(peer).await;
+    within(app.handle.shutdown()).await;
+}
+
+/// The model expects a journal only once it is saved with the addresses of a first change:
+/// a run that breaks off while the journal writes its first record leaves none expected.
+#[tokio::test]
+async fn no_journal_is_expected_while_its_first_record_is_being_written() {
+    let folder = Folder::new();
+    let keys = Arc::<TestKeys>::default();
+    let journal = Arc::<TestJournal>::default();
+    let contact = key(117, 11);
+    saved(&keys, &journal, 1, |model| {
+        put(model, 1, contact, TrustState::Accepted);
+        running(model, 1);
+    })
+    .await;
+    let (gate, mut writing, release) = Gate::new(0);
+    let mut app = run_with(&folder, &Directory::default(), &keys, &journal, gate);
+    app.send(Action::PageReady);
+    until(&mut app, |body| all_serving(body, 1)).await;
+    app.send(Action::RotationStart {
+        address_id: page_address(1),
+        chosen: vec![page_contact(1)],
+        grouping: Grouping::PerContact,
+    });
+    within(writing.recv()).await.expect("the write began");
+    let model = journal.saved().await.model.expect("a model is saved");
+    assert!(!model.rotations_expected);
+    assert_eq!(model.addresses.len(), 1);
+    drop(release);
+    offered(&mut app, 1).await;
+    let model = journal.saved().await.model.expect("a model is saved");
+    assert!(model.rotations_expected);
+    assert_eq!(model.addresses.len(), 2);
     within(app.handle.shutdown()).await;
 }
 

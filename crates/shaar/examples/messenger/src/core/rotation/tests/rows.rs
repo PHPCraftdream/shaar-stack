@@ -120,6 +120,38 @@ const MOVED: (u64, ContactPhase) = (TARGET, ContactPhase::Active);
 const STAYS: (u64, ContactPhase) = (SOURCE, ContactPhase::Active);
 
 #[test]
+fn a_rotation_whose_cut_was_lifted_is_dropped_unless_something_else_is_kept() {
+    let cases = [
+        (Progress::Cancelled, true),
+        (Progress::WindowClosed, true),
+        (Progress::Cut, false),
+        (Progress::Moved, false),
+        (Progress::MovedCut, false),
+    ];
+    for (other, dropped) in cases {
+        let mut model = one_contact();
+        add_accepted(&mut model, SOURCE, 2, 2);
+        let address = at(SOURCE);
+        step(&mut model, mark(1));
+        step(
+            &mut model,
+            Command::LetBack {
+                address,
+                key: key(1),
+            },
+        );
+        let entries = [(1, Progress::Cut), (2, other)];
+        let mut rotations = vec![rotation(1, SOURCE, TARGET, &entries)];
+        let found = run(&mut model, &mut rotations);
+        assert_eq!(found.calls.contains(&forget(1)), dropped, "{other:?}");
+    }
+    // While the mark stands the rotation is what lets the user lift it.
+    let mut model = one_contact();
+    let mut rotations = vec![rotation(1, SOURCE, TARGET, &[(1, Progress::Cut)])];
+    assert!(!run(&mut model, &mut rotations).calls.contains(&forget(1)));
+}
+
+#[test]
 fn a_blocked_removed_or_unaccepted_contact_is_cancelled() {
     for progress in [Progress::Planned, Progress::Offered] {
         let mut blocked = one_contact();
@@ -150,6 +182,16 @@ fn a_move_of_a_blocked_or_removed_contact_is_cut_and_not_made() {
         };
         assert_eq!(found, steps(vec![mark(1)], vec![cut]));
     }
+    // Another contact of an address holds the same key and is not asked: the move is one of
+    // the blocked record.
+    let mut model = with_addresses(&[SOURCE, TARGET, THIRD]);
+    add_accepted(&mut model, SOURCE, 1, 1);
+    set_trust(&mut model, 1, TrustState::Blocked);
+    add_accepted(&mut model, THIRD, 2, 1);
+    let mut rotations = vec![rotation(1, SOURCE, TARGET, &[(1, Progress::Moved)])];
+    let found = settle(&mut model, &mut rotations);
+    assert_eq!(found.commands, [mark(1)]);
+    assert_eq!(model.contact(cid(2)).unwrap().address(), at(THIRD));
     // What the user let back stays so.
     let mut model = one_contact();
     set_trust(&mut model, 1, TrustState::Blocked);

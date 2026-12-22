@@ -139,6 +139,13 @@ impl Output {
         self.reply(ticket, Reply::Body(EventBody::Error(code)));
     }
 
+    /// Refuses a command because of one contact, which the answer names.
+    pub(super) fn refuse_contact(&mut self, ticket: Ticket, code: ErrorCode, contact: ContactId) {
+        let contact_id = contact.into();
+        let body = EventBody::ContactError { code, contact_id };
+        self.reply(ticket, Reply::Body(body));
+    }
+
     /// Queues an error without a request id.
     pub(super) fn error(&mut self, code: ErrorCode) {
         if self.errors.len() < MAX_QUEUED_ERRORS && !self.errors.contains(&code) {

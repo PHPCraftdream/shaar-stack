@@ -142,7 +142,11 @@ impl<'a> Admission<'a> {
 
     /// The records holding `key` that are where a move to `target` led: on `target`, or
     /// further on by moves of keys that the record itself holds.
-    fn moved_on(&self, target: PeerKey, key: PeerKey) -> impl Iterator<Item = &'a Contact> {
+    pub(super) fn moved_on(
+        &self,
+        target: PeerKey,
+        key: PeerKey,
+    ) -> impl Iterator<Item = &'a Contact> {
         self.records.holding(key).filter(move |record| {
             self.model
                 .address(record.address())

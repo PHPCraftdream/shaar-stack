@@ -113,6 +113,11 @@ pub enum ErrorCode {
     TooManyRunning,
     /// The contact has moved away from this address to another own one.
     ContactMovedAway,
+    /// The contact has already moved to a new address: there is nothing to let back.
+    ContactHasMoved,
+    /// The contact was cut from this address in a change that is still kept, so it takes
+    /// part in no other one from there.
+    ContactKeptOut,
     /// The core does not support the requested operation yet.
     Unsupported,
     /// The core failed without a detail that may cross the bridge.
@@ -149,6 +154,8 @@ impl ErrorCode {
             Self::RotationRefused => "rotation_refused",
             Self::TooManyRunning => "too_many_running",
             Self::ContactMovedAway => "contact_moved_away",
+            Self::ContactHasMoved => "contact_has_moved",
+            Self::ContactKeptOut => "contact_kept_out",
             Self::Unsupported => "unsupported",
             Self::Internal => "internal",
         }
@@ -183,6 +190,8 @@ impl ErrorCode {
             "rotation_refused" => Some(Self::RotationRefused),
             "too_many_running" => Some(Self::TooManyRunning),
             "contact_moved_away" => Some(Self::ContactMovedAway),
+            "contact_has_moved" => Some(Self::ContactHasMoved),
+            "contact_kept_out" => Some(Self::ContactKeptOut),
             "unsupported" => Some(Self::Unsupported),
             "internal" => Some(Self::Internal),
             _ => None,

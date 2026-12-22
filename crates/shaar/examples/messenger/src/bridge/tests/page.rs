@@ -307,7 +307,7 @@ fn every_error_code_has_a_text() {
             .clone()
             .all(|code| ErrorCode::from_code(code).is_some())
     );
-    assert_eq!(codes.count(), 28, "one text for each code of the bridge");
+    assert_eq!(codes.count(), 30, "one text for each code of the bridge");
 }
 
 #[test]

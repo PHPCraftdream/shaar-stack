@@ -2,10 +2,10 @@
 //! from the old address, and one let back.
 //!
 //! A cut is a mark in the model first: the hosts follow it at once, and the journal is asked
-//! only when it is saved. A contact is let back by lifting the mark. The journal goes on
-//! recording the cut, and its attach leaves the key out of every later start, so the owner
-//! allows it again on each host that comes up. Forgetting the rotation instead would also
-//! drop what it keeps of the other contacts, and only a finished one can be forgotten.
+//! only when it is saved. A contact that has not moved is let back by lifting the mark. While
+//! the journal records the cut, its attach leaves the key out of every start, so the owner
+//! allows it again on each host that comes up. The rotation is dropped once nothing else in
+//! it is worth remembering; until then the journal begins no other change with that key.
 
 use shaar::{PeerKey, RotatorError};
 
@@ -154,9 +154,20 @@ impl<E: Env> Owner<E> {
             let Some(journal) = journal else {
                 return owner.output.fail(ticket, ErrorCode::Internal);
             };
+            // One let back meanwhile is not cut.
+            let cut: Vec<PeerKey> = member
+                .entries
+                .iter()
+                .map(|&(key, _)| key)
+                .filter(|&key| owner.model.is_cut(address, key))
+                .collect();
+            if cut.is_empty() {
+                return owner.change_ended(ticket, Ok(()));
+            }
+            let asked = cut.clone();
             owner.spawn_or(
                 async move {
-                    for (key, _) in member.entries {
+                    for key in asked {
                         match journal.cut(id, key).await {
                             // Never offered: there is nothing to cut, only to withdraw.
                             Err(RotatorError::NotOffered) => {
@@ -168,7 +179,11 @@ impl<E: Env> Owner<E> {
                     Ok::<(), RotatorError>(())
                 },
                 || Err(RotatorError::Closed),
-                move |owner: &mut Self, done| owner.change_ended(ticket, done),
+                move |owner: &mut Self, done| {
+                    // Or let back while the call ran.
+                    owner.after_cuts(address, &cut);
+                    owner.change_ended(ticket, done);
+                },
             );
         });
     }
@@ -216,6 +231,14 @@ impl<E: Env> Owner<E> {
             .model
             .contact(contact)
             .ok_or(ErrorCode::UnknownContact)?;
+        // The journal holds no move for a key that was cut after it: nothing would be given
+        // back to a contact that has moved.
+        let source = self.model.address(address).map(|found| found.key());
+        let keys = record.keys().keys();
+        if source.is_some_and(|source| keys.iter().any(|&key| self.changes.moved_from(source, key)))
+        {
+            return Err(ErrorCode::ContactHasMoved);
+        }
         let cut: Vec<PeerKey> = record
             .keys()
             .keys()

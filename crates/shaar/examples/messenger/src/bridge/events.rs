@@ -52,6 +52,11 @@ pub enum EventBody {
     ShareImported(ShareImportedView),
     /// A typed error with a stable code and no internals.
     Error(ErrorCode),
+    /// A typed error about one contact, on the wire an `error` that names it.
+    ContactError {
+        code: ErrorCode,
+        contact_id: ContactId,
+    },
 }
 
 impl Event {
@@ -147,6 +152,11 @@ impl Serialize for Event {
             EventBody::Error(code) => {
                 map.serialize_entry("type", "error")?;
                 map.serialize_entry("code", code)?;
+            }
+            EventBody::ContactError { code, contact_id } => {
+                map.serialize_entry("type", "error")?;
+                map.serialize_entry("code", code)?;
+                map.serialize_entry("contact_id", contact_id)?;
             }
         }
         map.end()
@@ -259,10 +269,16 @@ pub(crate) fn event_from_wire(value: WireValue) -> Result<Event, ErrorCode> {
             EventBody::ShareImported(ShareImportedView { code, fingerprint })
         }
         "error" => {
-            fields.deny_unknown(&["code"])?;
+            fields.deny_unknown(&["code", "contact_id"])?;
             let code = ErrorCode::from_code(&fields.take_string("code")?)
                 .ok_or(ErrorCode::InvalidField)?;
-            EventBody::Error(code)
+            match fields.take("contact_id") {
+                None => EventBody::Error(code),
+                Some(value) => EventBody::ContactError {
+                    code,
+                    contact_id: ContactId::from_string(string_item(value)?)?,
+                },
+            }
         }
         _ => return Err(ErrorCode::UnknownEvent),
     };
@@ -496,7 +512,8 @@ pub(crate) fn validate_event(event: &Event) -> Result<(), ErrorCode> {
         | EventBody::MessageState(_)
         | EventBody::ShareCode(_)
         | EventBody::ShareImported(_)
-        | EventBody::Error(_) => {}
+        | EventBody::Error(_)
+        | EventBody::ContactError { .. } => {}
     }
     Ok(())
 }
