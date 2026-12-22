@@ -21,9 +21,7 @@ use crate::path::PathKind;
 use crate::startup::facade::{ProgramBudget, ServerBudget};
 use crate::startup::role::StreamHandler;
 use crate::startup::role::server::dispatch::{Dispatcher, ServicePlan};
-use crate::startup::role::server_close::{
-    spawn_session, spawn_session_forced_path_loss_for_tests,
-};
+use crate::startup::role::server_close::{spawn_session, spawn_session_forced_path_loss_for_tests};
 
 use super::helpers::{
     WAIT, bound, dialed, dispatch_one, marked, session_exchange, udp_socket, wait_until,
@@ -633,7 +631,9 @@ async fn removing_the_key_of_a_live_hit_session_parks_no_resume() {
         .expect("the live hit answers in time")
         .expect("the live hit serves");
     assert_eq!(served.as_slice(), b"pong:live");
-    allow.remove(client_key, true).expect("the removal succeeds");
+    allow
+        .remove(client_key, true)
+        .expect("the removal succeeds");
     let (kind, outcome) = timeout(WAIT, serving.join_next())
         .await
         .expect("the task ends without waiting for a resume")
