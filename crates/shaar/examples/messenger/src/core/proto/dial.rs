@@ -32,10 +32,10 @@ pub trait Dialer {
     type Stream;
 
     /// Opens one stream to `key`; dropping the future abandons the open.
-    fn open(&self, key: PeerKey) -> impl Future<Output = Result<Self::Stream, SdkError>>;
+    fn open(&self, key: PeerKey) -> impl Future<Output = Result<Self::Stream, SdkError>> + Send;
 
     /// Releases what an open of `key` left behind. It cuts streams opened to that key.
-    fn release(&self, key: PeerKey) -> impl Future<Output = Result<(), SdkError>>;
+    fn release(&self, key: PeerKey) -> impl Future<Output = Result<(), SdkError>> + Send;
 }
 
 /// Key-only targets: only a composed [`Peer`] accepts them.
