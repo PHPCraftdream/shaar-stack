@@ -1,10 +1,15 @@
-//! `PeerKey` and `AllowList`: encodings, bounds and the allowlist file contract.
+//! `PeerKey`, `AllowList` and the destination limit of a `Peer`: encodings, bounds and the
+//! allowlist file contract.
 
 use libp2p_identity::PeerId;
+use tokio::time::timeout;
 
+use super::direct::{WAIT, fresh_identity, loopback, server_builder, server_builder_for};
 use super::{FixtureDir, identity};
+use crate::identity::Identity;
 use crate::startup::facade::peers::{MAX_BYTES, MAX_ENTRIES};
-use crate::startup::facade::{AllowList, AllowListError, KeyError, PeerKey};
+use crate::startup::facade::{AllowList, AllowListError, KeyError, PeerKey, SdkError};
+use shaar::{HARD_PEER_LIMIT, MAX_PEERS, Peer, PeerError, PeerTarget};
 
 // RFC 8032 section 7.1 test-vector 1 public key.
 const RFC_HEX: &str = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
@@ -100,6 +105,7 @@ fn an_invalid_line_is_named_by_its_number_without_the_key_text() {
 fn entry_and_byte_bounds_are_inclusive() {
     let keys: Vec<PeerKey> = (0..=255u8).map(key).collect();
     assert_eq!(keys.len(), MAX_ENTRIES);
+    assert_eq!(AllowList::MAX_ENTRIES, MAX_ENTRIES);
     let lines: Vec<String> = keys.iter().map(ToString::to_string).collect();
     let text = lines.join(
         "
@@ -300,4 +306,120 @@ async fn the_allow_command_lists_adds_and_removes_through_the_file() {
         .await
         .unwrap_err();
     assert_eq!(missing, "could not read allowlist");
+}
+
+/// Registers `limit` destinations and checks that one more is refused with that limit.
+fn assert_holds(peer: &Peer, limit: usize) {
+    let count = u8::try_from(limit).expect("a small limit");
+    for seed in 0..count {
+        peer.reserve_destination(key(seed))
+            .expect("a place below the limit");
+    }
+    let refused = peer.reserve_destination(key(count));
+    assert!(
+        matches!(
+            refused,
+            Err(SdkError::Peer(PeerError::LimitReached { limit: reported })) if reported == limit
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(peer.destination_count(), limit);
+}
+
+async fn joined(mut peer: Peer) {
+    timeout(WAIT, peer.wait())
+        .await
+        .expect("the Peer stops in time")
+        .expect("the Peer stops cleanly");
+}
+
+#[tokio::test]
+async fn a_peer_started_without_a_limit_holds_sixteen_destinations() {
+    assert_eq!(MAX_PEERS, 16);
+    let server = server_builder().build().expect("the Server builds");
+    let peer = timeout(WAIT, Peer::start(server))
+        .await
+        .expect("the Peer starts in time")
+        .expect("the Peer starts");
+    assert_holds(&peer, MAX_PEERS);
+    joined(peer).await;
+}
+
+#[tokio::test]
+async fn a_peer_holds_the_chosen_number_of_destinations_up_to_the_hard_limit() {
+    assert_eq!(HARD_PEER_LIMIT, 32);
+    for limit in [MAX_PEERS + 1, HARD_PEER_LIMIT] {
+        let server = server_builder().build().expect("the Server builds");
+        let peer = timeout(WAIT, Peer::start_with_limit(server, limit))
+            .await
+            .expect("the Peer starts in time")
+            .expect("the Peer starts");
+        assert_holds(&peer, limit);
+        joined(peer).await;
+    }
+}
+
+#[tokio::test]
+async fn a_full_peer_refuses_a_second_key_until_the_first_is_forgotten() {
+    let server = server_builder().build().expect("the Server builds");
+    let peer = timeout(WAIT, Peer::start_with_limit(server, 1))
+        .await
+        .expect("the Peer starts in time")
+        .expect("the Peer starts");
+    let (first, second) = (key(1), key(2));
+    peer.reserve_destination(first).expect("the one place");
+    peer.reserve_destination(first)
+        .expect("a registered key takes no further place");
+    // Refused at registration: the address is never dialed.
+    let target = PeerTarget::direct(second, loopback());
+    let refused = timeout(WAIT, peer.connect(target))
+        .await
+        .expect("the refusal needs no network");
+    assert!(
+        matches!(
+            refused,
+            Err(SdkError::Peer(PeerError::LimitReached { limit: 1 }))
+        ),
+        "{refused:?}"
+    );
+    assert!(peer.forget(first).await.expect("the lane is forgotten"));
+    peer.reserve_destination(second).expect("the freed place");
+    assert_eq!(peer.destination_count(), 1);
+    joined(peer).await;
+}
+
+/// Both values outside the range answer `Setup` for a Server of `own`.
+async fn assert_outside_range_refused(own: &Identity) {
+    for limit in [0, HARD_PEER_LIMIT + 1] {
+        let server = server_builder_for(own.clone())
+            .build()
+            .expect("the Server builds");
+        let outcome = timeout(WAIT, Peer::start_with_limit(server, limit))
+            .await
+            .expect("the refusal is immediate");
+        assert!(
+            matches!(
+                outcome,
+                Err(SdkError::Setup("peer destination limit must be 1..=32"))
+            ),
+            "{limit}: {outcome:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_limit_outside_the_range_is_refused_before_the_key_lease() {
+    let own = fresh_identity();
+    assert_outside_range_refused(&own).await;
+    // A refused start left nothing behind: the same key starts right after.
+    let server = server_builder_for(own.clone())
+        .build()
+        .expect("the Server builds");
+    let holder = timeout(WAIT, Peer::start_with_limit(server, 1))
+        .await
+        .expect("the Peer starts in time")
+        .expect("the Peer starts");
+    // While the key is leased, a check made after the lease would answer `KeyInUse`.
+    assert_outside_range_refused(&own).await;
+    joined(holder).await;
 }

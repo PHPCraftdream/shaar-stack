@@ -56,7 +56,7 @@ use super::attached::AttachedClient;
 pub use super::lane::PeerError;
 use super::lane::{
     Claim, LANE_QUEUE, Lane, LaneClient, LaneHandle, Lanes, lookup, peer_down, run_lane,
-    start_client, unless_stopped,
+    start_client, unavailable_lane, unless_stopped,
 };
 use crate::identity::Identity;
 use crate::native_discovery::RecordError;
@@ -66,11 +66,16 @@ use crate::startup::facade::{OpenedStream, PeerKey, RunningServer, SdkError, Ser
 use crate::startup::role::server::dispatch::attached::AttachedStack;
 use iroh_base::EndpointId;
 
-/// The most distinct destination Clients one Peer holds.
+/// The default number of distinct destination Clients one Peer holds;
+/// [`Peer::start_with_limit`] chooses another.
 ///
 /// The limit is checked when a destination is first registered, before its
 /// Client is built or started, so reaching it performs no network I/O.
 pub const MAX_PEERS: usize = 16;
+
+/// The highest destination limit of a Peer: a live key-only destination holds at
+/// least one of the 32 session slots of the Peer's Server, so no more can be live.
+pub const HARD_PEER_LIMIT: usize = 32;
 
 /// The most rotation requests of one Peer that run at once; a further one waits. Each
 /// holds at most one connection, so a sweep over many contacts leaves the connections of
@@ -174,6 +179,20 @@ impl Peer {
     /// [`Peer::connect`]. cancel-safe: NO — startup cancellation follows
     /// [`Server::start`].
     pub async fn start(server: Server) -> Result<Self, SdkError> {
+        Self::start_with_limit(server, MAX_PEERS).await
+    }
+
+    /// [`Peer::start`] for at most `destinations` distinct destinations,
+    /// `1..=HARD_PEER_LIMIT`. A value outside that range is
+    /// [`SdkError::Setup`] before anything is bound or leased.
+    ///
+    /// Key-only destinations share the session slots of this Server with its
+    /// inbound sessions, so a high limit can leave none for inbound clients.
+    /// cancel-safe: NO — as [`Peer::start`].
+    pub async fn start_with_limit(server: Server, destinations: usize) -> Result<Self, SdkError> {
+        if !(1..=HARD_PEER_LIMIT).contains(&destinations) {
+            return Err(SdkError::Setup("peer destination limit must be 1..=32"));
+        }
         let address = server.address();
         let identity = server.identity.clone();
         let direct = server.config().network().is_none();
@@ -190,7 +209,7 @@ impl Peer {
             direct,
             server: Some(server),
             stack,
-            lanes: Mutex::new(Lanes::default()),
+            lanes: Mutex::new(Lanes::new(destinations)),
             stopping: AtomicBool::new(false),
             server_stop,
             cursor: None,
@@ -239,9 +258,9 @@ impl Peer {
     /// destination's errors stay `SdkError::Forward(..)`. A first build that
     /// fails (a lookup without a record, a failed lookup, a failed start) frees
     /// the destination slot again before the error returns, so failed dials
-    /// never exhaust [`MAX_PEERS`]; so does a dropped first build, unless
+    /// never exhaust the destination limit; so does a dropped first build, unless
     /// another call holds the same destination. A new destination
-    /// beyond [`MAX_PEERS`] is refused with [`PeerError::LimitReached`] before
+    /// beyond that limit is refused with [`PeerError::LimitReached`] before
     /// its lane starts. A stop request, through this Peer or its
     /// [`ServerControl`], refuses new opens with
     /// [`SdkError::Closed`], and an open waiting for room in a lane's bounded
@@ -556,8 +575,9 @@ impl Peer {
         if let Some(lane) = lanes.by_key.get(&key) {
             return Ok(Arc::clone(lane));
         }
-        if lanes.by_key.len() >= MAX_PEERS {
-            return Err(SdkError::Peer(PeerError::LimitReached { limit: MAX_PEERS }));
+        let limit = lanes.limit;
+        if lanes.by_key.len() >= limit {
+            return Err(SdkError::Peer(PeerError::LimitReached { limit }));
         }
         let lane = Arc::new(Lane::new());
         lanes.by_key.insert(key, Arc::clone(&lane));
@@ -656,17 +676,5 @@ impl Peer {
     #[cfg(test)]
     pub(crate) fn reserve_destination(&self, key: PeerKey) -> Result<(), SdkError> {
         self.lane(key).map(|_| ())
-    }
-}
-
-/// The error of an open whose lane handle vanished: a lane `cut` by a stopping
-/// Peer or by `forget` answers [`SdkError::Closed`]; otherwise a Direct
-/// destination is reported down and a key-only destination stays
-/// [`SdkError::Closed`].
-fn unavailable_lane(cut: bool, direct: bool) -> SdkError {
-    if !cut && direct {
-        SdkError::Peer(PeerError::PeerDown)
-    } else {
-        SdkError::Closed
     }
 }

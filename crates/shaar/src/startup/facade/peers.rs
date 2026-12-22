@@ -24,7 +24,7 @@ pub enum AllowListError {
     Read,
     /// The file or text exceeds [`MAX_BYTES`].
     TooLarge,
-    /// More than [`MAX_ENTRIES`] entries.
+    /// More than [`AllowList::MAX_ENTRIES`] entries.
     TooMany,
     /// The entry on this 1-based line (comments and blank lines count) is not a key.
     InvalidLine(usize),
@@ -50,6 +50,9 @@ pub struct AllowList {
 }
 
 impl AllowList {
+    /// Most entries a list may be built from, counted before deduplication.
+    pub const MAX_ENTRIES: usize = self::MAX_ENTRIES;
+
     /// The empty list.
     pub fn empty() -> Self {
         Self::default()
