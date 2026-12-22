@@ -925,8 +925,9 @@ answers through `RotationHost`:
   future is dropped after 60 s, or with the call, and asked again later.
   Build a new target with `contacts` in its **START list** and name them with
   `ServerBuilder::fallback_priority`, at most 16. On a target with a network, a contact
-  admitted to a running Server, and one beyond the 16, has no
-  [fallback place](#fallback-places): it reaches the new key over native QUIC only.
+  admitted to the running Server ranks last: it gets a
+  [fallback place](#fallback-places) only when one is free (see there for what a pinned relay
+  leaves out). A contact without a place reaches the new key over native QUIC only.
 
 The calls:
 
@@ -985,8 +986,9 @@ A move is the contact's consent once it is recorded. When the answer of the hook
 a retry is accepted also after the window.
 
 Limits of this version: the gate of a composed target relies on the publication of its own
-record and has not been proven on a DHT fixture; a target's contact that was admitted at run
-time is served over native QUIC only until the target restarts with it in its start list;
+record, which a CI case covers over a DHT fixture, with a failed first publish, and nothing
+covers on the public network; a target's contact without a
+[fallback place](#fallback-places) is served over native QUIC only;
 merging into an existing address is not offered as a feature (a plan may name a key, and the
 host then serves that key); no countersignature; nothing is retired automatically; a `cancel` or `cut` between `attach` and the start of the source is
 not applied to that start (the acceptance of a cancelled contact is still refused; repeat the
