@@ -1,19 +1,21 @@
-#![forbid(unsafe_code)]
 //! Loopback acceptance for the conversation protocol over the public SDK API.
+//!
+//! This is a library test so the package's CI library selection runs it.
 
 use std::time::Duration;
 
 use shaar::identity::Identity;
 use shaar::startup::facade::{Peer, PeerTarget};
 use shaar::{AllowList, Framed, PeerKey, Server, ServiceStream};
-use shaar_messenger::core::DisplayName;
-use shaar_messenger::core::proto::{
-    Conversation, ConversationEvent, DriverCommand, Frame, MAX_FRAME_BYTES, MessageId, MessageText,
-    SessionEnd, TimestampHint, drive,
-};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
+
+use crate::core::DisplayName;
+use crate::core::proto::{
+    Conversation, ConversationEvent, DriverCommand, Frame, MAX_FRAME_BYTES, MessageId, MessageText,
+    SessionEnd, TimestampHint, drive,
+};
 
 const WAIT: Duration = Duration::from_secs(20);
 const CHANNEL: usize = 16;
@@ -73,8 +75,8 @@ async fn two_peers_exchange_hello_multilingual_text_and_resend_without_duplicate
     let mut peer_b = start_peer(identity_b.clone(), vec![key_a], accepted_b_tx).await;
     let target_b = direct_target(&peer_b);
 
-    let mut conversation_a = Conversation::new(&identity_a, name_a.clone());
-    let mut conversation_b = Conversation::new(&identity_b, name_b.clone());
+    let mut conversation_a = Conversation::new(&identity_a, name_a.clone(), key_b);
+    let mut conversation_b = Conversation::new(&identity_b, name_b.clone(), key_a);
 
     let id_ru = MessageId::from_bytes([0x11; 16]);
     let id_he = MessageId::from_bytes([0x22; 16]);
@@ -145,8 +147,8 @@ async fn two_peers_exchange_hello_multilingual_text_and_resend_without_duplicate
     assert_eq!(hello_a.display_name(), &name_a);
     assert_eq!(hello_a.card().key(), key_a);
     assert!(
-        hello_a.card().verify(),
-        "A's card verifies against A's claimed address key"
+        hello_a.card().verify(key_b),
+        "A's card verifies for B, its bound receiver"
     );
     assert_eq!(received_b.len(), 3);
     assert_eq!(received_b[0].id(), id_ru);
@@ -190,7 +192,7 @@ async fn two_peers_exchange_hello_multilingual_text_and_resend_without_duplicate
     };
     assert_eq!(hello_b_seen.display_name(), &name_b);
     assert_eq!(hello_b_seen.card().key(), key_b);
-    assert!(hello_b_seen.card().verify());
+    assert!(hello_b_seen.card().verify(key_a));
 
     // Session 2: both drivers reconnect; A resends, B de-duplicates and acks.
     let opened2 = timeout(WAIT, peer_a.connect(target_b))
@@ -228,7 +230,7 @@ async fn two_peers_exchange_hello_multilingual_text_and_resend_without_duplicate
             ConversationEvent::PeerHello(hello) => {
                 assert_eq!(hello.display_name(), &name_b);
                 assert_eq!(hello.card().key(), key_b);
-                assert!(hello.card().verify());
+                assert!(hello.card().verify(key_a));
                 a_peer_hello = true;
             }
             ConversationEvent::Received(message_id) => {
@@ -245,6 +247,7 @@ async fn two_peers_exchange_hello_multilingual_text_and_resend_without_duplicate
             }
             ConversationEvent::Text(_) => panic!("A received an unexpected text"),
             ConversationEvent::PeerBye => panic!("A received an unexpected Bye"),
+            ConversationEvent::NotQueued { .. } => panic!("A command was refused unexpectedly"),
         }
     }
 
@@ -257,7 +260,7 @@ async fn two_peers_exchange_hello_multilingual_text_and_resend_without_duplicate
     };
     assert_eq!(b_hello.display_name(), &name_a);
     assert_eq!(b_hello.card().key(), key_a);
-    assert!(b_hello.card().verify());
+    assert!(b_hello.card().verify(key_b));
 
     timeout(WAIT, b_cmd_tx2.send(DriverCommand::Bye))
         .await

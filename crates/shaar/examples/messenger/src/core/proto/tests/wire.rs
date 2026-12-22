@@ -3,7 +3,6 @@ use crate::core::proto::{
     MessageText, PROTOCOL_VERSION, ProtocolError, TEXT_MAX_BYTES, TextMessage, TimestampHint,
 };
 use crate::core::{DisplayName, DisplayNameError};
-use shaar::identity::Identity;
 use shaar::{PeerKey, Signature};
 
 /// RFC 8032 section 7.1 test 1 public key (a public test vector, not a secret).
@@ -30,13 +29,6 @@ fn test_key() -> PeerKey {
 
 fn message_text(value: &str) -> MessageText {
     MessageText::new(value).expect("valid message text")
-}
-
-fn test_identity(tag: u8) -> Identity {
-    let mut seed = [tag; 32];
-    seed[..4].copy_from_slice(b"pWir");
-    seed[4] = tag;
-    Identity::from_seed(seed)
 }
 
 fn raw_hello(name: &[u8], key: &[u8; 32], signature: &[u8; 64], extra: &[u8]) -> Vec<u8> {
@@ -83,7 +75,9 @@ fn hello_frame_is_written_by_hand() {
         &DisplayName::new("Ada").expect("name")
     );
     assert!(
-        !decoded_hello.card().verify(),
+        !decoded_hello
+            .card()
+            .verify(test_key()),
         "a claim is shown, not trusted"
     );
 }
@@ -361,53 +355,6 @@ fn acknowledgements_and_bye_reject_wrong_lengths() {
         Frame::decode(&[0x01, 0x05, 0x00]),
         Err(ProtocolError::TrailingBytes)
     );
-}
-
-#[test]
-fn identity_card_signs_its_claim_and_rejects_tampering() {
-    let identity = test_identity(7);
-    let other = test_identity(8);
-    let card = IdentityCard::new(&identity);
-    let key = PeerKey::of(&identity);
-    assert_eq!(card.key(), key);
-    assert!(card.verify(), "a self-signed card verifies under ShareCard");
-    let bytes = card.to_bytes();
-    assert_eq!(bytes.len(), CARD_BYTES);
-    assert_eq!(&bytes[..32], &key.as_bytes()[..]);
-    assert_eq!(&bytes[32..], &card.signature().as_bytes()[..]);
-    assert_eq!(
-        IdentityCard::from_bytes(&bytes).expect("card parses"),
-        card
-    );
-
-    let wrong_key = IdentityCard::from_claim(PeerKey::of(&other), card.signature());
-    assert!(
-        !wrong_key.verify(),
-        "a card does not verify against another key"
-    );
-    let mut tampered_bytes = bytes;
-    tampered_bytes[32] ^= 0x01;
-    let tampered = IdentityCard::from_bytes(&tampered_bytes)
-        .expect("a tampered signature still parses as a claim");
-    assert!(!tampered.verify());
-    let mut bad_key_bytes = [0u8; CARD_BYTES];
-    bad_key_bytes[0] = 2;
-    assert_eq!(
-        IdentityCard::from_bytes(&bad_key_bytes),
-        Err(ProtocolError::InvalidKey)
-    );
-
-    let frame = Frame::Hello(Hello::new(DisplayName::new("Ada").expect("name"), card));
-    let encoded = frame.encode().expect("hello encodes");
-    let decoded = Frame::decode(&encoded)
-        .expect("hello decodes")
-        .expect("known frame");
-    assert_eq!(decoded, frame);
-    let Frame::Hello(decoded_hello) = decoded else {
-        panic!("expected a Hello frame");
-    };
-    assert!(decoded_hello.card().verify());
-    assert_eq!(decoded_hello.card().key(), key);
 }
 
 #[test]

@@ -26,6 +26,8 @@ pub const CARD_BYTES: usize = 32 + 64;
 
 const FRAME_HEADER_BYTES: usize = 2;
 const TEXT_PREFIX_BYTES: usize = MESSAGE_ID_BYTES + 8 + 2;
+/// Length of the outer big-endian length prefix used by `Framed`-compatible streams.
+pub(crate) const FRAMED_PREFIX_BYTES: usize = 4;
 /// Largest encoded frame: a Text frame with the maximum text.
 pub const MAX_FRAME_BYTES: usize = FRAME_HEADER_BYTES + TEXT_PREFIX_BYTES + TEXT_MAX_BYTES;
 
@@ -196,10 +198,13 @@ fn is_bidi_control(character: char) -> bool {
     matches!(character, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
 }
 
-/// A self-signed claim to own an address key, signed under [`Domain::ShareCard`].
+/// A self-signed claim to own an address key, bound to one receiver under
+/// [`Domain::ShareCard`].
 ///
-/// The card proves only that its holder signed its own claimed key bytes; it is
-/// a claim to show, never trust. Application policy decides whether to admit it.
+/// The signed message is the 32-byte claimed key followed by the 32-byte
+/// receiver key, so a card received from A for B cannot be forwarded to C.
+/// The card proves only that its holder signed that pair; it is a claim to
+/// show, never trust. Application policy decides whether to admit it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct IdentityCard {
     key: PeerKey,
@@ -207,10 +212,11 @@ pub struct IdentityCard {
 }
 
 impl IdentityCard {
-    /// Signs the identity's own address key under [`Domain::ShareCard`].
-    pub fn new(identity: &Identity) -> Self {
+    /// Signs `own key || receiver key` for `receiver` under [`Domain::ShareCard`].
+    pub fn new(identity: &Identity, receiver: PeerKey) -> Self {
         let key = PeerKey::of(identity);
-        let signature = identity.sign(Domain::ShareCard, key.as_bytes());
+        let message = card_message(key, receiver);
+        let signature = identity.sign(Domain::ShareCard, &message);
         Self { key, signature }
     }
 
@@ -229,10 +235,10 @@ impl IdentityCard {
         self.signature
     }
 
-    /// Checks the signature over the claimed key under [`Domain::ShareCard`].
-    pub fn verify(&self) -> bool {
-        self.key
-            .verify(Domain::ShareCard, self.key.as_bytes(), &self.signature)
+    /// Checks the signature over `claimed key || me` under [`Domain::ShareCard`].
+    pub fn verify(&self, me: PeerKey) -> bool {
+        let message = card_message(self.key, me);
+        self.key.verify(Domain::ShareCard, &message, &self.signature)
     }
 
     /// The 96-byte wire form: 32 key bytes, then 64 signature bytes.
@@ -255,6 +261,13 @@ impl IdentityCard {
             signature: Signature::from_bytes(signature_bytes),
         })
     }
+}
+
+fn card_message(sender: PeerKey, receiver: PeerKey) -> [u8; 64] {
+    let mut message = [0u8; 64];
+    message[..32].copy_from_slice(sender.as_bytes());
+    message[32..].copy_from_slice(receiver.as_bytes());
+    message
 }
 
 /// The first frame of a session: the sender's display name and identity-card claim.
@@ -330,6 +343,24 @@ impl Frame {
     /// Appends the encoded frame to `out` after clearing it.
     pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), ProtocolError> {
         out.clear();
+        self.encode_body_into(out)
+    }
+
+    /// Encodes one outer framed message: 4-byte big-endian length then the frame payload.
+    pub(crate) fn encode_framed_into(&self, out: &mut Vec<u8>) -> Result<(), ProtocolError> {
+        out.clear();
+        out.extend_from_slice(&[0u8; FRAMED_PREFIX_BYTES]);
+        self.encode_body_into(out)?;
+        let payload_len = out.len().saturating_sub(FRAMED_PREFIX_BYTES);
+        if payload_len > MAX_FRAME_BYTES {
+            return Err(ProtocolError::FrameTooLarge);
+        }
+        let length = u32::try_from(payload_len).map_err(|_| ProtocolError::FrameTooLarge)?;
+        out[..FRAMED_PREFIX_BYTES].copy_from_slice(&length.to_be_bytes());
+        Ok(())
+    }
+
+    fn encode_body_into(&self, out: &mut Vec<u8>) -> Result<(), ProtocolError> {
         match self {
             Self::Hello(hello) => {
                 let name = hello.display_name.as_str();

@@ -4,6 +4,7 @@ use std::collections::VecDeque;
 use std::fmt;
 
 use shaar::identity::Identity;
+use shaar::PeerKey;
 
 use crate::core::DisplayName;
 
@@ -44,6 +45,13 @@ pub enum ConversationEvent {
     Read(MessageId),
     /// The peer ended the conversation.
     PeerBye,
+    /// A driver command was refused; the connection and conversation continue.
+    NotQueued {
+        /// The message id the refused command named.
+        id: MessageId,
+        /// Why the state machine refused the command.
+        error: ConversationError,
+    },
 }
 
 /// Why the state machine refused an operation. Messages echo no input.
@@ -55,6 +63,8 @@ pub enum ConversationError {
     NotConnected,
     /// A stream is already attached.
     AlreadyConnected,
+    /// The Hello card does not verify for this conversation's own key.
+    CardNotForUs,
     /// The outbox or the pending control queue reached its bound.
     Backpressure,
     /// The sender-chosen message id is already pending in the outbox.
@@ -71,6 +81,9 @@ impl fmt::Display for ConversationError {
             Self::Closed => formatter.write_str("the conversation is closed"),
             Self::NotConnected => formatter.write_str("no stream is attached to the conversation"),
             Self::AlreadyConnected => formatter.write_str("a stream is already attached"),
+            Self::CardNotForUs => {
+                formatter.write_str("the identity card is not addressed to this conversation")
+            }
             Self::Backpressure => formatter.write_str("the conversation bound is full"),
             Self::DuplicateMessageId => {
                 formatter.write_str("the message id is already in the outbox")
@@ -99,6 +112,7 @@ struct SeenEntry {
 
 /// Pure conversation state: bounded outbox, resend flags, duplicate window and control queue.
 pub struct Conversation {
+    local_key: PeerKey,
     local_hello: Hello,
     peer_hello: Option<Hello>,
     state: ConversationState,
@@ -110,10 +124,12 @@ pub struct Conversation {
 }
 
 impl Conversation {
-    /// Creates a conversation from the local identity and display name.
-    pub fn new(identity: &Identity, display_name: DisplayName) -> Self {
+    /// Creates a conversation from the local identity, display name and the peer key.
+    pub fn new(identity: &Identity, display_name: DisplayName, peer: PeerKey) -> Self {
+        let local_key = PeerKey::of(identity);
         Self {
-            local_hello: Hello::new(display_name, IdentityCard::new(identity)),
+            local_key,
+            local_hello: Hello::new(display_name, IdentityCard::new(identity, peer)),
             peer_hello: None,
             state: ConversationState::Offline,
             outbox: VecDeque::new(),
@@ -259,6 +275,11 @@ impl Conversation {
             Frame::Hello(hello) => {
                 if self.state != ConversationState::AwaitingHello {
                     return Err(self.unexpected());
+                }
+                if !hello.card().verify(self.local_key) {
+                    self.state = ConversationState::Closed;
+                    self.control.clear();
+                    return Err(ConversationError::CardNotForUs);
                 }
                 self.peer_hello = Some(hello.clone());
                 self.state = ConversationState::Active;

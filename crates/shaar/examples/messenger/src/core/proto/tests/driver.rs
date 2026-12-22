@@ -1,0 +1,309 @@
+use std::time::Duration;
+
+use shaar::identity::Identity;
+use shaar::{Framed, PeerKey};
+use tokio::sync::mpsc;
+use tokio::time::timeout;
+
+use crate::core::DisplayName;
+use crate::core::proto::{
+    Conversation, ConversationError, ConversationEvent, DriverCommand, Frame, MAX_FRAME_BYTES,
+    MessageId, MessageText, SessionEnd, TimestampHint, drive,
+};
+
+const WAIT: Duration = Duration::from_secs(20);
+const CHANNEL: usize = 16;
+const FULL_MESSAGES: usize = 128;
+const LONG_BYTES: usize = 8192;
+
+fn identity(prefix: [u8; 4], tag: u8) -> Identity {
+    let mut seed = [tag; 32];
+    seed[..4].copy_from_slice(&prefix);
+    seed[4] = tag;
+    Identity::from_seed(seed)
+}
+
+fn display(name: &str) -> DisplayName {
+    DisplayName::new(name).expect("valid display name")
+}
+
+fn text(value: &str) -> MessageText {
+    MessageText::new(value).expect("valid message text")
+}
+
+fn id(n: u16) -> MessageId {
+    let mut bytes = [0u8; 16];
+    bytes[..2].copy_from_slice(&n.to_be_bytes());
+    MessageId::from_bytes(bytes)
+}
+
+fn time() -> TimestampHint {
+    TimestampHint::from_unix_seconds(1)
+}
+
+fn long_text(marker: u8, index: usize) -> String {
+    let marker = char::from(marker);
+    let mut value = format!("{marker}{index:03}");
+    value.push_str(&"x".repeat(LONG_BYTES - value.len()));
+    value
+}
+
+/// Both sides fill their 1 MiB outbox before the start. The old driver awaited
+/// `framed.send` inside its select arm, so it stopped reading while writing;
+/// with a 1024-byte duplex buffer each side blocked after 1024 bytes of its
+/// first 8192-byte frame while the peer was also blocked writing, and the test
+/// would hang until its timeout. The full-duplex driver reads and writes in the
+/// same `select!` and completes.
+#[tokio::test]
+async fn full_duplex_drivers_finish_a_full_outbox_over_a_tiny_duplex_buffer() {
+    timeout(WAIT, async {
+        let id_a = identity(*b"pDrA", 1);
+        let id_b = identity(*b"pDrB", 2);
+        let key_a = PeerKey::of(&id_a);
+        let key_b = PeerKey::of(&id_b);
+        let mut a = Conversation::new(&id_a, display("Алиса"), key_b);
+        let mut b = Conversation::new(&id_b, display("דנה"), key_a);
+        for n in 0..FULL_MESSAGES {
+            let n16 = u16::try_from(n).expect("index fits");
+            a.enqueue_text(id(n16), time(), text(&long_text(b'A', n)))
+                .expect("A outbox fits exactly 1 MiB");
+            b.enqueue_text(id(n16), time(), text(&long_text(b'B', n)))
+                .expect("B outbox fits exactly 1 MiB");
+        }
+        assert_eq!(a.outbox_len(), FULL_MESSAGES);
+        assert_eq!(b.outbox_len(), FULL_MESSAGES);
+        assert_eq!(a.outbox_bytes(), LONG_BYTES * FULL_MESSAGES);
+        assert_eq!(a.outbox_bytes(), 1024 * 1024);
+
+        let (stream_a, stream_b) = tokio::io::duplex(1024);
+        let (a_cmd_tx, mut a_cmd_rx) = mpsc::channel(CHANNEL);
+        let (b_cmd_tx, mut b_cmd_rx) = mpsc::channel(CHANNEL);
+        let (a_evt_tx, mut a_evt_rx) = mpsc::channel(CHANNEL);
+        let (b_evt_tx, mut b_evt_rx) = mpsc::channel(CHANNEL);
+        let a_task = tokio::spawn(async move {
+            let result = drive(&mut a, stream_a, &mut a_cmd_rx, &a_evt_tx).await;
+            (a, result)
+        });
+        let b_task = tokio::spawn(async move {
+            let result = drive(&mut b, stream_b, &mut b_cmd_rx, &b_evt_tx).await;
+            (b, result)
+        });
+
+        let mut a_hello = false;
+        let mut b_hello = false;
+        let mut a_texts = 0usize;
+        let mut b_texts = 0usize;
+        let mut a_acks = 0usize;
+        let mut b_acks = 0usize;
+        while !a_hello
+            || !b_hello
+            || a_texts < FULL_MESSAGES
+            || b_texts < FULL_MESSAGES
+            || a_acks < FULL_MESSAGES
+            || b_acks < FULL_MESSAGES
+        {
+            tokio::select! {
+                event = a_evt_rx.recv() => {
+                    let event = event.expect("A event channel stays open");
+                    match event {
+                        ConversationEvent::PeerHello(hello) => {
+                            assert_eq!(hello.display_name().as_str(), "דנה");
+                            assert_eq!(hello.card().key(), key_b);
+                            assert!(hello.card().verify(key_a));
+                            assert!(!a_hello, "one peer hello per session");
+                            a_hello = true;
+                        }
+                        ConversationEvent::Text(message) => {
+                            let index = a_texts;
+                            let n = u16::try_from(index).expect("index fits");
+                            let expected = long_text(b'B', index);
+                            assert_eq!(message.id(), id(n));
+                            assert_eq!(message.text().as_str(), expected.as_str());
+                            a_texts += 1;
+                        }
+                        ConversationEvent::Received(message_id) => {
+                            let n = u16::try_from(a_acks).expect("index fits");
+                            assert_eq!(message_id, id(n));
+                            a_acks += 1;
+                        }
+                        ConversationEvent::Read(_) => panic!("unexpected Read"),
+                        ConversationEvent::PeerBye => panic!("unexpected PeerBye"),
+                        ConversationEvent::NotQueued { .. } => panic!("unexpected NotQueued"),
+                    }
+                }
+                event = b_evt_rx.recv() => {
+                    let event = event.expect("B event channel stays open");
+                    match event {
+                        ConversationEvent::PeerHello(hello) => {
+                            assert_eq!(hello.display_name().as_str(), "Алиса");
+                            assert_eq!(hello.card().key(), key_a);
+                            assert!(hello.card().verify(key_b));
+                            assert!(!b_hello, "one peer hello per session");
+                            b_hello = true;
+                        }
+                        ConversationEvent::Text(message) => {
+                            let index = b_texts;
+                            let n = u16::try_from(index).expect("index fits");
+                            let expected = long_text(b'A', index);
+                            assert_eq!(message.id(), id(n));
+                            assert_eq!(message.text().as_str(), expected.as_str());
+                            b_texts += 1;
+                        }
+                        ConversationEvent::Received(message_id) => {
+                            let n = u16::try_from(b_acks).expect("index fits");
+                            assert_eq!(message_id, id(n));
+                            b_acks += 1;
+                        }
+                        ConversationEvent::Read(_) => panic!("unexpected Read"),
+                        ConversationEvent::PeerBye => panic!("unexpected PeerBye"),
+                        ConversationEvent::NotQueued { .. } => panic!("unexpected NotQueued"),
+                    }
+                }
+            }
+        }
+
+        a_cmd_tx
+            .send(DriverCommand::Disconnect)
+            .await
+            .expect("A command channel stays open");
+        b_cmd_tx
+            .send(DriverCommand::Disconnect)
+            .await
+            .expect("B command channel stays open");
+        let (a, result_a) = a_task.await.expect("A driver task does not panic");
+        let (b, result_b) = b_task.await.expect("B driver task does not panic");
+        assert!(
+            matches!(&result_a, Ok(SessionEnd::Disconnected)),
+            "A ended with Disconnected: {result_a:?}"
+        );
+        assert!(
+            matches!(&result_b, Ok(SessionEnd::Disconnected)),
+            "B ended with Disconnected: {result_b:?}"
+        );
+        assert_eq!(a.outbox_len(), 0);
+        assert_eq!(b.outbox_len(), 0);
+        assert_eq!(a.outbox_bytes(), 0);
+        assert_eq!(b.outbox_bytes(), 0);
+        while let Ok(event) = a_evt_rx.try_recv() {
+            panic!("unexpected late A event: {event:?}");
+        }
+        while let Ok(event) = b_evt_rx.try_recv() {
+            panic!("unexpected late B event: {event:?}");
+        }
+    })
+    .await
+    .expect("full-duplex exchange finishes inside the timeout");
+}
+
+#[tokio::test]
+async fn refused_commands_are_reported_and_the_session_keeps_delivering() {
+    timeout(WAIT, async {
+        let id_a = identity(*b"pDrC", 3);
+        let id_b = identity(*b"pDrD", 4);
+        let key_a = PeerKey::of(&id_a);
+        let key_b = PeerKey::of(&id_b);
+        let mut a = Conversation::new(&id_a, display("Ada"), key_b);
+        for n in 0..256usize {
+            let n16 = u16::try_from(n).expect("index fits");
+            a.enqueue_text(id(n16), time(), text("m"))
+                .expect("count bound not exceeded");
+        }
+        assert_eq!(a.outbox_len(), 256);
+
+        let (stream_a, stream_b) = tokio::io::duplex(1024);
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(CHANNEL);
+        let (evt_tx, mut evt_rx) = mpsc::channel(CHANNEL);
+        let task = tokio::spawn(async move {
+            let result = drive(&mut a, stream_a, &mut cmd_rx, &evt_tx).await;
+            (a, result)
+        });
+        cmd_tx
+            .send(DriverCommand::Text {
+                id: id(256),
+                time: time(),
+                text: text("overflow"),
+            })
+            .await
+            .expect("command channel stays open");
+        cmd_tx
+            .send(DriverCommand::Text {
+                id: id(0),
+                time: time(),
+                text: text("duplicate"),
+            })
+            .await
+            .expect("command channel stays open");
+        cmd_tx
+            .send(DriverCommand::MarkRead(id(999)))
+            .await
+            .expect("command channel stays open");
+
+        let mut refused = Vec::new();
+        for _ in 0..3 {
+            let event = evt_rx.recv().await.expect("event channel stays open");
+            let (message_id, error) = match event {
+                ConversationEvent::NotQueued { id, error } => (id, error),
+                other => panic!("expected NotQueued, got {other:?}"),
+            };
+            refused.push((message_id, error));
+        }
+        assert_eq!(
+            refused,
+            vec![
+                (id(256), ConversationError::Backpressure),
+                (id(0), ConversationError::DuplicateMessageId),
+                (id(999), ConversationError::UnknownMessage),
+            ]
+        );
+
+        let mut framed_b = Framed::with_max(stream_b, MAX_FRAME_BYTES);
+        let mut inbound = Vec::new();
+        let got = timeout(WAIT, framed_b.recv_into(&mut inbound))
+            .await
+            .expect("hello frame arrives in time")
+            .expect("hello frame reads");
+        assert!(got);
+        let hello_frame = Frame::decode(&inbound)
+            .expect("hello decodes")
+            .expect("hello known");
+        let Frame::Hello(hello) = hello_frame else {
+            panic!("expected Hello first");
+        };
+        assert_eq!(hello.display_name().as_str(), "Ada");
+        assert_eq!(hello.card().key(), key_a);
+        assert!(hello.card().verify(key_b));
+        assert!(!hello.card().verify(key_a));
+
+        for index in 0..256usize {
+            let got = timeout(WAIT, framed_b.recv_into(&mut inbound))
+                .await
+                .expect("text frame arrives in time")
+                .expect("text frame reads");
+            assert!(got, "the session keeps delivering after refused commands");
+            let frame = Frame::decode(&inbound)
+                .expect("text decodes")
+                .expect("text known");
+            let Frame::Text(message) = frame else {
+                panic!("expected Text at index {index}");
+            };
+            assert_eq!(message.id(), id(u16::try_from(index).expect("index fits")));
+            assert_eq!(message.text().as_str(), "m");
+        }
+
+        cmd_tx
+            .send(DriverCommand::Disconnect)
+            .await
+            .expect("command channel stays open");
+        let (a, result) = task.await.expect("driver task does not panic");
+        assert!(
+            matches!(&result, Ok(SessionEnd::Disconnected)),
+            "driver ended with Disconnected: {result:?}"
+        );
+        assert_eq!(a.outbox_len(), 256, "no acknowledgement arrived");
+        while let Ok(event) = evt_rx.try_recv() {
+            panic!("unexpected late event: {event:?}");
+        }
+    })
+    .await
+    .expect("refused-command session finishes inside the timeout");
+}

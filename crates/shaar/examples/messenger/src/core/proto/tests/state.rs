@@ -36,8 +36,11 @@ fn text_frame(message_id: MessageId, value: &str) -> Frame {
     Frame::Text(TextMessage::new(message_id, time(1), text(value)))
 }
 
-fn hello_frame(peer: &Identity) -> Frame {
-    Frame::Hello(Hello::new(display("Peer"), IdentityCard::new(peer)))
+fn hello_frame(peer: &Identity, receiver: PeerKey) -> Frame {
+    Frame::Hello(Hello::new(
+        display("Peer"),
+        IdentityCard::new(peer, receiver),
+    ))
 }
 
 #[test]
@@ -48,13 +51,14 @@ fn conversation_handshakes_orders_text_and_tracks_receipts() {
     let key_b = PeerKey::of(&id_b);
     let name_a = display("Алиса 🚀");
     let name_b = display("דנה");
-    let mut a = Conversation::new(&id_a, name_a.clone());
-    let mut b = Conversation::new(&id_b, name_b.clone());
+    let mut a = Conversation::new(&id_a, name_a.clone(), key_b);
+    let mut b = Conversation::new(&id_b, name_b.clone(), key_a);
 
     assert_eq!(a.state(), ConversationState::Offline);
     assert_eq!(a.local_hello().display_name(), &name_a);
     assert_eq!(a.local_hello().card().key(), key_a);
-    assert!(a.local_hello().card().verify());
+    assert!(a.local_hello().card().verify(key_b));
+    assert!(!a.local_hello().card().verify(key_a));
     assert_eq!(a.outbox_len(), 0);
     assert_eq!(a.outbox_bytes(), 0);
     assert_eq!(a.next_outbound(), None);
@@ -86,7 +90,8 @@ fn conversation_handshakes_orders_text_and_tracks_receipts() {
     };
     assert_eq!(seen_a.display_name(), &name_a);
     assert_eq!(seen_a.card().key(), key_a);
-    assert!(seen_a.card().verify());
+    assert!(seen_a.card().verify(key_b));
+    assert!(!seen_a.card().verify(key_a));
     let Some(ConversationEvent::PeerHello(seen_b)) =
         a.receive(hello_b).expect("A accepts B's hello")
     else {
@@ -94,7 +99,8 @@ fn conversation_handshakes_orders_text_and_tracks_receipts() {
     };
     assert_eq!(seen_b.display_name(), &name_b);
     assert_eq!(seen_b.card().key(), key_b);
-    assert!(seen_b.card().verify());
+    assert!(seen_b.card().verify(key_a));
+    assert!(!seen_b.card().verify(key_b));
     assert_eq!(a.state(), ConversationState::Active);
     assert_eq!(b.state(), ConversationState::Active);
     assert_eq!(a.peer_hello(), Some(&seen_b));
@@ -156,7 +162,8 @@ fn conversation_handshakes_orders_text_and_tracks_receipts() {
 #[test]
 fn outbox_bounds_and_duplicate_ids_are_typed_errors() {
     let seed = identity(*b"pStC", 3);
-    let mut conversation = Conversation::new(&seed, display("Ada"));
+    let peer = PeerKey::of(&identity(*b"pStL", 12));
+    let mut conversation = Conversation::new(&seed, display("Ada"), peer);
     let one = text("x");
     assert_eq!(MAX_OUTBOX_MESSAGES, 256);
     for n in 0..MAX_OUTBOX_MESSAGES {
@@ -178,7 +185,7 @@ fn outbox_bounds_and_duplicate_ids_are_typed_errors() {
         Err(ConversationError::DuplicateMessageId)
     );
 
-    let mut big = Conversation::new(&seed, display("Ada"));
+    let mut big = Conversation::new(&seed, display("Ada"), peer);
     let block = text(&"a".repeat(8192));
     assert_eq!(MAX_OUTBOX_BYTES, 1024 * 1024);
     for n in 0..128u16 {
@@ -199,15 +206,17 @@ fn outbox_bounds_and_duplicate_ids_are_typed_errors() {
 fn pending_control_backpressure_is_typed_and_recoverable() {
     let local = identity(*b"pStD", 4);
     let peer = identity(*b"pStE", 5);
-    let mut conversation = Conversation::new(&local, display("Ada"));
+    let local_key = PeerKey::of(&local);
+    let peer_key = PeerKey::of(&peer);
+    let mut conversation = Conversation::new(&local, display("Ada"), peer_key);
     conversation.connect().expect("connect");
     assert_eq!(
         conversation
-            .receive(hello_frame(&peer))
+            .receive(hello_frame(&peer, local_key))
             .expect("hello accepted"),
         Some(ConversationEvent::PeerHello(Hello::new(
             display("Peer"),
-            IdentityCard::new(&peer)
+            IdentityCard::new(&peer, local_key)
         )))
     );
     assert_eq!(MAX_PENDING_CONTROL, DEDUP_WINDOW + 2);
@@ -236,10 +245,12 @@ fn pending_control_backpressure_is_typed_and_recoverable() {
 fn duplicate_suppression_window_is_bounded() {
     let local = identity(*b"pStF", 6);
     let peer = identity(*b"pStG", 7);
-    let mut conversation = Conversation::new(&local, display("Ada"));
+    let local_key = PeerKey::of(&local);
+    let peer_key = PeerKey::of(&peer);
+    let mut conversation = Conversation::new(&local, display("Ada"), peer_key);
     conversation.connect().expect("connect");
     assert!(matches!(
-        conversation.receive(hello_frame(&peer)),
+        conversation.receive(hello_frame(&peer, local_key)),
         Ok(Some(ConversationEvent::PeerHello(_)))
     ));
     assert!(matches!(
@@ -269,7 +280,9 @@ fn duplicate_suppression_window_is_bounded() {
 fn protocol_violations_and_closed_states_are_typed() {
     let local = identity(*b"pStH", 8);
     let peer = identity(*b"pStI", 9);
-    let mut conversation = Conversation::new(&local, display("Ada"));
+    let local_key = PeerKey::of(&local);
+    let peer_key = PeerKey::of(&peer);
+    let mut conversation = Conversation::new(&local, display("Ada"), peer_key);
     assert_eq!(conversation.say_bye(), Err(ConversationError::NotConnected));
     assert_eq!(
         conversation.receive(Frame::Bye),
@@ -299,24 +312,57 @@ fn protocol_violations_and_closed_states_are_typed() {
         Err(ConversationError::Closed)
     );
 
-    let mut second = Conversation::new(&local, display("Ada"));
+    let mut second = Conversation::new(&local, display("Ada"), peer_key);
     second.connect().expect("connect");
     assert!(matches!(
-        second.receive(hello_frame(&peer)),
+        second.receive(hello_frame(&peer, local_key)),
         Ok(Some(ConversationEvent::PeerHello(_)))
     ));
     assert_eq!(
-        second.receive(hello_frame(&peer)),
+        second.receive(hello_frame(&peer, local_key)),
         Err(ConversationError::UnexpectedFrame)
     );
     assert_eq!(second.state(), ConversationState::Closed);
 
-    let mut third = Conversation::new(&local, display("Ada"));
+    let mut third = Conversation::new(&local, display("Ada"), peer_key);
     third.connect().expect("connect");
     third.say_bye().expect("say bye");
     assert_eq!(third.state(), ConversationState::Closed);
     assert_eq!(third.next_outbound(), Some(Frame::Bye));
     assert_eq!(third.next_outbound(), None);
     assert_eq!(third.receive(Frame::Bye), Err(ConversationError::Closed));
+}
+
+#[test]
+fn foreign_cards_end_the_conversation_without_event() {
+    let identity_a = identity(*b"pStM", 13);
+    let identity_m = identity(*b"pStN", 14);
+    let identity_b = identity(*b"pStO", 15);
+    let key_a = PeerKey::of(&identity_a);
+    let key_m = PeerKey::of(&identity_m);
+    let key_b = PeerKey::of(&identity_b);
+
+    let card_for_m = IdentityCard::new(&identity_a, key_m);
+    assert!(card_for_m.verify(key_m));
+    assert!(!card_for_m.verify(key_b));
+    let mut b = Conversation::new(&identity_b, display("דנה"), key_a);
+    b.connect().expect("B connects");
+    let foreign = Frame::Hello(Hello::new(display("Алиса"), card_for_m));
+    assert_eq!(b.receive(foreign), Err(ConversationError::CardNotForUs));
+    assert_eq!(b.state(), ConversationState::Closed);
+    assert!(b.peer_hello().is_none());
+    assert_eq!(b.receive(Frame::Bye), Err(ConversationError::Closed));
+
+    let card_for_b = IdentityCard::new(&identity_a, key_b);
+    assert!(card_for_b.verify(key_b));
+    assert!(!card_for_b.verify(key_m));
+    let mut accepted = Conversation::new(&identity_b, display("דנה"), key_a);
+    accepted.connect().expect("B connects");
+    let right = Frame::Hello(Hello::new(display("Алиса"), card_for_b));
+    assert!(matches!(
+        accepted.receive(right),
+        Ok(Some(ConversationEvent::PeerHello(_)))
+    ));
+    assert_eq!(accepted.state(), ConversationState::Active);
 }
 

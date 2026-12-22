@@ -2,6 +2,7 @@ use crate::core::DisplayName;
 use crate::core::proto::{
     Conversation, ConversationEvent, ConversationState, MessageId, MessageText, TimestampHint,
 };
+use shaar::PeerKey;
 use shaar::identity::Identity;
 
 fn identity(prefix: [u8; 4], tag: u8) -> Identity {
@@ -106,8 +107,8 @@ fn pump(
 fn run_loss(cut: Option<usize>) -> LossOutcome {
     let id_a = identity(*b"pStJ", 10);
     let id_b = identity(*b"pStK", 11);
-    let mut a = Conversation::new(&id_a, display("Алиса"));
-    let mut b = Conversation::new(&id_b, display("דנה"));
+    let mut a = Conversation::new(&id_a, display("Алиса"), PeerKey::of(&id_b));
+    let mut b = Conversation::new(&id_b, display("דנה"), PeerKey::of(&id_a));
     let ids = [id(1), id(2)];
     let values = ["Привет", "שלום 🚀"];
     for (message_id, value) in ids.iter().zip(values) {
