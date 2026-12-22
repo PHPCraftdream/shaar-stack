@@ -32,10 +32,6 @@ impl From<&ModelError> for ErrorCode {
 }
 
 /// The code of a refused rotation preview.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the contacts leaf previews rotations")
-)]
 pub(super) fn preview(error: &ModelError) -> ErrorCode {
     match error {
         ModelError::ContactNotAccepted(_) => ErrorCode::RotationRefused,

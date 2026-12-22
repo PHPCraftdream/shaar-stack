@@ -190,6 +190,17 @@ impl ScriptNet {
         self.lock().calls.clone()
     }
 
+    /// The keys the host of `host` admits now, in ascending order.
+    pub(super) fn allowed(&self, host: PeerKey) -> Vec<PeerKey> {
+        let script = self.lock();
+        let entry = script.hosts.get(&host).into_iter();
+        let mut keys: Vec<PeerKey> = entry
+            .flat_map(|entry| entry.allow.iter().copied())
+            .collect();
+        keys.sort_unstable();
+        keys
+    }
+
     fn lock(&self) -> MutexGuard<'_, Script> {
         self.script.lock().unwrap_or_else(PoisonError::into_inner)
     }

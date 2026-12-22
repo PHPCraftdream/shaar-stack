@@ -2,6 +2,7 @@
 //! the SDK's loopback network and on the scripted one.
 
 mod addresses;
+mod contacts;
 mod scripted;
 
 use std::future::Future;

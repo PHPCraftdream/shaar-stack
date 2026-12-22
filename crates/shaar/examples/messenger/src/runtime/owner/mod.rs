@@ -12,6 +12,9 @@ mod output;
 mod sessions;
 mod share;
 
+#[cfg(test)]
+pub(super) use contacts::probe;
+
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -92,6 +95,7 @@ pub(super) async fn run<N: Net, K: KeyStore, J: Journal, P: PicturePicker, C: Cl
         () = sink.closed() => return,
         saved = journal.load() => saved,
     };
+    let contacts = ContactsState::new(net.key_capacity());
     let mut owner = Owner::<(N, K, J, P, C)> {
         model: Model::empty(),
         history: History::default(),
@@ -105,7 +109,7 @@ pub(super) async fn run<N: Net, K: KeyStore, J: Journal, P: PicturePicker, C: Cl
         calls: JoinSet::new(),
         gate: VecDeque::new(),
         lifecycle: Lifecycle::new(net, inbound_sender),
-        contacts: ContactsState,
+        contacts,
         share: ShareState::new(picker),
         messages: MessagesState::new(clock),
         sessions: SessionsState::new(note_sender),
