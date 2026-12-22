@@ -60,7 +60,7 @@ impl<E: Env> Owner<E> {
         }
         self.rouse(contact);
         // Ahead of all who wait, at the act itself and not at a later look.
-        self.sessions.to_front(contact);
+        self.sessions.put_first(contact);
     }
 
     /// Dials a contact now, or when its pause is over. A live session needs nothing.
@@ -199,7 +199,7 @@ impl<E: Env> Owner<E> {
         let talk = self.sessions.talks.get(&contact);
         // An act made before the contact could line up counts as it joins.
         if joined && talk.is_some_and(|talk| talk.asked) {
-            self.sessions.to_front(contact);
+            self.sessions.put_first(contact);
         }
         self.make_room(contact, address);
     }

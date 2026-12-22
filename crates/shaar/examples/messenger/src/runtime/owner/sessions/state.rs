@@ -346,7 +346,7 @@ impl<S: Wire> SessionsState<S> {
     }
 
     /// Moves a waiting contact to the head of its line.
-    pub(super) fn to_front(&mut self, contact: ContactId) {
+    pub(super) fn put_first(&mut self, contact: ContactId) {
         if let Some(talk) = self.talks.get(&contact)
             && talk.queued
             && let Some(line) = self.lines.get_mut(&talk.address)
