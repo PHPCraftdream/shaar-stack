@@ -382,9 +382,7 @@ impl Journal {
     pub(crate) fn offers(&self, source: PeerKey, now: u64) -> Vec<(PeerKey, RotationOffer)> {
         self.restore(source)
             .into_iter()
-            .filter(|(_, offer, phase)| {
-                *phase == RotationPhase::Offered && now < offer.window_end
-            })
+            .filter(|(_, offer, phase)| *phase == RotationPhase::Offered && now < offer.window_end)
             .map(|(contact, offer, _)| (contact, offer))
             .collect()
     }
@@ -418,18 +416,19 @@ impl Journal {
         id: RotationId,
         now: u64,
     ) -> impl Iterator<Item = (usize, PeerKey, Status)> {
-        self.rotations.get(&id).into_iter().flat_map(move |rotation| {
-            let closed = now >= rotation.not_after;
-            rotation
-                .members()
-                .map(move |(group, contact, state)| (group, contact, Status::of(state, closed)))
-        })
+        self.rotations
+            .get(&id)
+            .into_iter()
+            .flat_map(move |rotation| {
+                let closed = now >= rotation.not_after;
+                rotation
+                    .members()
+                    .map(move |(group, contact, state)| (group, contact, Status::of(state, closed)))
+            })
     }
 
     fn rotation(&self, id: &RotationId) -> Result<&Rotation, JournalError> {
-        self.rotations
-            .get(id)
-            .ok_or(JournalError::UnknownRotation)
+        self.rotations.get(id).ok_or(JournalError::UnknownRotation)
     }
 
     /// One pass over the record, so that `begin` is not quadratic.

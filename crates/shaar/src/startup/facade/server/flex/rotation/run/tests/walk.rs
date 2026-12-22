@@ -49,12 +49,7 @@ impl World {
     }
 
     /// One random event; mostly well aimed, so that the deep states are reached.
-    fn step(
-        &self,
-        journal: &Journal,
-        rng: &mut Rng,
-        now: u64,
-    ) -> Result<Journal, JournalError> {
+    fn step(&self, journal: &Journal, rng: &mut Rng, now: u64) -> Result<Journal, JournalError> {
         let id: RotationId = [u8::try_from(1 + rng.below(5)).expect("small id"); 16];
         let held = journal.rotations.get(&id);
         match rng.below(8) {
@@ -64,10 +59,9 @@ impl World {
                 let grouping = match rng.below(3) {
                     0 => Grouping::OneNewKey,
                     1 => Grouping::PerContact,
-                    _ if chosen.len() > 1 => Grouping::Partition(vec![
-                        chosen[..1].to_vec(),
-                        chosen[1..].to_vec(),
-                    ]),
+                    _ if chosen.len() > 1 => {
+                        Grouping::Partition(vec![chosen[..1].to_vec(), chosen[1..].to_vec()])
+                    }
                     _ => Grouping::OneNewKey,
                 };
                 let not_after = now + u64::from(rng.below(60));

@@ -483,7 +483,7 @@ impl Peer {
         if let Some(address) = target.address() {
             return Ok(Route::Direct(address));
         }
-        let addresses = self.resolve_addresses(target.key()).await?;
+        let addresses = self.resolve_addresses(target.key(), false).await?;
         let stack = self.stack.as_ref().ok_or(SdkError::Closed)?;
         Ok(Route::Native(stack.dial.clone(), addresses))
     }

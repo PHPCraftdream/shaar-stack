@@ -8,7 +8,9 @@ use super::document::{document, entry, group, rotation};
 use super::*;
 
 fn id(index: usize) -> RotationId {
-    u128::try_from(index + 1).expect("small index").to_be_bytes()
+    u128::try_from(index + 1)
+        .expect("small index")
+        .to_be_bytes()
 }
 
 fn keys(first: u16, count: usize) -> Vec<PeerKey> {
@@ -104,11 +106,7 @@ fn the_reader_stops_at_the_contact_and_entry_bounds() {
     assert_eq!(refusal(&document(&at_edge)), None);
     let mut above = at_edge;
     let extra = entry(&contacts[0].to_string(), "planned");
-    above.push(rotation(
-        &"ab".repeat(16),
-        KEY_A,
-        &[group(None, &[extra])],
-    ));
+    above.push(rotation(&"ab".repeat(16), KEY_A, &[group(None, &[extra])]));
     assert_eq!(refusal(&document(&above)), Some(E::TooManyEntries));
     let text = document(&rotations(1, &contacts));
     assert_eq!(refusal(&text), Some(E::TooManyContacts));
