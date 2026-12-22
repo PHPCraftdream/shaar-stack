@@ -458,7 +458,7 @@ impl<E: Env> Owner<E> {
         let Some(host) = self.lifecycle.hosts.get(&address) else {
             return;
         };
-        let accepted: HashSet<PeerKey> = admitted_keys(&self.model, address).collect();
+        let accepted = self.saved_keys(address);
         for key in added.into_iter().filter(|key| accepted.contains(key)) {
             match host.allow(key) {
                 // The end of a host is reported by its watcher.

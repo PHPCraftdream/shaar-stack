@@ -1,8 +1,12 @@
 //! Handing an address over: its share code, and reading the code of another one, from a text
 //! or a picture. Nothing here changes the model.
 
+use std::future::poll_fn;
 use std::io::Read;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::pin::pin;
 use std::sync::Arc;
+use std::task::Poll;
 
 use shaar::PeerKey;
 use tokio::sync::oneshot;
@@ -62,14 +66,12 @@ impl<E: Env> Owner<E> {
         let picker = Arc::clone(&self.share.picker);
         self.spawn(
             async move {
-                let chosen = tokio::select! {
+                // The stop also ends a read that hangs. Its blocking thread cannot be cancelled
+                // and may outlive the owner; a tokio runtime that is dropped waits for it.
+                tokio::select! {
                     biased;
-                    _ = stopped => None,
-                    chosen = PicturePicker::pick(picker.as_ref()) => chosen,
-                };
-                match chosen {
-                    Some(file) => read_picture(file).await,
-                    None => Err(ErrorCode::DialogCancelled),
+                    _ = stopped => Err(ErrorCode::DialogCancelled),
+                    read = pick_and_read(picker) => read,
                 }
             },
             move |owner: &mut Self, read| {
@@ -110,6 +112,23 @@ fn imported_view(key: PeerKey) -> Result<ShareImportedView, ErrorCode> {
         code: share_code(key)?,
         fingerprint: fingerprint(key).ok_or(ErrorCode::Internal)?,
     })
+}
+
+/// The address the file the user picks shows. A panic of the picker is a failure like any
+/// other, so that the command is answered and the next one may pick.
+async fn pick_and_read<P: PicturePicker>(picker: Arc<P>) -> Result<PeerKey, ErrorCode> {
+    let mut pick = pin!(async { PicturePicker::pick(picker.as_ref()).await });
+    let chosen = poll_fn(|context| {
+        catch_unwind(AssertUnwindSafe(|| pick.as_mut().poll(context))).map_or_else(
+            |_| Poll::Ready(Err(ErrorCode::Internal)),
+            |polled| polled.map(Ok),
+        )
+    })
+    .await?;
+    match chosen {
+        Some(file) => read_picture(file).await,
+        None => Err(ErrorCode::DialogCancelled),
+    }
 }
 
 /// The address a chosen file shows. Reading and decoding block, so they run aside.

@@ -1,6 +1,7 @@
-//! Contacts by bridge texts: what the list shows and which keys a host admits. `preview`
-//! covers the rotation preview, `share` the codes and pictures.
+//! Contacts by bridge texts: what the list shows and which keys a host admits. `admission`
+//! covers when a host is told, `preview` the rotation preview, `share` codes and pictures.
 
+mod admission;
 mod preview;
 mod share;
 
@@ -8,7 +9,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use shaar::identity::Identity;
-use shaar::{AllowList, PeerKey, ServingState};
+use shaar::{AllowList, PeerKey};
 use tokio::sync::mpsc;
 
 use super::scripted::{ScriptHost, ScriptNet};
@@ -350,140 +351,6 @@ async fn every_order_keeps_the_list_and_the_admitted_keys_exact() {
 #[tokio::test]
 async fn the_same_holds_on_a_paused_host() {
     walk(true).await;
-}
-
-#[tokio::test]
-async fn a_host_gets_what_changed_while_the_address_was_down_or_starting() {
-    let mut stage = Stage::new(|_| {}).await;
-    for index in 1..=4 {
-        stage.send(add(1, peer(index), "Bob"));
-    }
-    // Stopped: the commands change the list only.
-    for contact in 1..=3 {
-        stage.send(accept(1, contact));
-    }
-    let started_with = stage.bench.admitted_keys(HOME);
-    assert_eq!(started_with, [peer(1), peer(2), peer(3)]);
-    // Starting: the host exists and the owner does not have it yet.
-    let host = stage.started(&started_with, false).await;
-    stage.send(block(1, 1));
-    stage.send(remove(1, 2));
-    stage.send(accept(1, 4));
-    assert_eq!(stage.allowed(), sorted(started_with.clone()));
-
-    assert!(stage.bench.arrive(HOME, host, &started_with).is_empty());
-    assert_eq!(stage.allowed(), sorted(vec![peer(3), peer(4)]));
-}
-
-#[tokio::test]
-async fn an_admission_waits_for_the_journal_and_a_removal_does_not() {
-    let mut stage = Stage::new(|_| {}).await;
-    let host = stage.started(&[], false).await;
-    stage.bench.host(HOME, host);
-    stage.send(add(1, peer(1), "Bob"));
-    stage
-        .journal
-        .held
-        .store(true, std::sync::atomic::Ordering::SeqCst);
-    let (request, events) = stage.send(accept(1, 1));
-    let active = view(1, "Bob", peer(1), ContactState::Active);
-    assert_eq!(events, [listed(request, 1, vec![active])]);
-    assert!(stage.allowed().is_empty());
-    stage.journal.release();
-    assert!(stage.bench.settle().is_empty());
-    assert_eq!(stage.allowed(), [peer(1)]);
-
-    stage
-        .journal
-        .held
-        .store(true, std::sync::atomic::Ordering::SeqCst);
-    stage.send(block(1, 1));
-    assert!(stage.allowed().is_empty(), "the block is not yet saved");
-    // An admission that a block overtakes is not carried out.
-    stage.send(accept(1, 1));
-    stage.send(block(1, 1));
-    stage.journal.release();
-    stage.bench.settle();
-    assert!(stage.allowed().is_empty());
-}
-
-#[tokio::test]
-async fn a_failing_host_call_does_not_undo_the_command() {
-    let mut stage = Stage::new(|model| put(model, 1, peer(1), TrustState::Accepted)).await;
-    let host = stage.started(&[peer(1)], false).await;
-    stage.bench.host(HOME, host);
-    // A host that is ending refuses every change: nothing to report.
-    stage
-        .net
-        .drive(PeerKey::of(&stage.own), ServingState::Stopped);
-    let (request, events) = stage.send(block(1, 1));
-    let blocked = view(1, "Bob", peer(1), ContactState::Blocked);
-    assert_eq!(events, [listed(request, 1, vec![blocked])]);
-    let (request, events) = stage.send(accept(1, 1));
-    let active = view(1, "Bob", peer(1), ContactState::Active);
-    assert_eq!(events, [listed(request, 1, vec![active.clone()])]);
-
-    // A host with no room, as none of this owner's network would be.
-    let small = ScriptNet::with_capacity(0);
-    let host = host_of(&small, stage.own.clone(), &[], false).await;
-    stage.bench.host(HOME, host);
-    let (request, events) = stage.send(accept(1, 1));
-    assert_eq!(
-        events,
-        [
-            listed(request, 1, vec![active]),
-            Event::push_error(ErrorCode::LimitExceeded),
-        ]
-    );
-}
-
-#[tokio::test]
-async fn without_a_journal_keys_are_still_cut_and_none_is_admitted() {
-    let mut stage = Stage::new(|model| {
-        put(model, 1, peer(1), TrustState::Accepted);
-        put(model, 2, peer(2), TrustState::Accepted);
-        put(model, 3, peer(3), TrustState::Pending);
-    })
-    .await;
-    let host = stage.started(&[peer(1), peer(2)], false).await;
-    stage.bench.host(HOME, host);
-    stage.journal.lose();
-    assert_eq!(
-        decoded(stage.bench.settle()),
-        [Event::push_error(ErrorCode::Internal)]
-    );
-    for action in [accept(1, 3), add(1, peer(4), "Dan")] {
-        let (request, events) = stage.send(action);
-        assert_eq!(events, [refused(request, ErrorCode::Internal)]);
-    }
-    stage.send(block(1, 1));
-    assert_eq!(stage.allowed(), [peer(2)]);
-    stage.send(remove(1, 2));
-    assert!(stage.allowed().is_empty());
-}
-
-#[tokio::test]
-async fn a_redirecting_contact_is_busy_and_keeps_its_key() {
-    let mut stage = Stage::new(|model| {
-        put(model, 1, peer(1), TrustState::Accepted);
-        let contact = contacts::ContactId::new(1);
-        model
-            .apply(state::Command::BeginRedirect { contact })
-            .expect("the redirect begins");
-    })
-    .await;
-    let host = stage.started(&[peer(1)], false).await;
-    stage.bench.host(HOME, host);
-    for action in [remove(1, 1), block(1, 1), accept(1, 1)] {
-        let (request, events) = stage.send(action);
-        assert_eq!(events, [refused(request, ErrorCode::ContactBusy)]);
-        assert_eq!(stage.allowed(), [peer(1)]);
-    }
-    let (request, events) = stage.send(preview_of(&[1], Grouping::OneNewKey));
-    assert_eq!(events, [refused(request, ErrorCode::RotationRefused)]);
-    let (request, events) = stage.send(rename(1, 1, "Robert"));
-    let moving = view(1, "Robert", peer(1), ContactState::Redirecting);
-    assert_eq!(events, [listed(request, 1, vec![moving])]);
 }
 
 #[tokio::test(start_paused = true)]
