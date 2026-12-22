@@ -1,8 +1,10 @@
 //! Journal tests: the fixed document text, redaction and the shared helpers.
 
 mod bounds;
+mod crash;
 mod document;
 mod events;
+mod file;
 mod walk;
 
 use super::record::{Journal, JournalError, MemberState, RotationId};

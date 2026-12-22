@@ -146,7 +146,9 @@ fn choosing_a_contact_again_depends_on_its_state_and_window() {
 fn another_source_is_free_to_choose_the_same_contact() {
     let other = plan(key(2), &[contact(0)], Grouping::OneNewKey);
     for state in [Planned, Offered, Moved, Cut] {
-        let next = in_state(state).begin(&other, OTHER, END, NOW).expect("begin");
+        let next = in_state(state)
+            .begin(&other, OTHER, END, NOW)
+            .expect("begin");
         round_trip(&next);
     }
 }
@@ -182,10 +184,7 @@ fn begin_refuses_the_id_and_the_window() {
 fn begin_names_the_position_of_the_busy_or_inactive_contact() {
     let held = planned(&[contact(0)]);
     let pair = plan(source(), &[contact(1), contact(0)], Grouping::PerContact);
-    assert_eq!(
-        held.begin(&pair, OTHER, END, NOW),
-        Err(E::ContactBusy(1))
-    );
+    assert_eq!(held.begin(&pair, OTHER, END, NOW), Err(E::ContactBusy(1)));
     let moved = in_state(Moved);
     assert_eq!(
         moved.begin(&pair, OTHER, END, NOW),
@@ -233,7 +232,10 @@ fn repeated_events_change_nothing() {
     let journal = planned(&[contact(0), contact(1)]);
     assert_eq!(journal.begin(&begun, ID, END, NOW).as_ref(), Ok(&journal));
     // A journal replay is harmless after the window too.
-    assert_eq!(journal.begin(&begun, ID, END, END + 1).as_ref(), Ok(&journal));
+    assert_eq!(
+        journal.begin(&begun, ID, END, END + 1).as_ref(),
+        Ok(&journal)
+    );
 
     let journal = offered(&[contact(0), contact(1)]);
     let targets = [Some(target(0))];
@@ -323,12 +325,7 @@ fn cancel_reports_the_contacts_that_stay() {
 fn offering_needs_a_distinct_foreign_target_per_live_group() {
     let chosen = [contact(0), contact(1), contact(2)];
     let journal = Journal::default()
-        .begin(
-            &plan(source(), &chosen, Grouping::PerContact),
-            ID,
-            END,
-            NOW,
-        )
+        .begin(&plan(source(), &chosen, Grouping::PerContact), ID, END, NOW)
         .expect("begin");
     let [t0, t1, t2] = [0, 1, 2].map(|index| Some(target(index)));
     for (targets, refusal) in [
@@ -357,12 +354,7 @@ fn offering_needs_a_distinct_foreign_target_per_live_group() {
 fn a_cancelled_group_takes_no_target() {
     let chosen = [contact(0), contact(1)];
     let journal = Journal::default()
-        .begin(
-            &plan(source(), &chosen, Grouping::PerContact),
-            ID,
-            END,
-            NOW,
-        )
+        .begin(&plan(source(), &chosen, Grouping::PerContact), ID, END, NOW)
         .expect("begin");
     let (journal, _) = journal.cancel(ID, &[contact(1)]).expect("cancel");
     let without = journal

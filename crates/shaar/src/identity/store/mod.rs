@@ -316,7 +316,7 @@ pub(super) fn replace_blocking(
 }
 
 /// Creates a NEW file with the key file's owner-only rights; an existing file is never touched.
-fn open_private_new(path: &Path) -> Result<File, IdentityError> {
+pub(crate) fn open_private_new(path: &Path) -> Result<File, IdentityError> {
     #[cfg(unix)]
     let file = {
         use std::os::unix::fs::OpenOptionsExt;

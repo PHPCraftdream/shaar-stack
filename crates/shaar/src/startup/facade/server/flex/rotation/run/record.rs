@@ -365,7 +365,11 @@ fn check_sizes(rotations: &[RotationText<String>]) -> Result<(), JournalError> {
         if rotation.groups.len() > MAX_GROUPS {
             return Err(JournalError::TooManyGroups);
         }
-        if rotation.groups.iter().any(|group| group.contacts.is_empty()) {
+        if rotation
+            .groups
+            .iter()
+            .any(|group| group.contacts.is_empty())
+        {
             return Err(JournalError::EmptyGroup);
         }
         let contacts: usize = rotation
