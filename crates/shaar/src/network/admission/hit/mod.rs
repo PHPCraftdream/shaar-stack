@@ -24,7 +24,8 @@ use super::ygg::custom_only_builder;
 use crate::identity::{Identity, PeerKey};
 use crate::network::{
     ALPN, Accepted, AdmissionPermit, AdmissionSlots, Allowlist, CONTROL_ALPN, ControlContext,
-    FailureKind, Limits, NetworkError, Session, classify_control, session::ACCESS_DENIED,
+    ControlPort, FailureKind, Limits, NetworkError, Offer, OfferFailure, Session, classify_control,
+    session::ACCESS_DENIED,
 };
 
 #[cfg(test)]
@@ -90,7 +91,7 @@ pub(crate) struct HitEndpoint {
     peer: Option<SocketAddrV4>,
     allowlist: Allowlist,
     slots: AdmissionSlots,
-    control: Option<ControlContext>,
+    control: Option<ControlPort>,
     #[cfg(test)]
     gate: Option<AcceptGate>,
 }
@@ -143,7 +144,7 @@ impl HitEndpoint {
 
     /// Installs the control-pool context shared with the other endpoints.
     pub(crate) fn attach_control(&mut self, control: ControlContext) {
-        self.control = Some(control);
+        self.control = Some(ControlPort::new(&self.inner, control));
     }
 
     /// The datagrams that passed through the hit socket so far, in each direction.
@@ -207,15 +208,13 @@ impl HitEndpoint {
         self.slots.try_admit().map_err(|_| NetworkError::Capacity)
     }
 
-    /// Read-only saturation probe for preflight: it takes and drops no permit. A full data pool
-    /// still admits a control handshake (and vice versa).
-    fn has_capacity(&self) -> bool {
-        !self.inner.is_closed()
-            && (self.slots.available_permits() > 0
-                || self
-                    .control
-                    .as_ref()
-                    .is_some_and(ControlContext::has_capacity))
+    /// Read-only saturation preflight: it takes and drops no permit. A full data pool offers
+    /// control alone.
+    fn offer(&self) -> Option<Offer> {
+        if self.inner.is_closed() {
+            return None;
+        }
+        Offer::of(&self.slots, self.control.as_ref())
     }
 
     /// Dials the hit peer, which must hold `peer` as its key.
@@ -290,15 +289,18 @@ impl HitEndpoint {
             incoming.refuse();
             return Err(NetworkError::PeerMismatch);
         }
-        if !self.has_capacity() {
+        let Some(offer) = self.offer() else {
             incoming.refuse();
             return Err(NetworkError::Capacity);
-        }
-        let connection = tokio::time::timeout(HANDSHAKE_TIMEOUT, incoming)
+        };
+        let connection = tokio::time::timeout(HANDSHAKE_TIMEOUT, offer.handshake(incoming))
             .await
             .map_err(|_| NetworkError::Deadline)?
-            .map_err(|error| NetworkError::Handshake {
-                kind: FailureKind::from_connecting(&error),
+            .map_err(|failure| match failure {
+                OfferFailure::NoDataSlot => NetworkError::Capacity,
+                OfferFailure::Handshake(error) => NetworkError::Handshake {
+                    kind: FailureKind::from_connecting(&error),
+                },
             })?;
         let remote = PeerKey::from_iroh(connection.remote_id());
         if expected.is_some_and(|key| key != remote) {
@@ -326,7 +328,7 @@ impl HitEndpoint {
                 remote,
                 own,
                 &self.allowlist,
-                self.control.as_ref(),
+                self.control.as_ref().map(ControlPort::context),
             )
             .map(Accepted::Control);
         }

@@ -24,8 +24,10 @@ use crate::network::admission::hit::HitEndpoint;
 use crate::network::admission::policy::Refusal;
 use crate::network::{Allowlist, CONTROL_ALPN, NetworkError, Session, observe};
 
+mod offer;
 mod wire;
 
+pub(crate) use offer::{ControlPort, Offer, OfferFailure};
 #[cfg(test)]
 pub(crate) use wire::Acceptance;
 pub(crate) use wire::{Answer, ReadError, Request};
