@@ -20,6 +20,7 @@ use tokio::task::JoinSet;
 
 use self::flex::address::lease::KeyLease;
 use self::flex::control::{ControlCell, ServerControl, StopGuard, stop_requested};
+use self::flex::rotation::desk::RotationSettings;
 use super::runtime::{self, Ready, Running};
 use super::{
     AllowList, BudgetError, PeerKey, ProgramBudget, SdkError, ServerBudget, Service, WorkLane,
@@ -30,7 +31,7 @@ use crate::identity::{AddressKey, Identity};
 use crate::network::observe::{LogSink, SinkContext, SinkHandle};
 use crate::network::{
     Accepted, Allowlist, ControlContext, ControlSlots, Endpoint, ForwardError, Limits,
-    NetworkError, ServeReport, ServiceStream, spawn_control,
+    NetworkError, RotationAnswers, ServeReport, ServiceStream, spawn_control,
 };
 use crate::startup::resources::SharedResources;
 use crate::startup::role::server::dispatch::attached::AttachedStack;
@@ -93,6 +94,7 @@ pub struct Server {
     /// Whether the Server starts bound and claimed but paused: no
     /// publication and no admission until the first resume.
     start_paused: bool,
+    rotation: RotationSettings,
 }
 
 impl Server {
@@ -164,16 +166,19 @@ impl Server {
             .network()
             .and_then(|network| network.signaling())
             .and_then(|signaling| signaling.relay_peer_id());
-        match self
+        let live = match self
             .allow
             .to_network(capacity, PeerKey::of(&self.identity), reserved)
         {
-            Ok(live) => Ok(live),
-            Err(_) if composed => Err(SdkError::Startup(StartupError::TooManyAppPeers {
-                count: self.allow.len(),
-            })),
-            Err(error) => Err(SdkError::Network(error)),
-        }
+            Ok(live) => live,
+            Err(_) if composed => {
+                let count = self.allow.len();
+                return Err(SdkError::Startup(StartupError::TooManyAppPeers { count }));
+            }
+            Err(error) => return Err(SdkError::Network(error)),
+        };
+        self.rotation.restore_into(&live)?;
+        Ok(live)
     }
 
     /// Serves on the caller's runtime when no sink is configured and no `program_threads`
@@ -257,11 +262,12 @@ impl Server {
             .with_admission_gate(admission.clone())
             .with_publication_withheld(withheld);
         let sink = server.log_sink.clone();
-        let cell = Arc::new(if start_paused {
+        let cell = if start_paused {
             ControlCell::paused(admission, live.clone())
         } else {
             ControlCell::new(admission, live.clone())
-        });
+        };
+        let cell = Arc::new(cell.with_confirmation(server.rotation.confirm.is_some()));
         let role_cell = Arc::clone(&cell);
         let running = runtime::spawn_with_role_guard(
             "shaar-server",
@@ -339,7 +345,9 @@ impl Server {
             admission,
             publication_withheld,
             start_paused: _,
+            rotation,
         } = self;
+        let desk = rotation.desk(&identity, &live);
         // Encrypted publication needs a key from the builder or from the configuration's key file;
         // a rebuilt in-memory configuration carries neither. Refuse it before any shape binds.
         if config.publish_address() == PublishAddress::Encrypted
@@ -362,15 +370,16 @@ impl Server {
                 service,
                 address_key.as_ref(),
                 budget,
-                admission,
+                (admission, desk),
                 publication_withheld,
                 shutdown,
                 ready,
             )
             .await
         } else {
+            let control = (admission, desk);
             direct(
-                &config, &identity, live, service, budget, admission, shutdown, ready,
+                &config, &identity, live, service, budget, control, shutdown, ready,
             )
             .await
         }
@@ -389,7 +398,7 @@ async fn composed(
     service: Service,
     address_key: Option<&AddressKey>,
     budget: Option<ServerBudget>,
-    admission: AdmissionGate,
+    (admission, desk): Control,
     publication_withheld: bool,
     shutdown: &mut Pin<&mut impl Future<Output = ()>>,
     ready: impl FnOnce(Option<SocketAddr>, Option<SharedResources>, Option<AttachedStack>),
@@ -409,7 +418,9 @@ async fn composed(
     if let Some(key) = address_key {
         role = role.with_address_key(key.duplicate());
     }
-    role = role.with_gates(admission, publication_withheld);
+    role = role
+        .with_gates(admission, publication_withheld)
+        .with_rotation(desk);
     if let Service::Handler(handler) = service {
         role = role.with_handler(service_handler(handler));
     }
@@ -442,6 +453,9 @@ fn service_handler(handler: Arc<dyn Handler>) -> StreamHandler {
     Arc::new(move |peer, stream| handler.handle(peer, stream))
 }
 
+/// What decides the control channel: the admission gate and the rotation desk.
+type Control = (AdmissionGate, Option<Arc<dyn RotationAnswers>>);
+
 /// The direct shape: one native socket, no DHT, no fallback.
 #[expect(
     clippy::too_many_arguments,
@@ -453,7 +467,7 @@ async fn direct(
     live: Allowlist,
     service: Service,
     budget: Option<ServerBudget>,
-    admission: AdmissionGate,
+    (admission, desk): Control,
     shutdown: &mut Pin<&mut impl Future<Output = ()>>,
     ready: impl FnOnce(Option<SocketAddr>, Option<SharedResources>, Option<AttachedStack>),
 ) -> Result<(), SdkError> {
@@ -464,7 +478,7 @@ async fn direct(
     // The control connections share the SAME gate clone as the ControlCell:
     // pause/resume closes and opens control admission with session admission.
     let control = ControlContext::new(ControlSlots::of(), admission.clone());
-    endpoint.attach_control(control);
+    endpoint.attach_control(control.with_desk(desk));
     // The direct shape dispatches through the same single ingress and plan
     // as the composed role, bound to this endpoint's exact admission pool.
     let slots = endpoint.admission_slots();

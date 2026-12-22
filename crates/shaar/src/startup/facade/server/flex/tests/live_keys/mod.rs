@@ -32,6 +32,8 @@ use super::pause_fixture::{
 };
 
 mod control;
+mod desk;
+mod rotation;
 mod sessions;
 
 fn live_seed(tag: u8) -> [u8; 32] {

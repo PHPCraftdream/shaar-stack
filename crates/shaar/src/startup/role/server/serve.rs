@@ -466,7 +466,8 @@ impl ServerRole {
         // the same gate clone as the dispatcher and ControlCell, and the slot
         // pool persists across a cancelled `run` so re-entry never replaces it.
         if parts.control.is_none() {
-            let control = ControlContext::new(ControlSlots::of(), self.admission.clone());
+            let control = ControlContext::new(ControlSlots::of(), self.admission.clone())
+                .with_desk(self.rotation.clone());
             if let Some(endpoint) = parts.endpoint.as_mut() {
                 endpoint.attach_control(control.clone());
             }

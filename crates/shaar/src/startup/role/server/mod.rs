@@ -17,7 +17,7 @@ pub(super) use super::server_close::ServerParts;
 use super::server_close::{RELAY_RESERVE_ATTEMPTS, ServerCloseContinuation, reserve_pause};
 use crate::config::{Fallback, ServerConfig};
 use crate::identity::{AddressKey, Identity, PeerKey};
-use crate::network::{Allowlist, Limits, SignaledEndpoint};
+use crate::network::{Allowlist, Limits, RotationAnswers, SignaledEndpoint};
 #[cfg(test)]
 use crate::path::PathKind;
 use crate::path::{AdapterError, AdapterRegistryBuilder, BackupId, OverlayAdapter};
@@ -72,6 +72,8 @@ pub struct ServerRole {
     budget: Option<ServerBudget>,
     /// Crate-private admission gate for new sessions; open by default.
     admission: dispatch::AdmissionGate,
+    /// Answers the control requests of rotating contacts; none by default.
+    rotation: Option<std::sync::Arc<dyn RotationAnswers>>,
     /// Whether publication starts withheld; false by default.
     publication_withheld: bool,
     /// Adapters registered on the role thread; built into the live parts'
@@ -169,6 +171,7 @@ impl ServerRole {
             address_key: None,
             budget,
             admission: dispatch::AdmissionGate::new(),
+            rotation: None,
             publication_withheld: false,
             overlay: Some(AdapterRegistryBuilder::new()),
             registry_closed: false,
@@ -215,6 +218,15 @@ impl ServerRole {
     ) -> Self {
         self.admission = admission;
         self.publication_withheld = publication_withheld;
+        self
+    }
+
+    /// Crate-private: installs the rotation desk the control channel answers from.
+    pub(in crate::startup) fn with_rotation(
+        mut self,
+        desk: Option<std::sync::Arc<dyn RotationAnswers>>,
+    ) -> Self {
+        self.rotation = desk;
         self
     }
 

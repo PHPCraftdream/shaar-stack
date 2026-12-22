@@ -6,11 +6,14 @@ use std::net::SocketAddr;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
+use super::flex::rotation::desk::{RotationConfirm, RotationSettings};
 use super::{Handler, Server};
 use crate::config::{Fallback, PublishAddress, ServerConfig, ServerOverrides, load_server};
 use crate::identity::{AddressKey, Identity};
 use crate::network::observe::{LogSink, SinkHandle};
+use crate::network::{RotationOffer, RotationPhase};
 use crate::startup::facade::{
     AllowList, Network, PeerKey, ProgramBudget, ProgramTotals, SdkError, Service, Text,
     attach_builder_budget, attach_sdk_config_budget,
@@ -41,6 +44,8 @@ pub struct ServerBuilder {
     explicit_weight: Option<NonZeroU32>,
     /// Whether the Server starts bound and claimed but paused.
     start_paused: bool,
+    /// The rotation hook, proof validity and recorded rotations.
+    rotation: RotationSettings,
 }
 
 impl ServerBuilder {
@@ -61,6 +66,7 @@ impl ServerBuilder {
             slow: None,
             explicit_weight: None,
             start_paused: false,
+            rotation: RotationSettings::default(),
         }
     }
 
@@ -166,6 +172,36 @@ impl ServerBuilder {
         self
     }
 
+    /// Installs the hook that records an accepted key rotation before the contact is
+    /// told; [`ServerControl::offer_rotation`](crate::ServerControl::offer_rotation)
+    /// needs it.
+    pub fn rotation_confirm(mut self, hook: impl RotationConfirm) -> Self {
+        self.rotation.confirm = Some(Arc::new(hook));
+        self
+    }
+
+    /// How long one rotation proof is valid, in whole seconds: 5 minutes by default,
+    /// from 1 second to 1 hour. A proof never outlives the offer's window.
+    pub fn rotation_proof_validity(mut self, validity: Duration) -> Self {
+        self.rotation.proof_validity = validity;
+        self
+    }
+
+    /// Puts back a rotation recorded before a restart, so the Server starts with it.
+    /// `contact` must be in the allow list and named once, and the Server needs
+    /// [`ServerBuilder::rotation_confirm`]. A `Moved` contact gets the control channel
+    /// only, never a data session. Invalid records are refused by `build` or, for
+    /// those checked against the Server's key table, by the start before any bind.
+    pub fn restore_rotation(
+        mut self,
+        contact: PeerKey,
+        offer: RotationOffer,
+        phase: RotationPhase,
+    ) -> Self {
+        self.rotation.restored.push((contact, offer, phase));
+        self
+    }
+
     /// Validates everything and builds the Server; nothing is bound or contacted yet.
     pub fn build(self) -> Result<Server, SdkError> {
         if self.address_key.is_some() && self.address_key_file.is_some() {
@@ -176,6 +212,7 @@ impl ServerBuilder {
         let service = self
             .service
             .ok_or(SdkError::Setup("a Server needs forward_to or handler"))?;
+        self.rotation.validate()?;
         let mut text = Text::new();
         // A handler needs no TCP target; the placeholder satisfies the schema and is never dialed.
         let target = match &service {
@@ -244,6 +281,7 @@ impl ServerBuilder {
             admission: AdmissionGate::new(),
             publication_withheld: false,
             start_paused: self.start_paused,
+            rotation: self.rotation,
         })
     }
 }
@@ -315,6 +353,7 @@ impl Server {
             admission: AdmissionGate::new(),
             publication_withheld: false,
             start_paused: false,
+            rotation: RotationSettings::default(),
         })
     }
 }

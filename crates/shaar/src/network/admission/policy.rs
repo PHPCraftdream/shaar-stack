@@ -10,6 +10,7 @@ use libp2p_identity::PeerId;
 
 use crate::identity::PeerKey;
 use crate::network::session::ACCESS_DENIED;
+use crate::network::session::control::Rotations;
 use crate::network::session::{ControlLease, Registry, SessionLease};
 use crate::network::{ALPN, Accepted, CONTROL_ALPN, classify_control};
 
@@ -65,8 +66,9 @@ struct Entry {
 pub(in crate::network) struct Table {
     entries: Vec<Entry>,
     capacity: usize,
-    own: Option<PeerKey>,
+    pub(in crate::network) own: Option<PeerKey>,
     reserved: Option<PeerId>,
+    pub(in crate::network) rotations: Rotations,
     /// Admitted live session ids (never reused) and control connections (one per contact).
     sessions: Registry,
     controls: Registry,
@@ -88,6 +90,12 @@ impl Table {
     pub(in crate::network) fn is_registered(&self, id: u64) -> bool {
         self.sessions.contains(id)
     }
+
+    /// The access state of `key`; `None` when the table does not hold it.
+    pub(in crate::network) fn access_of(&self, key: &PeerKey) -> Option<KeyAccess> {
+        let at = self.entries.binary_search_by(|entry| entry.key.cmp(key));
+        at.ok().map(|at| self.entries[at].access)
+    }
 }
 
 /// The allowed keys of one endpoint or Server: sorted entries `{ key, state }`
@@ -100,7 +108,7 @@ impl Table {
 // removal and its session registration to be atomic under this same lock.
 #[derive(Clone)]
 pub struct Allowlist {
-    table: Arc<RwLock<Table>>,
+    pub(in crate::network) table: Arc<RwLock<Table>>,
 }
 
 impl fmt::Debug for Allowlist {
@@ -117,6 +125,7 @@ impl Default for Allowlist {
                 capacity: MAX_KEYS,
                 own: None,
                 reserved: None,
+                rotations: Rotations::default(),
                 sessions: Registry::default(),
                 controls: Registry::default(),
             })),
@@ -169,6 +178,7 @@ impl Allowlist {
                 capacity,
                 own,
                 reserved,
+                rotations: Rotations::default(),
                 sessions: Registry::default(),
                 controls: Registry::default(),
             })),
@@ -182,10 +192,7 @@ impl Allowlist {
             .table
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        table
-            .entries
-            .binary_search_by(|entry| entry.key.cmp(key))
-            .is_ok_and(|at| table.entries[at].access == KeyAccess::Active)
+        table.access_of(key) == Some(KeyAccess::Active)
     }
 
     /// Owned snapshot of the [`KeyAccess::Active`] keys in ascending order,
@@ -235,7 +242,8 @@ impl Allowlist {
         }
     }
 
-    /// Crate-private live mutation: removes `key` (Active or Refused), idempotent when absent.
+    /// Crate-private live mutation: removes `key` (Active or Refused) and its rotation state,
+    /// idempotent when absent.
     /// With `close_live` it drains every live session and control connection of `key` in the SAME
     /// write lock and closes them with the access-denied code and an empty reason AFTER the lock
     /// is released, so a removed contact observes what an unknown key observes; without it they
@@ -250,6 +258,7 @@ impl Allowlist {
             if let Ok(at) = table.entries.binary_search_by(|entry| entry.key.cmp(&key)) {
                 table.entries.remove(at);
             }
+            table.rotations.remove(&key);
             if close_live {
                 (table.sessions.take_of(&key), table.controls.take_of(&key))
             } else {
@@ -306,11 +315,8 @@ impl Allowlist {
             .table
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let active = table
-            .entries
-            .binary_search_by(|entry| entry.key.cmp(&key))
-            .is_ok_and(|at| table.entries[at].access == KeyAccess::Active);
-        if !active {
+        // A moved contact keeps its control channel and gets no new data session.
+        if table.access_of(&key) != Some(KeyAccess::Active) || table.rotations.is_moved(&key) {
             return Err(Refusal::Inactive);
         }
         let id = table.sessions.insert(key, handle).ok_or(Refusal::Full)?;
@@ -327,11 +333,7 @@ impl Allowlist {
             .table
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let active = table
-            .entries
-            .binary_search_by(|entry| entry.key.cmp(&key))
-            .is_ok_and(|at| table.entries[at].access == KeyAccess::Active);
-        if !active {
+        if table.access_of(&key) != Some(KeyAccess::Active) {
             return Err(Refusal::Inactive);
         }
         if table.controls.has_open(&key) {

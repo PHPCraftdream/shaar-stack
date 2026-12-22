@@ -101,11 +101,14 @@ pub(crate) use session::control::{
     Accepted, AdmissionGate, CONTROL_CONNECTIONS, ControlConnection, ControlContext, ControlPort,
     ControlSlots, Offer, OfferFailure, classify_control, spawn_control,
 };
-// Wire types and the client exchange are consumed by tests until L4c wires them.
-#[cfg(test)]
+// FLEX-L4b: the rotation state of the live table and what the Server's desk answers with.
 pub(crate) use session::control::{
-    Acceptance, Answer, Request, exchange, exchange_on, serve_control,
+    Acceptance, Answer, AnswerFuture, Confirmation, Flight, Request, RotationAnswers,
 };
+pub use session::control::{RotationOffer, RotationOfferError, RotationPhase};
+// The client exchange is consumed by tests until L4c wires it.
+#[cfg(test)]
+pub(crate) use session::control::{exchange, exchange_on, serve_control};
 // The local provenance of one session, read by the Server ingress.
 pub(crate) use session::Origin;
 // Crate-visible re-export of the private session cleanup facility for runtime consumers.

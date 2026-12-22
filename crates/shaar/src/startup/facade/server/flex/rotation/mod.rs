@@ -1,8 +1,12 @@
-//! Audience-bound key-rotation proofs.
+//! Audience-bound key-rotation proofs, and the server side of a rotation: the
+//! desk that answers a contact's control requests and the public access calls.
 //!
 //! A proof states only that the old key authorised the new key for one
 //! contact until `not_after`; liveness of the new key is the application's
 //! separate check. The clock is never read here: the caller supplies `now`.
+
+mod access;
+pub(in crate::startup::facade) mod desk;
 
 use std::fmt;
 

@@ -148,6 +148,8 @@ pub(in crate::startup::facade) struct ControlCell {
     /// The live allowed-key table the endpoints, the ingress and the public access
     /// calls share.
     allowlist: Allowlist,
+    /// Whether the Server has a rotation confirmation hook.
+    confirms: bool,
     publication: OnceLock<PublicationControl>,
 }
 
@@ -173,8 +175,20 @@ impl ControlCell {
             stop,
             gate,
             allowlist,
+            confirms: false,
             publication: OnceLock::new(),
         }
+    }
+
+    /// Records whether rotations of this Server can be confirmed.
+    pub(in crate::startup::facade) fn with_confirmation(mut self, confirms: bool) -> Self {
+        self.confirms = confirms;
+        self
+    }
+
+    /// Whether rotations of this Server can be confirmed.
+    pub(in crate::startup::facade) fn confirms(&self) -> bool {
+        self.confirms
     }
 
     /// The current lifecycle state.

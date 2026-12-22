@@ -59,6 +59,7 @@ pub use server::flex::{
     RotationTarget, ServerControl, ServerEvent, ServingState, SessionClose, plan_rotation,
 };
 pub use server::flex::{Domain, KeyRotationProof, RotationError, Signature};
+pub use server::flex::{RotationConfirm, RotationOffer, RotationOfferError, RotationPhase};
 pub use server::{
     Handler, MAX_PEERS, Peer, PeerError, PeerTarget, RunningServer, Server, ServerBuilder,
 };

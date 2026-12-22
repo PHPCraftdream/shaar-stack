@@ -113,7 +113,10 @@ record per live address; redirecting contacts per address 64/256; contacts per r
   while `Paused` and return `Closed` after `Stopping` or `Stopped`. Two limits remain: on a Server with a network, a
   key added at run time is served over native QUIC only until a restart; a removed key keeps its start-time punch
   worker and Yggdrasil binding until the Server stops [security review].
-- L4 control ALPN, on-demand proof, idempotent confirmation [security review]; L6 contacts, multi-key dialing, identity card;
+- L4 control ALPN, on-demand proof, idempotent confirmation [security review]. L4a (transport and wire) is delivered.
+  L4b (server side: `Offered` and `Moved`, the proof on demand, the durable confirmation hook, restore before start) is
+  written, not yet run. L4c (client side) is not started. The server takes a first acceptance only before the window
+  end; a resent one of a moved contact is answered `Accepted` also later. L6 contacts, multi-key dialing, identity card;
   L7 pure planner; L8 executor, journal and loopback integration; L9 bounds as settings, guide and example.
 - L5 was split (2026-12-22) into L5a, DELIVERED: the process-wide key lease (one live facade Server per key in the
   process, `AddressError::KeyInUse` refused before any bind, generation claim or budget side effect, released by the role
