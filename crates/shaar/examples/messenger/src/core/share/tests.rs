@@ -121,7 +121,7 @@ fn an_oversized_picture_is_refused_before_its_pixels() {
     let file = gray_file(1, height, &vec![255; height]);
     assert_ne!(from_picture(&file), Err(PictureError::TooLarge));
 
-    // 8192 by 8192 is inside both sides but holds four times the allowed pixels.
+    // 8192 by 8192 is inside both sides but holds eight times the allowed pixels.
     let mut header = file;
     header[16..20].copy_from_slice(&MAX_PICTURE_SIDE.to_be_bytes());
     let checksum = crc32(&header[12..29]);

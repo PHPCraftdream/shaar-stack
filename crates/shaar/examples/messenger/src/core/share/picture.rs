@@ -13,8 +13,9 @@ use super::PictureError;
 pub const MAX_PICTURE_BYTES: usize = 16 * 1024 * 1024;
 /// Longest accepted side of a picture in pixels.
 pub const MAX_PICTURE_SIDE: u32 = 8192;
-/// Most accepted pixels of a picture: a photo of 16 million pixels.
-pub const MAX_PICTURE_PIXELS: usize = 16 * 1024 * 1024;
+/// Most accepted pixels of a picture. `quircs` sums the brightness in an `i32`: 8 Mi white
+/// pixels are 2 139 095 040, just below its limit.
+pub const MAX_PICTURE_PIXELS: usize = 8 * 1024 * 1024;
 
 /// Pixels per side of one drawn module.
 const MODULE: usize = 8;
