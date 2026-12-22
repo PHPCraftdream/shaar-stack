@@ -1,0 +1,311 @@
+import { command, getState, setRoute } from '../state.js';
+import { DIRECTION_KEYS, MESSAGE_STATE_KEYS, t } from '../strings/index.js';
+import {
+  button,
+  clear,
+  el,
+  emptyPanel,
+  errorPanel,
+  loadingPanel,
+  peerText,
+  setButtonLabel,
+  uniqueId,
+} from '../dom.js';
+
+const MESSAGE_MAX_BYTES = 8192;
+
+export function createConversationScreen() {
+  const root = el('section', { class: 'screen screen-conversation' });
+  const encoder = typeof TextEncoder === 'function' ? new TextEncoder() : null;
+  let currentKey = null;
+  let lastLanguage = null;
+  let draft = '';
+  let sending = false;
+  let sendError = null;
+  let scroller = null;
+  let statePanel = null;
+  let olderBar = null;
+  let list = null;
+  let titleNode = null;
+  let textarea = null;
+  let counterNode = null;
+  let statusNode = null;
+  let sendButton = null;
+  let lastMessages = null;
+  let lastContactName = null;
+
+  function utf8Bytes(text) {
+    if (encoder) return encoder.encode(text).length;
+    let total = 0;
+    for (let i = 0; i < text.length; i += 1) {
+      const code = text.charCodeAt(i);
+      if (code < 0x80) total += 1;
+      else if (code < 0x800) total += 2;
+      else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+        total += 4;
+        i += 1;
+      } else total += 3;
+    }
+    return total;
+  }
+
+  function contactNameOf(state, addressId) {
+    const entry = state.contacts ? state.contacts[addressId] : null;
+    const items = entry && Array.isArray(entry.items) ? entry.items : [];
+    const contactId = state.routeParams ? state.routeParams.contactId : null;
+    const found = items.find((contact) => contact.id === contactId);
+    return found && found.name ? found.name : t('conversation.contact_unknown');
+  }
+
+  function onDraftInput(event) {
+    draft = event.target.value;
+    if (sendError && sendError.text) sendError = null;
+    refreshComposer();
+  }
+
+  function onComposerKeydown(event) {
+    if (event.key === 'Enter' && !event.shiftKey) {
+      if (event.isComposing) return;
+      event.preventDefault();
+      sendMessage();
+    }
+  }
+
+  function refreshComposer() {
+    if (!textarea || !sendButton || !counterNode || !statusNode) return;
+    const used = utf8Bytes(draft);
+    const over = used > MESSAGE_MAX_BYTES;
+    counterNode.textContent = t(over ? 'conversation.counter_over' : 'conversation.counter', {
+      used,
+      limit: MESSAGE_MAX_BYTES,
+    });
+    counterNode.classList.toggle('over-limit', over);
+    counterNode.setAttribute('aria-live', over ? 'polite' : 'off');
+    const blocked = sending || used === 0 || over;
+    if (blocked) sendButton.setAttribute('aria-disabled', 'true');
+    else sendButton.removeAttribute('aria-disabled');
+    if (sending) {
+      sendButton.setAttribute('aria-busy', 'true');
+      setButtonLabel(sendButton, t('conversation.sending'));
+    } else {
+      sendButton.removeAttribute('aria-busy');
+      setButtonLabel(sendButton, t('conversation.send'));
+    }
+    clear(statusNode);
+    if (!sendError) return;
+    if (sendError.text) {
+      statusNode.appendChild(el('div', { class: 'panel panel-error', role: 'alert' }, [
+        el('p', { class: 'panel-text error-text', text: sendError.text }),
+      ]));
+    } else {
+      statusNode.appendChild(errorPanel(sendError.code, () => sendMessage()));
+    }
+  }
+
+  function sendMessage() {
+    if (sending) return;
+    const state = getState();
+    const params = state.routeParams || {};
+    const addressId = params.addressId;
+    const contactId = params.contactId;
+    if (!addressId || !contactId) return;
+    const keyAtSend = addressId + ':' + contactId;
+    const text = draft;
+    const used = utf8Bytes(text);
+    if (used === 0) {
+      sendError = { text: t('conversation.empty_draft') };
+      refreshComposer();
+      return;
+    }
+    if (used > MESSAGE_MAX_BYTES) {
+      sendError = { text: t('conversation.too_long', { limit: MESSAGE_MAX_BYTES }) };
+      refreshComposer();
+      return;
+    }
+    sending = true;
+    sendError = null;
+    refreshComposer();
+    command({ cmd: 'send_text', address_id: addressId, contact_id: contactId, text }).then(() => {
+      if (currentKey !== keyAtSend) return;
+      sending = false;
+      if (draft === text && textarea) {
+        draft = '';
+        textarea.value = '';
+      }
+      sendError = null;
+      refreshComposer();
+    }).catch((error) => {
+      if (currentKey !== keyAtSend) return;
+      sending = false;
+      sendError = { code: error && error.code ? error.code : 'internal' };
+      refreshComposer();
+    });
+  }
+
+  function renderMessage(message) {
+    const outgoing = message.direction === 'outgoing';
+    const item = el('li', {
+      class: 'message ' + (outgoing ? 'message-outgoing' : 'message-incoming'),
+      dataset: { state: message.state || 'unknown' },
+    });
+    const head = el('div', { class: 'message-head' });
+    if (outgoing) head.appendChild(el('span', { class: 'message-author', text: t('conversation.you') }));
+    else head.appendChild(peerText('span', lastContactName || t('conversation.contact_unknown'), 'message-author'));
+    head.appendChild(el('span', {
+      class: 'message-state',
+      dataset: { state: message.state || 'unknown' },
+      text: t(MESSAGE_STATE_KEYS[message.state] || 'common.unknown'),
+    }));
+    item.appendChild(head);
+    item.appendChild(el('p', { class: 'bubble', dir: 'auto', text: message.text }));
+    item.appendChild(el('span', {
+      class: 'visually-hidden',
+      text: t(DIRECTION_KEYS[message.direction] || 'common.unknown'),
+    }));
+    return item;
+  }
+
+  function updateMessages(messages) {
+    if (!scroller || !list) return;
+    const nearBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 32;
+    const previousTop = scroller.scrollTop;
+    clear(list);
+    for (const message of messages) list.appendChild(renderMessage(message));
+    if (nearBottom) scroller.scrollTop = scroller.scrollHeight;
+    else scroller.scrollTop = previousTop;
+  }
+
+  function buildShell() {
+    clear(root);
+    list = null;
+    textarea = null;
+    counterNode = null;
+    statusNode = null;
+    sendButton = null;
+    lastMessages = null;
+    lastContactName = null;
+    root.appendChild(el('div', { class: 'screen-header' }, [
+      button(t('conversation.back'), {
+        variant: 'ghost',
+        icon: 'back',
+        focus: 'conv:back',
+        onClick: () => setRoute('contacts', {}),
+      }),
+    ]));
+    titleNode = peerText('h2', t('conversation.contact_unknown'), 'screen-title');
+    root.appendChild(titleNode);
+    scroller = el('div', { class: 'conversation-body' });
+    olderBar = el('div', { class: 'older-bar', hidden: true });
+    statePanel = el('div', { class: 'conversation-state' });
+    list = el('ol', {
+      class: 'messages',
+      role: 'log',
+      'aria-live': 'polite',
+      'aria-relevant': 'additions',
+      'aria-label': t('conversation.messages_label'),
+    });
+    scroller.appendChild(olderBar);
+    scroller.appendChild(statePanel);
+    scroller.appendChild(list);
+    root.appendChild(scroller);
+    statusNode = el('div', { class: 'composer-status' });
+    root.appendChild(statusNode);
+    const textareaId = uniqueId('composer');
+    const hintId = uniqueId('composer-hint');
+    const counterId = uniqueId('composer-counter');
+    const hint = el('p', { id: hintId, class: 'hint-text', text: t('conversation.composer_hint') });
+    textarea = el('textarea', {
+      id: textareaId,
+      class: 'composer-input text-area',
+      rows: 2,
+      dir: 'auto',
+      'aria-describedby': hintId + ' ' + counterId,
+      'data-focus': 'conv:composer',
+      onInput: onDraftInput,
+      onKeydown: onComposerKeydown,
+    });
+    textarea.value = draft;
+    counterNode = el('span', { id: counterId, class: 'composer-counter' });
+    sendButton = button(t('conversation.send'), {
+      variant: 'primary',
+      icon: 'send',
+      focus: 'conv:send',
+      onClick: () => sendMessage(),
+    });
+    root.appendChild(el('div', { class: 'composer' }, [
+      el('label', { class: 'field-label', for: textareaId, text: t('conversation.composer_label') }),
+      textarea,
+      el('div', { class: 'composer-row' }, [counterNode, sendButton]),
+      hint,
+    ]));
+    refreshComposer();
+  }
+
+  function refresh(state) {
+    const params = state.routeParams || {};
+    const addressId = params.addressId || '';
+    const contactId = params.contactId || '';
+    const key = addressId + ':' + contactId;
+    const slice = (state.conversations && state.conversations[key]) || {
+      key,
+      addressId,
+      contactId,
+      status: 'loading',
+      messages: [],
+      hasMore: false,
+    };
+    const name = contactNameOf(state, addressId);
+    if (titleNode && titleNode.textContent !== name) titleNode.textContent = name;
+    if (name !== lastContactName) {
+      lastContactName = name;
+      lastMessages = null;
+    }
+    if (olderBar) {
+      const more = Boolean(slice.hasMore);
+      olderBar.hidden = !more;
+      olderBar.textContent = more ? t('conversation.older_available') : '';
+    }
+    const messages = Array.isArray(slice.messages) ? slice.messages : [];
+    if (statePanel) {
+      clear(statePanel);
+      if (slice.status === 'loading' && messages.length === 0) {
+        statePanel.appendChild(loadingPanel(t('conversation.loading')));
+      } else if (messages.length === 0) {
+        statePanel.appendChild(emptyPanel(t('conversation.empty')));
+      }
+    }
+    if (messages !== lastMessages) {
+      lastMessages = messages;
+      updateMessages(messages);
+    }
+  }
+
+  return {
+    element: root,
+    update(state) {
+      const params = state.routeParams || {};
+      const addressId = params.addressId || '';
+      const contactId = params.contactId || '';
+      if (!addressId || !contactId) {
+        currentKey = null;
+        clear(root);
+        root.appendChild(el('h2', { class: 'screen-title', text: t('screen.conversation.title') }));
+        root.appendChild(emptyPanel(t('conversation.no_contact')));
+        return;
+      }
+      const key = addressId + ':' + contactId;
+      if (key !== currentKey) {
+        currentKey = key;
+        lastLanguage = null;
+        draft = '';
+        sending = false;
+        sendError = null;
+      }
+      if (state.language !== lastLanguage || !list) {
+        lastLanguage = state.language;
+        buildShell();
+      }
+      refresh(state);
+    },
+  };
+}
