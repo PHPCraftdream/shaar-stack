@@ -1,0 +1,346 @@
+//! The owner task: the only writer of the model, the history and the output queue.
+//!
+//! It never awaits a send: a text leaves only into a free place of the window's channel. A
+//! spawned call comes back as a closure that the owner applies itself, and an effect that
+//! must follow a durable record waits in a queue for the journal. Each other module of this
+//! directory keeps its own state and handles its own commands.
+
+mod addresses;
+mod contacts;
+mod messages;
+mod output;
+mod sessions;
+mod share;
+
+use std::collections::VecDeque;
+use std::sync::Arc;
+
+use tokio::sync::{mpsc, watch};
+use tokio::task::{JoinError, JoinSet};
+use tokio::time::{Instant, sleep_until};
+
+use self::addresses::Lifecycle;
+use self::contacts::ContactsState;
+use self::messages::MessagesState;
+use self::output::{Output, Reply, Ticket};
+use self::sessions::SessionsState;
+use self::share::ShareState;
+use super::data::{
+    Clock, History, Journal, KeyStore, PicturePicker, Record, Revision, Saved, StoreError,
+};
+use super::net::Net;
+use super::{INBOUND_QUEUE, MAX_GATED_EFFECTS, NOTES_QUEUE, QrKeys};
+use crate::bridge::{Action, ErrorCode, decode_command};
+use crate::core::state::Model;
+
+/// The types of the seams under one owner.
+trait Env: 'static {
+    type Net: Net;
+    type Keys: KeyStore;
+    type Journal: Journal;
+    type Picker: PicturePicker;
+    type Clock: Clock;
+}
+
+impl<N: Net, K: KeyStore, J: Journal, P: PicturePicker, C: Clock> Env for (N, K, J, P, C) {
+    type Net = N;
+    type Keys = K;
+    type Journal = J;
+    type Picker = P;
+    type Clock = C;
+}
+
+/// What the owner does with the result of a finished call.
+type Apply<E> = Box<dyn FnOnce(&mut Owner<E>) + Send>;
+/// What waits for a revision; `false` when the journal can no longer save it.
+type Effect<E> = Box<dyn FnOnce(&mut Owner<E>, bool) + Send>;
+
+struct Owner<E: Env> {
+    model: Model,
+    history: History,
+    output: Output,
+    keys: Arc<E::Keys>,
+    qr: watch::Sender<QrKeys>,
+    journal: E::Journal,
+    /// The newest revision appended.
+    revision: Revision,
+    journal_lost: bool,
+    /// False when the saved state could not be read: then nothing is changed or saved.
+    loaded: bool,
+    /// Spawned calls; each one is waited for at shutdown.
+    calls: JoinSet<Apply<E>>,
+    /// Effects in the order of their revisions.
+    gate: VecDeque<(Revision, Effect<E>)>,
+    lifecycle: Lifecycle<E::Net>,
+    contacts: ContactsState,
+    share: ShareState<E::Picker>,
+    messages: MessagesState<E::Clock>,
+    sessions: SessionsState<<E::Net as Net>::Stream>,
+}
+
+/// Runs the owner until the window's side is dropped, then shuts down.
+pub(super) async fn run<N: Net, K: KeyStore, J: Journal, P: PicturePicker, C: Clock>(
+    (net, keys, journal, picker, clock): (N, K, J, P, C),
+    mut input: mpsc::Receiver<String>,
+    sink: mpsc::Sender<String>,
+    qr: watch::Sender<QrKeys>,
+) {
+    let (inbound_sender, mut inbound) = mpsc::channel(INBOUND_QUEUE);
+    let (note_sender, mut notes) = mpsc::channel(NOTES_QUEUE);
+    let mut durable = journal.durable();
+    let saved = tokio::select! {
+        () = sink.closed() => return,
+        saved = journal.load() => saved,
+    };
+    let mut owner = Owner::<(N, K, J, P, C)> {
+        model: Model::empty(),
+        history: History::default(),
+        output: Output::default(),
+        keys: Arc::new(keys),
+        qr,
+        journal,
+        revision: 0,
+        journal_lost: false,
+        loaded: false,
+        calls: JoinSet::new(),
+        gate: VecDeque::new(),
+        lifecycle: Lifecycle::new(net, inbound_sender),
+        contacts: ContactsState,
+        share: ShareState::new(picker),
+        messages: MessagesState::new(clock),
+        sessions: SessionsState::new(note_sender),
+    };
+    owner.load(saved);
+    loop {
+        let saved = *durable.borrow();
+        owner.release_gate(saved);
+        let due: Option<Instant> = owner.sessions.next_due();
+        // A journal that falls behind stops the input, so the gate stays bounded.
+        let reads = owner.output.accepts_input() && owner.gate.len() < MAX_GATED_EFFECTS;
+        tokio::select! {
+            () = sink.closed() => break,
+            permit = sink.reserve(), if owner.output.has_work() => {
+                let Ok(permit) = permit else { break };
+                if let Some(text) = owner.output.render(&owner.model, &owner.history) {
+                    permit.send(text);
+                }
+            }
+            changed = durable.changed(), if !owner.journal_lost => {
+                if changed.is_err() {
+                    owner.lose_journal();
+                }
+            }
+            Some(done) = owner.calls.join_next(), if !owner.calls.is_empty() => {
+                owner.finish(done);
+            }
+            Some(arrived) = inbound.recv() => owner.admit(arrived),
+            Some(note) = notes.recv() => owner.on_note(note),
+            () = sleep_until(due.unwrap_or_else(Instant::now)), if due.is_some() => {
+                owner.on_due();
+            }
+            command = input.recv(), if reads => match command {
+                Some(text) if !sink.is_closed() => owner.command(&text),
+                _ => break,
+            },
+        }
+    }
+    drop(sink);
+    drop(input);
+    owner.close(durable).await;
+}
+
+/// The saved state as a model and its history.
+fn restored(saved: Result<Saved, StoreError>) -> Result<(Model, History), ErrorCode> {
+    let saved = saved.map_err(|error| ErrorCode::from(&error))?;
+    let model = match saved.model {
+        Some(snapshot) => Model::from_snapshot(snapshot).map_err(|_| ErrorCode::Internal)?,
+        None => Model::empty(),
+    };
+    Ok((model, saved.history))
+}
+
+impl<E: Env> Owner<E> {
+    fn load(&mut self, saved: Result<Saved, StoreError>) {
+        let (model, history) = match restored(saved) {
+            Ok(restored) => restored,
+            Err(code) => return self.output.error(code),
+        };
+        self.model = model;
+        self.history = history;
+        self.loaded = true;
+        self.lifecycle.load(&self.model);
+        self.contacts.load(&self.model);
+        self.messages.load(&self.model);
+        let keys = self.model.addresses();
+        self.qr
+            .send_modify(|qr| qr.extend(keys.map(|address| (address.id(), address.key()))));
+        self.resume_addresses();
+    }
+
+    fn command(&mut self, text: &str) {
+        let command = match decode_command(text) {
+            Ok(command) => command,
+            Err(code) => return self.output.error(code),
+        };
+        if matches!(command.action, Action::PageReady) {
+            self.output.new_page();
+        }
+        let ticket = self.output.ticket(command.request_id);
+        if !self.loaded {
+            return self.output.fail(ticket, ErrorCode::Internal);
+        }
+        match command.action {
+            Action::PageReady => self.page_ready(ticket),
+            Action::AddressCreate { name } => self.create_address(ticket, name),
+            Action::AddressStart { address_id } => self.start_address(ticket, &address_id),
+            Action::AddressPause { address_id } => self.pause_address(ticket, &address_id),
+            Action::AddressResume { address_id } => self.resume_address(ticket, &address_id),
+            Action::AddressStop { address_id } => self.stop_address(ticket, &address_id),
+            Action::AddressRemove { address_id } => self.remove_address(ticket, &address_id),
+            Action::AddressRename { address_id, name } => {
+                self.rename_address(ticket, &address_id, name);
+            }
+            Action::ShareExport { address_id } => self.export_share(ticket, &address_id),
+            Action::ShareImport { code } => self.import_share(ticket, code),
+            Action::SharePickPicture => self.pick_share_picture(ticket),
+            Action::ContactAdd {
+                address_id,
+                code,
+                name,
+            } => self.add_contact(ticket, &address_id, code, name),
+            Action::ContactRename {
+                address_id,
+                contact_id,
+                name,
+            } => self.rename_contact(ticket, &address_id, &contact_id, name),
+            Action::ContactAccept {
+                address_id,
+                contact_id,
+            } => self.accept_contact(ticket, &address_id, &contact_id),
+            Action::ContactBlock {
+                address_id,
+                contact_id,
+            } => self.block_contact(ticket, &address_id, &contact_id),
+            Action::ContactRemove {
+                address_id,
+                contact_id,
+            } => self.remove_contact(ticket, &address_id, &contact_id),
+            Action::ConversationPage {
+                address_id,
+                contact_id,
+                before,
+            } => self.conversation_page(ticket, &address_id, &contact_id, before),
+            Action::ConversationRead {
+                address_id,
+                contact_id,
+                message_id,
+            } => self.conversation_read(ticket, &address_id, &contact_id, &message_id),
+            Action::SendText {
+                address_id,
+                contact_id,
+                message_id,
+                text,
+            } => self.send_text(ticket, &address_id, &contact_id, &message_id, text),
+            Action::RotationPreview {
+                address_id,
+                chosen,
+                grouping,
+            } => self.preview_rotation(ticket, &address_id, chosen, grouping),
+        }
+    }
+
+    /// The addresses as the answer, then the contacts of every address, empty ones too.
+    fn page_ready(&mut self, ticket: Ticket) {
+        let addresses = self.model.addresses().map(|address| address.id());
+        self.output.contacts.extend(addresses);
+        self.output.reply(ticket, Reply::Addresses);
+    }
+
+    /// False once a change could no longer be saved.
+    fn can_save(&self) -> bool {
+        !self.journal_lost
+    }
+
+    /// Hands records to the journal, in order.
+    fn append(&mut self, records: Vec<Record>) -> Revision {
+        self.revision = self.journal.append(records);
+        self.revision
+    }
+
+    /// Saves the model as it is now.
+    fn commit(&mut self) -> Revision {
+        let snapshot = self.model.snapshot();
+        self.append(vec![Record::Model(snapshot)])
+    }
+
+    /// Runs `call` on its own task and `then` here with its result.
+    fn spawn<T: Send + 'static>(
+        &mut self,
+        call: impl Future<Output = T> + Send + 'static,
+        then: impl FnOnce(&mut Self, T) + Send + 'static,
+    ) {
+        self.calls.spawn(async move {
+            let value = call.await;
+            let apply: Apply<E> = Box::new(move |owner: &mut Self| then(owner, value));
+            apply
+        });
+    }
+
+    /// Runs `effect` once `revision`, the newest appended, is durable.
+    fn after_durable(
+        &mut self,
+        revision: Revision,
+        effect: impl FnOnce(&mut Self, bool) + Send + 'static,
+    ) {
+        self.gate.push_back((revision, Box::new(effect)));
+    }
+
+    fn release_gate(&mut self, saved: Revision) {
+        while self
+            .gate
+            .front()
+            .is_some_and(|held| held.0 <= saved || self.journal_lost)
+        {
+            let Some((revision, effect)) = self.gate.pop_front() else {
+                break;
+            };
+            effect(self, revision <= saved);
+        }
+    }
+
+    fn lose_journal(&mut self) {
+        self.journal_lost = true;
+        self.output.error(ErrorCode::Internal);
+    }
+
+    fn finish(&mut self, done: Result<Apply<E>, JoinError>) {
+        match done {
+            Ok(apply) => apply(self),
+            // The call panicked: its command stays unanswered.
+            Err(_) => self.output.error(ErrorCode::Internal),
+        }
+    }
+
+    /// Asks everything that waits to end, then finishes the calls in flight and the saving.
+    /// No call is aborted.
+    async fn close(mut self, mut durable: watch::Receiver<Revision>) {
+        self.share.stop();
+        self.sessions.stop();
+        self.stop_addresses();
+        loop {
+            while let Some(done) = self.calls.join_next().await {
+                self.finish(done);
+            }
+            let revision = self.revision;
+            let lost = durable.wait_for(|saved| *saved >= revision).await.is_err();
+            if lost {
+                self.lose_journal();
+            }
+            let saved = *durable.borrow();
+            self.release_gate(saved);
+            if self.calls.is_empty() && self.gate.is_empty() && self.revision == revision {
+                break;
+            }
+        }
+    }
+}

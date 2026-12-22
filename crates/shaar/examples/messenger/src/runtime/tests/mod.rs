@@ -1,9 +1,12 @@
 //! The fixtures of the runtime tests, and the behavior of the network seam: each case runs on
 //! the SDK's loopback network and on the scripted one.
 
+mod addresses;
 mod scripted;
 
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use shaar::identity::Identity;
@@ -11,12 +14,19 @@ use shaar::network::{ForwardError, NetworkError};
 use shaar::startup::facade::PeerError;
 use shaar::{AccessError, AddressError, AllowList, ControlError, PeerKey, SdkError, ServingState};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
 
+use crate::bridge::{Action, Command, Event, RequestId, decode_event, encode_command};
+use crate::core::contacts::KeyLabel;
 use crate::core::proto::Dialer;
 use crate::core::state::AddressId;
+use crate::runtime::data::{
+    Journal, KeyStore, MemoryClock, MemoryJournal, MemoryKeys, MemoryPicker, Record, Revision,
+    Saved, StoreError,
+};
 use crate::runtime::net::{Directory, Host, Inbound, Inbox, Net, SdkNet, Wire};
+use crate::runtime::{Runtime, RuntimeHandle};
 
 const WAIT: Duration = Duration::from_secs(20);
 /// Room of an inbound channel unless a case needs another.
@@ -37,6 +47,206 @@ fn key(case: u8, index: u8) -> PeerKey {
 
 async fn within<T>(step: impl Future<Output = T>) -> T {
     timeout(WAIT, step).await.expect("the step ends in time")
+}
+
+/// Lets every task do all it can; only for a case with a paused clock.
+async fn settle() {
+    tokio::time::sleep(Duration::from_millis(1)).await;
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The key store of the owner cases: a gate on creation, faults and a record of calls.
+struct TestKeys {
+    memory: MemoryKeys,
+    /// Creations wait while this is false.
+    open: watch::Sender<bool>,
+    failing: AtomicBool,
+    /// Every later key repeats the first one, under a new label.
+    repeating: AtomicBool,
+    first: Mutex<Option<Identity>>,
+    created: AtomicUsize,
+    deleted: Mutex<Vec<String>>,
+}
+
+impl Default for TestKeys {
+    fn default() -> Self {
+        Self {
+            memory: MemoryKeys::default(),
+            open: watch::Sender::new(true),
+            failing: AtomicBool::new(false),
+            repeating: AtomicBool::new(false),
+            first: Mutex::default(),
+            created: AtomicUsize::new(0),
+            deleted: Mutex::default(),
+        }
+    }
+}
+
+impl KeyStore for Arc<TestKeys> {
+    async fn create(&self) -> Result<(KeyLabel, Identity), StoreError> {
+        let number = self.created.fetch_add(1, SeqCst);
+        let mut open = self.open.subscribe();
+        open.wait_for(|open| *open)
+            .await
+            .map(drop)
+            .map_err(|_| StoreError::Failed)?;
+        if self.failing.load(SeqCst) {
+            return Err(StoreError::Failed);
+        }
+        let first = lock(&self.first).clone();
+        if let Some(identity) = first
+            && self.repeating.load(SeqCst)
+        {
+            let label = KeyLabel::new(&format!("repeat-{number}")).expect("the label is valid");
+            return Ok((label, identity));
+        }
+        let (label, identity) = self.memory.create().await?;
+        lock(&self.first).get_or_insert_with(|| identity.clone());
+        Ok((label, identity))
+    }
+
+    async fn load(&self, label: &KeyLabel) -> Result<Identity, StoreError> {
+        self.memory.load(label).await
+    }
+
+    async fn delete(&self, label: &KeyLabel) -> Result<(), StoreError> {
+        lock(&self.deleted).push(label.as_str().to_owned());
+        self.memory.delete(label).await
+    }
+}
+
+/// The journal of the owner cases: durability can be held back or lost.
+struct TestJournal {
+    memory: MemoryJournal,
+    durable: Mutex<Option<watch::Sender<Revision>>>,
+    held: AtomicBool,
+    unreadable: AtomicBool,
+}
+
+impl Default for TestJournal {
+    fn default() -> Self {
+        Self {
+            memory: MemoryJournal::default(),
+            durable: Mutex::new(Some(watch::Sender::new(0))),
+            held: AtomicBool::new(false),
+            unreadable: AtomicBool::new(false),
+        }
+    }
+}
+
+impl TestJournal {
+    /// The newest revision appended.
+    fn revision(&self) -> Revision {
+        self.memory.append(Vec::new())
+    }
+
+    fn release(&self) {
+        self.held.store(false, SeqCst);
+        let revision = self.revision();
+        if let Some(durable) = lock(&self.durable).as_ref() {
+            durable.send_replace(revision);
+        }
+    }
+
+    /// The writer is gone: nothing becomes durable any more.
+    fn lose(&self) {
+        *lock(&self.durable) = None;
+    }
+
+    async fn saved(&self) -> Saved {
+        self.memory.load().await.expect("the records are readable")
+    }
+}
+
+impl Journal for Arc<TestJournal> {
+    async fn load(&self) -> Result<Saved, StoreError> {
+        if self.unreadable.load(SeqCst) {
+            return Err(StoreError::Failed);
+        }
+        self.memory.load().await
+    }
+
+    fn append(&self, records: Vec<Record>) -> Revision {
+        let revision = self.memory.append(records);
+        if !self.held.load(SeqCst)
+            && let Some(durable) = lock(&self.durable).as_ref()
+        {
+            durable.send_replace(revision);
+        }
+        revision
+    }
+
+    fn durable(&self) -> watch::Receiver<Revision> {
+        match lock(&self.durable).as_ref() {
+            Some(durable) => durable.subscribe(),
+            None => watch::channel(0).1,
+        }
+    }
+}
+
+/// A runtime on the scripted network, spoken to in bridge texts only, as the page does.
+struct App {
+    handle: RuntimeHandle,
+    keys: Arc<TestKeys>,
+    journal: Arc<TestJournal>,
+    sent: u64,
+}
+
+impl App {
+    fn new() -> Self {
+        Self::start(Arc::default(), Arc::default())
+    }
+
+    fn start(keys: Arc<TestKeys>, journal: Arc<TestJournal>) -> Self {
+        let handle = Runtime::start(
+            scripted::ScriptNet::default(),
+            Arc::clone(&keys),
+            Arc::clone(&journal),
+            MemoryPicker::default(),
+            MemoryClock::default(),
+        );
+        Self {
+            handle,
+            keys,
+            journal,
+            sent: 0,
+        }
+    }
+
+    /// Submits one command; `None` when the input takes no more.
+    fn try_send(&mut self, action: Action) -> Option<RequestId> {
+        self.sent += 1;
+        let request_id = RequestId::new(&format!("r{}", self.sent)).expect("the id is valid");
+        let command = Command {
+            request_id: request_id.clone(),
+            action,
+        };
+        let text = encode_command(&command).expect("the command is valid");
+        self.handle.submit(text).ok().map(|()| request_id)
+    }
+
+    fn send(&mut self, action: Action) -> RequestId {
+        self.try_send(action).expect("the input takes the command")
+    }
+
+    /// Every event until the owner has nothing more to say.
+    async fn quiet(&mut self) -> Vec<Event> {
+        let mut events = Vec::new();
+        while let Ok(text) = timeout(Duration::from_secs(1), self.handle.recv()).await {
+            let text = text.expect("the runtime is up");
+            events.push(decode_event(&text).expect("a bridge event"));
+        }
+        events
+    }
+
+    /// Sends one command and takes everything that follows.
+    async fn ask(&mut self, action: Action) -> (RequestId, Vec<Event>) {
+        let request_id = self.send(action);
+        (request_id, self.quiet().await)
+    }
 }
 
 /// One started host with its inbound channel.
