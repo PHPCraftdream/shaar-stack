@@ -624,11 +624,18 @@ async fn stopping_is_prompt_while_a_request_is_pending_and_deletes_nothing() {
 }
 
 #[tokio::test]
-async fn a_dropped_keeper_ends_its_task() {
+async fn a_dropped_keeper_deletes_its_mapping_and_ends_its_task() {
     let gateway = fake(|_, request| vec![pcp_answer(request, 0, INTERNAL)]).await;
     let keeper = Keeper::start(gateway_of(&gateway), INTERNAL, FAST);
     let _ = mapped(&keeper).await;
     drop(keeper);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !gateway.requests().iter().any(|sent| sent[4..8] == [0; 4]) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the drop deletes the mapping");
     tokio::time::sleep(Duration::from_millis(100)).await;
     let count = gateway.requests().len();
     tokio::time::sleep(Duration::from_millis(1500)).await;

@@ -205,7 +205,7 @@ impl Keeper {
     }
 
     /// Stops the task and deletes the mapping at the gateway, within a short bound.
-    /// cancel-safe: yes — a cancelled stop leaves the task stopped and the mapping to expire.
+    /// cancel-safe: yes — a cancelled stop leaves the task to delete the mapping by itself.
     pub async fn stop(mut self) {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
@@ -217,10 +217,11 @@ impl Keeper {
 }
 
 impl Drop for Keeper {
-    /// A keeper that is dropped without `stop` ends its task; the gateway expires the mapping.
+    /// A keeper that is dropped without `stop` is signalled the same way: the task is not
+    /// aborted, so it still deletes the mapping within its short bound while the runtime runs.
     fn drop(&mut self) {
-        if let Some(task) = self.task.take() {
-            task.abort();
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
         }
     }
 }

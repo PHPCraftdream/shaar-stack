@@ -13,6 +13,7 @@ use super::{Handler, Server};
 use crate::config::{Fallback, PublishAddress, ServerConfig, ServerOverrides, load_server};
 use crate::identity::{AddressKey, Identity};
 use crate::network::observe::{LogSink, SinkHandle};
+use crate::network::ports::mapping::RouterMapping;
 use crate::network::{FALLBACK_PLACES, RotationOffer, RotationPhase};
 use crate::startup::facade::{
     AllowList, Network, PeerKey, ProgramBudget, ProgramTotals, SdkError, Service, Text,
@@ -35,6 +36,7 @@ pub struct ServerBuilder {
     address_key_file: Option<PathBuf>,
     address_key: Option<AddressKey>,
     bind: Option<SocketAddr>,
+    router_mapping: RouterMapping,
     log_sink: Option<SinkHandle>,
     budget: Option<(ProgramBudget, u32)>,
     totals: Option<ProgramTotals>,
@@ -63,6 +65,7 @@ impl ServerBuilder {
             address_key_file: None,
             address_key: None,
             bind: None,
+            router_mapping: RouterMapping::Off,
             log_sink: None,
             budget: None,
             totals: None,
@@ -142,6 +145,22 @@ impl ServerBuilder {
     /// Listen address of the direct shape (default `0.0.0.0:0`); refused in the composed shape.
     pub fn bind(mut self, bind: SocketAddr) -> Self {
         self.bind = Some(bind);
+        self
+    }
+
+    /// Asks the home router to forward the Server's UDP port (PCP, NAT-PMP, then UPnP) while
+    /// the Server runs; its joined shutdown deletes the mapping. Off by default, and refused by
+    /// [`ServerBuilder::build`] without a network. It does not change
+    /// [`ServerBuilder::publish_address`]: with `Off` the record does not carry the mapped port.
+    pub fn router_mapping(mut self) -> Self {
+        self.router_mapping = RouterMapping::HomeRouter;
+        self
+    }
+
+    /// Test seam: a fake gateway in place of the home router.
+    #[cfg(test)]
+    pub(crate) fn router_mapping_through(mut self, setting: RouterMapping) -> Self {
+        self.router_mapping = setting;
         self
     }
 
@@ -307,6 +326,9 @@ impl ServerBuilder {
         if let Some(path) = &self.address_key_file {
             text.path("address_key_file", path)?;
         }
+        if self.router_mapping != RouterMapping::Off && self.network == Network::Direct {
+            return Err(SdkError::Setup("router_mapping needs a network"));
+        }
         text.network(&self.network)?;
         let mut config = ServerConfig::from_text(text.finish(), &ServerOverrides::default())
             .map_err(SdkError::Config)?;
@@ -342,6 +364,7 @@ impl ServerBuilder {
             admission: AdmissionGate::new(),
             publication_withheld: false,
             start_paused: self.start_paused,
+            router_mapping: self.router_mapping,
             rotation: self.rotation,
         })
     }
@@ -414,8 +437,14 @@ impl Server {
             admission: AdmissionGate::new(),
             publication_withheld: false,
             start_paused: false,
+            router_mapping: RouterMapping::Off,
             priority: Vec::new(),
             rotation: RotationSettings::default(),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn router_mapping_setting(&self) -> RouterMapping {
+        self.router_mapping
     }
 }

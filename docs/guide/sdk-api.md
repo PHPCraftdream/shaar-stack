@@ -379,7 +379,7 @@ let mut stream = running_client.connect().await?;      // AsyncRead + AsyncWrite
 |---|---|
 | `PeerKey` | A public Ed25519 key: the address of a Server, the name of a Client. Text form 64 hex digits (parsing accepts either case and the key type's other text forms); `of(&Identity)`, `from_bytes`, `as_bytes`, `peer_id()` (libp2p text), `ygg_ip()`, `summary_lines()`, `to_share_code() -> String` and `from_share_code(&str) -> Result<PeerKey, ShareCodeError>` (see [Share codes](#share-codes)). Ordered and hashable. |
 | `AllowList` | Distinct client keys, sorted. `new(keys)`, `parse(text)`, `read(path).await` use the allowlist file format and its bounds (at most `AllowList::MAX_ENTRIES` = 256 input keys counted before deduplication, 16,896 bytes) with the messages of the binary. Facade peer lists are deduplicated before composed preflight, which accepts at most 256 application-peer entries; of those keys at most 16 hold a [fallback place](#fallback-places). `text_with` and `text_without` edit allowlist text keeping comments. |
-| `Server::builder(identity)` | `allow`, `forward_to(loopback target)` or `handler(..)` (one is required), `network(Network)`, `fallback`, `publish_address`, `address_key_file`, `address_key` (in-memory; see below), `bind` (direct shape only), `start_paused()` (the Server binds but neither advertises nor admits until the first `resume`; see [Server control](#server-control)), `rotation_confirm(hook)`, `rotation_proof_validity(Duration)` and `restore_rotation(contact, offer, phase)` (see [Rotating the contacts of an address](#rotating-the-contacts-of-an-address)), `budget(ProgramBudget, weight)` (initial process-budget share weight) to bind this Server identity to a process-wide weighted stream budget, `slow(soft_streams, slow_bytes_per_second)` (the optional slowdown pair, equivalent to the configuration fields of the same names; it needs a process budget at build time) |
+| `Server::builder(identity)` | `allow`, `forward_to(loopback target)` or `handler(..)` (one is required), `network(Network)`, `fallback`, `publish_address`, `address_key_file`, `address_key` (in-memory; see below), `bind` (direct shape only), `router_mapping()` (composed shape only; see [Router mapping](#router-mapping)), `start_paused()` (the Server binds but neither advertises nor admits until the first `resume`; see [Server control](#server-control)), `rotation_confirm(hook)`, `rotation_proof_validity(Duration)` and `restore_rotation(contact, offer, phase)` (see [Rotating the contacts of an address](#rotating-the-contacts-of-an-address)), `budget(ProgramBudget, weight)` (initial process-budget share weight) to bind this Server identity to a process-wide weighted stream budget, `slow(soft_streams, slow_bytes_per_second)` (the optional slowdown pair, equivalent to the configuration fields of the same names; it needs a process budget at build time) |
 | `Server::from_config_file(path)` / `Server::from_config_file_with_password(path, password)` (for a key file `key encrypt` made) / `Server::from_config(config, identity, allow) -> Result<Server, SdkError>` | Loads or accepts a validated configuration; file form loads identity, clients and TCP target. `from_config` returns a `Result` and attaches the process budget through its own SDK entry, which runs the ONE transaction that also serves the builder (see [Program-wide stream budget](#program-wide-stream-budget)): it accepts configured `program_threads` as the `ProgramTotals.threads` total (minimum four, equal totals share, conflicts fail, and a new total after first role start is refused), reconciles `program_streams`, registers the identity at file `weight` (default 1), and applies the slowdown pair. CLI configurations use the same declaration validation and budget transaction in legacy and unified Server commands, in direct and composed shapes. The public attachment hook and `ServerRole::new` also accept configured `program_threads`. |
 | `Server::run(shutdown)` | A start-paused Server is refused with `SdkError::Setup` before any bind (`run` has no handle to resume it). Without a sink, serves on the caller's runtime when no `ProgramTotals.threads` total is installed (no SDK runtime or thread starts; the caller's runtime is never resized). With one installed, it fails typed with `BudgetError::SinkFreeRunThreadsInstalled` — its Display names `program_threads` — BEFORE anything starts: a sink-free run and the fixed shared-generation sizing are mutually exclusive, so use `Server::start` or configure `log_sink`/`with_log_sink` instead. A sink-free run still claims the generation-start slot, so a NEW thread total afterwards fails with `BudgetError::ProgramThreadsAfterStart`. With `log_sink`/`with_log_sink`, serves through the same shared generation as `Server::start`, awaits startup before polling, then selects caller shutdown against role completion, and joins shutdown on request; dropping the run future is not clean shutdown. |
 | `Server::start()` | Runs the Server through the shared generation (one supervisor, one host thread, one shared runtime; no dedicated per-role thread) and returns a `Send` `RunningServer` once it is up: `address()`, `local_addr()` (the native socket; a wildcard IP means all interfaces), `request_stop()`, `shutdown().await`, `wait().await`. `wait()` is cancel-safe to resume: dropping it keeps the outcome and the joined shutdown, and a later `wait()` returns the original outcome exactly once (`Closed` afterwards). `shutdown().await` consumes the handle, so a cancelled `shutdown` cannot resume; prefer `request_stop()` (synchronous, idempotent) followed by `wait()`. |
@@ -433,6 +433,40 @@ The addresses have independent keys, sockets and records, but one program does n
 they belong together: they share the public IP address of the device, and records published or
 sessions closed at the same moment can be linked by an observer or by a contact that knows both.
 The resource use of many live addresses that join the DHT and Yggdrasil has not been measured.
+
+### Router mapping
+
+Written, not yet run.
+
+`ServerBuilder::router_mapping()` makes a Server with a network ask the home router (the gateway
+the system names) to forward the UDP port of its native endpoint, by PCP, NAT-PMP, then UPnP, with
+the same keeper as the command line. It is off unless called, on every builder: a program that
+builds another Server (a new address of a `Rotator`, an `AddressRegistry` start) calls it again.
+A Server from a configuration file has no mapping, the SDK does not read `SHAAR_ROUTER_MAPPING`,
+and `build` refuses the call with `SdkError::Setup` for `Network::Direct`.
+
+The mapping is requested when the Server starts (a `start_paused` one too), renewed while it runs
+and deleted by the joined shutdown (`shutdown`, `wait` after `request_stop`) or after its handle is
+dropped. A dropped sink-free `run` future only signals the deletion, which happens if the caller's
+runtime keeps running. Deletion is best-effort: after a killed process the mapping lasts until its
+lease ends, and a router that grants only permanent UPnP mappings may keep it. The `LogSink` gets
+`shaar: router mapping outcome=granted protocol=<pcp|nat-pmp|upnp> lifetime_s=<N>` or
+`shaar: router mapping outcome=unavailable reason=<...>`, one line per change of outcome, without
+an address or a port. A failed mapping does not stop the start; a loopback endpoint is not mapped.
+
+If the router grants a private or shared (carrier-grade) address, another NAT is in front of it.
+The Server then also tries to map through it, as the command line does: a few TTL-limited probes
+toward a root name server find the next gateway (`shaar: chain ...` lines).
+
+What it does with `publish_address`:
+
+- `Off` (the default): the record is unchanged. It carries **neither the mapped external port nor
+  any external address**, so a client that only resolves the key learns nothing from the mapping.
+  The forward helps only a peer that reaches the router's external address and port some other way.
+- `Plain` or `Encrypted`: the public entry of the record (the DHT-voted public IP with the local
+  port) takes the granted external port when the two differ.
+
+The mapping changes no admission rule: the allow list applies as before.
 
 ### Framing messages
 

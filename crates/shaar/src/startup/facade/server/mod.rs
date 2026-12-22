@@ -29,6 +29,7 @@ use super::{
 use crate::config::{PublishAddress, ServerConfig};
 use crate::identity::{AddressKey, Identity};
 use crate::network::observe::{LogSink, SinkContext, SinkHandle};
+use crate::network::ports::mapping::RouterMapping;
 use crate::network::{
     Accepted, Allowlist, ControlContext, ControlSlots, Endpoint, ForwardError, Limits,
     NetworkError, RotationAnswers, ServeReport, ServiceStream, spawn_control,
@@ -96,6 +97,8 @@ pub struct Server {
     /// Whether the Server starts bound and claimed but paused: no
     /// publication and no admission until the first resume.
     start_paused: bool,
+    /// The mapping asked for at the composed role; off by default.
+    router_mapping: RouterMapping,
     rotation: RotationSettings,
 }
 
@@ -338,6 +341,7 @@ impl Server {
             admission,
             publication_withheld,
             start_paused: _,
+            router_mapping,
             rotation,
         } = self;
         let desk = rotation.desk(&identity, &live);
@@ -365,6 +369,7 @@ impl Server {
                 budget,
                 (admission, desk),
                 publication_withheld,
+                router_mapping,
                 shutdown,
                 ready,
             )
@@ -393,6 +398,7 @@ async fn composed(
     budget: Option<ServerBudget>,
     (admission, desk): Control,
     publication_withheld: bool,
+    router_mapping: RouterMapping,
     shutdown: &mut Pin<&mut impl Future<Output = ()>>,
     ready: impl FnOnce(Option<SocketAddr>, Option<SharedResources>, Option<AttachedStack>),
 ) -> Result<(), SdkError> {
@@ -404,7 +410,10 @@ async fn composed(
         identity,
         live,
         limits,
-        RoleOptions::default(),
+        RoleOptions {
+            router_mapping,
+            ..RoleOptions::default()
+        },
         budget,
     )
     .map_err(SdkError::Startup)?;
