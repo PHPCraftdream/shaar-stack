@@ -86,6 +86,28 @@ where
         Ok(())
     }
 
+    /// Lets an on-demand fallback go once the native path carries payload: its dial or loss
+    /// watch is cancelled, then its link is dropped and the policy is told.
+    fn release_fallback(&mut self) -> Result<(), StandbyError> {
+        if !self.on_demand
+            || self.native.link.is_none()
+            || self.policy.active() != Some(PathKind::Native)
+        {
+            return Ok(());
+        }
+        self.fallback.pause_until = None;
+        if !self.fallback.is_idle() {
+            // The task hands the dialer back in a later wait.
+            self.fallback.cancel();
+        } else if self.fallback.link.take().is_some() {
+            self.step(Event::BackupDown {
+                backup: BackupId::YGGDRASIL,
+                generation: self.fallback.generation,
+            })?;
+        }
+        Ok(())
+    }
+
     /// Start work for each idle side. A native request that has expired is reported failed.
     fn start_work(&mut self, now: Instant) -> Option<u64> {
         if self.native.is_idle() {
@@ -95,6 +117,7 @@ where
                 if now >= cmd.deadline
                     || !self.policy.accepts_attempt(cmd.attempt, self.millis(now))
                 {
+                    self.native_missing = true;
                     return Some(cmd.attempt);
                 }
                 #[cfg(test)]
@@ -109,7 +132,8 @@ where
         if self.standby && self.fallback.is_idle() {
             if self.fallback.link.is_some() {
                 self.fallback.start_watch();
-            } else if self.fallback.pause_until.is_none_or(|at| now >= at) {
+            } else if self.fallback_wanted() && self.fallback.pause_until.is_none_or(|at| now >= at)
+            {
                 self.fallback.pause_until = None;
                 let limit = now + Duration::from_millis(self.config.attempt_timeout);
                 self.fallback.start_dial(0, limit);
@@ -122,11 +146,12 @@ where
     /// wakeup or the end of the fallback retry pause.
     fn wake_at(&self) -> Option<Instant> {
         let policy = self.policy.next_wakeup().map(|at| self.instant(at));
-        let pause = if self.standby && self.fallback.is_idle() && self.fallback.link.is_none() {
-            self.fallback.pause_until
-        } else {
-            None
-        };
+        let pause =
+            if self.fallback_wanted() && self.fallback.is_idle() && self.fallback.link.is_none() {
+                self.fallback.pause_until
+            } else {
+                None
+            };
         match (policy, pause) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
@@ -144,6 +169,10 @@ where
         let accepted = self
             .policy
             .accepts_attempt(attempt, self.millis(Instant::now()));
+        // An install clears it; a cancelled task tells nothing.
+        if !matches!(outcome, Outcome::Cancelled) {
+            self.native_missing = !matches!(outcome, Outcome::Dialed(Ok(_)) if accepted);
+        }
         match outcome {
             Outcome::Dialed(Ok(link)) if accepted => {
                 let generation = self.native.install(link);
@@ -253,6 +282,7 @@ where
         let mut event = Event::Tick;
         loop {
             self.step(event)?;
+            self.release_fallback()?;
             observe(self.route_id().is_some());
             if let Some(attempt) = self.start_work(Instant::now()) {
                 event = Event::AttemptFailed { attempt };

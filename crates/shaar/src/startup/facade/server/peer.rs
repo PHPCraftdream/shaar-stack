@@ -20,8 +20,9 @@
 //! addresses as Direct targets. A key-only target resolves the record once
 //! through that composition and dials its candidate addresses natively through
 //! the live Server's native stack, punching over the Server's punch desk where
-//! it runs one (relay-less, with Yggdrasil): a native path only, with no
-//! birthday trial, relay negotiation or Yggdrasil standby on the dialed leg. A
+//! it runs one (relay-less, with Yggdrasil), with no birthday trial or relay
+//! negotiation; where the Server holds a Yggdrasil payload endpoint (`standby`),
+//! the lane stands by over it while the native path is missing. A
 //! Direct Peer has no network object, so [`Peer::resolve`] and a key-only target answer
 //! [`PeerError::NotComposed`]; a Direct target is unchanged.
 //!
@@ -252,7 +253,8 @@ impl Peer {
     /// ([`PeerError::NotComposed`] for a Direct Peer, before any destination is
     /// registered), requires the live attach stack ([`SdkError::Closed`] when
     /// the Server has ended), and dials the key's record candidates natively
-    /// through the live Server's native stack, native paths only; its record lookup
+    /// through the live Server's native stack, with the Server's Yggdrasil
+    /// standby while the native path is missing, where it has one; its record lookup
     /// is a network one, never served from the lookup cache. A Direct
     /// destination that went away answers [`PeerError::PeerDown`], and the
     /// next open rebuilds its lane (the peer may have come back); a key-only

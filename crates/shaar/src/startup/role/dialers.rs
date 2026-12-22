@@ -33,7 +33,7 @@ use crate::startup::role::server_close::DeskLink;
 use super::client::candidates::{candidate_is_local, dial_candidate_list, without_failed};
 use super::client::route_link::{DialLink, punch_round};
 pub(crate) use super::client::route_link::{
-    ErasedClientOwner, LaneDial, MissingYggDialer, NativePort, RouteLink, YggDialer,
+    ErasedClientOwner, LaneDial, LaneYgg, MissingYggDialer, NativePort, RouteLink, YggDialer,
 };
 
 #[cfg(test)]

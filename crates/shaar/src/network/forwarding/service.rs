@@ -19,6 +19,7 @@ use futures::FutureExt;
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::TcpStream,
+    sync::watch,
 };
 
 use super::{
@@ -39,6 +40,8 @@ pub struct ServiceStream {
     /// Present only for a slowed QUIC stream; both directions draw on one bucket.
     read_throttle: Option<Throttle>,
     write_throttle: Option<Throttle>,
+    /// Held for the life of the stream, so that who holds its session learns when it is gone.
+    user: Option<watch::Receiver<()>>,
 }
 
 enum Inner {
@@ -64,6 +67,7 @@ impl ServiceStream {
             inner: Inner::Quic(stream),
             read_throttle,
             write_throttle,
+            user: None,
         }
     }
 
@@ -72,6 +76,7 @@ impl ServiceStream {
             inner: Inner::Tcp(stream),
             read_throttle: None,
             write_throttle: None,
+            user: None,
         }
     }
 
@@ -80,7 +85,13 @@ impl ServiceStream {
             inner: Inner::Duplex(stream),
             read_throttle: None,
             write_throttle: None,
+            user: None,
         }
+    }
+
+    /// Ties `user` to the life of this stream.
+    pub(crate) fn tie(&mut self, user: watch::Receiver<()>) {
+        self.user = Some(user);
     }
 }
 

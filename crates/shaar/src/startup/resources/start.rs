@@ -530,7 +530,8 @@ async fn run_startup(
         let _ = release.await;
     }
 
-    let payload = if mode == Fallback::Signal || allowlist.places().is_empty() {
+    // Also without a key in a place: the bindings follow the table and the lanes' claims.
+    let payload = if mode == Fallback::Signal {
         None
     } else {
         #[cfg(test)]

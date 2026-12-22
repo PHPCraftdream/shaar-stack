@@ -1,4 +1,9 @@
-use std::{future::Future, io, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    io,
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
 
 use tokio::task::JoinHandle;
 
@@ -88,17 +93,22 @@ async fn writer(shared: Arc<Shared>) -> io::Result<()> {
     .await
 }
 
-/// Sends what the queue yields. A refused or late datagram is lost, which an unreliable carrier
-/// allows and QUIC repairs; only a closed, revoked or misused carrier ends the writer.
+/// Sends what the queue yields. A refused or late datagram, or one whose binding the carrier took
+/// away, is lost, which an unreliable carrier allows and QUIC repairs; only a closed, revoked or
+/// misused carrier ends the writer.
 async fn write_all<F, Fut>(shared: &Shared, mut send: F) -> io::Result<()>
 where
     F: FnMut(Outgoing) -> Fut,
     Fut: Future<Output = Result<(), DatagramError>>,
 {
     while let Some(outgoing) = shared.next().await? {
+        let retired = Arc::clone(&outgoing.retired);
         let Err(failure) = send(outgoing).await else {
             continue;
         };
+        if retired.load(Ordering::Acquire) {
+            continue;
+        }
         let Some(reason) = drop_reason(&failure) else {
             return Err(io::Error::new(io::ErrorKind::BrokenPipe, failure));
         };
@@ -322,6 +332,56 @@ mod tests {
             );
             bridge.close().await.unwrap();
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_datagram_of_a_binding_that_was_taken_away_does_not_end_the_writer() {
+        let (transport, _) = start_listener(0xE9).await;
+        let bridge = crate::YggBridge::new(transport, []);
+        let peer = [0xE9; 32];
+        let capability = bridge.open_datagrams(peer, BUDGET).await.unwrap();
+        let shared = Arc::new(Shared::new(vec![(peer, capability.sender())]).unwrap());
+        let address = shared.peer_address(&peer).unwrap();
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        for index in 0..2 {
+            assert!(matches!(
+                shared.poll_send(&mut cx, &address, &[index]),
+                Poll::Ready(Ok(()))
+            ));
+        }
+        // Taken away as the carrier does it: retired first, then revoked.
+        assert_eq!(shared.retire_except(&[]), [peer]);
+        drop(capability);
+        // A later send to the address is accepted and lost, not an error of the endpoint.
+        assert!(matches!(
+            shared.poll_send(&mut cx, &address, b"late"),
+            Poll::Ready(Ok(()))
+        ));
+        let closer = Arc::clone(&shared);
+        let mut calls = 0;
+        let result = tokio::time::timeout(
+            BUDGET,
+            write_all(&shared, |outgoing| {
+                calls += 1;
+                let last = calls == 2;
+                let closer = Arc::clone(&closer);
+                async move {
+                    // The real send over the revoked registration.
+                    let sent = outgoing.sender.send(&outgoing.bytes, SEND_BUDGET).await;
+                    assert_eq!(sent, Err(DatagramError::Revoked));
+                    if last {
+                        closer.close();
+                    }
+                    sent
+                }
+            }),
+        )
+        .await
+        .expect("writer deadline");
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(calls, 2, "both queued datagrams were offered and lost");
+        assert_eq!(shared.dropped(), 0);
+        bridge.close().await.unwrap();
     }
 
     #[test]

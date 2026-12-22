@@ -9,6 +9,7 @@ use tokio::time::Instant;
 use super::*;
 use crate::network::FailureKind;
 use crate::path::DialError;
+use crate::startup::role::dialers::MissingYggDialer;
 
 /// What the next dials of the fake do.
 #[derive(Clone, Copy)]
@@ -38,6 +39,8 @@ struct World {
     /// Every link numbered up to this one has no path left.
     lost: watch::Sender<u32>,
     refusals: watch::Sender<Option<NetworkError>>,
+    /// What the streams opened on the links hold; clearing it drops them.
+    users: RefCell<Vec<watch::Receiver<()>>>,
 }
 
 impl World {
@@ -53,6 +56,7 @@ impl World {
             denied: Cell::new(0),
             lost: watch::channel(0).0,
             refusals: watch::channel(None).0,
+            users: RefCell::default(),
         })
     }
 
@@ -125,7 +129,8 @@ impl LaneLink for FakeLink {
 }
 
 impl LaneStream<u32> for FakeLink {
-    async fn open(&self) -> Result<u32, ForwardError> {
+    async fn open(&self, user: watch::Receiver<()>) -> Result<u32, ForwardError> {
+        self.world.users.borrow_mut().push(user);
         match self.world.refuse_open.get() {
             Some(error) => {
                 self.world.cut_links();
@@ -605,4 +610,51 @@ fn every_owner_outcome_and_dial_refusal_has_its_present_error() {
     ] {
         assert_eq!(forward_error(refusal), expected, "{refusal:?}");
     }
+}
+
+/// Turns red if the standby that native replaced is cut while a stream holds it, dialed
+/// beside native, or kept once its streams are gone and the linger is over.
+#[tokio::test(start_paused = true)]
+async fn a_replaced_standby_is_kept_for_its_streams_and_then_let_go() {
+    let (native, standby) = (World::new(Next::Fail), World::new(Next::Link));
+    let (built, side) = (Rc::clone(&native), Rc::clone(&standby));
+    let build = move || {
+        StandbyOwner::new(
+            FakeDialer(Rc::clone(&built)),
+            FakeDialer(Rc::clone(&side)),
+            Mode::Standby,
+            PolicyConfig::default(),
+        )
+        .expect("the default path policy is valid")
+        .on_demand()
+    };
+    let (opens, requests) = mpsc::channel::<Reply<u32>>(4);
+    let (stop, stopped) = oneshot::channel::<()>();
+    let refusals = native.refusals.subscribe();
+    let serve = serve_opens(
+        requests,
+        async {
+            let _ = stopped.await;
+        },
+        refusals,
+        build,
+    );
+    let script = async {
+        // The first native attempt has failed: the standby serves.
+        assert_eq!(open(&opens).await, Ok((1, PathKind::Yggdrasil)));
+        native.next.set(Next::Link);
+        // Virtual time, long past the backoff and the hold.
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(standby.live_links(), 1, "its stream is open");
+        assert_eq!(open(&opens).await, Ok((2, PathKind::Native)));
+        assert_eq!((native.live_links(), standby.live_links()), (1, 1));
+        assert_eq!(standby.dials(), 1, "no standby beside native");
+        standby.users.borrow_mut().clear();
+        tokio::time::sleep(STANDBY_LINGER - Duration::from_secs(1)).await;
+        assert_eq!(standby.live_links(), 1, "the linger runs");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!((native.live_links(), standby.live_links()), (1, 0));
+        drop(stop);
+    };
+    tokio::join!(serve, script);
 }

@@ -1,9 +1,10 @@
 //! The attached Client role handle (MES-1b): a sibling role under the shared
 //! generation that dials ONE key-only destination through the live Server's own
 //! `NativeDial` and opens handler streams through a bounded tracked-open
-//! channel. Native paths only, punched over the Server's punch desk where it
-//! runs one: no second composition, endpoint, mapping keeper, Mainline node,
-//! registration of its own, birthday trial, relay or Yggdrasil standby.
+//! channel. Native paths, punched over the Server's punch desk where it runs
+//! one, and the Yggdrasil standby over the Server's payload endpoint where it
+//! holds one: no second composition, endpoint, mapping keeper, Mainline node,
+//! registration of its own, birthday trial or relay.
 
 #![forbid(unsafe_code)]
 
@@ -62,7 +63,7 @@ impl AttachedClient {
     }
 
     /// Opens one handler stream to the attached destination and reports the
-    /// native payload path; failures are typed as the Client facade's
+    /// payload path that carries it; failures are typed as the Client facade's
     /// `SdkError::Forward` or `SdkError::Closed`.
     pub(crate) async fn open(&self) -> Result<OpenedStream, SdkError> {
         let (stream, path) = tracked_open(&self.opener).await?;

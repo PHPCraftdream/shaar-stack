@@ -11,7 +11,7 @@ use std::time::Duration;
 use tokio::sync::watch;
 
 use crate::network::observe::SinkHandle;
-use crate::network::{NativeDial, SignaledEndpoint};
+use crate::network::{NativeDial, SignaledEndpoint, YggDial};
 use crate::startup::resources::SharedResources;
 use crate::startup::role::server::ServerParts;
 use crate::startup::role::server_close::{ATTACHED_ATTACH_BOUND, DeskHandle};
@@ -133,6 +133,9 @@ pub(crate) struct AttachedStack {
     /// The punch desk the lanes claim their links on; `None` for a relay-pinned or
     /// bridgeless composition, whose lanes dial natively only.
     pub(in crate::startup) desk: Option<DeskHandle>,
+    /// The dial side of the Server's Yggdrasil payload endpoint, the standby of the lanes;
+    /// `None` without one (`fallback: signal`).
+    pub(crate) standby: Option<YggDial>,
 }
 
 /// Builds the stack from the live parts; `None` without a live endpoint.
@@ -147,6 +150,10 @@ pub(in crate::startup::role) fn stack_of(parts: &ServerParts) -> Option<Attached
             resources: parts.resources.clone(),
             sink: None,
             desk: parts.desk.clone(),
+            standby: parts
+                .payload
+                .as_ref()
+                .map(|(endpoint, _)| endpoint.dial_handle()),
         })
 }
 

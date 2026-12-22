@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use iroh::endpoint::VarInt;
 use iroh_base::PublicKey;
 use tokio::time::{Instant, timeout_at};
 
@@ -18,7 +19,7 @@ use crate::network::signaling::punch::{
 };
 use crate::network::{
     DialSlot, ForwardError, ForwardStats, LocalForward, NativeDial, NetworkError, ProbeHandle,
-    Session, SignaledEndpoint, YggEndpoint,
+    Session, SignaledEndpoint, YggDial, YggEndpoint,
 };
 use crate::path::{DialError, Dialer, PathKind, Route, StandbyError, StandbyOwner};
 use crate::startup::role::server_close::DeskLink;
@@ -439,6 +440,81 @@ impl Dialer for YggDialer {
     }
 
     /// The endpoint is closed by the role; nothing is owned here.
+    async fn close(&mut self) -> Result<(), DialError> {
+        Ok(())
+    }
+}
+
+/// The Yggdrasil fallback of a lane: its peer over the payload binding of the live Server's
+/// endpoint. Without a dial side it is the fallback of a signal-mode lane and is never dialed.
+pub(crate) struct LaneYgg {
+    dial: Option<YggDial>,
+    peer: PublicKey,
+    /// Where the peer's denial is told.
+    refusals: tokio::sync::watch::Sender<Option<NetworkError>>,
+    /// The peer ended a link of this dialer with its access denial: it dials no more.
+    denied: bool,
+}
+
+impl LaneYgg {
+    pub(crate) fn new(
+        dial: Option<YggDial>,
+        peer: PublicKey,
+        refusals: tokio::sync::watch::Sender<Option<NetworkError>>,
+    ) -> Self {
+        Self {
+            dial,
+            peer,
+            refusals,
+            denied: false,
+        }
+    }
+}
+
+impl Dialer for LaneYgg {
+    type Link = Session;
+
+    /// One bounded dial, which also waits for the binding of the key. A key that this Server
+    /// does not admit fails at once. cancel-safe: NO — the handshake may complete after
+    /// cancellation; the abandoned session closes on drop.
+    async fn dial(&mut self, deadline: Instant) -> Result<Session, DialError> {
+        let Some(dial) = self.dial.as_ref().filter(|_| !self.denied) else {
+            return Err(DialError);
+        };
+        let started = std::time::Instant::now();
+        match timeout_at(deadline, dial.connect(self.peer)).await {
+            Ok(Ok(session)) => {
+                // A lane keeps no resolve observation for this line.
+                emit(client_route(
+                    RoutePath::YggStandby,
+                    ResolveObservation::cached(0, 0),
+                    elapsed_ms(started),
+                ));
+                Ok(session)
+            }
+            Ok(Err(_)) | Err(_) => Err(DialError),
+        }
+    }
+
+    /// Also lost once the key has no binding: it was removed or refused, and its session is
+    /// closed here, since nothing of it can be carried any more.
+    /// cancel-safe: yes — both observations are level-triggered.
+    async fn lost(&mut self, link: &Session) {
+        let Some(dial) = self.dial.as_ref() else {
+            return std::future::pending().await;
+        };
+        tokio::select! {
+            biased;
+            _ = link.closed() => {}
+            () = dial.unbound(self.peer) => link.close_handle().close(VarInt::from_u32(0), b""),
+        }
+        if link.is_denied() {
+            self.denied = true;
+            self.refusals.send_replace(Some(NetworkError::AccessDenied));
+        }
+    }
+
+    /// Nothing is owned here: the endpoint stays with the Server.
     async fn close(&mut self) -> Result<(), DialError> {
         Ok(())
     }

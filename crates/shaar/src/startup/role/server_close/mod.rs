@@ -35,6 +35,15 @@ use crate::network::{ForwardError, HitDirection, RESUME_WINDOW, ServeReport, Ses
 use crate::path::PathKind;
 use crate::startup::role::server::dispatch::{Dispatcher, serve::serve_streams_of};
 
+/// Starts the task that keeps the payload bindings of a live payload endpoint in step with
+/// the live table and the lanes' claims; `None` without such an endpoint.
+pub(super) fn follow_payload_table(parts: &ServerParts) -> Option<tokio::task::JoinHandle<()>> {
+    let (endpoint, _) = parts.payload.as_ref()?;
+    let bridge = parts.resources.ygg_bridge()?;
+    let follow = endpoint.follow_table(bridge);
+    Some(tokio::spawn(SinkContext::capture().wrap_worker(follow)))
+}
+
 /// Completes when the stop signal is set or its sender is gone.
 pub(super) async fn stopped(mut stop: watch::Receiver<bool>) {
     if *stop.borrow() {

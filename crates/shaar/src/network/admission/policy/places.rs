@@ -1,11 +1,12 @@
 //! The fallback places of a live table: the keys that get punch, Yggdrasil and
 //! carrier resources. Native QUIC and the control channel check the whole table
-//! and need no place. The punch links of a relay-less Server follow the places
-//! as they change. The Yggdrasil payload bindings and, with a pinned relay, the
+//! and need no place. The punch links of a relay-less Server and the Yggdrasil
+//! payload bindings follow the places as they change; a key that a lane dials
+//! gets a link and a binding also without a place. With a pinned relay the
 //! carrier resources are built at the start and stay until the Server stops: a
-//! removed or refused key gets no handshake or answer through them, though its
-//! carrier link still comes up, a key added at run time gets none of them, and
-//! a start key that held a place keeps them when removed and allowed again.
+//! removed or refused key gets no handshake through them, though its carrier
+//! link still comes up, a key added at run time gets none of them, and a start
+//! key that held a place keeps them when removed and allowed again.
 
 use std::sync::PoisonError;
 
@@ -22,8 +23,8 @@ const _: () = assert!(FALLBACK_PLACES <= crate::network::signaling::MAX_SIGNALIN
 
 impl Allowlist {
     /// The Active keys that hold a place in the table as it is now, in place
-    /// order. The punch desk follows it; what else a running Server has built at
-    /// its start follows no later change. Keys that have not moved come first, each group by rank: the
+    /// order. The punch desk and the payload bindings follow it; the carrier that a
+    /// running Server has built at its start follows no later change. Keys that have not moved come first, each group by rank: the
     /// named start keys as given, the other start keys in ascending key order,
     /// then each run-time addition. A contact that accepts a rotation offered to
     /// it moves and so ranks itself last; no remote message ranks a key higher or

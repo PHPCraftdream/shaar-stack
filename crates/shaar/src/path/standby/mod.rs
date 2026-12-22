@@ -99,6 +99,10 @@ where
     fallback: Side<F>,
     /// The fallback is dialed and may carry payload (`Mode::Standby`).
     standby: bool,
+    /// The fallback is held only while the native path is missing ([`Self::on_demand`]).
+    on_demand: bool,
+    /// The last native attempt failed, or the native link was lost.
+    native_missing: bool,
     /// One slot: the policy has already expired an older unstarted attempt.
     native_cmd: Option<Cmd>,
     /// The policy reported the native budget spent; cleared only after a stable hold.
@@ -135,6 +139,8 @@ where
             native: Side::new(dialer),
             fallback: Side::new(fallback),
             standby: mode == Mode::Standby,
+            on_demand: false,
+            native_missing: false,
             native_cmd: None,
             native_exhausted: false,
             ready_seen: false,
@@ -144,6 +150,19 @@ where
             #[cfg(test)]
             observer: None,
         })
+    }
+
+    /// In `Mode::Standby` the fallback is not dialed with the first native attempt: its dial
+    /// starts when an attempt has failed or the native link was lost, and the owner releases
+    /// it once the native path carries payload again. Consumers' leases are not revoked.
+    pub(crate) fn on_demand(mut self) -> Self {
+        self.on_demand = true;
+        self
+    }
+
+    /// Whether a fallback dial may start now.
+    fn fallback_wanted(&self) -> bool {
+        self.standby && (!self.on_demand || (self.native.link.is_none() && self.native_missing))
     }
 
     /// The path designated to carry payload.

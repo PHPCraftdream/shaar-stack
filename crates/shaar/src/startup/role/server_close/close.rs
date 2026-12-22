@@ -76,6 +76,9 @@ pub(in crate::startup::role) struct ServerParts {
     /// close (abort + join) and abort-only on degraded drop. Present only for
     /// relay-less compositions that retained a Yggdrasil bridge.
     pub(in crate::startup::role) punch_task: Option<tokio::task::JoinHandle<()>>,
+    /// Keeps the payload bindings in step with the live table and the lanes' claims;
+    /// aborted and joined like the responder, before the payload endpoint closes.
+    pub(in crate::startup::role) bindings_task: Option<tokio::task::JoinHandle<()>>,
     /// The punch desk, only for a relay-less composition that retained a
     /// Yggdrasil bridge; its owner is the responder task.
     pub(in crate::startup::role) desk: Option<DeskHandle>,
@@ -211,6 +214,7 @@ impl ServerParts {
             reserve_not_before: None,
             reserve_op: None,
             punch_task: None,
+            bindings_task: None,
             desk,
             hits: None,
             hits_down: false,
@@ -289,6 +293,9 @@ impl Drop for ServerParts {
         if let Some(task) = self.punch_task.take() {
             task.abort();
         }
+        if let Some(task) = self.bindings_task.take() {
+            task.abort();
+        }
         // Also when no task ran.
         if let Some(desk) = &self.desk {
             desk.stop();
@@ -355,6 +362,10 @@ pub(in crate::startup::role) async fn close_parts(
     }
     if let Some(desk) = &parts.desk {
         desk.stop();
+    }
+    if let Some(task) = parts.bindings_task.take() {
+        task.abort();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), task).await;
     }
     // Watch-driven stop, best-effort: the session arms and, separately, the
     // tracked overlay acceptor tasks (each then closes its own adapter).

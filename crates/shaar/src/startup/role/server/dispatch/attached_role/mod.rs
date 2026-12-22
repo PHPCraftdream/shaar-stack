@@ -1,35 +1,44 @@
 //! The attached Client role state and loop (MES-1b, PDN-1): the product Client's dial
-//! machinery, a `NativeDialer` under a `StandbyOwner` in signal mode, over the live
-//! Server's `NativeDial` from the attach stack, holding ONE attach guard for its whole
-//! life. Where the Server runs a punch desk, the role claims the link of its peer on it
-//! and punches over that (PDN-2). The role builds no composition, endpoint, Mainline
-//! node, mapping keeper, registration of its own, relay reservation or Yggdrasil standby,
-//! and runs no birthday trial.
+//! machinery, a `NativeDialer` under a `StandbyOwner`, over the live Server's `NativeDial`
+//! from the attach stack, holding ONE attach guard for its whole life. Where the Server
+//! runs a punch desk, the role claims the link of its peer on it and punches over that
+//! (PDN-2). Where the Server holds a Yggdrasil payload endpoint, the role claims the
+//! payload binding of its peer and stands by over it, only while the native path is missing
+//! (PDN-3). The role builds no composition, endpoint, Mainline node, mapping keeper,
+//! registration of its own or relay reservation, and runs no birthday trial.
 
 #![forbid(unsafe_code)]
 
+use std::cell::Cell;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot, watch};
+use tokio::time::Instant;
 
 use super::attached::{AttachGuard, AttachedStack};
 use crate::identity::PeerKey;
-use crate::network::{ForwardError, NativeDial, NetworkError, ServiceStream, Session};
+use crate::network::{
+    ForwardError, NativeDial, NetworkError, ServiceStream, Session, YggClaim, YggDial,
+};
 use crate::path::{Dialer, Mode, PathKind, PolicyConfig, Route, StandbyError, StandbyOwner};
 use crate::startup::resources::SharedResources;
 use crate::startup::role::OpenReply;
-use crate::startup::role::dialers::{LaneDial, MissingYggDialer, NativeDialer};
+use crate::startup::role::dialers::{LaneDial, LaneYgg, NativeDialer};
 use crate::startup::role::server_close::DeskClaim;
 
 /// The total bound of one open while it waits for a route.
 const DIAL_BUDGET: Duration = Duration::from_secs(20);
 
 /// The most sessions of an idle lane: the newest one and the one it superseded, which has lost
-/// its paths and may still carry streams.
+/// its paths or is a standby that native replaced, and may still carry streams.
 const HELD_SESSIONS: usize = 2;
+
+/// How long a standby session that native replaced is kept after its last stream is dropped,
+/// so that what the stream had finished writing can still be delivered.
+const STANDBY_LINGER: Duration = Duration::from_secs(5);
 
 /// The live attached role: its ONE attach guard, what the live Server lends it, the
 /// destination key and the candidate addresses of its lane.
@@ -42,11 +51,13 @@ pub(crate) struct AttachedRole {
     addresses: Arc<[SocketAddr]>,
     /// The hold on the peer's punch link, released with the role.
     claim: Option<DeskClaim>,
+    /// The hold on the peer's payload binding and the dial side that uses it.
+    standby: Option<(YggClaim, YggDial)>,
 }
 
 impl AttachedRole {
     /// Takes the ONE attach guard, keeps the pre-built dial and the composition handle and
-    /// claims the peer's punch link.
+    /// claims the peer's punch link and payload binding.
     pub(crate) fn new(stack: AttachedStack, peer: PeerKey, addresses: Vec<SocketAddr>) -> Self {
         let AttachedStack {
             gate,
@@ -54,6 +65,7 @@ impl AttachedRole {
             resources,
             sink: _,
             desk,
+            standby,
         } = stack;
         let guard = gate.attach();
         Self {
@@ -63,13 +75,15 @@ impl AttachedRole {
             peer,
             addresses: addresses.into(),
             claim: desk.map(|desk| desk.claim(peer)),
+            standby: standby.map(|dial| (dial.claim(peer.to_iroh()), dial)),
         }
     }
 
     /// Runs the attached role until `stop` resolves: the first queued open builds the lane's
     /// standby owner, which finds, watches and re-dials the native path for the life of the
     /// lane; each open answers a stream on the active route with its path kind, or the typed
-    /// forwarding error, which is never fatal to the role.
+    /// forwarding error, which is never fatal to the role. With a standby, the fallback is
+    /// dialed only once a native attempt has failed or the native link is lost.
     /// cancel-safe: NO — an in-flight dial or open is abandoned on drop.
     pub(crate) async fn run(
         self,
@@ -83,6 +97,7 @@ impl AttachedRole {
             peer,
             addresses,
             claim,
+            standby,
         } = self;
         let peer = peer.to_iroh();
         let (report, refusals) = watch::channel(None);
@@ -95,13 +110,14 @@ impl AttachedRole {
             // A link per owner; the claim goes with the builder, when the role ends.
             let punch = claim.as_ref().map(DeskClaim::link);
             let native = NativeDialer::attached(dial.clone(), peer, resources.clone(), lane, punch);
-            StandbyOwner::new(
-                native,
-                MissingYggDialer,
-                Mode::Signal,
-                PolicyConfig::default(),
-            )
-            .expect("the default path policy is valid")
+            let (ygg, mode) = match &standby {
+                Some((_, dial)) => (Some(dial.clone()), Mode::Standby),
+                None => (None, Mode::Signal),
+            };
+            let ygg = LaneYgg::new(ygg, peer, report.clone());
+            StandbyOwner::new(native, ygg, mode, PolicyConfig::default())
+                .expect("the default path policy is valid")
+                .on_demand()
         };
         serve_opens(requests, stop, refusals, build).await;
     }
@@ -118,7 +134,8 @@ trait LaneLink {
 
 /// A link that the lane opens streams on.
 trait LaneStream<S>: LaneLink {
-    async fn open(&self) -> Result<S, ForwardError>;
+    /// One stream, which holds `user` for as long as it lives.
+    async fn open(&self, user: watch::Receiver<()>) -> Result<S, ForwardError>;
 }
 
 impl LaneLink for Session {
@@ -136,8 +153,10 @@ impl LaneLink for Session {
 }
 
 impl LaneStream<ServiceStream> for Session {
-    async fn open(&self) -> Result<ServiceStream, ForwardError> {
-        self.open_stream().await
+    async fn open(&self, user: watch::Receiver<()>) -> Result<ServiceStream, ForwardError> {
+        let mut stream = self.open_stream().await?;
+        stream.tie(user);
+        Ok(stream)
     }
 }
 
@@ -157,7 +176,7 @@ impl LaneLink for () {
 }
 
 impl<S> LaneStream<S> for () {
-    async fn open(&self) -> Result<S, ForwardError> {
+    async fn open(&self, _user: watch::Receiver<()>) -> Result<S, ForwardError> {
         Err(ForwardError::PathUnavailable)
     }
 }
@@ -178,18 +197,62 @@ async fn end_of<N: LaneLink, Y: LaneLink>(route: &Route<N, Y>) {
     }
 }
 
-/// The sessions of the lane's streams, oldest first. A stream does not hold its session, so
-/// the lane does while the session is open, as a forward of the Client holds its lease: the
-/// owner gives a link up also when only its paths are gone.
-struct Held<N, Y>(Vec<Route<N, Y>>);
+/// One session of the lane's streams.
+struct Kept<N, Y> {
+    route: Route<N, Y>,
+    /// Every stream of the session holds a receiver.
+    users: watch::Sender<()>,
+    /// Since when a replaced standby has had no stream.
+    drained: Cell<Option<Instant>>,
+}
 
-impl<N: LaneLink, Y: LaneLink> Held<N, Y> {
-    fn holds(&self, route: &Route<N, Y>) -> bool {
-        self.0.iter().any(|held| match (held, route) {
+impl<N: LaneLink, Y: LaneLink> Kept<N, Y> {
+    fn is(&self, route: &Route<N, Y>) -> bool {
+        match (&self.route, route) {
             (Route::Native(held), Route::Native(link)) => Arc::ptr_eq(held, link),
             (Route::Yggdrasil(held), Route::Yggdrasil(link)) => Arc::ptr_eq(held, link),
             _ => false,
-        })
+        }
+    }
+
+    /// A drained standby whose linger is over.
+    fn retired(&self) -> bool {
+        self.drained
+            .get()
+            .is_some_and(|since| since.elapsed() >= STANDBY_LINGER)
+    }
+
+    /// Resolves once no stream has held the session for [`STANDBY_LINGER`].
+    /// cancel-safe: YES — the start of the linger is kept.
+    async fn drain(&self) {
+        let since = match self.drained.get() {
+            Some(since) => since,
+            None => {
+                self.users.closed().await;
+                let now = Instant::now();
+                self.drained.set(Some(now));
+                now
+            }
+        };
+        tokio::time::sleep_until(since + STANDBY_LINGER).await;
+    }
+}
+
+/// The sessions of the lane's streams, oldest first. A stream does not hold its session, so
+/// the lane does while the session is open, as a forward of the Client holds its lease: the
+/// owner gives a link up also when only its paths are gone. A standby session that native
+/// replaced is let go once its streams are gone.
+struct Held<N, Y>(Vec<Kept<N, Y>>);
+
+impl<N: LaneLink, Y: LaneLink> Held<N, Y> {
+    fn holds(&self, route: &Route<N, Y>) -> bool {
+        self.0.iter().any(|kept| kept.is(route))
+    }
+
+    /// The users of the session of `route`: its own if the lane holds it.
+    fn users(&self, route: &Route<N, Y>) -> watch::Sender<()> {
+        let kept = self.0.iter().find(|kept| kept.is(route));
+        kept.map_or_else(|| watch::channel(()).0, |kept| kept.users.clone())
     }
 
     /// Frees a place for `route` in a full list that lacks it: an ended session goes first,
@@ -198,39 +261,57 @@ impl<N: LaneLink, Y: LaneLink> Held<N, Y> {
         if self.0.len() < HELD_SESSIONS || self.holds(route) {
             return;
         }
-        let ended = self.0.iter().position(|held| !state_of(held).0);
+        let ended = self.0.iter().position(|kept| !state_of(&kept.route).0);
         self.0.remove(ended.unwrap_or(0));
     }
 
     /// Keeps the session that has just served a stream.
-    fn keep(&mut self, route: Route<N, Y>) {
+    fn keep(&mut self, route: Route<N, Y>, users: watch::Sender<()>) {
         if !self.holds(&route) {
             self.make_room(&route);
-            self.0.push(route);
+            self.0.push(Kept {
+                route,
+                users,
+                drained: Cell::new(None),
+            });
         }
     }
 
-    /// Drops the sessions that have ended, which frees their admission slots; `true` when the
-    /// peer ended one of them with its access denial.
+    /// Drops the sessions that have ended and the retired standby, which frees their admission
+    /// slots; `true` when the peer ended one of them with its access denial.
     fn release_ended(&mut self) -> bool {
         let mut denied = false;
-        self.0.retain(|route| {
-            let (open, refused) = state_of(route);
+        self.0.retain(|kept| {
+            let (open, refused) = state_of(&kept.route);
             denied |= !open && refused;
-            open
+            open && !kept.retired()
         });
         denied
     }
 
-    /// Resolves once a kept session ends; never without one. cancel-safe: YES.
-    async fn ended(&self) {
-        match self.0.as_slice() {
-            [] => std::future::pending().await,
-            [only] => end_of(only).await,
-            [older, newer, ..] => tokio::select! {
-                () = end_of(older) => {}
-                () = end_of(newer) => {}
-            },
+    /// Resolves once a kept session ends or, while native has `replaced` the standby, the
+    /// standby is retired; never without either. cancel-safe: YES.
+    async fn ended(&self, replaced: bool) {
+        let ends = async {
+            match self.0.as_slice() {
+                [] => std::future::pending().await,
+                [only] => end_of(&only.route).await,
+                [older, newer, ..] => tokio::select! {
+                    () = end_of(&older.route) => {}
+                    () = end_of(&newer.route) => {}
+                },
+            }
+        };
+        let retires = async {
+            let standby = |kept: &&Kept<N, Y>| matches!(kept.route, Route::Yggdrasil(_));
+            match self.0.iter().find(standby).filter(|_| replaced) {
+                Some(kept) => kept.drain().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            () = ends => {}
+            () = retires => {}
         }
     }
 }
@@ -330,13 +411,15 @@ async fn idle<D, F>(
     if held.release_ended() {
         return discard(owner).await;
     }
+    let mut replaced = false;
     if let Some(route) = owner.as_ref().and_then(StandbyOwner::route) {
         held.make_room(&route);
+        replaced = matches!(route, Route::Native(_));
     }
     let spent = tokio::select! {
         biased;
         Ok(()) = refusals.changed() => true,
-        () = held.ended() => held.release_ended(),
+        () = held.ended(replaced) => held.release_ended(),
         advanced = follow(owner) => advanced.is_err(),
     };
     if spent {
@@ -379,12 +462,13 @@ where
     };
     // What was noted on the way to this route is spent with it.
     refusals.mark_unchanged();
+    let users = held.users(&route);
     let (opened, kind) = match &route {
-        Route::Native(link) => (link.open().await, PathKind::Native),
-        Route::Yggdrasil(link) => (link.open().await, PathKind::Yggdrasil),
+        Route::Native(link) => (link.open(users.subscribe()).await, PathKind::Native),
+        Route::Yggdrasil(link) => (link.open(users.subscribe()).await, PathKind::Yggdrasil),
     };
     if state_of(&route).0 {
-        held.keep(route);
+        held.keep(route, users);
     } else {
         // Releases the dead session's admission slot before the answer.
         drop(route);
