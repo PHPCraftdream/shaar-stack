@@ -11,7 +11,7 @@ use libp2p_identity::PeerId;
 use crate::identity::PeerKey;
 use crate::network::session::ACCESS_DENIED;
 use crate::network::session::{ControlLease, Registry, SessionLease};
-use crate::network::{ALPN, Accepted, CONTROL_ALPN, classify_control};
+use crate::network::{ALPN, Accepted, CONTROL_ALPN, ControlPort, classify_control};
 
 #[cfg(test)]
 use super::preflight_oracle::signal_preflight_probe_for_tests;
