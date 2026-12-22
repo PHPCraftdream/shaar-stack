@@ -1,6 +1,7 @@
 //! The lifecycle of the addresses as the page drives it, on the gated scripted network.
 
 mod gated;
+mod races;
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering::SeqCst;
@@ -10,7 +11,7 @@ use shaar::{PeerKey, SdkError, ServingState};
 use self::gated::{GatedNet, boot};
 use super::super::scripted::Call;
 use super::super::{App, TestJournal, TestKeys, key, settle, within};
-use super::{contacts_of, create, listed, named, page_id, refused, remove, save, saved_addresses};
+use super::{contacts_of, create, listed, named, page_id, refused, save, saved_addresses};
 use crate::bridge::{
     Action, AddressState, AddressView, AddressesView, ErrorCode, Event, EventBody,
 };
@@ -161,14 +162,12 @@ async fn start_pause_resume_and_stop_give_their_states() {
     agree(&mut app, &net, &[Stopped]).await;
     assert_eq!(wishes(&app.journal).await, [RunState::Stopped]);
 
-    let started = Call::Start {
-        host,
-        paused: false,
-    };
+    let started = Call::Start { host, paused: true };
     assert_eq!(
         net.calls(),
         [
             started,
+            Call::Resume(host),
             Call::Pause(host),
             Call::Resume(host),
             Call::Stop(host),
@@ -200,19 +199,18 @@ async fn repeated_commands_start_and_stop_once() {
     assert_eq!(events, [listed(id, home(Starting)), pushed(home(Serving))]);
     agree(&mut app, &net, &[Serving]).await;
 
-    let started = Call::Start {
-        host,
-        paused: false,
-    };
+    let started = Call::Start { host, paused: true };
     assert_eq!(
         net.calls(),
         [
             started,
+            Call::Resume(host),
             Call::Pause(host),
             Call::Pause(host),
             Call::Stop(host),
             Call::Join(host),
             started,
+            Call::Resume(host),
         ]
     );
 }
@@ -249,7 +247,8 @@ async fn the_ninth_live_address_is_refused() {
     let mut states = [Serving; 9];
     states[8] = Stopped;
     agree(&mut app, &net, &states).await;
-    assert_eq!(net.calls().len(), 8);
+    let started = |call: &&Call| matches!(call, Call::Start { .. });
+    assert_eq!(net.calls().iter().filter(started).count(), 8);
     assert_eq!(wishes(&app.journal).await[8], RunState::Stopped);
 
     app.ask(stop("1")).await;
@@ -417,6 +416,7 @@ async fn a_host_that_ends_by_itself_is_joined_and_reported() {
     let mut app = with_addresses(&net, &["Home"]).await;
     let host = first_host(&app).await;
     let ended = [
+        pushed(home(Stopping)),
         pushed(home(Stopped)),
         Event::push_error(ErrorCode::Internal),
     ];
@@ -438,48 +438,6 @@ async fn a_host_that_ends_by_itself_is_joined_and_reported() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_stop_during_a_start_stops_the_host_when_it_arrives() {
-    let net = GatedNet::default();
-    let mut app = with_addresses(&net, &["Home"]).await;
-    let host = first_host(&app).await;
-    net.starts.shut();
-    app.ask(start("1")).await;
-    let (id, events) = app.ask(start("1")).await;
-    assert_eq!(events, [listed(id, home(Starting))]);
-    for action in [pause("1"), resume("1")] {
-        let (id, events) = app.ask(action).await;
-        assert_eq!(events, [refused(id, ErrorCode::AddressBusy)]);
-    }
-    let (id, events) = app.ask(stop("1")).await;
-    assert_eq!(events, [listed(id, home(Stopping))]);
-    for action in [start("1"), remove("1")] {
-        let (id, events) = app.ask(action).await;
-        assert_eq!(events, [refused(id, ErrorCode::AddressBusy)]);
-    }
-    let (id, events) = app.ask(stop("1")).await;
-    assert_eq!(events, [listed(id, home(Stopping))]);
-    assert!(net.calls().is_empty());
-
-    net.starts.open();
-    assert_eq!(app.quiet().await, [pushed(home(Stopped))]);
-    agree(&mut app, &net, &[Stopped]).await;
-    assert_eq!(wishes(&app.journal).await, [RunState::Stopped]);
-    let started = Call::Start {
-        host,
-        paused: false,
-    };
-    assert_eq!(net.calls(), [started, Call::Stop(host), Call::Join(host)]);
-
-    // A start that fails after the stop is not reported.
-    net.starts.shut();
-    net.inner.fail_start(host, || SdkError::Closed);
-    app.ask(start("1")).await;
-    app.ask(stop("1")).await;
-    net.starts.open();
-    assert_eq!(app.quiet().await, [pushed(home(Stopped))]);
-}
-
-#[tokio::test(start_paused = true)]
 async fn a_toggle_in_flight_refuses_another_and_stalls_nothing() {
     let net = GatedNet::default();
     let mut app = with_addresses(&net, &["Home"]).await;
@@ -494,10 +452,19 @@ async fn a_toggle_in_flight_refuses_another_and_stalls_nothing() {
     }
 
     app.ask(create("Work")).await;
+    // The resume that opens a new host waits at the same gate.
     app.ask(start("2")).await;
     let (id, events) = app.ask(stop("1")).await;
-    let both = |first| vec![at("1", "Home", first), at("2", "Work", Serving)];
-    assert_eq!(events, [listed(id, both(Stopping)), pushed(both(Stopped))]);
+    let both = |first, second| vec![at("1", "Home", first), at("2", "Work", second)];
+    assert_eq!(
+        events,
+        [
+            listed(id, both(Stopping, Starting)),
+            pushed(both(Stopped, Starting)),
+        ]
+    );
+    net.toggles.open();
+    assert_eq!(app.quiet().await, [pushed(both(Stopped, Serving))]);
     agree(&mut app, &net, &[Stopped, Serving]).await;
     assert_eq!(
         wishes(&app.journal).await,
@@ -515,10 +482,16 @@ async fn a_failed_toggle_or_join_is_reported() {
     let busy = Event::push_error(ErrorCode::AddressBusy);
 
     let (id, events) = app.ask(pause("1")).await;
-    assert_eq!(events, [listed(id, home(Paused)), busy.clone()]);
+    // The host never paused, and the page says so.
+    let refused_pause = [
+        listed(id, home(Paused)),
+        pushed(home(Serving)),
+        busy.clone(),
+    ];
+    assert_eq!(events, refused_pause);
     // The failed call is over, so the next one is taken.
     let (id, events) = app.ask(resume("1")).await;
-    assert_eq!(events, [listed(id, home(Serving)), busy]);
+    assert_eq!(events, [listed(id, home(Serving)), busy.clone()]);
     let (id, events) = app.ask(stop("1")).await;
     assert_eq!(
         events,
@@ -528,6 +501,51 @@ async fn a_failed_toggle_or_join_is_reported() {
             Event::push_error(ErrorCode::Internal),
         ]
     );
+    // The resume that opens a new host fails the same way.
+    let (id, events) = app.ask(start("1")).await;
+    assert_eq!(
+        events,
+        [listed(id, home(Starting)), pushed(home(Paused)), busy]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_call_that_panics_frees_its_address() {
+    let net = GatedNet::default();
+    let mut app = with_addresses(&net, &["Home"]).await;
+    let lost = Event::push_error(ErrorCode::Internal);
+
+    net.panics.store(true, SeqCst);
+    let (id, events) = app.ask(start("1")).await;
+    assert_eq!(
+        events,
+        [
+            listed(id, home(Starting)),
+            pushed(home(Stopped)),
+            lost.clone(),
+        ]
+    );
+    net.panics.store(false, SeqCst);
+    app.ask(start("1")).await;
+
+    net.panics.store(true, SeqCst);
+    let (id, events) = app.ask(pause("1")).await;
+    assert_eq!(
+        events,
+        [
+            listed(id, home(Paused)),
+            pushed(home(Serving)),
+            lost.clone()
+        ]
+    );
+    let (id, events) = app.ask(stop("1")).await;
+    assert_eq!(
+        events,
+        [listed(id, home(Stopping)), pushed(home(Stopped)), lost]
+    );
+    net.panics.store(false, SeqCst);
+    app.ask(start("1")).await;
+    agree(&mut app, &net, &[Serving]).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -572,10 +590,11 @@ async fn a_reload_restarts_what_was_left_running_or_paused() {
         settle().await;
         agree(&mut app, &net, &[Serving, Paused, Stopped]).await;
         let calls = net.calls();
-        assert_eq!(calls.len(), 2);
-        for (host, paused) in [(hosts[0], false), (hosts[1], true)] {
-            assert!(calls.contains(&Call::Start { host, paused }));
+        assert_eq!(calls.len(), 3);
+        for &host in &hosts[..2] {
+            assert!(calls.contains(&Call::Start { host, paused: true }));
         }
+        assert!(calls.contains(&Call::Resume(hosts[0])));
 
         within(app.handle.shutdown()).await;
         for &host in &hosts {
@@ -595,32 +614,6 @@ async fn a_reload_restarts_what_was_left_running_or_paused() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn shutdown_during_a_start_stops_the_host_and_keeps_the_wish() {
-    let net = GatedNet::default();
-    let mut app = with_addresses(&net, &["Home"]).await;
-    let host = first_host(&app).await;
-    net.starts.shut();
-    app.ask(start("1")).await;
-
-    let App {
-        handle, journal, ..
-    } = app;
-    let shutdown = tokio::spawn(handle.shutdown());
-    settle().await;
-    assert!(!shutdown.is_finished());
-    net.starts.open();
-    within(shutdown).await.expect("the shutdown ends");
-
-    let started = Call::Start {
-        host,
-        paused: false,
-    };
-    assert_eq!(net.calls(), [started, Call::Stop(host), Call::Join(host)]);
-    assert_eq!(net.host(host), None);
-    assert_eq!(wishes(&journal).await, [RunState::Running]);
-}
-
-#[tokio::test(start_paused = true)]
 async fn shutdown_does_not_wait_for_a_toggle() {
     let net = GatedNet::default();
     let mut app = with_addresses(&net, &["Home"]).await;
@@ -634,11 +627,16 @@ async fn shutdown_does_not_wait_for_a_toggle() {
     } = app;
     within(handle.shutdown()).await;
 
-    let started = Call::Start {
-        host,
-        paused: false,
-    };
-    assert_eq!(net.calls(), [started, Call::Stop(host), Call::Join(host)]);
+    let started = Call::Start { host, paused: true };
+    assert_eq!(
+        net.calls(),
+        [
+            started,
+            Call::Resume(host),
+            Call::Stop(host),
+            Call::Join(host),
+        ]
+    );
     assert_eq!(net.host(host), None);
     assert_eq!(wishes(&journal).await, [RunState::Paused]);
 }

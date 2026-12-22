@@ -304,6 +304,18 @@ impl<E: Env> Owner<E> {
         });
     }
 
+    /// [`Owner::spawn`] for a call whose handler must run even when the call panics: it
+    /// then gets `lost`.
+    fn spawn_or<T: Send + 'static>(
+        &mut self,
+        call: impl Future<Output = T> + Send + 'static,
+        lost: impl FnOnce() -> T + Send + 'static,
+        then: impl FnOnce(&mut Self, T) + Send + 'static,
+    ) {
+        let guarded = async move { tokio::spawn(call).await.unwrap_or_else(|_| lost()) };
+        self.spawn(guarded, then);
+    }
+
     /// Runs `effect` once `revision`, the newest appended, is durable.
     fn after_durable(
         &mut self,

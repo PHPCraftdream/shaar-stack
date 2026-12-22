@@ -31,8 +31,8 @@ struct Live<H> {
 }
 
 enum Stage<H> {
-    /// A spawned call loads the key and starts a host that admits `admitted`.
-    Starting { admitted: AllowList, stop: bool },
+    /// The key is being loaded or the host started; `stop` once that is no longer wanted.
+    Starting { stop: bool },
     /// The host is in `hosts`; `toggling` while a pause or resume runs.
     Up { toggling: bool },
     /// The host was asked to stop and is joined once nothing else holds it; `ended` when it
@@ -72,6 +72,10 @@ impl<N: Net> Lifecycle<N> {
     pub(super) fn load(&mut self, model: &Model) {
         let last = model.addresses().last().map_or(0, |found| found.id().get());
         self.next_id = last.saturating_add(1);
+    }
+
+    fn stage_mut(&mut self, address: AddressId) -> Option<&mut Stage<N::Host>> {
+        self.live.get_mut(&address).map(|live| &mut live.stage)
     }
 }
 
@@ -219,7 +223,7 @@ impl<E: Env> Owner<E> {
         match self.lifecycle.live.get(&address).map(|live| &live.stage) {
             None => {}
             // Up, or on its way up.
-            Some(Stage::Up { .. } | Stage::Starting { stop: false, .. }) => {
+            Some(Stage::Up { .. } | Stage::Starting { stop: false }) => {
                 return self.output.reply(ticket, Reply::Addresses);
             }
             Some(Stage::Starting { .. } | Stage::Stopping { .. }) => {
@@ -229,12 +233,11 @@ impl<E: Env> Owner<E> {
         if !self.can_save() {
             return self.output.fail(ticket, (&StoreError::Failed).into());
         }
-        let admitted = match self.start_admission(address) {
-            Ok(admitted) => admitted,
-            Err(code) => return self.output.fail(ticket, code),
-        };
+        if let Err(code) = self.start_admission(address) {
+            return self.output.fail(ticket, code);
+        }
         self.set_wanted(address, RunState::Running);
-        self.launch_host(address, admitted);
+        self.launch_host(address);
         self.output.reply(ticket, Reply::Addresses);
     }
 
@@ -252,14 +255,9 @@ impl<E: Env> Owner<E> {
             Err(code) => return self.output.fail(ticket, code),
         };
         self.set_wanted(address, RunState::Stopped);
-        match self
-            .lifecycle
-            .live
-            .get_mut(&address)
-            .map(|live| &mut live.stage)
-        {
-            // Its host is stopped when it arrives.
-            Some(Stage::Starting { stop, .. }) => {
+        match self.lifecycle.stage_mut(address) {
+            // No host is started, or it is stopped when it arrives.
+            Some(Stage::Starting { stop }) => {
                 *stop = true;
                 self.observe_serving(address, ServingState::Stopping);
             }
@@ -279,7 +277,7 @@ impl<E: Env> Owner<E> {
             .collect();
         for address in left {
             match self.start_admission(address) {
-                Ok(admitted) => self.launch_host(address, admitted),
+                Ok(()) => self.launch_host(address),
                 Err(code) => self.refuse_start(address, code),
             }
         }
@@ -289,13 +287,8 @@ impl<E: Env> Owner<E> {
     pub(super) fn stop_addresses(&mut self) {
         let live: Vec<AddressId> = self.lifecycle.live.keys().copied().collect();
         for address in live {
-            match self
-                .lifecycle
-                .live
-                .get_mut(&address)
-                .map(|live| &mut live.stage)
-            {
-                Some(Stage::Starting { stop, .. }) => *stop = true,
+            match self.lifecycle.stage_mut(address) {
+                Some(Stage::Starting { stop }) => *stop = true,
                 Some(Stage::Up { .. }) => self.retire_host(address, false),
                 Some(Stage::Stopping { .. }) | None => {}
             }
@@ -314,19 +307,31 @@ impl<E: Env> Owner<E> {
         }
     }
 
-    /// Records what the host of an address does; it is not saved.
-    fn observe_serving(&mut self, address: AddressId, serving: ServingState) {
+    /// Records what the host of an address does; it is not saved. `true` when that is news.
+    fn observe_serving(&mut self, address: AddressId, serving: ServingState) -> bool {
         // Only an unknown address is refused, and one that is not down is never removed.
-        let _ = self
-            .model
-            .apply(Command::ObserveServing { address, serving });
+        self.model
+            .apply(Command::ObserveServing { address, serving })
+            .is_ok_and(|changes| !changes.is_empty())
     }
 
-    /// What a host of `address` admits, when one more may be started.
-    fn start_admission(&self, address: AddressId) -> Result<AllowList, ErrorCode> {
+    /// Records it and, when it is news, tells the page.
+    fn show_serving(&mut self, address: AddressId, serving: ServingState) {
+        if self.observe_serving(address, serving) {
+            self.output.addresses = true;
+        }
+    }
+
+    /// Whether one more host of `address` may be started.
+    fn start_admission(&self, address: AddressId) -> Result<(), ErrorCode> {
         if self.lifecycle.live.len() >= MAX_LIVE_ADDRESSES {
             return Err(ErrorCode::LimitExceeded);
         }
+        self.admitted_list(address).map(drop)
+    }
+
+    /// What a host of `address` admits now.
+    fn admitted_list(&self, address: AddressId) -> Result<AllowList, ErrorCode> {
         let admitted = AllowList::new(admitted_keys(&self.model, address))
             .map_err(|error| ErrorCode::from(&SdkError::AllowList(error)))?;
         if admitted.len() > self.lifecycle.net.key_capacity() {
@@ -335,60 +340,114 @@ impl<E: Env> Owner<E> {
         Ok(admitted)
     }
 
-    /// Loads the key and starts a host on a spawned call.
-    fn launch_host(&mut self, address: AddressId, admitted: AllowList) {
+    /// Loads the key on a spawned call; the host is started after it.
+    fn launch_host(&mut self, address: AddressId) {
         let Some(found) = self.model.address(address) else {
             return;
         };
         let label = found.key_label().clone();
-        let paused = found.wanted() == RunState::Paused;
         self.lifecycle.starts += 1;
         let epoch = self.lifecycle.starts;
-        let stage = Stage::Starting {
-            admitted: admitted.clone(),
-            stop: false,
-        };
+        let stage = Stage::Starting { stop: false };
         self.lifecycle.live.insert(address, Live { epoch, stage });
         self.observe_serving(address, ServingState::Starting);
 
-        let net = Arc::clone(&self.lifecycle.net);
         let keys = Arc::clone(&self.keys);
-        let inbox = Inbox::new(address, self.lifecycle.inbound.clone());
         let mut durable = self.journal.durable();
         let revision = self.revision;
-        self.spawn(
+        self.spawn_or(
             async move {
-                // An accept is saved before its key is admitted.
                 if durable.wait_for(|saved| *saved >= revision).await.is_err() {
                     return Err(ErrorCode::Internal);
                 }
-                let identity = KeyStore::load(keys.as_ref(), &label)
+                KeyStore::load(keys.as_ref(), &label)
                     .await
-                    .map_err(|error| ErrorCode::from(&error))?;
-                let started = net.start(identity, admitted, paused, inbox).await;
+                    .map_err(|error| ErrorCode::from(&error))
+            },
+            || Err(ErrorCode::Internal),
+            move |owner: &mut Self, loaded| owner.key_loaded(address, loaded),
+        );
+    }
+
+    /// Ends a start that was stopped before its host came; `true` when it was.
+    fn start_stopped(&mut self, address: AddressId) -> bool {
+        let stopped = matches!(
+            self.lifecycle.stage_mut(address),
+            Some(Stage::Starting { stop: true })
+        );
+        if stopped {
+            self.lifecycle.live.remove(&address);
+            self.show_serving(address, ServingState::Stopped);
+        }
+        stopped
+    }
+
+    fn key_loaded(&mut self, address: AddressId, loaded: Result<Identity, ErrorCode>) {
+        if self.start_stopped(address) {
+            return;
+        }
+        match loaded.and_then(|identity| Ok((identity, self.admitted_list(address)?))) {
+            Ok((identity, admitted)) => self.start_when_saved(address, identity, admitted),
+            Err(code) => self.refuse_start(address, code),
+        }
+    }
+
+    /// Starts the host once every key it admits is saved as accepted.
+    fn start_when_saved(&mut self, address: AddressId, identity: Identity, admitted: AllowList) {
+        self.after_durable(self.revision, move |owner: &mut Self, saved| {
+            if owner.start_stopped(address) {
+                return;
+            }
+            if !saved {
+                return owner.refuse_start(address, ErrorCode::Internal);
+            }
+            match owner.admitted_list(address) {
+                // A key accepted meanwhile is waited for too.
+                Ok(now) if now.keys().iter().any(|key| !admitted.contains(key)) => {
+                    owner.start_when_saved(address, identity, now);
+                }
+                Ok(now) => owner.start_host(address, identity, now),
+                Err(code) => owner.refuse_start(address, code),
+            }
+        });
+    }
+
+    /// Always paused: the host admits and publishes nothing until it is brought in line
+    /// with the model of its arrival and resumed.
+    fn start_host(&mut self, address: AddressId, identity: Identity, admitted: AllowList) {
+        let net = Arc::clone(&self.lifecycle.net);
+        let inbox = Inbox::new(address, self.lifecycle.inbound.clone());
+        let started_with = admitted.clone();
+        self.spawn_or(
+            async move {
+                let started = net.start(identity, admitted, true, inbox).await;
                 started.map_err(|error| ErrorCode::from(&error))
             },
-            move |owner: &mut Self, started| owner.host_started(address, started),
+            || Err(ErrorCode::Internal),
+            move |owner: &mut Self, started| {
+                owner.host_started(address, &started_with, started);
+            },
         );
     }
 
     fn host_started(
         &mut self,
         address: AddressId,
+        admitted: &AllowList,
         started: Result<<E::Net as Net>::Host, ErrorCode>,
     ) {
-        let Some(Live {
-            epoch,
-            stage: Stage::Starting { admitted, stop },
-        }) = self.lifecycle.live.remove(&address)
-        else {
-            return;
-        };
         let host = match started {
             Ok(host) => Arc::new(host),
             // A stop was asked for, so the failure is of no interest.
-            Err(_) if stop => return self.mark_down(address),
+            Err(_) if self.start_stopped(address) => return,
             Err(code) => return self.refuse_start(address, code),
+        };
+        let Some(Live {
+            epoch,
+            stage: Stage::Starting { stop },
+        }) = self.lifecycle.live.remove(&address)
+        else {
+            return;
         };
         if stop {
             host.request_stop();
@@ -404,27 +463,25 @@ impl<E: Env> Owner<E> {
         self.lifecycle.hosts.insert(address, host);
         let stage = Stage::Up { toggling: false };
         self.lifecycle.live.insert(address, Live { epoch, stage });
-        // A host that has already ended is left to its watcher.
-        if matches!(serving, ServingState::Serving | ServingState::Paused) {
-            self.observe_serving(address, serving);
-            self.output.addresses = true;
-        }
         self.spawn(ending(status), move |owner: &mut Self, ()| {
             owner.host_ended(address, epoch);
         });
-        self.reconcile_admitted(address, &admitted);
+        self.reconcile_admitted(address, admitted);
+        let found = self.model.address(address);
+        if found.is_some_and(|found| found.wanted() == RunState::Running) {
+            // The page shows the start until the resume is over.
+            self.spawn_toggle(address, false);
+        } else if serving == ServingState::Paused {
+            self.show_serving(address, serving);
+        }
         self.wake_address(address);
-    }
-
-    fn mark_down(&mut self, address: AddressId) {
-        self.observe_serving(address, ServingState::Stopped);
-        self.output.addresses = true;
     }
 
     /// A start that failed or was refused: the address stays down until the user asks again.
     fn refuse_start(&mut self, address: AddressId, code: ErrorCode) {
+        self.lifecycle.live.remove(&address);
         self.set_wanted(address, RunState::Stopped);
-        self.mark_down(address);
+        self.show_serving(address, ServingState::Stopped);
         self.output.error(code);
     }
 
@@ -435,8 +492,10 @@ impl<E: Env> Owner<E> {
             return;
         };
         let accepted: HashSet<PeerKey> = admitted_keys(&self.model, address).collect();
+        // A key whose accept is not saved goes too: that accept admits it once it is.
+        let saved = self.saved_keys(address);
         for &key in admitted.keys() {
-            if !accepted.contains(&key) {
+            if !saved.contains(&key) {
                 // It fails only on a host that admits nobody any more.
                 let _ = host.remove(key);
             }
@@ -474,17 +533,8 @@ impl<E: Env> Owner<E> {
             Ok(address) => address,
             Err(code) => return self.output.fail(ticket, code),
         };
-        let Some(host) = self.lifecycle.hosts.get(&address).cloned() else {
+        if !self.spawn_toggle(address, pause) {
             return self.output.fail(ticket, ErrorCode::AddressBusy);
-        };
-        match self
-            .lifecycle
-            .live
-            .get_mut(&address)
-            .map(|live| &mut live.stage)
-        {
-            Some(Stage::Up { toggling }) if !*toggling => *toggling = true,
-            _ => return self.output.fail(ticket, ErrorCode::AddressBusy),
         }
         let (wanted, serving) = if pause {
             (RunState::Paused, ServingState::Paused)
@@ -493,42 +543,58 @@ impl<E: Env> Owner<E> {
         };
         self.set_wanted(address, wanted);
         self.observe_serving(address, serving);
-        let status = host.status();
-        self.spawn(
-            async move {
-                tokio::select! {
-                    toggled = async {
-                        if pause { host.pause().await } else { host.resume().await }
-                    } => toggled,
-                    // A host asked to stop gives up the call, so that it can be joined.
-                    () = ending(status) => Ok(()),
-                }
-            },
-            move |owner: &mut Self, toggled| owner.toggle_done(address, toggled),
-        );
         if !pause {
             self.wake_address(address);
         }
         self.output.reply(ticket, Reply::Addresses);
     }
 
-    fn toggle_done(&mut self, address: AddressId, toggled: Result<(), ControlError>) {
-        match self
-            .lifecycle
-            .live
-            .get_mut(&address)
-            .map(|live| &mut live.stage)
-        {
-            Some(Stage::Up { toggling }) => {
-                *toggling = false;
-                if let Err(error) = toggled
-                    && let Ok(code) = ErrorCode::try_from(&error)
-                {
-                    self.output.error(code);
-                }
-            }
+    /// Spawns the pause or resume of an up host; `false` when none can run now.
+    fn spawn_toggle(&mut self, address: AddressId, pause: bool) -> bool {
+        let Some(host) = self.lifecycle.hosts.get(&address).cloned() else {
+            return false;
+        };
+        match self.lifecycle.stage_mut(address) {
+            Some(Stage::Up { toggling }) if !*toggling => *toggling = true,
+            _ => return false,
+        }
+        let status = host.status();
+        self.spawn_or(
+            async move {
+                let toggled: Result<(), ControlError> = tokio::select! {
+                    toggled = async {
+                        if pause { host.pause().await } else { host.resume().await }
+                    } => toggled,
+                    // A host asked to stop gives up the call, so that it can be joined.
+                    () = ending(status) => Ok(()),
+                };
+                toggled
+                    .err()
+                    .and_then(|error| ErrorCode::try_from(&error).ok())
+            },
+            || Some(ErrorCode::Internal),
+            move |owner: &mut Self, failed| owner.toggle_done(address, failed),
+        );
+        true
+    }
+
+    /// The page then shows what the host does.
+    fn toggle_done(&mut self, address: AddressId, failed: Option<ErrorCode>) {
+        match self.lifecycle.stage_mut(address) {
+            Some(Stage::Up { toggling }) => *toggling = false,
             // The call held the host of an address that was stopped meanwhile.
-            _ => self.join_if_idle(address),
+            _ => return self.join_if_idle(address),
+        }
+        let Some(host) = self.lifecycle.hosts.get(&address) else {
+            return;
+        };
+        let serving = *host.status().borrow();
+        // A host that ends is its watcher's business, and so is its refusal.
+        if matches!(serving, ServingState::Serving | ServingState::Paused) {
+            self.show_serving(address, serving);
+            if let Some(code) = failed {
+                self.output.error(code);
+            }
         }
     }
 
@@ -542,6 +608,8 @@ impl<E: Env> Owner<E> {
         if up {
             self.set_wanted(address, RunState::Stopped);
             self.retire_host(address, true);
+            // Told before the join, which may wait for other holders of the host.
+            self.output.addresses = true;
         }
     }
 
@@ -582,8 +650,9 @@ impl<E: Env> Owner<E> {
                 return;
             }
         };
-        self.spawn(
+        self.spawn_or(
             async move { Host::join(alone).await },
+            || Err(SdkError::Closed),
             move |owner: &mut Self, joined| owner.host_joined(address, joined),
         );
     }
@@ -596,7 +665,7 @@ impl<E: Env> Owner<E> {
                 ..
             })
         );
-        self.mark_down(address);
+        self.show_serving(address, ServingState::Stopped);
         if ended || joined.is_err() {
             self.output.error(ErrorCode::Internal);
         }
