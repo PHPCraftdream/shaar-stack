@@ -1,15 +1,14 @@
-
-use shaar::identity::Identity;
-use shaar::{PeerKey, ServingState};
 use crate::core::DisplayName;
 use crate::core::contacts::{
     ContactId, ContactPhase, ContactSnapshot, ConversationId, KeyLabel, MAX_CONTACTS_PER_ADDRESS,
     MAX_KEYS_PER_CONTACT, TrustState,
 };
 use crate::core::state::{
-    AddressId, AddressSnapshot, Command, Model, ModelError, RunState, Snapshot, MAX_ADDRESSES,
-    SNAPSHOT_VERSION,
+    AddressId, AddressSnapshot, Command, MAX_ADDRESSES, Model, ModelError, RunState,
+    SNAPSHOT_VERSION, Snapshot,
 };
+use shaar::identity::Identity;
+use shaar::{PeerKey, ServingState};
 
 fn key(space: u8, index: u8) -> PeerKey {
     let mut seed = [0u8; 32];
@@ -45,8 +44,13 @@ fn step(model: &mut Model, command: Command) {
 }
 fn refuse(model: &mut Model, command: Command) -> ModelError {
     let before = model.clone();
-    let error = model.apply(command).expect_err("the command must be refused");
-    assert_eq!(model, before, "a refused command leaves the model unchanged");
+    let error = model
+        .apply(command)
+        .expect_err("the command must be refused");
+    assert_eq!(
+        model, before,
+        "a refused command leaves the model unchanged"
+    );
     assert_eq!(model.check(), Ok(()));
     error
 }
@@ -75,7 +79,13 @@ fn add_contact(model: &mut Model, address: AddressId, index: u16, key_index: u16
     );
 }
 fn accept(model: &mut Model, contact: ContactId) {
-    step(model, Command::SetTrust { contact, trust: TrustState::Accepted });
+    step(
+        model,
+        Command::SetTrust {
+            contact,
+            trust: TrustState::Accepted,
+        },
+    );
 }
 fn want(model: &mut Model, address: AddressId, wanted: RunState) {
     step(model, Command::SetWanted { address, wanted });
@@ -160,7 +170,10 @@ fn too_many_contacts_per_address() {
         },
     );
     assert_eq!(error, ModelError::TooManyContacts);
-    assert_eq!(model.contacts_of(ADDRESS_A).count(), MAX_CONTACTS_PER_ADDRESS);
+    assert_eq!(
+        model.contacts_of(ADDRESS_A).count(),
+        MAX_CONTACTS_PER_ADDRESS
+    );
 }
 
 #[test]
@@ -168,9 +181,18 @@ fn unknown_address_is_refused_everywhere() {
     let mut model = Model::empty();
     add_address(&mut model, ADDRESS_A, 1);
     let cases = [
-        Command::RenameAddress { address: ADDRESS_B, label: name("Work") },
-        Command::SetWanted { address: ADDRESS_B, wanted: RunState::Running },
-        Command::ObserveServing { address: ADDRESS_B, serving: ServingState::Serving },
+        Command::RenameAddress {
+            address: ADDRESS_B,
+            label: name("Work"),
+        },
+        Command::SetWanted {
+            address: ADDRESS_B,
+            wanted: RunState::Running,
+        },
+        Command::ObserveServing {
+            address: ADDRESS_B,
+            serving: ServingState::Serving,
+        },
         Command::RemoveAddress { address: ADDRESS_B },
         Command::AddContact {
             id: cid(9),
@@ -181,12 +203,21 @@ fn unknown_address_is_refused_everywhere() {
         },
     ];
     for command in cases {
-        assert_eq!(refuse(&mut model, command), ModelError::UnknownAddress(ADDRESS_B));
+        assert_eq!(
+            refuse(&mut model, command),
+            ModelError::UnknownAddress(ADDRESS_B)
+        );
     }
     add_contact(&mut model, ADDRESS_A, 1, 1);
     accept(&mut model, cid(1));
     step(&mut model, Command::BeginRedirect { contact: cid(1) });
-    let error = refuse(&mut model, Command::ConfirmRotation { contact: cid(1), target: ADDRESS_B });
+    let error = refuse(
+        &mut model,
+        Command::ConfirmRotation {
+            contact: cid(1),
+            target: ADDRESS_B,
+        },
+    );
     assert_eq!(error, ModelError::UnknownAddress(ADDRESS_B));
 }
 
@@ -206,8 +237,14 @@ fn duplicate_address_values_are_refused() {
         attempt(&mut model, ADDRESS_A, 2, "store-2"),
         Err(ModelError::DuplicateAddressId(ADDRESS_A))
     );
-    assert_eq!(attempt(&mut model, ADDRESS_B, 1, "store-2"), Err(ModelError::DuplicateAddressKey));
-    assert_eq!(attempt(&mut model, ADDRESS_B, 2, "store-1"), Err(ModelError::DuplicateKeyLabel));
+    assert_eq!(
+        attempt(&mut model, ADDRESS_B, 1, "store-2"),
+        Err(ModelError::DuplicateAddressKey)
+    );
+    assert_eq!(
+        attempt(&mut model, ADDRESS_B, 2, "store-1"),
+        Err(ModelError::DuplicateKeyLabel)
+    );
     assert_eq!(model.check(), Ok(()));
 }
 
@@ -228,7 +265,13 @@ fn own_keys_are_refused_in_both_directions() {
     assert_eq!(attempt(&mut model, addr_key(1)), Err(ModelError::OwnKey));
     assert_eq!(attempt(&mut model, addr_key(2)), Err(ModelError::OwnKey));
     add_contact(&mut model, ADDRESS_A, 1, 1);
-    let error = refuse(&mut model, Command::AddKey { contact: cid(1), key: addr_key(1) });
+    let error = refuse(
+        &mut model,
+        Command::AddKey {
+            contact: cid(1),
+            key: addr_key(1),
+        },
+    );
     assert_eq!(error, ModelError::OwnKey);
     let error = refuse(
         &mut model,
@@ -249,15 +292,24 @@ fn remove_address_requires_a_stopped_address() {
     add_address(&mut model, ADDRESS_A, 1);
     want(&mut model, ADDRESS_A, RunState::Running);
     let live = || ModelError::AddressLive;
-    assert_eq!(refuse(&mut model, Command::RemoveAddress { address: ADDRESS_A }), live());
+    assert_eq!(
+        refuse(&mut model, Command::RemoveAddress { address: ADDRESS_A }),
+        live()
+    );
     want(&mut model, ADDRESS_A, RunState::Stopped);
     observe(&mut model, ADDRESS_A, ServingState::Serving);
     let live = || ModelError::AddressLive;
-    assert_eq!(refuse(&mut model, Command::RemoveAddress { address: ADDRESS_A }), live());
+    assert_eq!(
+        refuse(&mut model, Command::RemoveAddress { address: ADDRESS_A }),
+        live()
+    );
     observe(&mut model, ADDRESS_A, ServingState::Stopped);
     want(&mut model, ADDRESS_A, RunState::Paused);
     let live = || ModelError::AddressLive;
-    assert_eq!(refuse(&mut model, Command::RemoveAddress { address: ADDRESS_A }), live());
+    assert_eq!(
+        refuse(&mut model, Command::RemoveAddress { address: ADDRESS_A }),
+        live()
+    );
     want(&mut model, ADDRESS_A, RunState::Stopped);
     step(&mut model, Command::RemoveAddress { address: ADDRESS_A });
     assert!(model.address(ADDRESS_A).is_none());
@@ -277,8 +329,14 @@ fn duplicate_contact_values_are_refused() {
             key: contact_key(key_index),
         })
     };
-    assert_eq!(attempt(&mut model, 1, 2, 2), Err(ModelError::DuplicateContactId(cid(1))));
-    assert_eq!(attempt(&mut model, 2, 1, 2), Err(ModelError::DuplicateConversation(conv(1))));
+    assert_eq!(
+        attempt(&mut model, 1, 2, 2),
+        Err(ModelError::DuplicateContactId(cid(1)))
+    );
+    assert_eq!(
+        attempt(&mut model, 2, 1, 2),
+        Err(ModelError::DuplicateConversation(conv(1)))
+    );
     assert_eq!(attempt(&mut model, 3, 3, 1), Err(ModelError::DuplicateKey));
 }
 
@@ -290,16 +348,34 @@ fn unknown_contact_is_refused_everywhere() {
     add_contact(&mut model, ADDRESS_A, 1, 1);
     accept(&mut model, cid(1));
     let cases = [
-        Command::RenameContact { contact: cid(99), name: name("Ada") },
-        Command::SetTrust { contact: cid(99), trust: TrustState::Accepted },
-        Command::AddKey { contact: cid(99), key: contact_key(2) },
-        Command::SetCurrentKey { contact: cid(99), key: contact_key(1) },
+        Command::RenameContact {
+            contact: cid(99),
+            name: name("Ada"),
+        },
+        Command::SetTrust {
+            contact: cid(99),
+            trust: TrustState::Accepted,
+        },
+        Command::AddKey {
+            contact: cid(99),
+            key: contact_key(2),
+        },
+        Command::SetCurrentKey {
+            contact: cid(99),
+            key: contact_key(1),
+        },
         Command::BeginRedirect { contact: cid(99) },
         Command::CancelRedirect { contact: cid(99) },
-        Command::ConfirmRotation { contact: cid(99), target: ADDRESS_B },
+        Command::ConfirmRotation {
+            contact: cid(99),
+            target: ADDRESS_B,
+        },
     ];
     for command in cases {
-        assert_eq!(refuse(&mut model, command), ModelError::UnknownContact(cid(99)));
+        assert_eq!(
+            refuse(&mut model, command),
+            ModelError::UnknownContact(cid(99))
+        );
     }
 }
 
@@ -310,16 +386,40 @@ fn unknown_key_and_key_bounds() {
     add_contact(&mut model, ADDRESS_A, 1, 1);
     let error = refuse(
         &mut model,
-        Command::SetCurrentKey { contact: cid(1), key: contact_key(99) },
+        Command::SetCurrentKey {
+            contact: cid(1),
+            key: contact_key(99),
+        },
     );
     assert_eq!(error, ModelError::UnknownKey);
     for index in 2..=8u16 {
-        step(&mut model, Command::AddKey { contact: cid(1), key: contact_key(index) });
+        step(
+            &mut model,
+            Command::AddKey {
+                contact: cid(1),
+                key: contact_key(index),
+            },
+        );
     }
-    assert_eq!(model.contact(cid(1)).unwrap().keys().key_count(), MAX_KEYS_PER_CONTACT);
-    let error = refuse(&mut model, Command::AddKey { contact: cid(1), key: contact_key(9) });
+    assert_eq!(
+        model.contact(cid(1)).unwrap().keys().key_count(),
+        MAX_KEYS_PER_CONTACT
+    );
+    let error = refuse(
+        &mut model,
+        Command::AddKey {
+            contact: cid(1),
+            key: contact_key(9),
+        },
+    );
     assert_eq!(error, ModelError::TooManyKeys);
-    let error = refuse(&mut model, Command::AddKey { contact: cid(1), key: contact_key(1) });
+    let error = refuse(
+        &mut model,
+        Command::AddKey {
+            contact: cid(1),
+            key: contact_key(1),
+        },
+    );
     assert_eq!(error, ModelError::DuplicateKey);
 }
 
@@ -328,29 +428,51 @@ fn invalid_trust_transitions() {
     let mut model = Model::empty();
     add_address(&mut model, ADDRESS_A, 1);
     add_contact(&mut model, ADDRESS_A, 1, 1);
-    for trust in [TrustState::Pending, TrustState::Accepted, TrustState::Blocked] {
+    for trust in [
+        TrustState::Pending,
+        TrustState::Accepted,
+        TrustState::Blocked,
+    ] {
         set_trust(&mut model, cid(1), trust).expect("the trust state applies");
         let same = set_trust(&mut model, cid(1), trust).expect("repeating a trust state applies");
         assert!(same.is_empty(), "repeating {trust:?} must change nothing");
         assert_eq!(model.check(), Ok(()));
     }
     accept(&mut model, cid(1));
-    let error = refuse(&mut model, Command::SetTrust {
-        contact: cid(1),
-        trust: TrustState::Pending,
-    });
-    assert_eq!(
-        error,
-        ModelError::InvalidTrust { from: TrustState::Accepted, to: TrustState::Pending }
+    let error = refuse(
+        &mut model,
+        Command::SetTrust {
+            contact: cid(1),
+            trust: TrustState::Pending,
+        },
     );
-    step(&mut model, Command::SetTrust { contact: cid(1), trust: TrustState::Blocked });
-    let error = refuse(&mut model, Command::SetTrust {
-        contact: cid(1),
-        trust: TrustState::Pending,
-    });
     assert_eq!(
         error,
-        ModelError::InvalidTrust { from: TrustState::Blocked, to: TrustState::Pending }
+        ModelError::InvalidTrust {
+            from: TrustState::Accepted,
+            to: TrustState::Pending
+        }
+    );
+    step(
+        &mut model,
+        Command::SetTrust {
+            contact: cid(1),
+            trust: TrustState::Blocked,
+        },
+    );
+    let error = refuse(
+        &mut model,
+        Command::SetTrust {
+            contact: cid(1),
+            trust: TrustState::Pending,
+        },
+    );
+    assert_eq!(
+        error,
+        ModelError::InvalidTrust {
+            from: TrustState::Blocked,
+            to: TrustState::Pending
+        }
     );
 }
 
@@ -360,11 +482,29 @@ fn non_accepted_contacts_are_refused() {
     add_address(&mut model, ADDRESS_A, 1);
     add_contact(&mut model, ADDRESS_A, 1, 1);
     let not_accepted = || ModelError::ContactNotAccepted(cid(1));
-    assert_eq!(refuse(&mut model, Command::BeginRedirect { contact: cid(1) }), not_accepted());
-    assert_eq!(model.rotation_input(ADDRESS_A, &[cid(1)]), Err(not_accepted()));
-    step(&mut model, Command::SetTrust { contact: cid(1), trust: TrustState::Blocked });
-    assert_eq!(refuse(&mut model, Command::BeginRedirect { contact: cid(1) }), not_accepted());
-    assert_eq!(model.rotation_input(ADDRESS_A, &[cid(1)]), Err(not_accepted()));
+    assert_eq!(
+        refuse(&mut model, Command::BeginRedirect { contact: cid(1) }),
+        not_accepted()
+    );
+    assert_eq!(
+        model.rotation_input(ADDRESS_A, &[cid(1)]),
+        Err(not_accepted())
+    );
+    step(
+        &mut model,
+        Command::SetTrust {
+            contact: cid(1),
+            trust: TrustState::Blocked,
+        },
+    );
+    assert_eq!(
+        refuse(&mut model, Command::BeginRedirect { contact: cid(1) }),
+        not_accepted()
+    );
+    assert_eq!(
+        model.rotation_input(ADDRESS_A, &[cid(1)]),
+        Err(not_accepted())
+    );
 }
 
 #[test]
@@ -375,27 +515,57 @@ fn rotation_phase_conflicts() {
     add_contact(&mut model, ADDRESS_A, 1, 1);
     accept(&mut model, cid(1));
     let conflict = ModelError::PhaseConflict(cid(1));
-    assert_eq!(refuse(&mut model, Command::CancelRedirect { contact: cid(1) }), conflict);
     assert_eq!(
-        refuse(&mut model, Command::ConfirmRotation { contact: cid(1), target: ADDRESS_B }),
+        refuse(&mut model, Command::CancelRedirect { contact: cid(1) }),
+        conflict
+    );
+    assert_eq!(
+        refuse(
+            &mut model,
+            Command::ConfirmRotation {
+                contact: cid(1),
+                target: ADDRESS_B
+            }
+        ),
         conflict
     );
     step(&mut model, Command::BeginRedirect { contact: cid(1) });
-    assert_eq!(refuse(&mut model, Command::BeginRedirect { contact: cid(1) }), conflict);
+    assert_eq!(
+        refuse(&mut model, Command::BeginRedirect { contact: cid(1) }),
+        conflict
+    );
     let error = refuse(
         &mut model,
-        Command::SetTrust { contact: cid(1), trust: TrustState::Accepted },
+        Command::SetTrust {
+            contact: cid(1),
+            trust: TrustState::Accepted,
+        },
     );
     assert_eq!(error, conflict);
-    let error = refuse(&mut model, Command::AddKey { contact: cid(1), key: contact_key(2) });
+    let error = refuse(
+        &mut model,
+        Command::AddKey {
+            contact: cid(1),
+            key: contact_key(2),
+        },
+    );
     assert_eq!(error, conflict);
     let error = refuse(
         &mut model,
-        Command::SetCurrentKey { contact: cid(1), key: contact_key(1) },
+        Command::SetCurrentKey {
+            contact: cid(1),
+            key: contact_key(1),
+        },
     );
     assert_eq!(error, conflict);
     step(&mut model, Command::CancelRedirect { contact: cid(1) });
-    step(&mut model, Command::SetTrust { contact: cid(1), trust: TrustState::Blocked });
+    step(
+        &mut model,
+        Command::SetTrust {
+            contact: cid(1),
+            trust: TrustState::Blocked,
+        },
+    );
 }
 
 #[test]
@@ -406,7 +576,13 @@ fn confirm_rotation_same_address_and_full_target() {
     add_contact(&mut model, ADDRESS_A, 1, 1);
     accept(&mut model, cid(1));
     step(&mut model, Command::BeginRedirect { contact: cid(1) });
-    let error = refuse(&mut model, Command::ConfirmRotation { contact: cid(1), target: ADDRESS_A });
+    let error = refuse(
+        &mut model,
+        Command::ConfirmRotation {
+            contact: cid(1),
+            target: ADDRESS_A,
+        },
+    );
     assert_eq!(error, ModelError::SameAddress);
     for index in 0..=255u16 {
         step(
@@ -420,7 +596,13 @@ fn confirm_rotation_same_address_and_full_target() {
             },
         );
     }
-    let error = refuse(&mut model, Command::ConfirmRotation { contact: cid(1), target: ADDRESS_B });
+    let error = refuse(
+        &mut model,
+        Command::ConfirmRotation {
+            contact: cid(1),
+            target: ADDRESS_B,
+        },
+    );
     assert_eq!(error, ModelError::TooManyContacts);
 }
 
@@ -432,9 +614,21 @@ fn confirm_rotation_duplicate_key() {
     add_contact(&mut model, ADDRESS_B, 50, 50);
     add_contact(&mut model, ADDRESS_A, 1, 1);
     accept(&mut model, cid(1));
-    step(&mut model, Command::AddKey { contact: cid(1), key: contact_key(50) });
+    step(
+        &mut model,
+        Command::AddKey {
+            contact: cid(1),
+            key: contact_key(50),
+        },
+    );
     step(&mut model, Command::BeginRedirect { contact: cid(1) });
-    let error = refuse(&mut model, Command::ConfirmRotation { contact: cid(1), target: ADDRESS_B });
+    let error = refuse(
+        &mut model,
+        Command::ConfirmRotation {
+            contact: cid(1),
+            target: ADDRESS_B,
+        },
+    );
     assert_eq!(error, ModelError::DuplicateKey);
 }
 
@@ -452,7 +646,13 @@ fn rotation_input_rejects_bad_selections() {
     accept(&mut model, cid(3));
     accept(&mut model, cid(5));
     step(&mut model, Command::BeginRedirect { contact: cid(3) });
-    step(&mut model, Command::SetTrust { contact: cid(4), trust: TrustState::Blocked });
+    step(
+        &mut model,
+        Command::SetTrust {
+            contact: cid(4),
+            trust: TrustState::Blocked,
+        },
+    );
     let empty = model.rotation_input(ADDRESS_B, &[]).unwrap();
     assert_eq!(empty.contacts().len(), 1);
     assert_eq!(empty.contacts()[0].key, contact_key(5));
@@ -475,7 +675,10 @@ fn rotation_input_rejects_bad_selections() {
     );
     assert_eq!(
         model.rotation_input(ADDRESS_A, &[cid(5)]),
-        Err(ModelError::ContactNotOnAddress { contact: cid(5), address: ADDRESS_A })
+        Err(ModelError::ContactNotOnAddress {
+            contact: cid(5),
+            address: ADDRESS_A
+        })
     );
     let doubled = model.rotation_input(ADDRESS_A, &[cid(2), cid(2)]).unwrap();
     assert_eq!(doubled.chosen(), &[contact_key(2), contact_key(2)]);
@@ -518,16 +721,25 @@ fn base_snapshot() -> Snapshot {
 fn from_snapshot_refuses_invalid_contacts() {
     let mut broken = base_snapshot();
     broken.version = SNAPSHOT_VERSION + 1;
-    assert_eq!(Model::from_snapshot(broken), Err(ModelError::SnapshotVersion));
+    assert_eq!(
+        Model::from_snapshot(broken),
+        Err(ModelError::SnapshotVersion)
+    );
     let mut broken = base_snapshot();
     broken.contacts[0].address = AddressId::new(9);
-    assert_eq!(Model::from_snapshot(broken), Err(ModelError::UnknownAddress(AddressId::new(9))));
+    assert_eq!(
+        Model::from_snapshot(broken),
+        Err(ModelError::UnknownAddress(AddressId::new(9)))
+    );
     let mut broken = base_snapshot();
     broken.contacts.clear();
     for index in 0..=256u16 {
         broken.contacts.push(snap_contact(index, index, index));
     }
-    assert_eq!(Model::from_snapshot(broken), Err(ModelError::TooManyContacts));
+    assert_eq!(
+        Model::from_snapshot(broken),
+        Err(ModelError::TooManyContacts)
+    );
     let mut broken = base_snapshot();
     broken.contacts[0].keys = vec![];
     assert_eq!(Model::from_snapshot(broken), Err(ModelError::NoKeys));
@@ -549,14 +761,20 @@ fn from_snapshot_refuses_invalid_contacts() {
     let mut second = broken.contacts[0].clone();
     second.id = cid(2);
     broken.contacts.push(second);
-    assert_eq!(Model::from_snapshot(broken), Err(ModelError::DuplicateConversation(conv(1))));
+    assert_eq!(
+        Model::from_snapshot(broken),
+        Err(ModelError::DuplicateConversation(conv(1)))
+    );
     let mut broken = base_snapshot();
     let mut second = broken.contacts[0].clone();
     second.conversation = conv(2);
     second.keys = vec![contact_key(2)];
     second.current = contact_key(2);
     broken.contacts.push(second);
-    assert_eq!(Model::from_snapshot(broken), Err(ModelError::DuplicateContactId(cid(1))));
+    assert_eq!(
+        Model::from_snapshot(broken),
+        Err(ModelError::DuplicateContactId(cid(1)))
+    );
     let mut broken = base_snapshot();
     let mut second = broken.contacts[0].clone();
     second.id = cid(2);
@@ -566,7 +784,10 @@ fn from_snapshot_refuses_invalid_contacts() {
     let mut broken = base_snapshot();
     broken.contacts[0].trust = TrustState::Pending;
     broken.contacts[0].phase = ContactPhase::Redirecting;
-    assert_eq!(Model::from_snapshot(broken), Err(ModelError::ContactNotAccepted(cid(1))));
+    assert_eq!(
+        Model::from_snapshot(broken),
+        Err(ModelError::ContactNotAccepted(cid(1)))
+    );
 }
 
 #[test]
@@ -579,7 +800,10 @@ fn from_snapshot_refuses_too_many_addresses() {
         let store = format!("store-{id}");
         broken.addresses.push(address_snapshot(id, index, &store));
     }
-    assert_eq!(Model::from_snapshot(broken), Err(ModelError::TooManyAddresses));
+    assert_eq!(
+        Model::from_snapshot(broken),
+        Err(ModelError::TooManyAddresses)
+    );
 }
 
 #[test]
@@ -595,7 +819,16 @@ fn from_snapshot_refuses_duplicate_addresses() {
             contacts: vec![],
         })
     };
-    assert_eq!(pair_case([first.clone(), same_key]), Err(ModelError::DuplicateAddressKey));
-    assert_eq!(pair_case([first.clone(), same_label]), Err(ModelError::DuplicateKeyLabel));
-    assert_eq!(pair_case([first, same_id]), Err(ModelError::DuplicateAddressId(ADDRESS_A)));
+    assert_eq!(
+        pair_case([first.clone(), same_key]),
+        Err(ModelError::DuplicateAddressKey)
+    );
+    assert_eq!(
+        pair_case([first.clone(), same_label]),
+        Err(ModelError::DuplicateKeyLabel)
+    );
+    assert_eq!(
+        pair_case([first, same_id]),
+        Err(ModelError::DuplicateAddressId(ADDRESS_A))
+    );
 }

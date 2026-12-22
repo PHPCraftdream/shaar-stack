@@ -8,13 +8,11 @@ use shaar::{PeerKey, Signature};
 /// RFC 8032 section 7.1 test 1 public key (a public test vector, not a secret).
 const TEST1_PUB: [u8; 32] = [
     0xd7, 0x5a, 0x98, 0x01, 0x82, 0xb1, 0x0a, 0xb7, 0xd5, 0x4b, 0xfe, 0xd3, 0xc9, 0x64, 0x07, 0x3a,
-    0x0e, 0xe1, 0x72, 0xf3, 0xda, 0xa6, 0x23, 0x25, 0xaf, 0x02, 0x1a, 0x68, 0xf7, 0x07, 0x51,
-    0x1a,
+    0x0e, 0xe1, 0x72, 0xf3, 0xda, 0xa6, 0x23, 0x25, 0xaf, 0x02, 0x1a, 0x68, 0xf7, 0x07, 0x51, 0x1a,
 ];
 
 const ID: [u8; 16] = [
-    0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e,
-    0x1f,
+    0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f,
 ];
 
 const SIGNATURE: [u8; 64] = [0xab; 64];
@@ -75,9 +73,7 @@ fn hello_frame_is_written_by_hand() {
         &DisplayName::new("Ada").expect("name")
     );
     assert!(
-        !decoded_hello
-            .card()
-            .verify(test_key()),
+        !decoded_hello.card().verify(test_key()),
         "a claim is shown, not trusted"
     );
 }
@@ -163,10 +159,7 @@ fn optional_unknown_kinds_skip_and_required_ones_fail() {
     assert_eq!(Frame::decode(&[]), Err(ProtocolError::TooShort));
     assert_eq!(Frame::decode(&[0x01]), Err(ProtocolError::TooShort));
     let oversized = [0u8; MAX_FRAME_BYTES + 1];
-    assert_eq!(
-        Frame::decode(&oversized),
-        Err(ProtocolError::FrameTooLarge)
-    );
+    assert_eq!(Frame::decode(&oversized), Err(ProtocolError::FrameTooLarge));
 }
 
 #[test]
@@ -176,10 +169,7 @@ fn hello_rejects_every_bad_shape() {
         Frame::decode(&name_len_overflow),
         Err(ProtocolError::NameTooLarge)
     );
-    assert_eq!(
-        Frame::decode(&[0x01, 0x01]),
-        Err(ProtocolError::Truncated)
-    );
+    assert_eq!(Frame::decode(&[0x01, 0x01]), Err(ProtocolError::Truncated));
     assert_eq!(
         Frame::decode(&[0x01, 0x01, 0x00]),
         Err(ProtocolError::Truncated)
@@ -188,16 +178,10 @@ fn hello_rejects_every_bad_shape() {
     let valid = raw_hello(b"Ada", &TEST1_PUB, &SIGNATURE, &[]);
     let mut truncated = valid.clone();
     truncated.pop();
-    assert_eq!(
-        Frame::decode(&truncated),
-        Err(ProtocolError::Truncated)
-    );
+    assert_eq!(Frame::decode(&truncated), Err(ProtocolError::Truncated));
     let mut trailing = valid;
     trailing.push(0);
-    assert_eq!(
-        Frame::decode(&trailing),
-        Err(ProtocolError::TrailingBytes)
-    );
+    assert_eq!(Frame::decode(&trailing), Err(ProtocolError::TrailingBytes));
     assert_eq!(
         Frame::decode(&raw_hello(&[0xff, 0xfe], &TEST1_PUB, &SIGNATURE, &[])),
         Err(ProtocolError::InvalidUtf8)
@@ -372,8 +356,7 @@ fn errors_do_not_echo_rejected_input() {
 
     let secret_text = b"SECRET-TEXT\rVALUE";
     let len = u16::try_from(secret_text.len()).expect("short secret text");
-    let error =
-        Frame::decode(&raw_text(len, secret_text)).expect_err("carriage return is refused");
+    let error = Frame::decode(&raw_text(len, secret_text)).expect_err("carriage return is refused");
     assert_eq!(error, ProtocolError::TextControl);
     for text in [error.to_string(), format!("{error:?}")] {
         assert!(!text.contains("SECRET"));

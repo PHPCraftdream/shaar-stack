@@ -115,9 +115,7 @@ async fn two_peers_exchange_hello_multilingual_text_and_resend_without_duplicate
 
     let mut framed_b1 = Framed::with_max(stream_b1, MAX_FRAME_BYTES);
     conversation_b.connect().expect("B connects");
-    let hello_b = conversation_b
-        .next_outbound()
-        .expect("B queues its hello");
+    let hello_b = conversation_b.next_outbound().expect("B queues its hello");
     assert!(matches!(&hello_b, Frame::Hello(_)));
     let hello_b_bytes = hello_b.encode().expect("B hello encodes");
     timeout(WAIT, framed_b1.send(&hello_b_bytes))

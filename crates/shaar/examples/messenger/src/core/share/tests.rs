@@ -59,7 +59,13 @@ fn turned_and_coloured_pictures_are_read() {
     let size = u32::try_from(side).expect("a small side");
     let rgb: Vec<u8> = gray
         .iter()
-        .flat_map(|value| if *value == 0 { [20, 30, 120] } else { [250, 240, 200] })
+        .flat_map(|value| {
+            if *value == 0 {
+                [20, 30, 120]
+            } else {
+                [250, 240, 200]
+            }
+        })
         .collect();
     let file = encode(size, size, ColorType::Rgb, &rgb).expect("the picture encodes");
     assert_eq!(from_picture(&file), Ok(key(2)));

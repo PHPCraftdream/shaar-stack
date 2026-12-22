@@ -232,7 +232,9 @@ impl<'de> Visitor<'de> for ValueVisitor {
             return Err(de::Error::custom(DEPTH_MARKER));
         }
         let mut items = Vec::new();
-        while let Some(item) = seq.next_element_seed(ValueSeed { depth: self.depth + 1 })? {
+        while let Some(item) = seq.next_element_seed(ValueSeed {
+            depth: self.depth + 1,
+        })? {
             items.push(item);
         }
         Ok(WireValue::Array(items))
@@ -250,7 +252,9 @@ impl<'de> Visitor<'de> for ValueVisitor {
             if entries.contains_key(&key) {
                 return Err(de::Error::custom(DUPLICATE_MARKER));
             }
-            let value = map.next_value_seed(ValueSeed { depth: self.depth + 1 })?;
+            let value = map.next_value_seed(ValueSeed {
+                depth: self.depth + 1,
+            })?;
             entries.insert(key, value);
         }
         Ok(WireValue::Object(entries))

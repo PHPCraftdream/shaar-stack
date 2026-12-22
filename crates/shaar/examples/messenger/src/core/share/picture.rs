@@ -23,8 +23,7 @@ const MODULE: usize = 8;
 const QUIET: usize = 4;
 
 pub(super) fn draw(text: &str) -> Result<Vec<u8>, PictureError> {
-    let code =
-        QrCode::encode_text(text, QrCodeEcc::Medium).map_err(|_| PictureError::NotDrawn)?;
+    let code = QrCode::encode_text(text, QrCodeEcc::Medium).map_err(|_| PictureError::NotDrawn)?;
     let modules = usize::try_from(code.size()).map_err(|_| PictureError::NotDrawn)?;
     let side = (modules + 2 * QUIET) * MODULE;
     let mut pixels = vec![u8::MAX; side * side];
@@ -86,16 +85,12 @@ fn decode(file: &[u8]) -> Result<(usize, usize, Vec<u8>), PictureError> {
         .map_err(|_| PictureError::NotAPicture)?;
     let (width, height) = header.size();
     let (columns, rows) = (width as usize, height as usize);
-    if width > MAX_PICTURE_SIDE
-        || height > MAX_PICTURE_SIDE
-        || columns * rows > MAX_PICTURE_PIXELS
+    if width > MAX_PICTURE_SIDE || height > MAX_PICTURE_SIDE || columns * rows > MAX_PICTURE_PIXELS
     {
         return Err(PictureError::TooLarge);
     }
     let mut reader = decoder.read_info().map_err(|_| PictureError::NotAPicture)?;
-    let length = reader
-        .output_buffer_size()
-        .ok_or(PictureError::TooLarge)?;
+    let length = reader.output_buffer_size().ok_or(PictureError::TooLarge)?;
     let mut pixels = vec![0; length];
     let frame = reader
         .next_frame(&mut pixels)
@@ -104,7 +99,10 @@ fn decode(file: &[u8]) -> Result<(usize, usize, Vec<u8>), PictureError> {
         ColorType::Grayscale => pixels,
         ColorType::GrayscaleAlpha => pixels.chunks_exact(2).map(|p| over(p[0], p[1])).collect(),
         ColorType::Rgb => pixels.chunks_exact(3).map(luma).collect(),
-        ColorType::Rgba => pixels.chunks_exact(4).map(|p| over(luma(p), p[3])).collect(),
+        ColorType::Rgba => pixels
+            .chunks_exact(4)
+            .map(|p| over(luma(p), p[3]))
+            .collect(),
         ColorType::Indexed => return Err(PictureError::NotAPicture),
     };
     if gray.len() != columns * rows {

@@ -3,8 +3,8 @@
 use std::collections::VecDeque;
 use std::fmt;
 
-use shaar::identity::Identity;
 use shaar::PeerKey;
+use shaar::identity::Identity;
 
 use crate::core::DisplayName;
 
@@ -201,7 +201,8 @@ impl Conversation {
         }
         self.state = ConversationState::AwaitingHello;
         self.control.clear();
-        self.control.push_back(Frame::Hello(self.local_hello.clone()));
+        self.control
+            .push_back(Frame::Hello(self.local_hello.clone()));
         for entry in &self.seen {
             if entry.read {
                 self.control.push_back(Frame::Read(entry.id));

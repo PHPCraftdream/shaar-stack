@@ -140,7 +140,9 @@ impl Model {
     }
 
     fn address_mut(&mut self, id: AddressId) -> Result<&mut Address, ModelError> {
-        self.addresses.get_mut(&id).ok_or(ModelError::UnknownAddress(id))
+        self.addresses
+            .get_mut(&id)
+            .ok_or(ModelError::UnknownAddress(id))
     }
 
     fn contact_ref(&self, id: ContactId) -> Result<&Contact, ModelError> {
@@ -148,7 +150,9 @@ impl Model {
     }
 
     fn contact_mut(&mut self, id: ContactId) -> Result<&mut Contact, ModelError> {
-        self.contacts.get_mut(&id).ok_or(ModelError::UnknownContact(id))
+        self.contacts
+            .get_mut(&id)
+            .ok_or(ModelError::UnknownContact(id))
     }
 
     fn is_own_key(&self, key: PeerKey) -> bool {
@@ -171,18 +175,31 @@ impl Model {
                 key,
                 key_label,
             } => {
-                ensure(self.addresses.len() < MAX_ADDRESSES, ModelError::TooManyAddresses)?;
-                ensure(!self.addresses.contains_key(&id), ModelError::DuplicateAddressId(id))?;
+                ensure(
+                    self.addresses.len() < MAX_ADDRESSES,
+                    ModelError::TooManyAddresses,
+                )?;
+                ensure(
+                    !self.addresses.contains_key(&id),
+                    ModelError::DuplicateAddressId(id),
+                )?;
                 ensure(!self.is_own_key(key), ModelError::DuplicateAddressKey)?;
                 ensure(
-                    !self.addresses.values().any(|own| own.key_label == key_label),
+                    !self
+                        .addresses
+                        .values()
+                        .any(|own| own.key_label == key_label),
                     ModelError::DuplicateKeyLabel,
                 )?;
                 ensure(
-                    !self.contacts.values().any(|contact| contact.keys().contains(key)),
+                    !self
+                        .contacts
+                        .values()
+                        .any(|contact| contact.keys().contains(key)),
                     ModelError::OwnKey,
                 )?;
-                self.addresses.insert(id, Address::new(id, label, key, key_label));
+                self.addresses
+                    .insert(id, Address::new(id, label, key, key_label));
                 Ok(vec![Change::AddressAdded { address: id }])
             }
             Command::RenameAddress { address, label } => {
@@ -235,7 +252,10 @@ impl Model {
                     self.addresses.contains_key(&address),
                     ModelError::UnknownAddress(address),
                 )?;
-                ensure(!self.contacts.contains_key(&id), ModelError::DuplicateContactId(id))?;
+                ensure(
+                    !self.contacts.contains_key(&id),
+                    ModelError::DuplicateContactId(id),
+                )?;
                 ensure(
                     !self
                         .contacts
@@ -321,7 +341,8 @@ impl Model {
                     found.phase() == ContactPhase::Active,
                     ModelError::PhaseConflict(contact),
                 )?;
-                self.contact_mut(contact)?.set_phase(ContactPhase::Redirecting);
+                self.contact_mut(contact)?
+                    .set_phase(ContactPhase::Redirecting);
                 Ok(vec![Change::ContactPhase {
                     contact,
                     phase: ContactPhase::Redirecting,
@@ -521,10 +542,7 @@ pub enum ModelError {
     /// The contact is not accepted.
     ContactNotAccepted(ContactId),
     /// The contact's trust state cannot move to the requested one.
-    InvalidTrust {
-        from: TrustState,
-        to: TrustState,
-    },
+    InvalidTrust { from: TrustState, to: TrustState },
     /// The contact's rotation phase does not allow this command.
     PhaseConflict(ContactId),
     /// The target address is the contact's current address.
@@ -556,7 +574,11 @@ impl fmt::Display for ModelError {
                 write!(f, "a contact with id {} already exists", id.get())
             }
             Self::DuplicateConversation(id) => {
-                write!(f, "another contact already uses conversation id {}", id.get())
+                write!(
+                    f,
+                    "another contact already uses conversation id {}",
+                    id.get()
+                )
             }
             Self::OwnKey => f.write_str("a key is an own address key or a contact key"),
             Self::DuplicateKey => {
@@ -603,11 +625,7 @@ impl From<ContactKeysError> for ModelError {
 
 /// Returns `Ok(())` when `condition` holds and `Err(error)` otherwise.
 pub(crate) fn ensure(condition: bool, error: ModelError) -> Result<(), ModelError> {
-    if condition {
-        Ok(())
-    } else {
-        Err(error)
-    }
+    if condition { Ok(()) } else { Err(error) }
 }
 
 /// One address in a [`Snapshot`], as a plain value with a public key and a key-store label

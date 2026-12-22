@@ -35,7 +35,10 @@ pub enum Action {
     /// Remove an address entry.
     AddressRemove { address_id: AddressId },
     /// Rename an address entry.
-    AddressRename { address_id: AddressId, name: DisplayName },
+    AddressRename {
+        address_id: AddressId,
+        name: DisplayName,
+    },
     /// Export the share code text of an address.
     ShareExport { address_id: AddressId },
     /// Validate an imported share code text and return its fingerprint.
@@ -414,7 +417,10 @@ fn grouping_from_fields(mut fields: Fields) -> Result<Grouping, ErrorCode> {
 }
 
 pub(crate) fn validate_action(action: &Action) -> Result<(), ErrorCode> {
-    let Action::RotationPreview { chosen, grouping, .. } = action else {
+    let Action::RotationPreview {
+        chosen, grouping, ..
+    } = action
+    else {
         return Ok(());
     };
     if chosen.is_empty() {

@@ -1,13 +1,14 @@
-
-use shaar::identity::Identity;
-use shaar::{Contact as SdkContact, ContactState, Grouping, PeerKey, PlanError, RotationBounds,
-            RotationRequest, RotationTarget, ServingState, plan_rotation};
 use crate::core::DisplayName;
 use crate::core::contacts::{
     ContactId, ContactPhase, ConversationId, KeyLabel, KeyLabelError, TrustState,
 };
 use crate::core::state::{
     AddressId, Change, Command, Model, ModelError, RunState, SNAPSHOT_VERSION,
+};
+use shaar::identity::Identity;
+use shaar::{
+    Contact as SdkContact, ContactState, Grouping, PeerKey, PlanError, RotationBounds,
+    RotationRequest, RotationTarget, ServingState, plan_rotation,
 };
 
 fn key(space: u8, index: u8) -> PeerKey {
@@ -45,8 +46,13 @@ fn step(model: &mut Model, command: Command) -> Vec<Change> {
 }
 fn refuse(model: &mut Model, command: Command) -> ModelError {
     let before = model.clone();
-    let error = model.apply(command).expect_err("the command must be refused");
-    assert_eq!(model, before, "a refused command leaves the model unchanged");
+    let error = model
+        .apply(command)
+        .expect_err("the command must be refused");
+    assert_eq!(
+        model, before,
+        "a refused command leaves the model unchanged"
+    );
     assert_eq!(model.check(), Ok(()));
     error
 }
@@ -97,7 +103,13 @@ fn named_contact(
     );
 }
 fn accept(model: &mut Model, contact: ContactId) -> Vec<Change> {
-    step(model, Command::SetTrust { contact, trust: TrustState::Accepted })
+    step(
+        model,
+        Command::SetTrust {
+            contact,
+            trust: TrustState::Accepted,
+        },
+    )
 }
 fn want(model: &mut Model, address: AddressId, wanted: RunState) -> Vec<Change> {
     step(model, Command::SetWanted { address, wanted })
@@ -106,16 +118,40 @@ fn observe(model: &mut Model, address: AddressId, serving: ServingState) -> Vec<
     step(model, Command::ObserveServing { address, serving })
 }
 fn rename_address(model: &mut Model, address: AddressId, text: &str) -> Vec<Change> {
-    step(model, Command::RenameAddress { address, label: name(text) })
+    step(
+        model,
+        Command::RenameAddress {
+            address,
+            label: name(text),
+        },
+    )
 }
 fn rename_contact(model: &mut Model, contact: ContactId, text: &str) -> Vec<Change> {
-    step(model, Command::RenameContact { contact, name: name(text) })
+    step(
+        model,
+        Command::RenameContact {
+            contact,
+            name: name(text),
+        },
+    )
 }
 fn add_key(model: &mut Model, contact: ContactId, key_index: u16) -> Vec<Change> {
-    step(model, Command::AddKey { contact, key: contact_key(key_index) })
+    step(
+        model,
+        Command::AddKey {
+            contact,
+            key: contact_key(key_index),
+        },
+    )
 }
 fn current_key(model: &mut Model, contact: ContactId, key_index: u16) -> Vec<Change> {
-    step(model, Command::SetCurrentKey { contact, key: contact_key(key_index) })
+    step(
+        model,
+        Command::SetCurrentKey {
+            contact,
+            key: contact_key(key_index),
+        },
+    )
 }
 
 #[test]
@@ -144,7 +180,13 @@ fn rename_address_reports_only_a_change() {
     );
     assert!(rename_address(&mut model, ADDRESS_A, "Work").is_empty());
     assert_eq!(
-        refuse(&mut model, Command::RenameAddress { address: ADDRESS_B, label: name("Work") }),
+        refuse(
+            &mut model,
+            Command::RenameAddress {
+                address: ADDRESS_B,
+                label: name("Work")
+            }
+        ),
         ModelError::UnknownAddress(ADDRESS_B)
     );
 }
@@ -155,18 +197,30 @@ fn wanted_state_changes_and_repeats_are_silent() {
     add_address(&mut model, ADDRESS_A, 1);
     assert_eq!(
         want(&mut model, ADDRESS_A, RunState::Running),
-        vec![Change::AddressWanted { address: ADDRESS_A, wanted: RunState::Running }]
+        vec![Change::AddressWanted {
+            address: ADDRESS_A,
+            wanted: RunState::Running
+        }]
     );
     assert_eq!(
         want(&mut model, ADDRESS_A, RunState::Paused),
-        vec![Change::AddressWanted { address: ADDRESS_A, wanted: RunState::Paused }]
+        vec![Change::AddressWanted {
+            address: ADDRESS_A,
+            wanted: RunState::Paused
+        }]
     );
     assert!(want(&mut model, ADDRESS_A, RunState::Paused).is_empty());
     assert_eq!(
         want(&mut model, ADDRESS_A, RunState::Stopped),
-        vec![Change::AddressWanted { address: ADDRESS_A, wanted: RunState::Stopped }]
+        vec![Change::AddressWanted {
+            address: ADDRESS_A,
+            wanted: RunState::Stopped
+        }]
     );
-    assert_eq!(model.address(ADDRESS_A).unwrap().wanted(), RunState::Stopped);
+    assert_eq!(
+        model.address(ADDRESS_A).unwrap().wanted(),
+        RunState::Stopped
+    );
 }
 
 #[test]
@@ -175,14 +229,23 @@ fn observe_serving_records_the_sdk_state() {
     add_address(&mut model, ADDRESS_A, 1);
     assert_eq!(
         observe(&mut model, ADDRESS_A, ServingState::Serving),
-        vec![Change::AddressServing { address: ADDRESS_A, serving: ServingState::Serving }]
+        vec![Change::AddressServing {
+            address: ADDRESS_A,
+            serving: ServingState::Serving
+        }]
     );
     assert!(observe(&mut model, ADDRESS_A, ServingState::Serving).is_empty());
     assert_eq!(
         observe(&mut model, ADDRESS_A, ServingState::Paused),
-        vec![Change::AddressServing { address: ADDRESS_A, serving: ServingState::Paused }]
+        vec![Change::AddressServing {
+            address: ADDRESS_A,
+            serving: ServingState::Paused
+        }]
     );
-    assert_eq!(model.address(ADDRESS_A).unwrap().serving(), ServingState::Paused);
+    assert_eq!(
+        model.address(ADDRESS_A).unwrap().serving(),
+        ServingState::Paused
+    );
 }
 
 #[test]
@@ -240,7 +303,10 @@ fn add_contact_starts_pending_with_one_key() {
     assert_eq!(contact.phase(), ContactPhase::Active);
     assert_eq!(
         contact.sdk_contact(),
-        SdkContact { key: contact_key(1), state: ContactState::Active }
+        SdkContact {
+            key: contact_key(1),
+            state: ContactState::Active
+        }
     );
 }
 
@@ -255,7 +321,13 @@ fn rename_contact_reports_only_a_change() {
     );
     assert!(rename_contact(&mut model, cid(1), "Ada").is_empty());
     assert_eq!(
-        refuse(&mut model, Command::RenameContact { contact: cid(99), name: name("Ada") }),
+        refuse(
+            &mut model,
+            Command::RenameContact {
+                contact: cid(99),
+                name: name("Ada")
+            }
+        ),
         ModelError::UnknownContact(cid(99))
     );
 }
@@ -266,11 +338,25 @@ fn trust_moves_pending_accepted_blocked() {
     add_address(&mut model, ADDRESS_A, 1);
     add_contact(&mut model, ADDRESS_A, 1, 1);
     assert_eq!(model.contact(cid(1)).unwrap().trust(), TrustState::Pending);
-    let accepted = Change::ContactTrust { contact: cid(1), trust: TrustState::Accepted };
-    let blocked = Change::ContactTrust { contact: cid(1), trust: TrustState::Blocked };
+    let accepted = Change::ContactTrust {
+        contact: cid(1),
+        trust: TrustState::Accepted,
+    };
+    let blocked = Change::ContactTrust {
+        contact: cid(1),
+        trust: TrustState::Blocked,
+    };
     assert_eq!(accept(&mut model, cid(1)), vec![accepted]);
     assert!(accept(&mut model, cid(1)).is_empty());
-    let trust = |model: &mut Model, t| step(model, Command::SetTrust { contact: cid(1), trust: t });
+    let trust = |model: &mut Model, t| {
+        step(
+            model,
+            Command::SetTrust {
+                contact: cid(1),
+                trust: t,
+            },
+        )
+    };
     assert_eq!(trust(&mut model, TrustState::Blocked), vec![blocked]);
     assert_eq!(trust(&mut model, TrustState::Accepted), vec![accepted]);
     assert_eq!(model.contact(cid(1)).unwrap().trust(), TrustState::Accepted);
@@ -286,7 +372,10 @@ fn contact_keys_add_and_select_current() {
     add_contact(&mut model, ADDRESS_A, 1, 1);
     assert_eq!(
         add_key(&mut model, cid(1), 2),
-        vec![Change::ContactKeyAdded { contact: cid(1), key: contact_key(2) }]
+        vec![Change::ContactKeyAdded {
+            contact: cid(1),
+            key: contact_key(2)
+        }]
     );
     let keys = &model.contact(cid(1)).unwrap().keys();
     assert_eq!(keys.keys(), &[contact_key(1), contact_key(2)]);
@@ -295,9 +384,15 @@ fn contact_keys_add_and_select_current() {
     assert!(keys.contains(contact_key(2)));
     assert_eq!(
         current_key(&mut model, cid(1), 2),
-        vec![Change::ContactCurrentKey { contact: cid(1), key: contact_key(2) }]
+        vec![Change::ContactCurrentKey {
+            contact: cid(1),
+            key: contact_key(2)
+        }]
     );
-    assert_eq!(model.contact(cid(1)).unwrap().keys().current(), contact_key(2));
+    assert_eq!(
+        model.contact(cid(1)).unwrap().keys().current(),
+        contact_key(2)
+    );
     assert!(current_key(&mut model, cid(1), 2).is_empty());
 }
 
@@ -319,9 +414,18 @@ fn begin_and_cancel_redirect() {
     add_address(&mut model, ADDRESS_A, 1);
     add_contact(&mut model, ADDRESS_A, 1, 1);
     accept(&mut model, cid(1));
-    let redirecting = Change::ContactPhase { contact: cid(1), phase: ContactPhase::Redirecting };
-    let active = Change::ContactPhase { contact: cid(1), phase: ContactPhase::Active };
-    assert_eq!(step(&mut model, Command::BeginRedirect { contact: cid(1) }), vec![redirecting]);
+    let redirecting = Change::ContactPhase {
+        contact: cid(1),
+        phase: ContactPhase::Redirecting,
+    };
+    let active = Change::ContactPhase {
+        contact: cid(1),
+        phase: ContactPhase::Active,
+    };
+    assert_eq!(
+        step(&mut model, Command::BeginRedirect { contact: cid(1) }),
+        vec![redirecting]
+    );
     let contact = model.contact(cid(1)).unwrap();
     assert_eq!(contact.phase(), ContactPhase::Redirecting);
     assert_eq!(contact.sdk_contact().state, ContactState::Redirecting);
@@ -329,7 +433,10 @@ fn begin_and_cancel_redirect() {
         rename_contact(&mut model, cid(1), "Renamed"),
         vec![Change::ContactRenamed { contact: cid(1) }]
     );
-    assert_eq!(step(&mut model, Command::CancelRedirect { contact: cid(1) }), vec![active]);
+    assert_eq!(
+        step(&mut model, Command::CancelRedirect { contact: cid(1) }),
+        vec![active]
+    );
     assert_eq!(model.contact(cid(1)).unwrap().phase(), ContactPhase::Active);
 }
 
@@ -341,10 +448,20 @@ fn confirm_rotation_moves_the_contact_and_keeps_its_conversation() {
     named_contact(&mut model, 1, ADDRESS_A, 1, "Ada", 1);
     accept(&mut model, cid(1));
     step(&mut model, Command::BeginRedirect { contact: cid(1) });
-    let changes = step(&mut model, Command::ConfirmRotation { contact: cid(1), target: ADDRESS_B });
+    let changes = step(
+        &mut model,
+        Command::ConfirmRotation {
+            contact: cid(1),
+            target: ADDRESS_B,
+        },
+    );
     assert_eq!(
         changes,
-        vec![Change::ContactMoved { contact: cid(1), from: ADDRESS_A, to: ADDRESS_B }]
+        vec![Change::ContactMoved {
+            contact: cid(1),
+            from: ADDRESS_A,
+            to: ADDRESS_B
+        }]
     );
     let contact = model.contact(cid(1)).unwrap();
     assert_eq!(contact.address(), ADDRESS_B);
@@ -436,10 +553,14 @@ fn two_of_four_contacts_rotate_to_a_new_address() {
         accept(&mut model, cid(index));
     }
     let input = model.rotation_input(SOURCE, &[cid(1), cid(2)]).unwrap();
-    let active = |key_index: u16| {
-        SdkContact { key: contact_key(key_index), state: ContactState::Active }
+    let active = |key_index: u16| SdkContact {
+        key: contact_key(key_index),
+        state: ContactState::Active,
     };
-    assert_eq!(input.contacts(), &[active(1), active(2), active(3), active(4)]);
+    assert_eq!(
+        input.contacts(),
+        &[active(1), active(2), active(3), active(4)]
+    );
     assert_eq!(input.chosen(), &[contact_key(1), contact_key(2)]);
     let source = model.address(SOURCE).unwrap().key();
     let targets = [RotationTarget::Key(addr_key(2))];
@@ -455,8 +576,14 @@ fn two_of_four_contacts_rotate_to_a_new_address() {
     assert_eq!(plan.source(), addr_key(1));
     assert_eq!(plan.groups().len(), 1);
     assert_eq!(plan.groups()[0].target(), RotationTarget::Key(addr_key(2)));
-    assert_eq!(plan.groups()[0].contacts(), &[contact_key(1), contact_key(2)]);
-    assert_eq!(plan.target_of(&contact_key(1)), Some(RotationTarget::Key(addr_key(2))));
+    assert_eq!(
+        plan.groups()[0].contacts(),
+        &[contact_key(1), contact_key(2)]
+    );
+    assert_eq!(
+        plan.target_of(&contact_key(1)),
+        Some(RotationTarget::Key(addr_key(2)))
+    );
     assert_eq!(plan.target_of(&contact_key(3)), None);
     step(&mut model, Command::BeginRedirect { contact: cid(1) });
     step(&mut model, Command::BeginRedirect { contact: cid(2) });
@@ -477,12 +604,28 @@ fn two_of_four_contacts_rotate_to_a_new_address() {
         bounds: RotationBounds::DEFAULT,
     };
     assert_eq!(plan_rotation(&busy_request), Err(PlanError::ContactBusy(0)));
-    let changes = step(&mut model, Command::ConfirmRotation { contact: cid(1), target: TARGET });
+    let changes = step(
+        &mut model,
+        Command::ConfirmRotation {
+            contact: cid(1),
+            target: TARGET,
+        },
+    );
     assert_eq!(
         changes,
-        vec![Change::ContactMoved { contact: cid(1), from: SOURCE, to: TARGET }]
+        vec![Change::ContactMoved {
+            contact: cid(1),
+            from: SOURCE,
+            to: TARGET
+        }]
     );
-    step(&mut model, Command::ConfirmRotation { contact: cid(2), target: TARGET });
+    step(
+        &mut model,
+        Command::ConfirmRotation {
+            contact: cid(2),
+            target: TARGET,
+        },
+    );
     let remaining: Vec<ContactId> = model.contacts_of(SOURCE).map(|c| c.id()).collect();
     assert_eq!(remaining, vec![cid(3), cid(4)]);
     for contact in model.contacts_of(SOURCE) {

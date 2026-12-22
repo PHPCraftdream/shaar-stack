@@ -108,7 +108,10 @@ fn a_page_of_short_messages_is_bounded_by_count_and_ordered_oldest_first() {
     let page = conversation_page(address.clone(), contact.clone(), all).expect("page is built");
     assert_eq!(page.messages.len(), MAX_PAGE_MESSAGES);
     assert!(page.has_more);
-    assert_eq!(page.messages.first(), Some(&message(MAX_PAGE_MESSAGES - 1, "x")));
+    assert_eq!(
+        page.messages.first(),
+        Some(&message(MAX_PAGE_MESSAGES - 1, "x"))
+    );
     assert_eq!(page.messages.last(), Some(&message(0, "x")));
 
     let exact = (0..MAX_PAGE_MESSAGES).map(|number| message(number, "x"));

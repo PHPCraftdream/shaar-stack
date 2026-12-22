@@ -597,4 +597,3 @@ impl Model {
         Ok(model)
     }
 }
-

@@ -23,12 +23,13 @@ pub mod view;
 #[cfg(test)]
 mod tests;
 
+pub use crate::core::DisplayName;
 pub use codec::{
     MAX_DEPTH, MAX_MESSAGE_BYTES, decode_command, decode_event, encode_command, encode_event,
     escape_for_script,
 };
-pub use convert::conversation_page;
 pub use commands::{Action, Command, Grouping};
+pub use convert::conversation_page;
 pub use events::{Event, EventBody};
 pub use view::{
     AddressId, AddressState, AddressView, AddressesView, ContactId, ContactState, ContactView,
@@ -39,7 +40,6 @@ pub use view::{
     RotationTargetCode, RotationWarning, SHARE_CODE_MAX_BYTES, ShareCodeText, ShareCodeView,
     ShareImportedView,
 };
-pub use crate::core::DisplayName;
 
 use std::fmt;
 

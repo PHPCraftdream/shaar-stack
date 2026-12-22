@@ -253,7 +253,8 @@ impl IdentityCard {
     /// Checks the signature over `claimed key || me` under [`Domain::ShareCard`].
     pub fn verify(&self, me: PeerKey) -> bool {
         let message = card_message(self.key, me);
-        self.key.verify(Domain::ShareCard, &message, &self.signature)
+        self.key
+            .verify(Domain::ShareCard, &message, &self.signature)
     }
 
     /// The 96-byte wire form: 32 key bytes, then 64 signature bytes.
@@ -386,8 +387,7 @@ impl Frame {
                 if text.len() > TEXT_MAX_BYTES {
                     return Err(ProtocolError::TextTooLong);
                 }
-                let text_len =
-                    u16::try_from(text.len()).map_err(|_| ProtocolError::TextTooLong)?;
+                let text_len = u16::try_from(text.len()).map_err(|_| ProtocolError::TextTooLong)?;
                 let total = FRAME_HEADER_BYTES
                     .checked_add(TEXT_PREFIX_BYTES)
                     .and_then(|n| n.checked_add(text.len()))

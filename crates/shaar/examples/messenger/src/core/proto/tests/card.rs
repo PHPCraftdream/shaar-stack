@@ -30,10 +30,7 @@ fn identity_card_signs_its_claim_and_rejects_tampering() {
     assert_eq!(bytes.len(), CARD_BYTES);
     assert_eq!(&bytes[..32], &key.as_bytes()[..]);
     assert_eq!(&bytes[32..], &card.signature().as_bytes()[..]);
-    assert_eq!(
-        IdentityCard::from_bytes(&bytes).expect("card parses"),
-        card
-    );
+    assert_eq!(IdentityCard::from_bytes(&bytes).expect("card parses"), card);
 
     let wrong_key = IdentityCard::from_claim(receiver, card.signature());
     assert!(

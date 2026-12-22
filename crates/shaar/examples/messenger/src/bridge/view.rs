@@ -147,7 +147,10 @@ fn validate_share_code(candidate: &str) -> Result<(), ErrorCode> {
     if candidate.is_empty() || candidate.len() > SHARE_CODE_MAX_BYTES {
         return Err(ErrorCode::InvalidField);
     }
-    if !candidate.chars().all(|character| character.is_ascii_graphic()) {
+    if !candidate
+        .chars()
+        .all(|character| character.is_ascii_graphic())
+    {
         return Err(ErrorCode::InvalidField);
     }
     Ok(())

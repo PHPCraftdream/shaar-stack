@@ -9,8 +9,8 @@ use tokio::time::timeout;
 use crate::core::DisplayName;
 use crate::core::proto::{
     Conversation, ConversationError, ConversationEvent, ConversationState, DriverCommand,
-    DriverError, Frame, LEAVE_BOUND, MAX_FRAME_BYTES,
-    Hello, IdentityCard, MessageId, MessageText, SessionEnd, TextMessage, TimestampHint, drive,
+    DriverError, Frame, Hello, IdentityCard, LEAVE_BOUND, MAX_FRAME_BYTES, MessageId, MessageText,
+    SessionEnd, TextMessage, TimestampHint, drive,
 };
 
 const WAIT: Duration = Duration::from_secs(20);

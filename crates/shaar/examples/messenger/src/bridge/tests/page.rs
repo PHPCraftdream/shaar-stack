@@ -115,7 +115,10 @@ fn the_scanner_sees_a_planted_violation() {
 fn the_document_has_a_closed_policy_and_nothing_inline() {
     let (_, page) = PAGE[0];
     assert!(page.contains("content=\"default-src 'none'; script-src 'self'; style-src 'self';"));
-    assert!(!page.contains("unsafe-"), "the policy allows nothing inline");
+    assert!(
+        !page.contains("unsafe-"),
+        "the policy allows nothing inline"
+    );
     assert_eq!(page.matches("<script").count(), 1);
     assert!(page.contains("<script type=\"module\" src=\"scripts/app.js\"></script>"));
     assert!(!page.contains("<style") && !page.contains(" style="));
@@ -196,7 +199,11 @@ fn every_error_code_has_a_text() {
     // Made by the page itself.
     let own = ["bridge_unavailable", "timeout"];
     let codes = named.iter().filter(|code| !own.contains(code));
-    assert!(codes.clone().all(|code| ErrorCode::from_code(code).is_some()));
+    assert!(
+        codes
+            .clone()
+            .all(|code| ErrorCode::from_code(code).is_some())
+    );
     assert_eq!(codes.count(), 19, "one text for each code of the bridge");
 }
 
@@ -208,14 +215,22 @@ fn every_language_has_every_string_with_the_same_placeholders() {
         let other = table(path);
         assert!(english.keys().eq(other.keys()), "{path}");
         for (key, text) in &english {
-            assert_eq!(placeholders(text), placeholders(other[key]), "{path}: {key}");
+            assert_eq!(
+                placeholders(text),
+                placeholders(other[key]),
+                "{path}: {key}"
+            );
             assert!(other[key].len() > 2, "{path}: {key} is empty");
         }
     }
     let used = SCRIPTS
         .iter()
         .filter(|(path, _)| !path.starts_with("scripts/strings/"))
-        .flat_map(|(path, text)| between(text, "t('", "'").into_iter().map(move |key| (path, key)))
+        .flat_map(|(path, text)| {
+            between(text, "t('", "'")
+                .into_iter()
+                .map(move |key| (path, key))
+        })
         // `split('`, `export('` and the like end in the same two characters.
         .filter(|(_, key)| key.contains('.'));
     for (path, key) in used {

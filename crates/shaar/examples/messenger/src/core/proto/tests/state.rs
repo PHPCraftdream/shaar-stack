@@ -313,7 +313,9 @@ fn protocol_violations_and_closed_states_are_typed() {
         Err(ConversationError::Closed)
     );
     conversation.reopen();
-    conversation.connect().expect("a reopened conversation connects");
+    conversation
+        .connect()
+        .expect("a reopened conversation connects");
 
     let mut second = Conversation::new(&local, display("Ada"), peer_key);
     second.connect().expect("connect");
@@ -372,7 +374,6 @@ fn foreign_cards_end_the_conversation_without_event() {
     ));
     assert_eq!(accepted.state(), ConversationState::Active);
 }
-
 
 /// 512 read texts are replayed after a reconnect while the peer resends a full outbox of
 /// 256 already read ones: 1 + 512 + 2 * 256 = 1025 control frames before the first write.
