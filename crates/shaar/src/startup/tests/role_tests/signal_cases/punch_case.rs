@@ -22,7 +22,7 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::Duration;
 
 use iroh_base::PublicKey;
-use shaar_ygg::{DatagramError, YggBridge, YggConfig, YggTransport};
+use shaar_ygg::{DatagramError, ProbeError, YggBridge, YggConfig, YggTransport};
 use tokio::sync::oneshot;
 
 use crate::config::{ClientConfig, ClientOverrides};
@@ -409,9 +409,12 @@ async fn punch_exchange_establishes_the_direct_path_and_ygg_payload_stays_zero()
 // Seeds unused anywhere else in this binary; the clients have a prefix of their own.
 const PLACES_SERVICE: u8 = 0x05;
 const PLACES_TRANSIT: u8 = 0x06;
+/// How long silence is watched for after a removal.
+const QUIET: Duration = Duration::from_secs(3);
 
 /// The punch responder follows the fallback places, not every allowed key: with
 /// the first of 17 keys moved, the seventeenth gets a channel and the first none.
+/// A removal then silences that link and the probe replies of the composition.
 ///
 /// The carrier responder has no such case: the carrier admits only the places and
 /// its router has no bound, so a link for any other key is never fed and nothing
@@ -453,6 +456,7 @@ async fn punch_channels_follow_the_fallback_places() {
             .restore_rotation(first, offer, RotationPhase::Moved, 0)
             .expect("the first key is restored as moved");
         assert_eq!(allowlist.places(), keys[1..].to_vec());
+        let members = allowlist.clone();
 
         let config = server_role_config_without_relay(
             SocketAddr::from((Ipv4Addr::LOCALHOST, 9)),
@@ -501,14 +505,14 @@ async fn punch_channels_follow_the_fallback_places() {
                 let _ = stop_rx.await;
             });
             let mut run = std::pin::pin!(server_role.run(&mut shutdown));
+            let mut channel = PunchChannel::open(&client_bridge, server_key)
+                .await
+                .expect("client punch channel opens");
             let exchange = async {
                 client_bridge
                     .probe(server_key, PROBE_BUDGET)
                     .await
                     .expect("real authenticated Ygg Ping/Pong warms the path");
-                let mut channel = PunchChannel::open(&client_bridge, server_key)
-                    .await
-                    .expect("client punch channel opens");
                 // No candidates: the Server answers and probes nothing.
                 let offer = PunchMessage {
                     kind: Kind::Offer,
@@ -543,6 +547,33 @@ async fn punch_channels_follow_the_fallback_places() {
                 PunchChannel::open(&server_bridge, *first.as_bytes()).await,
                 Err(DatagramError::Busy)
             ));
+
+            // Removed while the Server runs: no Answer and no Pong.
+            members.remove(last, false).expect("the key is removed");
+            let offer = PunchMessage {
+                kind: Kind::Offer,
+                epoch: 2,
+                candidates: Vec::new(),
+            };
+            let answered = tokio::time::timeout(QUIET, async {
+                loop {
+                    let _ = channel.send(&offer, PROBE_BUDGET).await;
+                    let wait = Duration::from_millis(500);
+                    if let Ok(raw) = tokio::time::timeout(wait, channel.recv_raw()).await {
+                        let message = raw.as_deref().and_then(punch::decode);
+                        // A late copy of the first Answer carries epoch 1.
+                        if message.is_none_or(|message| message.epoch == 2) {
+                            return;
+                        }
+                    }
+                }
+            })
+            .await;
+            assert!(answered.is_err(), "an Offer of a removed key was answered");
+            assert_eq!(
+                client_bridge.probe(server_key, QUIET).await,
+                Err(ProbeError::TimedOut)
+            );
 
             let _ = stop.send(());
             tokio::time::timeout(ROLE_BUDGET, &mut run)

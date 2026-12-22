@@ -1,8 +1,7 @@
-use super::places::FALLBACK_PLACES;
 use super::*;
 use crate::identity::Identity;
 use crate::network::signaling::peer_id;
-use crate::network::{RotationOffer, RotationPhase};
+use crate::network::{Confirmation, RotationOffer, RotationPhase};
 
 fn identity(tag: u8) -> Identity {
     let mut seed = [tag; 32];
@@ -212,4 +211,104 @@ fn a_moved_contact_holds_a_place_only_when_one_is_left_over() {
     let mut expected = keys[2..].to_vec();
     expected.push(keys[0]);
     assert_eq!(table.places(), expected, "a free place goes to it");
+}
+
+#[test]
+fn named_keys_take_the_first_places_in_the_order_given() {
+    let keys = sorted_keys(19);
+    let table = Allowlist::live(&keys[..18], 19, key(200), None).expect("live table builds");
+    // A repeated name counts once; a name the table does not hold is skipped.
+    table.prioritize(&[keys[17], keys[16], keys[18], keys[17]]);
+    let expected: Vec<PeerKey> = [keys[17], keys[16]]
+        .into_iter()
+        .chain(keys[..14].iter().copied())
+        .collect();
+    assert_eq!(table.places(), expected);
+    assert_eq!(table.allow(keys[18]), Ok(()));
+    assert_eq!(table.places(), expected, "a run-time key goes last");
+
+    let offer = RotationOffer {
+        rotation_id: [1; 16],
+        target: key(201),
+        window_end: 0,
+    };
+    let moved = table.restore_rotation(keys[17], offer, RotationPhase::Moved, 0);
+    assert_eq!(moved, Ok(()));
+    let mut after = expected[1..].to_vec();
+    after.push(keys[14]);
+    assert_eq!(table.places(), after, "a named key that moved ranks last");
+}
+
+#[test]
+fn the_generation_rises_once_per_effective_change() {
+    let (a, b, c) = (key(1), key(2), key(3));
+    let table = Allowlist::live(&[a], 2, key(9), None).expect("live table builds");
+    let changes = table.changes();
+    let generation = || *changes.borrow();
+    assert_eq!(generation(), 0);
+
+    table.allow(a).unwrap();
+    assert_eq!(table.remove(c, false), Ok(()));
+    assert_eq!(
+        generation(),
+        0,
+        "a present or an absent key changes nothing"
+    );
+    table.allow(b).unwrap();
+    assert_eq!(generation(), 1);
+    assert!(table.allow(c).is_err() && table.allow(key(9)).is_err());
+    assert!(table.set_access(c, KeyAccess::Refused).is_err());
+    table.set_access(a, KeyAccess::Active).unwrap();
+    assert_eq!(generation(), 1, "refused and repeated calls");
+    table.set_access(a, KeyAccess::Refused).unwrap();
+    table.set_access(a, KeyAccess::Refused).unwrap();
+    assert_eq!(generation(), 2);
+    table.set_access(a, KeyAccess::Active).unwrap();
+    assert_eq!(generation(), 3);
+    table.remove(b, true).unwrap();
+    table.remove(b, true).unwrap();
+    assert_eq!(generation(), 4);
+
+    // Only a move changes the places; an offer and its withdrawal do not.
+    let offer = RotationOffer {
+        rotation_id: [1; 16],
+        target: c,
+        window_end: 10,
+    };
+    table.offer_rotation(a, offer, 0).unwrap();
+    table.withdraw_rotation(&a, offer.rotation_id).unwrap();
+    table.offer_rotation(a, offer, 0).unwrap();
+    assert_eq!(generation(), 4);
+    table.mark_moved(&a, &offer);
+    table.mark_moved(&a, &offer);
+    assert_eq!(generation(), 5);
+    let restore = |phase| table.restore_rotation(a, offer, phase, 0).unwrap();
+    restore(RotationPhase::Moved);
+    assert_eq!(generation(), 5);
+    restore(RotationPhase::Offered);
+    assert_eq!(generation(), 6);
+}
+
+#[test]
+fn a_confirmed_move_raises_the_generation_once() {
+    let (a, c) = (key(1), key(3));
+    let offer = RotationOffer {
+        rotation_id: [1; 16],
+        target: c,
+        window_end: 10,
+    };
+    // Whether the record moves the contact while the hook runs, and the hook's answer.
+    for (recorded, confirmed, rises) in [(false, true, 1), (false, false, 0), (true, true, 1)] {
+        let table = Allowlist::new(&[a]).expect("list builds");
+        table.offer_rotation(a, offer, 0).unwrap();
+        let changes = table.changes();
+        let Confirmation::Lead(flight, _) = table.begin_confirmation(&a, &offer, 0) else {
+            panic!("the first acceptance leads");
+        };
+        if recorded {
+            table.mark_moved(&a, &offer);
+        }
+        table.finish_confirmation(&a, &flight, confirmed);
+        assert_eq!(*changes.borrow(), rises, "{recorded} {confirmed}");
+    }
 }

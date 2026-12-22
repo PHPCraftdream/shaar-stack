@@ -10,7 +10,10 @@ use std::time::Duration;
 
 use tokio::sync::{Notify, mpsc};
 
+use super::punch::Gated;
 use super::spray::{Ground, Spray};
+use crate::identity::{Identity, PeerKey};
+use crate::network::Allowlist;
 use crate::network::signaling::punch::{PunchLink, PunchMessage, SendError};
 use crate::network::signaling::spray::{
     self, Agreement, DEFAULT_PROBES, DEFAULT_SOCKETS, Kind, MIN_INTERVAL, Role, SprayMessage,
@@ -401,4 +404,42 @@ async fn a_hard_device_that_does_not_know_its_public_address_stays_silent_and_sa
         rig.spray.said,
         ["shaar: spray offer-in outcome=dropped:address role=hard"]
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_key_removed_before_its_trial_starts_gets_no_trial_and_no_send() {
+    let key = PeerKey::of(&Identity::from_seed([0x5D; 32]));
+    let peer = *key.as_bytes();
+    for removed in [false, true] {
+        let allowlist = Allowlist::new(&[key]).expect("list builds");
+        let (tx, mut started) = mpsc::unbounded_channel();
+        let ground = Fake {
+            role: Some(Role::Easy),
+            endpoint: Some(ENDPOINT),
+            public_ip: None,
+            opened: Arc::default(),
+            started: tx,
+            release: Arc::default(),
+        };
+        let mut spray = Spray::new(Gated::new(ground, allowlist.clone(), peer));
+        let mut link = Link::new();
+        assert!(spray.handle(&hard_offer(7), peer, &mut link).await);
+        assert_eq!(link.sent().len(), 1, "answered while Active");
+        // The trial task is spawned and has not run yet.
+        if removed {
+            allowlist.remove(key, false).unwrap();
+        }
+        settle().await;
+        assert_eq!(started.try_recv().is_ok(), !removed);
+        assert_eq!(spray.running(), usize::from(!removed));
+
+        let gated = Gated::new(Link::new(), allowlist, peer);
+        let sent = gated.send_raw(b"copy", Duration::from_secs(1)).await;
+        let expected = if removed {
+            Err(SendError::Refused)
+        } else {
+            Ok(())
+        };
+        assert_eq!(sent, expected);
+    }
 }

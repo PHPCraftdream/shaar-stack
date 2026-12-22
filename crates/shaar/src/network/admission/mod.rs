@@ -28,6 +28,7 @@ impl AdmissionSlots {
 }
 pub(in crate::network) mod policy;
 pub(crate) use policy::AccessError;
+pub(crate) use policy::FALLBACK_PLACES;
 pub(crate) use policy::Refusal;
 pub(super) use policy::dial_address;
 pub(super) use policy::native_ip;

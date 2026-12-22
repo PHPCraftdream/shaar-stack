@@ -1,17 +1,20 @@
 //! The fallback places of a live table: the keys that get punch, Yggdrasil and
 //! carrier resources. Native QUIC and the control channel check the whole table
-//! and need no place. Those resources are built at the start and stay: a key
-//! that got none of them (also one added at run time) stays native only, while a
-//! start key that held a place keeps them when removed and allowed again.
+//! and need no place. Those resources are built at the start and stay until the
+//! Server stops (a removed or refused key gets nothing through them): a key that
+//! got none (also one added at run time) stays native only, while a start key
+//! that held a place keeps them when removed and allowed again.
 
 use std::sync::PoisonError;
+
+use tokio::sync::watch;
 
 use super::{Allowlist, KeyAccess};
 use crate::identity::PeerKey;
 
 /// How many keys hold a place: the peer bound of the Yggdrasil adapter, which
 /// the signaling carrier's bound must cover.
-pub(super) const FALLBACK_PLACES: usize = shaar_ygg::MAX_DATAGRAM_PEERS;
+pub(crate) const FALLBACK_PLACES: usize = shaar_ygg::MAX_DATAGRAM_PEERS;
 
 const _: () = assert!(FALLBACK_PLACES <= crate::network::signaling::MAX_SIGNALING_PEERS);
 
@@ -19,9 +22,10 @@ impl Allowlist {
     /// The Active keys that would hold a place if a Server started from the table
     /// now, in place order; NOT what a running Server has built, which follows no
     /// later change. Keys that have not moved come first, each group by rank: the
-    /// start keys in ascending key order, then each run-time addition. A contact
-    /// that accepts a rotation offered to it moves and so ranks itself last; no
-    /// remote message ranks a key higher or ranks another key.
+    /// named start keys as given, the other start keys in ascending key order,
+    /// then each run-time addition. A contact that accepts a rotation offered to
+    /// it moves and so ranks itself last; no remote message ranks a key higher or
+    /// ranks another key.
     pub(crate) fn places(&self) -> Vec<PeerKey> {
         let table = self.table.read().unwrap_or_else(PoisonError::into_inner);
         let mut ranked: Vec<(bool, u64, PeerKey)> = table
@@ -34,5 +38,36 @@ impl Allowlist {
         ranked.sort_unstable();
         ranked.truncate(FALLBACK_PLACES);
         ranked.into_iter().map(|(.., key)| key).collect()
+    }
+
+    /// Ranks `named` first, in the order given (a repeated name counts once, at
+    /// its first position); every other key keeps its order behind them. A name
+    /// the table does not hold is skipped.
+    pub(crate) fn prioritize(&self, named: &[PeerKey]) {
+        if named.is_empty() {
+            return;
+        }
+        let mut table = self.table.write().unwrap_or_else(PoisonError::into_inner);
+        let shift = named.len() as u64;
+        for entry in &mut table.entries {
+            entry.rank += shift;
+        }
+        table.next_rank += shift;
+        for (rank, key) in named.iter().enumerate().rev() {
+            if let Ok(at) = table.entries.binary_search_by(|entry| entry.key.cmp(key)) {
+                table.entries[at].rank = rank as u64;
+            }
+        }
+        table.changed();
+    }
+
+    /// A counter that rises once for each effective change of the keys, their
+    /// access or their moves. Subscribe BEFORE the first [`Self::places`] read,
+    /// so that no change is missed; keep no borrow of the value across a call
+    /// into the table.
+    #[cfg_attr(not(test), expect(dead_code, reason = "L3c-2 follows the table"))]
+    pub(crate) fn changes(&self) -> watch::Receiver<u64> {
+        let table = self.table.read().unwrap_or_else(PoisonError::into_inner);
+        table.generation.subscribe()
     }
 }

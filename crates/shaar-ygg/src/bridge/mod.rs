@@ -70,7 +70,7 @@ impl std::error::Error for ProbeError {}
 
 struct Shared {
     transport: YggTransport,
-    answer_to: HashSet<[u8; 32]>,
+    answers: Box<dyn Fn(&[u8; 32]) -> bool + Send + Sync>,
     pending: Mutex<Pending>,
     nonces: NonceSource,
     ignored: AtomicU64,
@@ -132,7 +132,7 @@ impl Shared {
             return;
         };
         match frame.kind {
-            Kind::Ping if self.answer_to.contains(&from) => {
+            Kind::Ping if (self.answers)(&from) => {
                 let pong = Frame {
                     kind: Kind::Pong,
                     nonce: frame.nonce,
@@ -206,10 +206,20 @@ impl YggBridge {
     /// Take over the transport inside a Tokio runtime. `answer_to` controls probe replies;
     /// carrier delivery additionally requires an explicit local peer registration.
     pub fn new(transport: YggTransport, answer_to: impl IntoIterator<Item = [u8; 32]>) -> Self {
+        let answer_to: HashSet<[u8; 32]> = answer_to.into_iter().collect();
+        Self::with_filter(transport, move |peer| answer_to.contains(peer))
+    }
+
+    /// [`Self::new`] with a live answer: `answers` is asked once per probe request,
+    /// on the reader task, so it must return at once.
+    pub fn with_filter(
+        transport: YggTransport,
+        answers: impl Fn(&[u8; 32]) -> bool + Send + Sync + 'static,
+    ) -> Self {
         let (datagrams, requests) = mpsc::channel(MAX_DATAGRAM_PEERS);
         let shared = Arc::new(Shared {
             transport,
-            answer_to: answer_to.into_iter().collect(),
+            answers: Box::new(answers),
             pending: Mutex::new(Pending::default()),
             nonces: NonceSource::new(),
             ignored: AtomicU64::new(0),

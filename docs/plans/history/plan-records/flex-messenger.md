@@ -122,7 +122,10 @@ record per live address; redirecting contacts per address 64/256; contacts per r
   L3c-1a (written, not yet run) lifts the composed limit from 16 to 256 allowed keys and gives punch, Yggdrasil and the
   relay carrier to 16 fallback places; a key without a place has native QUIC and the control channel only, and a punch
   or Yggdrasil dial of it times out without a typed refusal. A host that prepares a new address should therefore put
-  its contacts into the Server's start list. Removal at once on punch and Ping and naming the places are L3c-1b.
+  its contacts into the Server's start list and name them.
+  L3c-1b (written, not yet run): a removed or refused key gets no punch Answer, new burst or Pong once the call has
+  returned (running trials are not aborted); `ServerBuilder::fallback_priority` names the holders of the places; the
+  live table publishes a change counter for the leaves that follow it.
 - L4 control ALPN, on-demand proof, idempotent confirmation [security review]. L4a (transport and wire) is delivered.
   L4b (server side: `Offered` and `Moved`, the proof on demand, the durable confirmation hook, restore before start) is
   written, not yet run. L4c (client side: `Peer::ask_rotation` and `Peer::accept_rotation`, the proof checks, the

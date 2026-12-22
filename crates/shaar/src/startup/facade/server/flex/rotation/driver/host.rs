@@ -34,6 +34,12 @@ pub trait RotationHost: Send + Sync + 'static {
     /// returning and reuse a Server that already runs. The groups of one advance are
     /// asked at once. The future is dropped after 60 s, or with the call that asked,
     /// and the request is made again later.
+    ///
+    /// Build a new Server with the contacts in its START list and name them with
+    /// [`ServerBuilder::fallback_priority`](crate::ServerBuilder::fallback_priority),
+    /// at most 16. A Server with a network gives hole punching, Yggdrasil standby
+    /// and the relay carrier only to start keys with a place: a contact admitted
+    /// to a running Server, and one beyond the 16, reaches it over native QUIC only.
     fn target(
         &self,
         request: TargetRequest,

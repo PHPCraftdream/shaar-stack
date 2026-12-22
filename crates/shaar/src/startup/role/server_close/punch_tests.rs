@@ -1,8 +1,11 @@
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::time::timeout;
 
+use crate::identity::PeerKey;
+use crate::network::KeyAccess;
 use crate::network::signaling::punch::{Kind, encode};
 
 /// Fake link over bounded mpsc channels: `tx` carries datagrams the
@@ -501,4 +504,113 @@ async fn closed_answer_link_ends_the_worker() {
         .await
         .expect("the worker ends")
         .expect("no panic");
+}
+
+/// A table holding one key, that key and its bytes.
+fn member() -> (Allowlist, PeerKey, [u8; 32]) {
+    let key = PeerKey::of(&Identity::from_seed([0x5C; 32]));
+    let allowlist = Allowlist::new(&[key]).expect("list builds");
+    (allowlist, key, *key.as_bytes())
+}
+
+/// Returns once the worker has taken every queued datagram. On the one test
+/// thread it has then checked them too, for no await lies between.
+async fn wait_taken(sender: &mpsc::Sender<Vec<u8>>) {
+    timeout(Duration::from_secs(1), async {
+        while sender.capacity() < sender.max_capacity() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the worker takes the datagram");
+}
+
+#[tokio::test]
+async fn the_gate_drops_the_offers_of_a_key_that_is_not_active() {
+    let (allowlist, key, peer) = member();
+    let (in_tx, in_rx) = mpsc::channel(16);
+    let (out_tx, mut out_rx) = mpsc::channel(16);
+    let (batch_tx, _batches) = mpsc::channel(4);
+    let link = FakeLink {
+        tx: out_tx,
+        rx: in_rx,
+    };
+    let provider = || vec!["198.51.100.9:4433".parse().unwrap()];
+    let gated = Gated::new(link, allowlist.clone(), peer);
+    tokio::spawn(serve_peer(peer, provider, batch_tx, gated));
+
+    allowlist.set_access(key, KeyAccess::Refused).unwrap();
+    in_tx.send(offer(1)).await.unwrap();
+    wait_taken(&in_tx).await;
+    allowlist.set_access(key, KeyAccess::Active).unwrap();
+    in_tx.send(offer(2)).await.unwrap();
+    assert_eq!(answer(out_rx.recv().await).epoch, 2);
+
+    allowlist.remove(key, false).unwrap();
+    in_tx.send(offer(3)).await.unwrap();
+    wait_taken(&in_tx).await;
+    allowlist.allow(key).unwrap();
+    in_tx.send(offer(4)).await.unwrap();
+    assert_eq!(answer(out_rx.recv().await).epoch, 4);
+
+    drop(in_tx);
+    let rest = timeout(Duration::from_secs(1), out_rx.recv()).await;
+    assert_eq!(rest.expect("the worker ends"), None, "two Answers only");
+}
+
+#[tokio::test]
+async fn a_key_removed_while_its_offer_is_handled_gets_no_answer_and_no_batch() {
+    let (allowlist, key, peer) = member();
+    let (in_tx, in_rx) = mpsc::channel(16);
+    let (out_tx, mut out_rx) = mpsc::channel(16);
+    let (batch_tx, mut batches) = mpsc::channel(4);
+    let link = FakeLink {
+        tx: out_tx,
+        rx: in_rx,
+    };
+    let gated = Gated::new(link, allowlist.clone(), peer);
+    // The provider runs after the Offer passed the gate and before the Answer.
+    let provider = move || {
+        allowlist.remove(key, false).unwrap();
+        vec!["198.51.100.9:4433".parse().unwrap()]
+    };
+    let worker = tokio::spawn(serve_peer(peer, provider, batch_tx, gated));
+    in_tx.send(offer(1)).await.unwrap();
+    drop(in_tx);
+    timeout(Duration::from_secs(1), worker)
+        .await
+        .expect("the worker ends")
+        .expect("no panic");
+    assert_eq!(out_rx.recv().await, None, "no Answer");
+    assert!(batches.recv().await.is_none(), "no burst");
+}
+
+#[tokio::test]
+async fn a_queued_batch_of_a_removed_or_refused_key_probes_nothing() {
+    let keys: Vec<PeerKey> = (1..=3u8)
+        .map(|tag| PeerKey::of(&Identity::from_seed([tag; 32])))
+        .collect();
+    let allowlist = Allowlist::new(&keys).expect("list builds");
+    let (batches, queue) = mpsc::channel(4);
+    for key in &keys {
+        let batch = OfferBatch {
+            peer: *key.as_bytes(),
+            candidates: offered(),
+            burst: 0,
+        };
+        assert!(batches.try_send(batch).is_ok(), "the queue has room");
+    }
+    drop(batches);
+    allowlist.remove(keys[0], false).unwrap();
+    allowlist.set_access(keys[1], KeyAccess::Refused).unwrap();
+    let probed = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&probed);
+    let burst = rechecked(allowlist, move |batch: OfferBatch| {
+        log.lock().unwrap().push(batch.peer);
+        std::future::ready(())
+    });
+    timeout(Duration::from_secs(1), run_batches(queue, burst))
+        .await
+        .expect("the queue drains");
+    assert_eq!(*probed.lock().unwrap(), vec![*keys[2].as_bytes()]);
 }

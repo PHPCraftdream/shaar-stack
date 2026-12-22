@@ -21,7 +21,7 @@ use crate::startup::facade::tests::direct::{
     WAIT, client_of, exchange, key as direct_key, loopback, pong_handler,
 };
 use crate::startup::facade::{AllowList, RunningClient, RunningServer, SdkError, Server};
-use crate::{AccessError, KeyAccess, ServingState, SessionClose};
+use crate::{AccessError, KeyAccess, RotationOffer, ServingState, SessionClose};
 
 use super::pause_fixture::{
     at_or_after_stopping, clean_shutdown, composed_identity, composed_key, composed_server,
@@ -525,4 +525,62 @@ async fn a_composed_server_serves_a_key_added_at_run_time_over_native_quic() {
         .expect("the transit closes in time")
         .expect("the transit closes");
     drop(bootstrap);
+}
+
+#[tokio::test]
+async fn fallback_priority_is_checked_at_build_and_orders_the_places() {
+    let mut keys: Vec<PeerKey> = (0..17).map(numbered_key).collect();
+    keys.sort_unstable();
+    let highest = keys[16];
+    let builder = || {
+        Server::builder(live_identity(0x35))
+            .allow(AllowList::new(keys.iter().copied()).expect("the test allowlist is valid"))
+            .bind(loopback())
+            .handler(pong_handler(Arc::new(AtomicUsize::new(0))))
+    };
+    let refusal = |names: Vec<PeerKey>| {
+        builder()
+            .fallback_priority(names)
+            .build()
+            .expect_err("the names are refused")
+    };
+    let error = refusal(keys.clone());
+    assert!(
+        matches!(
+            error,
+            SdkError::Setup("fallback_priority names more than 16 keys")
+        ),
+        "{error}"
+    );
+    let error = refusal(vec![numbered_key(40)]);
+    assert!(
+        matches!(
+            error,
+            SdkError::Setup("fallback_priority names a key outside the allow list")
+        ),
+        "{error}"
+    );
+    // A name the rotation journal has cut from the list is skipped.
+    builder()
+        .fallback_priority([highest])
+        .rotation_records(
+            |_: PeerKey, _: RotationOffer| async { true },
+            Vec::new(),
+            vec![highest],
+        )
+        .build()
+        .expect("a cut name is skipped");
+
+    let server = builder()
+        .fallback_priority([highest])
+        .build()
+        .expect("the test Server builds");
+    let server = timeout(WAIT, server.start())
+        .await
+        .expect("the direct Server starts in time")
+        .expect("the direct Server starts");
+    let places = server.control().cell.allowlist().places();
+    assert_eq!(places[0], highest, "the named key comes first");
+    assert_eq!(places[1..].to_vec(), keys[..15].to_vec());
+    clean_shutdown(server).await;
 }

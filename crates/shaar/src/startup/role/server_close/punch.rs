@@ -6,10 +6,11 @@
 //! one. Present only for relay-less compositions; with relay fields the
 //! server behavior is unchanged.
 
-use std::net::SocketAddr;
+use std::net::{SocketAddr, SocketAddrV4};
 use std::pin::Pin;
 
-use futures::{StreamExt, future::select_all, stream::FuturesUnordered};
+use futures::future::{Either, Ready, ready, select_all};
+use futures::{StreamExt, stream::FuturesUnordered};
 use iroh_base::PublicKey;
 use tokio::sync::mpsc;
 
@@ -19,8 +20,8 @@ use crate::network::observe::{self, SinkContext};
 use crate::network::signaling::punch::{
     self, Kind, OfferBatch, PunchChannel, PunchLink, PunchMessage, SendError,
 };
-use crate::network::signaling::spray::KnownNodes;
-use crate::network::{Handover, HitSink, Limits};
+use crate::network::signaling::spray::{Agreement, KnownNodes, Role};
+use crate::network::{Allowlist, Handover, HitSink, Limits};
 use crate::startup::facade::WorkLane;
 use crate::startup::role::server::ServerParts;
 
@@ -168,6 +169,121 @@ pub(in crate::startup::role) fn spawn_responders(
     }
 }
 
+/// Silences what a responder does for its one peer while that key is not Active
+/// in the live table: datagrams in and out, and the birthday trial. Each check is
+/// one synchronous table read, never held across an await.
+pub(super) struct Gated<T> {
+    inner: T,
+    allowlist: Allowlist,
+    peer: [u8; 32],
+}
+
+impl<T> Gated<T> {
+    pub(super) fn new(inner: T, allowlist: Allowlist, peer: [u8; 32]) -> Self {
+        Self {
+            inner,
+            allowlist,
+            peer,
+        }
+    }
+
+    fn admits(&self) -> bool {
+        self.allowlist.contains_bytes(&self.peer)
+    }
+
+    /// A trial that does nothing when the key is not Active as it starts.
+    fn trial(
+        &self,
+        run: Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
+    ) -> Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+        let (allowlist, peer) = (self.allowlist.clone(), self.peer);
+        Box::pin(async move {
+            if allowlist.contains_bytes(&peer) {
+                run.await;
+            }
+        })
+    }
+}
+
+/// A refused send reads as transient, so the worker lives on and the key is
+/// served again once it is Active.
+impl<L: PunchLink + Send + Sync> PunchLink for Gated<L> {
+    async fn send(&self, message: &PunchMessage, budget: Duration) -> Result<(), SendError> {
+        if !self.admits() {
+            return Err(SendError::Refused);
+        }
+        self.inner.send(message, budget).await
+    }
+
+    async fn send_raw(&self, bytes: &[u8], budget: Duration) -> Result<(), SendError> {
+        if !self.admits() {
+            return Err(SendError::Refused);
+        }
+        self.inner.send_raw(bytes, budget).await
+    }
+
+    async fn recv_raw(&mut self) -> Option<Vec<u8>> {
+        loop {
+            let raw = self.inner.recv_raw().await?;
+            if self.admits() {
+                return Some(raw);
+            }
+        }
+    }
+}
+
+impl<G: Ground> Ground for Gated<G> {
+    type Port = G::Port;
+
+    fn role(&self) -> Option<Role> {
+        self.inner.role()
+    }
+
+    fn open(
+        &mut self,
+    ) -> impl std::future::Future<Output = Option<(G::Port, SocketAddrV4)>> + Send {
+        self.inner.open()
+    }
+
+    fn run(
+        &self,
+        agreement: Agreement,
+        port: G::Port,
+    ) -> Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>> {
+        self.trial(self.inner.run(agreement, port))
+    }
+
+    fn public_ip(&self) -> Option<std::net::Ipv4Addr> {
+        self.inner.public_ip()
+    }
+
+    fn run_hard(
+        &self,
+        agreement: Agreement,
+        peer: [u8; 32],
+    ) -> Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>> {
+        self.trial(self.inner.run_hard(agreement, peer))
+    }
+}
+
+/// `burst` for the batches whose peer is still Active as they leave the queue.
+fn rechecked<F, Fut>(
+    allowlist: Allowlist,
+    burst: F,
+) -> impl Fn(OfferBatch) -> Either<Fut, Ready<()>>
+where
+    F: Fn(OfferBatch) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    move |batch| {
+        if allowlist.contains_bytes(&batch.peer) {
+            Either::Left(burst(batch))
+        } else {
+            Either::Right(ready(()))
+        }
+    }
+}
+
 /// Spawns the punch responder when the composition is relay-less but
 /// retained a Yggdrasil bridge; otherwise a no-op (server behavior with
 /// relay fields present is byte-identical to before leaf L4).
@@ -205,6 +321,7 @@ fn spawn_responder(
         .as_ref()
         .expect("server holds the native endpoint while live")
         .probe_handle();
+    let members = allowlist.clone();
     let context = SinkContext::capture();
     let task = tokio::spawn(context.wrap_gated(
         async move {
@@ -221,7 +338,7 @@ fn spawn_responder(
             if failed > 0 {
                 observe::emit_str("shaar: punch registration unavailable");
             }
-            drive_links(channels, provider, probes, sink, resources, nodes).await
+            drive_links(channels, provider, probes, sink, resources, nodes, members).await
         },
         WorkLane::Worker,
     ));
@@ -238,15 +355,16 @@ pub(super) async fn drive_links<L, P>(
     sink: Option<HitSink>,
     resources: crate::startup::resources::SharedResources,
     nodes: KnownNodes,
+    members: Allowlist,
 ) where
-    L: PunchLink + Send + 'static,
+    L: PunchLink + Send + Sync + 'static,
     P: Fn() -> Vec<SocketAddr> + Clone + Send + 'static,
 {
     let (batches, batch_rx) = mpsc::channel::<OfferBatch>(BATCH_CHANNEL_CAPACITY);
     // Production burst: runs the sequential probe burst through the
     // cloned probe handle (cloning keeps the socket alive; the responder
     // is aborted and joined before the composition closes the endpoint).
-    let burst = move |batch: OfferBatch| {
+    let burst = rechecked(members.clone(), move |batch: OfferBatch| {
         let probes = probes.clone();
         async move {
             let Ok(peer) = PublicKey::from_bytes(&batch.peer) else {
@@ -254,7 +372,7 @@ pub(super) async fn drive_links<L, P>(
             };
             punch::probe_burst(&probes, peer, &batch.candidates, batch.burst, "server").await;
         }
-    };
+    });
     // One owned worker per channel, driven concurrently together with the
     // burst loop; the task ends when EVERY worker has ended AND the burst
     // loop has ended (the burst loop ends once every worker dropped its
@@ -275,13 +393,17 @@ pub(super) async fn drive_links<L, P>(
                 peer,
                 provider,
                 batches.clone(),
-                channel,
-                Some(Spray::new(Real {
-                    sink: sink.clone(),
-                    resources,
-                    nodes,
-                    peer: key,
-                })),
+                Gated::new(channel, members.clone(), peer),
+                Some(Spray::new(Gated::new(
+                    Real {
+                        sink: sink.clone(),
+                        resources,
+                        nodes,
+                        peer: key,
+                    },
+                    members.clone(),
+                    peer,
+                ))),
             ))
                 as Pin<Box<dyn std::future::Future<Output = ()> + Send>>)
         })
