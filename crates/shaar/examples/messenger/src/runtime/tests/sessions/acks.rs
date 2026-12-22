@@ -9,7 +9,7 @@ use super::{Side, boot, friends, pushed, send, shown, view};
 use crate::bridge::{Action, MessageDirection, MessageState};
 use crate::core::contacts::ConversationId;
 use crate::core::proto::RETRY_FIRST;
-use crate::runtime::data::Record;
+use crate::runtime::data::{Journal, Record};
 
 use MessageDirection::{Incoming, Outgoing};
 use MessageState::{Delivered, Queued};
