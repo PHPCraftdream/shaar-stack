@@ -270,15 +270,18 @@ fn the_page_handles_exactly_the_events_of_the_bridge() {
         .collect();
     let events = [
         "addresses",
+        "contact_followed",
+        "contact_moved",
         "contacts",
         "conversation",
         "error",
         "message_state",
         "rotation_preview",
+        "rotations",
         "share_code",
         "share_imported",
     ];
-    assert_eq!(handled.len(), 8, "{handled:?}");
+    assert_eq!(handled.len(), 11, "{handled:?}");
     assert_eq!(handled, BTreeSet::from(events));
     for name in handled {
         let refusal = decode_event(&format!(r#"{{"type":"{name}"}}"#));

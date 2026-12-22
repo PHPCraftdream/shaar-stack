@@ -3,8 +3,9 @@
 //! Every frame starts with a two-byte header: protocol version [`PROTOCOL_VERSION`]
 //! and a kind byte. Bit 7 of the kind byte marks an optional extension; the low
 //! seven bits are the kind. Known kinds are `1` Hello, `2` Text, `3` Received,
-//! `4` Read and `5` Bye. Unknown optional kinds are skipped; unknown required
-//! kinds end the conversation. All integers are big-endian.
+//! `4` Read and `5` Bye, plus the optional `6` KeyChange, which carries the optional bit
+//! so that a peer that does not know it skips it. Unknown optional kinds are skipped;
+//! unknown required kinds end the conversation. All integers are big-endian.
 
 use std::fmt;
 
@@ -34,6 +35,7 @@ const KIND_TEXT: u8 = 2;
 const KIND_RECEIVED: u8 = 3;
 const KIND_READ: u8 = 4;
 const KIND_BYE: u8 = 5;
+const KIND_KEY_CHANGE: u8 = 6;
 const OPTIONAL_BIT: u8 = 0x80;
 const KIND_MASK: u8 = 0x7f;
 
@@ -353,6 +355,9 @@ pub enum Frame {
     Read(MessageId),
     /// The sender ends the conversation.
     Bye,
+    /// The sender offers the receiver a move to another key, which the receiver may ask
+    /// about. Optional and without payload.
+    KeyChange,
 }
 
 impl Frame {
@@ -409,6 +414,11 @@ impl Frame {
                 out.reserve(FRAME_HEADER_BYTES);
                 out.push(PROTOCOL_VERSION);
                 out.push(KIND_BYE);
+            }
+            Self::KeyChange => {
+                out.reserve(FRAME_HEADER_BYTES);
+                out.push(PROTOCOL_VERSION);
+                out.push(OPTIONAL_BIT | KIND_KEY_CHANGE);
             }
         }
         Ok(())
@@ -471,6 +481,14 @@ impl Frame {
                 }
                 if payload.is_empty() {
                     Ok(Some(Self::Bye))
+                } else {
+                    Err(ProtocolError::TrailingBytes)
+                }
+            }
+            // Known only with the optional bit; without it, a required unknown kind.
+            KIND_KEY_CHANGE if optional => {
+                if payload.is_empty() {
+                    Ok(Some(Self::KeyChange))
                 } else {
                     Err(ProtocolError::TrailingBytes)
                 }

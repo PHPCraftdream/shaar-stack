@@ -608,3 +608,24 @@ pub struct ContactMovedView {
     /// The contact.
     pub contact_id: ContactId,
 }
+
+closed_code_enum! {
+    /// What came of a contact's change of its key.
+    pub enum FollowResult {
+        /// The contact is reached at its new key now.
+        Followed => "followed",
+        /// The offered key is another contact's, or an own one: nothing changed.
+        RefusedOtherContact => "refused_other_contact",
+    }
+}
+
+/// A contact changed its key.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct ContactFollowedView {
+    /// The address the contact is on.
+    pub address_id: AddressId,
+    /// The contact.
+    pub contact_id: ContactId,
+    /// Whether it was followed.
+    pub result: FollowResult,
+}

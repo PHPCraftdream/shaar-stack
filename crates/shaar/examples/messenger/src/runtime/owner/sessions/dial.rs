@@ -46,7 +46,7 @@ use super::state::{Dial, Wired};
 use super::{Env, Owner, StreamOf};
 use crate::bridge::ErrorCode;
 use crate::core::contacts::{Contact, ContactId, TrustState};
-use crate::core::proto::{Connected, Dialer, Halt, WalkError, connect_contact};
+use crate::core::proto::{Connected, Dialer, FailedDial, Halt, WalkError, connect_contact};
 use crate::core::state::{AddressId, RunState};
 
 impl<E: Env> Owner<E> {
@@ -120,6 +120,7 @@ impl<E: Env> Owner<E> {
         for contact in quiet.into_iter().take(WAKE_QUIET) {
             self.rouse(contact);
         }
+        self.follow_wake(address);
     }
 
     /// The time of `SessionsState::next_due` has come.
@@ -319,13 +320,22 @@ impl<E: Env> Owner<E> {
         }
         match outcome {
             // Its lane stays with the stream.
-            Some(Ok(Connected { key, stream, .. })) => {
+            Some(Ok(Connected {
+                key,
+                stream,
+                failed,
+            })) => {
+                let refused = self.refused_current(contact, key, &failed);
                 let wired = Wired {
                     stream,
                     peer: key,
                     dialed: true,
                 };
                 self.offer(contact, address, wired);
+                // It may have moved, and the word of that was lost.
+                if let Some(old) = refused {
+                    self.follow(contact, old);
+                }
             }
             Some(Err(WalkError::Cancelled { .. })) => self.sessions.free_lane(contact),
             Some(Err(error)) => {
@@ -352,6 +362,20 @@ impl<E: Env> Owner<E> {
         self.join_if_idle(address);
         self.settle_talk(contact);
         self.fill_places(address);
+    }
+
+    /// The current key of `contact`, when it refused this walk and another key answered.
+    fn refused_current(
+        &self,
+        contact: ContactId,
+        answered: PeerKey,
+        failed: &[FailedDial],
+    ) -> Option<PeerKey> {
+        let current = self.model.contact(contact)?.keys().current();
+        let refused = failed
+            .iter()
+            .any(|dial| dial.key == current && verdict(&dial.error) == Verdict::Refused);
+        (answered != current && refused).then_some(current)
     }
 
     /// Frees the lanes of dialed keys on a spawned call.

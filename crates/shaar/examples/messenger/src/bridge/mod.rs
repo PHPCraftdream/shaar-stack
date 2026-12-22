@@ -40,11 +40,12 @@ pub use commands::{Action, Command, Grouping};
 pub use convert::conversation_page;
 pub use events::{Event, EventBody};
 pub use view::{
-    AddressId, AddressState, AddressView, AddressesView, ContactId, ContactMovedView, ContactState,
-    ContactView, ContactsView, ConversationPage, FINGERPRINT_MAX_BYTES, Fingerprint, ID_MAX_BYTES,
-    MAX_ADDRESSES, MAX_CONTACTS, MAX_PAGE_MESSAGES, MAX_ROTATION_CONTACTS, MAX_ROTATION_GROUPS,
-    MAX_ROTATION_WARNINGS, MAX_ROTATIONS, MESSAGE_TEXT_MAX_BYTES, MessageDirection, MessageId,
-    MessageState, MessageStateView, MessageText, MessageView, RequestId, RotationGroupStateView,
+    AddressId, AddressState, AddressView, AddressesView, ContactFollowedView, ContactId,
+    ContactMovedView, ContactState, ContactView, ContactsView, ConversationPage,
+    FINGERPRINT_MAX_BYTES, Fingerprint, FollowResult, ID_MAX_BYTES, MAX_ADDRESSES, MAX_CONTACTS,
+    MAX_PAGE_MESSAGES, MAX_ROTATION_CONTACTS, MAX_ROTATION_GROUPS, MAX_ROTATION_WARNINGS,
+    MAX_ROTATIONS, MESSAGE_TEXT_MAX_BYTES, MessageDirection, MessageId, MessageState,
+    MessageStateView, MessageText, MessageView, RequestId, RotationGroupStateView,
     RotationGroupView, RotationId, RotationMemberView, RotationPreviewView, RotationProgress,
     RotationStateView, RotationTargetCode, RotationWarning, RotationsView, SHARE_CODE_MAX_BYTES,
     ShareCodeText, ShareCodeView, ShareImportedView,

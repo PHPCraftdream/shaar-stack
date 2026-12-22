@@ -27,7 +27,7 @@ use tokio::task::{JoinError, JoinSet};
 use tokio::time::{Instant, sleep_until};
 
 use self::addresses::Lifecycle;
-use self::contacts::{ContactsState, KeyChanges};
+use self::contacts::{ContactsState, Follows, KeyChanges};
 use self::messages::MessagesState;
 use self::output::{Output, Reply, Ticket};
 use self::sessions::{GOODBYE_BOUND, SessionsState};
@@ -85,6 +85,7 @@ struct Owner<E: Env> {
     gate: VecDeque<(Revision, Effect<E>)>,
     lifecycle: Lifecycle<E::Net>,
     changes: KeyChanges,
+    follows: Follows,
     contacts: ContactsState,
     share: ShareState<E::Picker>,
     messages: MessagesState<E::Clock>,
@@ -123,7 +124,7 @@ pub(super) async fn run<N: Net, K: KeyStore, J: Journal, P: PicturePicker, C: Cl
         let saved = *durable.borrow();
         owner.release_gate(saved);
         let sessions: Option<Instant> = owner.sessions.next_due();
-        let due = [sessions, owner.changes.next_due()]
+        let due = [sessions, owner.changes.next_due(), owner.follows.next_due()]
             .into_iter()
             .flatten()
             .min();
@@ -157,6 +158,7 @@ pub(super) async fn run<N: Net, K: KeyStore, J: Journal, P: PicturePicker, C: Cl
             () = sleep_until(due.unwrap_or_else(Instant::now)), if due.is_some() => {
                 owner.on_due();
                 owner.on_key_due();
+                owner.on_follow_due();
             }
             command = input.recv(), if reads => match command {
                 Some(text) if !sink.is_closed() => owner.command(&text),
@@ -233,6 +235,7 @@ impl<N: Net, K: KeyStore, J: Journal, P: PicturePicker, C: Clock> Owner<(N, K, J
             gate: VecDeque::new(),
             lifecycle: Lifecycle::new(net, inbound),
             changes: KeyChanges::default(),
+            follows: Follows::default(),
             contacts,
             share: ShareState::new(picker),
             messages: MessagesState::new(clock),

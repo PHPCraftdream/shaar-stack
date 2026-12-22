@@ -542,7 +542,7 @@ async fn opening(mut status: watch::Receiver<ServingState>) {
 }
 
 /// Waits until a host begins to end, or is gone.
-async fn ending(mut status: watch::Receiver<ServingState>) {
+pub(in crate::runtime::owner) async fn ending(mut status: watch::Receiver<ServingState>) {
     // A closed watch is a host that is gone.
     let _ = status
         .wait_for(|state| matches!(state, ServingState::Stopping | ServingState::Stopped))

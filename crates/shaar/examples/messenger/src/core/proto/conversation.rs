@@ -25,6 +25,8 @@ const MARK_READ_LIMIT: usize = 1 + DEDUP_WINDOW + 256;
 /// Bound on queued control frames (Hello, acks and Bye) awaiting the driver. A peer that
 /// keeps its own outbox bound can never reach it, however slowly this side writes.
 pub const MAX_PENDING_CONTROL: usize = MARK_READ_LIMIT + PEER_CONTROL_RESERVE;
+/// Most KeyChange frames of one stream that are reported; each makes the owner ask.
+const MAX_KEY_CHANGES: u8 = 8;
 
 /// The conversation lifecycle.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -60,6 +62,8 @@ pub enum ConversationEvent {
     Read(MessageId),
     /// The peer ended the session; unacknowledged texts stay in the outbox.
     PeerBye,
+    /// The peer says it offers us a move to another key.
+    KeyChange,
     /// A driver command was refused; the connection and conversation continue.
     NotQueued {
         /// The message id the refused command named.
@@ -143,6 +147,8 @@ pub struct Conversation {
     control: VecDeque<Frame>,
     seen: VecDeque<SeenEntry>,
     read_events: VecDeque<MessageId>,
+    /// KeyChange frames reported on the current stream.
+    key_changes: u8,
 }
 
 impl Conversation {
@@ -161,6 +167,7 @@ impl Conversation {
             control: VecDeque::new(),
             seen: VecDeque::new(),
             read_events: VecDeque::new(),
+            key_changes: 0,
         }
     }
 
@@ -238,6 +245,7 @@ impl Conversation {
             }
         }
         self.state = ConversationState::AwaitingHello;
+        self.key_changes = 0;
         self.control.clear();
         self.control
             .push_back(Frame::Hello(self.local_hello.clone()));
@@ -347,6 +355,17 @@ impl Conversation {
         Ok(())
     }
 
+    /// Queues the note that this side offers the peer a move to another key. A repeat while
+    /// one waits, and a call without a stream, does nothing.
+    pub fn key_change(&mut self) {
+        if self.attached()
+            && self.control.len() < MARK_READ_LIMIT
+            && !self.control.contains(&Frame::KeyChange)
+        {
+            self.control.push_back(Frame::KeyChange);
+        }
+    }
+
     /// Applies one received frame and returns its observable event, if any.
     pub fn receive(
         &mut self,
@@ -441,6 +460,16 @@ impl Conversation {
                 }
                 self.read_events.push_back(id);
                 Ok(Some(ConversationEvent::Read(id)))
+            }
+            Frame::KeyChange => {
+                if self.state != ConversationState::Active {
+                    return Err(self.unexpected());
+                }
+                if self.key_changes >= MAX_KEY_CHANGES {
+                    return Ok(None);
+                }
+                self.key_changes += 1;
+                Ok(Some(ConversationEvent::KeyChange))
             }
         }
     }

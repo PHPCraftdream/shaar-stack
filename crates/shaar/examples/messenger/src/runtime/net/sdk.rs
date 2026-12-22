@@ -8,8 +8,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use shaar::identity::Identity;
 use shaar::startup::facade::{Peer, PeerError, PeerTarget};
 use shaar::{
-    AccessError, AllowList, ControlError, JournalSeal, Network, PeerKey, RotatorError, SdkError,
-    Server, ServerControl, ServiceStream, ServingState, SessionClose,
+    AccessError, AllowList, ControlError, JournalSeal, Network, PeerKey, RotationNotice,
+    RotatorError, SdkError, Server, ServerControl, ServiceStream, ServingState, SessionClose,
+    VerifiedRotation,
 };
 use tokio::sync::watch;
 
@@ -148,6 +149,17 @@ pub struct SdkHost {
 }
 
 impl SdkHost {
+    /// Where `key` is reached, as [`Dialer::open`] reaches it.
+    fn destination(&self, key: PeerKey) -> Result<PeerTarget, SdkError> {
+        let Some(directory) = &self.directory else {
+            return Ok(PeerTarget::by_key(key));
+        };
+        let address = directory
+            .get(key)
+            .ok_or(SdkError::Peer(PeerError::NotFound))?;
+        Ok(PeerTarget::direct(key, address))
+    }
+
     fn set_open(&self, open: bool) {
         if let Some(listed) = &self.listed {
             listed.set_open(open);
@@ -168,12 +180,7 @@ impl Dialer for SdkHost {
         }
         let opened = match &self.directory {
             None => self.peer.open(key).await?,
-            Some(directory) => {
-                let address = directory
-                    .get(key)
-                    .ok_or(SdkError::Peer(PeerError::NotFound))?;
-                self.peer.connect(PeerTarget::direct(key, address)).await?
-            }
+            Some(_) => self.peer.connect(self.destination(key)?).await?,
         };
         Ok(opened.into_stream())
     }
@@ -216,6 +223,20 @@ impl Host for SdkHost {
     async fn resume(&self) -> Result<(), ControlError> {
         self.set_open(true);
         self.control.resume().await
+    }
+
+    async fn ask(&self, old: PeerKey) -> Result<Option<VerifiedRotation>, SdkError> {
+        let notice = self.peer.ask_rotation(self.destination(old)?).await?;
+        Ok(match notice {
+            RotationNotice::Offered(offer) => Some(offer),
+            RotationNotice::NotOffered | RotationNotice::WindowClosed => None,
+        })
+    }
+
+    async fn accept(&self, offer: VerifiedRotation) -> Result<(), SdkError> {
+        let old = self.destination(offer.old())?;
+        let target = self.destination(offer.target())?;
+        self.peer.accept_rotation(&offer, old, target).await
     }
 
     async fn join(mut self) -> Result<(), SdkError> {
