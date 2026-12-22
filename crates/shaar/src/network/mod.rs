@@ -88,8 +88,8 @@ pub use error::{FailureKind, NetworkError};
 pub(crate) use forwarding::LocalForward;
 pub(crate) use forwarding::StreamGate;
 pub use forwarding::{
-    DEFAULT_MAX_FRAME, ForwardError, ForwardStats, FrameError, Framed, ServeReport, ServiceStream,
-    observe,
+    DEFAULT_MAX_FRAME, ForwardError, ForwardStats, FrameError, FrameReader, FrameWriter, Framed,
+    SendStart, ServeReport, ServiceStream, observe,
 };
 pub use session::Session;
 // The local provenance of one session, read by the Server ingress.
