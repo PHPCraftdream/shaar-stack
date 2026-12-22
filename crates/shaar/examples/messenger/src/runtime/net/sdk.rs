@@ -5,7 +5,6 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use shaar::identity::Identity;
-use shaar::startup::MAX_STARTUP_APP_PEERS;
 use shaar::startup::facade::{Peer, PeerError, PeerTarget};
 use shaar::{
     AccessError, AllowList, ControlError, Network, PeerKey, SdkError, Server, ServerControl,
@@ -15,9 +14,6 @@ use tokio::sync::watch;
 
 use super::{Host, Inbox, Net};
 use crate::core::proto::Dialer;
-
-/// Most keys a Direct Server admits: the SDK's allow list bound, which it does not export.
-const DIRECT_KEYS: usize = 256;
 
 /// Where Direct hosts find each other. A started host enters its own address, which is a
 /// loopback one; an entry stays after its host has ended. An address elsewhere, such as one on
@@ -67,10 +63,7 @@ impl Net for SdkNet {
     type Host = SdkHost;
 
     fn key_capacity(&self) -> usize {
-        match self.directory {
-            Some(_) => DIRECT_KEYS,
-            None => MAX_STARTUP_APP_PEERS,
-        }
+        AllowList::MAX_ENTRIES
     }
 
     async fn start(
@@ -143,7 +136,11 @@ impl Dialer for SdkHost {
     }
 
     async fn release(&self, key: PeerKey) -> Result<(), SdkError> {
-        self.peer.release(key).await
+        match self.peer.release(key).await {
+            // A host asked to stop gives up every key by itself.
+            Err(SdkError::Closed) => Ok(()),
+            released => released,
+        }
     }
 }
 
