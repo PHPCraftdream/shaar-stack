@@ -71,6 +71,7 @@ export const ROTATION_ACTION_KEYS = {
 export const FOLLOW_KEYS = {
   'followed': 'rotation.followed',
   'refused': 'rotation.follow_refused',
+  'failed': 'rotation.follow_failed',
 };
 
 export const ERROR_KEYS = {

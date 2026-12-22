@@ -112,6 +112,14 @@ impl Home {
         (keys.keys().to_vec(), keys.current())
     }
 
+    /// The saved offered key of contact `id`.
+    pub(super) async fn offered_to(&self, id: u64) -> Option<PeerKey> {
+        let model = self.model().await;
+        let found = model.contact(contacts::ContactId::new(id));
+        let offered = found.expect("the contact is saved").offered();
+        offered.map(|offered| offered.target)
+    }
+
     async fn own_key(&self, id: u64) -> PeerKey {
         let model = self.model().await;
         let found = model.address(state::AddressId::new(id));
@@ -338,8 +346,9 @@ async fn a_contact_goes_over_to_a_changed_key_without_a_command() {
     each_once(&mut a, 2, &[1, 2, 3, 4]).await;
     each_once(&mut b, 1, &[1, 2, 3, 4]).await;
     shutdown(a, b).await;
-    let (keys, current) = home_b.keys_of_contact().await;
-    assert_eq!((keys.len(), current), (2, home_a.own_key(2).await));
+    // The new key has proven itself: the old one is gone.
+    let new = home_a.own_key(2).await;
+    assert_eq!(home_b.keys_of_contact().await, (vec![new], new));
 }
 
 #[tokio::test]
@@ -380,8 +389,8 @@ async fn a_contact_that_was_offline_follows_when_it_is_back() {
     assert_eq!(current, home_a.own_key(2).await);
 }
 
-/// The acceptance was sent and the switch was not saved: the old key refuses, the new one
-/// answers, and the old one is asked again.
+/// The acceptance was recorded by the other side and the switch was not saved here, as
+/// after a crash or a lost answer: the offered key is saved beside the old one, which refuses.
 #[tokio::test]
 async fn a_restart_between_the_acceptance_and_the_switch_ends_on_the_new_key() {
     let ((home_a, mut a), (home_b, mut b)) = connected().await;
@@ -391,11 +400,31 @@ async fn a_restart_between_the_acceptance_and_the_switch_ends_on_the_new_key() {
     followed(&mut b).await;
     said(&mut b, 1, 3).await;
     within(b.handle.shutdown()).await;
+    let new = home_a.own_key(2).await;
+    let first = contacts::ContactId::new(1);
+    let offered = contacts::Offered {
+        target: new,
+        asker: state::AddressId::new(1),
+    };
     home_b
-        .edit([state::Command::SetCurrentKey {
-            contact: contacts::ContactId::new(1),
-            key: old,
-        }])
+        .edit([
+            state::Command::AddKey {
+                contact: first,
+                key: old,
+            },
+            state::Command::SetCurrentKey {
+                contact: first,
+                key: old,
+            },
+            state::Command::RemoveKey {
+                contact: first,
+                key: new,
+            },
+            state::Command::SetOffered {
+                contact: first,
+                offered: Some(offered),
+            },
+        ])
         .await;
 
     let mut b = home_b.boot();
@@ -404,8 +433,8 @@ async fn a_restart_between_the_acceptance_and_the_switch_ends_on_the_new_key() {
     said(&mut b, 1, 4).await;
     each_once(&mut b, 1, &[1, 2, 3, 4]).await;
     shutdown(a, b).await;
-    let new = home_a.own_key(2).await;
-    assert_eq!(home_b.keys_of_contact().await, (vec![old, new], new));
+    assert_eq!(home_b.keys_of_contact().await, (vec![new], new));
+    assert_eq!(home_b.offered_to(1).await, None);
 }
 
 /// Waits until the contact of this side has moved and this side has followed the other.

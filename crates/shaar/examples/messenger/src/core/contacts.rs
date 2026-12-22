@@ -17,6 +17,8 @@ use super::state::{
     SNAPSHOT_VERSION, Snapshot, ensure,
 };
 
+pub use super::state::{ContactKeys, ContactKeysError, Offered};
+
 /// Keys one contact may hold unless the model's key limit is set otherwise.
 pub const DEFAULT_KEY_LIMIT: usize = 8;
 /// Hard maximum of the model's key limit.
@@ -155,116 +157,6 @@ impl ContactPhase {
     }
 }
 
-/// Why a public-key set was refused; the rejected key is never echoed.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ContactKeysError {
-    /// The set would hold more keys than the model's key limit.
-    TooManyKeys,
-    /// The key is already one of the set's keys.
-    DuplicateKey,
-    /// The key is not one of the set's keys.
-    UnknownKey,
-    /// The current key cannot be removed.
-    CurrentKey,
-}
-
-/// The public keys of one contact: distinct keys, at least one and at most the model's key
-/// limit, one of them current.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ContactKeys {
-    keys: Vec<PeerKey>,
-    current: PeerKey,
-}
-
-impl ContactKeys {
-    fn single(key: PeerKey) -> Self {
-        Self {
-            keys: vec![key],
-            current: key,
-        }
-    }
-
-    /// Every key of the contact, oldest first.
-    pub fn keys(&self) -> &[PeerKey] {
-        &self.keys
-    }
-
-    /// The key used for this contact; always one of [`ContactKeys::keys`].
-    pub fn current(&self) -> PeerKey {
-        self.current
-    }
-
-    /// How many keys the contact holds.
-    pub fn key_count(&self) -> usize {
-        self.keys.len()
-    }
-
-    /// Whether `key` is one of the contact's keys.
-    pub fn contains(&self, key: PeerKey) -> bool {
-        self.keys.contains(&key)
-    }
-
-    /// The order in which to dial the contact: the current key, then the others newest
-    /// first, each once. Only keys that were added to the set, nothing derived.
-    pub fn dial_order(&self) -> Vec<PeerKey> {
-        let mut order = Vec::with_capacity(self.keys.len());
-        order.push(self.current);
-        order.extend(
-            self.keys
-                .iter()
-                .rev()
-                .copied()
-                .filter(|key| *key != self.current),
-        );
-        order
-    }
-
-    /// Adds a non-current key: a repeated key is refused before the key limit.
-    pub(crate) fn add(&mut self, key: PeerKey, limit: usize) -> Result<(), ContactKeysError> {
-        if self.contains(key) {
-            return Err(ContactKeysError::DuplicateKey);
-        }
-        if self.keys.len() >= limit {
-            return Err(ContactKeysError::TooManyKeys);
-        }
-        self.keys.push(key);
-        Ok(())
-    }
-
-    /// Removes a non-current key; the others keep their order.
-    pub(crate) fn remove(&mut self, key: PeerKey) -> Result<(), ContactKeysError> {
-        let Some(index) = self.keys.iter().position(|held| *held == key) else {
-            return Err(ContactKeysError::UnknownKey);
-        };
-        if key == self.current {
-            return Err(ContactKeysError::CurrentKey);
-        }
-        self.keys.remove(index);
-        Ok(())
-    }
-
-    /// Makes an existing key the current one.
-    pub(crate) fn set_current(&mut self, key: PeerKey) -> Result<(), ContactKeysError> {
-        if !self.contains(key) {
-            return Err(ContactKeysError::UnknownKey);
-        }
-        self.current = key;
-        Ok(())
-    }
-
-    /// Whether the invariants hold: one to `limit` keys, all distinct, current included.
-    pub(crate) fn is_valid(&self, limit: usize) -> bool {
-        let count = self.keys.len();
-        (1..=limit).contains(&count)
-            && self.keys.contains(&self.current)
-            && self
-                .keys
-                .iter()
-                .enumerate()
-                .all(|(index, key)| !self.keys[..index].contains(key))
-    }
-}
-
 /// One contact of one address.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Contact {
@@ -275,6 +167,7 @@ pub struct Contact {
     keys: ContactKeys,
     trust: TrustState,
     phase: ContactPhase,
+    offered: Option<Offered>,
 }
 
 impl Contact {
@@ -294,6 +187,7 @@ impl Contact {
             keys: ContactKeys::single(key),
             trust: TrustState::Pending,
             phase: ContactPhase::Active,
+            offered: None,
         }
     }
 
@@ -332,6 +226,11 @@ impl Contact {
         self.phase
     }
 
+    /// The key the contact offers to move to and that is not accepted yet, if any.
+    pub fn offered(&self) -> Option<Offered> {
+        self.offered
+    }
+
     /// The planner's view of this contact: its current key and its phase as [`ContactState`].
     pub fn sdk_contact(&self) -> SdkContact {
         SdkContact {
@@ -351,7 +250,14 @@ impl Contact {
             current: self.keys.current(),
             trust: self.trust,
             phase: self.phase,
+            spent: self.keys.spent().to_vec(),
+            offered: self.offered,
         }
+    }
+
+    /// Replaces the offered key.
+    pub(crate) fn set_offered(&mut self, offered: Option<Offered>) {
+        self.offered = offered;
     }
 
     /// Renames the contact.
@@ -400,6 +306,10 @@ pub struct ContactSnapshot {
     pub trust: TrustState,
     /// The rotation phase.
     pub phase: ContactPhase,
+    /// The keys of `keys` that are neither admitted nor dialed.
+    pub spent: Vec<PeerKey>,
+    /// The offered key that is not accepted yet.
+    pub offered: Option<Offered>,
 }
 
 /// The SDK planner input of one address: its accepted contacts and the chosen keys.
@@ -520,6 +430,11 @@ impl Model {
         self.apply(Command::SetCurrentKey {
             contact: contact.id,
             key: contact.current,
+        })?;
+        self.restore_spent(contact.id, contact.spent)?;
+        self.apply(Command::SetOffered {
+            contact: contact.id,
+            offered: contact.offered,
         })?;
         match contact.phase {
             ContactPhase::Active => {}

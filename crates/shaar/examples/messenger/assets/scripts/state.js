@@ -19,7 +19,7 @@ const PHASES = {
   moved_cut: 'moved_retired',
 };
 const DOWN_STATES = { paused: 'paused', stopping: 'stopped', stopped: 'stopped', failed: 'stopped' };
-const FOLLOW_RESULTS = { followed: 'followed', refused_other_contact: 'refused' };
+const FOLLOW_RESULTS = { followed: 'followed', refused_other_contact: 'refused', failed: 'failed' };
 const WIRE_ID = /^[A-Za-z0-9._:-]{1,64}$/;
 const MAX_FOLLOWS = 8;
 

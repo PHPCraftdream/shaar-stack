@@ -8,9 +8,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use shaar::identity::Identity;
 use shaar::startup::facade::{Peer, PeerError, PeerTarget};
 use shaar::{
-    AccessError, AllowList, ControlError, JournalSeal, Network, PeerKey, RotationNotice,
-    RotatorError, SdkError, Server, ServerControl, ServiceStream, ServingState, SessionClose,
-    VerifiedRotation,
+    AccessError, AllowList, ControlError, JournalSeal, Network, PeerKey, RotationFailure,
+    RotationNotice, RotatorError, SdkError, Server, ServerControl, ServiceStream, ServingState,
+    SessionClose, VerifiedRotation,
 };
 use tokio::sync::watch;
 
@@ -235,7 +235,10 @@ impl Host for SdkHost {
 
     async fn accept(&self, offer: VerifiedRotation) -> Result<(), SdkError> {
         let old = self.destination(offer.old())?;
-        let target = self.destination(offer.target())?;
+        // As the SDK answers a target it cannot reach.
+        let target = self
+            .destination(offer.target())
+            .map_err(|_| SdkError::from(RotationFailure::TargetUnreachable))?;
         self.peer.accept_rotation(&offer, old, target).await
     }
 

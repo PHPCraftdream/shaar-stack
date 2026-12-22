@@ -19,6 +19,8 @@ fn snap_contact(id: u16, conversation: u16, key_index: u16) -> ContactSnapshot {
         current: contact_key(key_index),
         trust: TrustState::Accepted,
         phase: ContactPhase::Active,
+        spent: Vec::new(),
+        offered: None,
     }
 }
 fn address_snapshot(id: u64, key_index: u8, store: &str) -> AddressSnapshot {

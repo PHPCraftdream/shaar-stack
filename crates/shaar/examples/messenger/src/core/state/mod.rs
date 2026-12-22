@@ -10,11 +10,13 @@
 mod command;
 mod cuts;
 mod error;
+mod keys;
 
 pub use command::{Change, Command};
 pub use cuts::{CutMark, CutState, MAX_CUT_MARKS};
 pub use error::ModelError;
 pub(crate) use error::ensure;
+pub use keys::{ContactKeys, ContactKeysError, Offered};
 
 use std::collections::BTreeMap;
 
@@ -177,6 +179,16 @@ impl Model {
 
     fn is_own_key(&self, key: PeerKey) -> bool {
         self.addresses.values().any(|address| address.key == key)
+    }
+
+    /// Puts the spent keys of a snapshot back on a restored contact.
+    pub(crate) fn restore_spent(
+        &mut self,
+        contact: ContactId,
+        spent: Vec<PeerKey>,
+    ) -> Result<(), ModelError> {
+        self.contact_mut(contact)?.keys_mut().restore_spent(spent)?;
+        Ok(())
     }
 
     /// Applies one command to the model.
@@ -350,6 +362,20 @@ impl Model {
             Command::RemoveKey { contact, key } => {
                 self.contact_mut(contact)?.keys_mut().remove(key)?;
                 Ok(vec![Change::ContactKeyRemoved { contact, key }])
+            }
+            Command::SpendKeys { contact } => {
+                let changed = self.contact_mut(contact)?.keys_mut().spend_others();
+                let change = Change::ContactKeysSpent { contact };
+                Ok(changed.then_some(change).into_iter().collect())
+            }
+            Command::SetOffered { contact, offered } => {
+                if self.contact_ref(contact)?.offered() == offered {
+                    return Ok(Vec::new());
+                }
+                let own = offered.is_some_and(|offered| self.is_own_key(offered.target));
+                ensure(!own, ModelError::OwnKey)?;
+                self.contact_mut(contact)?.set_offered(offered);
+                Ok(vec![Change::ContactOffered { contact }])
             }
             Command::CutKey { address, key } => {
                 self.address_mut(address)?;

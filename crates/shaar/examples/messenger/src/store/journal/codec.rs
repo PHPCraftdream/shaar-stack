@@ -18,7 +18,7 @@ use super::{CodecError, FRAME_BYTES, MAX_FRAME_CHANGES, PAD_BYTES, PART_BYTES};
 use crate::bridge::MessageDirection;
 use crate::core::contacts::{
     ContactId, ContactPhase, ContactSnapshot, ConversationId, KEY_LABEL_MAX, KeyLabel,
-    MAX_KEYS_PER_CONTACT, TrustState,
+    MAX_KEYS_PER_CONTACT, Offered, TrustState,
 };
 use crate::core::proto::{MessageId, MessageText, TEXT_MAX_BYTES, check_text};
 use crate::core::state::{AddressId, AddressSnapshot, CutMark, CutState, RunState};
@@ -80,6 +80,18 @@ impl<'de: 'a, 'a, const MAX: usize> Deserialize<'de> for Text<'a, MAX> {
 
 /// A list of at most `MAX` items.
 pub(super) struct Seq<T, const MAX: usize>(pub(super) Vec<T>);
+
+impl<T, const MAX: usize> Default for Seq<T, MAX> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl<T, const MAX: usize> Seq<T, MAX> {
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
 
 impl<T: Serialize, const MAX: usize> Serialize for Seq<T, MAX> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -212,6 +224,17 @@ pub(super) struct Contact<'a> {
     current: Key,
     trust: Trust,
     phase: Phase,
+    #[serde(default, skip_serializing_if = "Seq::is_empty")]
+    spent: Seq<Key, MAX_KEYS_PER_CONTACT>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    offered: Option<Offer>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Offer {
+    target: Key,
+    asker: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -292,6 +315,11 @@ impl<'a> Op<'a> {
             current: Key(contact.current),
             trust: contact.trust.into(),
             phase: contact.phase.into(),
+            spent: Seq(contact.spent.iter().copied().map(Key).collect()),
+            offered: contact.offered.map(|offered| Offer {
+                target: Key(offered.target),
+                asker: offered.asker.get(),
+            }),
         })
     }
 
@@ -344,6 +372,11 @@ impl<'a> Op<'a> {
                 current: contact.current.0,
                 trust: contact.trust.into(),
                 phase: contact.phase.into(),
+                spent: contact.spent.0.into_iter().map(|key| key.0).collect(),
+                offered: contact.offered.map(|offered| Offered {
+                    target: offered.target.0,
+                    asker: AddressId::new(offered.asker),
+                }),
             }),
             Self::ContactRemove(id) => Change::ContactRemove(ContactId::new(id)),
             Self::CutPut(cut) => Change::CutPut(CutMark {
