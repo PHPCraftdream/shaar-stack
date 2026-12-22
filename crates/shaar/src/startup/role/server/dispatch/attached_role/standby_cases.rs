@@ -111,7 +111,7 @@ pub(super) async fn transit_closed(transit: YggTransport) {
 }
 
 /// Reads the whole reply of a finished request and compares it exactly.
-async fn replied(mut stream: ServiceStream, own: PeerKey, request: &str) {
+pub(super) async fn replied(mut stream: ServiceStream, own: PeerKey, request: &str) {
     let io = async {
         stream.shutdown().await.expect("the request finish");
         let mut reply = Vec::new();
@@ -127,7 +127,7 @@ async fn replied(mut stream: ServiceStream, own: PeerKey, request: &str) {
 }
 
 /// One open with its exact exchange; answers the path that carried it.
-async fn echoed(client: &AttachedClient, own: PeerKey) -> StreamPath {
+pub(super) async fn echoed(client: &AttachedClient, own: PeerKey) -> StreamPath {
     let opened = timeout(OPEN_BOUND, client.open())
         .await
         .expect("the open answers within the bound")
@@ -329,7 +329,7 @@ async fn a_dialed_key_without_a_place_is_bound_only_while_its_lane_lives() {
 }
 
 /// A dial of the payload handle that is expected to reach its peer.
-async fn connected(dial: &YggDial, peer: PeerKey) -> Session {
+pub(super) async fn connected(dial: &YggDial, peer: PeerKey) -> Session {
     timeout(WAIT, dial.connect(peer.to_iroh()))
         .await
         .expect("the standby dial answers within the bound")
@@ -337,7 +337,7 @@ async fn connected(dial: &YggDial, peer: PeerKey) -> Session {
 }
 
 /// One stream over `session` with its exact exchange.
-async fn served(session: &Session, own: PeerKey) {
+pub(super) async fn served(session: &Session, own: PeerKey) {
     let mut stream = timeout(WAIT, session.open_stream())
         .await
         .expect("the stream opens in time")

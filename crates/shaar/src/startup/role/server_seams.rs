@@ -211,6 +211,22 @@ impl ServerRole {
         }
     }
 
+    /// Test-only: the gate that drops every native IP datagram of THIS role's endpoint,
+    /// discovered alternate routes included. `Err(())` outside Live or without the endpoint.
+    #[cfg(test)]
+    pub(crate) fn native_packet_gate_for_tests(
+        &self,
+    ) -> Result<std::sync::Arc<iroh::endpoint::NativePacketGate>, ()> {
+        match &self.phase {
+            ServerPhase::Live(parts) => parts
+                .endpoint
+                .as_ref()
+                .map(|endpoint| endpoint.native_packet_gate())
+                .ok_or(()),
+            _ => Err(()),
+        }
+    }
+
     /// Test-only accept over THIS role's owned native Endpoint: borrows the
     /// `Live` phase's endpoint and awaits its real `accept`, returning the
     /// endpoint's own `Result<Session, NetworkError>`. This observes the

@@ -140,6 +140,18 @@ impl Session {
         self.connection.close_reason().is_none()
     }
 
+    /// Whether the connection ended with neither side saying so: the link fell silent.
+    pub(crate) fn fell_silent(&self) -> bool {
+        self.connection.close_reason().is_some_and(|reason| {
+            !matches!(
+                reason,
+                ConnectionError::ApplicationClosed(_)
+                    | ConnectionError::ConnectionClosed(_)
+                    | ConnectionError::LocallyClosed
+            )
+        })
+    }
+
     /// Typed token for the end of the link (leaf LOST-1): why the connection closed, or
     /// `paths-gone` while it is still open and no eligible path is left.
     pub(crate) fn loss_token(&self) -> &'static str {
