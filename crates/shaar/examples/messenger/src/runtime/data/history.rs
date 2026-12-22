@@ -225,6 +225,11 @@ pub struct History {
 }
 
 impl History {
+    /// The conversations that hold a message, in no particular order.
+    pub fn conversations(&self) -> impl Iterator<Item = ConversationId> {
+        self.threads.keys().copied()
+    }
+
     /// Text bytes held for all conversations.
     pub fn bytes(&self) -> usize {
         self.bytes
