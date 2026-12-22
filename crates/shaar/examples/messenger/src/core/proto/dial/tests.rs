@@ -31,15 +31,14 @@ const CURABLE: [Failure; 9] = [
     || SdkError::Forward(ForwardError::PeerClosed),
 ];
 
-/// Errors that halt the walk: the named ones and a sample of the unlisted.
-const HALTING: [Failure; 11] = [
+/// Errors that halt the walk at any key: the named ones and a sample of the unlisted.
+const HALTING: [Failure; 10] = [
     || SdkError::Forward(ForwardError::LimitReached),
     || SdkError::Forward(ForwardError::Capacity),
     || SdkError::Closed,
     || SdkError::Peer(PeerError::LimitReached { limit: 16 }),
     || SdkError::Peer(PeerError::NotComposed),
     || SdkError::Forward(ForwardError::Protocol),
-    || SdkError::Forward(ForwardError::StreamReset),
     || SdkError::Forward(ForwardError::TaskFailure),
     || SdkError::Network(NetworkError::Deadline),
     || SdkError::Network(NetworkError::Capacity),
@@ -223,6 +222,45 @@ async fn each_halting_error_ends_the_walk_with_no_further_call() {
             ]
         );
     }
+}
+
+#[tokio::test]
+async fn a_stream_reset_halts_at_the_first_key_only() {
+    let reset: Failure = || SdkError::Forward(ForwardError::StreamReset);
+    let fake = Fake::new(&[(1, Reply::Fail(reset)), (2, Reply::Answer)]);
+    let Err(WalkError::Halted { at, failed, .. }) = run(&fake, &[1, 2]).await else {
+        panic!("a reset at the first key halts the walk");
+    };
+    assert_eq!(at, key(1));
+    assert!(failed.is_empty());
+    assert_eq!(fake.calls(), [Call::Open(key(1))]);
+
+    let fake = Fake::new(&[
+        (1, Reply::Fail(CURABLE[0])),
+        (2, Reply::Fail(reset)),
+        (3, Reply::Answer),
+    ]);
+    let connected = run(&fake, &[1, 2, 3])
+        .await
+        .expect("the third key does answer");
+    assert_eq!(connected.key, key(3));
+    assert_eq!(failed_keys(&connected.failed), keys(&[1, 2]));
+    assert_eq!(
+        fake.calls(),
+        [
+            Call::Open(key(1)),
+            Call::Release(key(1)),
+            Call::Open(key(2)),
+            Call::Release(key(2)),
+            Call::Open(key(3)),
+        ]
+    );
+
+    let fake = Fake::new(&[(1, Reply::Fail(CURABLE[0])), (2, Reply::Fail(reset))]);
+    let Err(WalkError::AllFailed(failed)) = run(&fake, &[1, 2]).await else {
+        panic!("a reset at the last key ends the walk as any failure");
+    };
+    assert_eq!(failed_keys(&failed), keys(&[1, 2]));
 }
 
 #[tokio::test]

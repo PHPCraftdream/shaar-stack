@@ -269,6 +269,18 @@ async fn say_hello<S: Wire>(own: Identity, to: PeerKey, stream: S) -> FrameWrite
 /// that the contact has moved away from may: the offered key is dialed now, not after a pause.
 #[tokio::test(start_paused = true)]
 async fn a_stream_reset_while_it_opens_leads_to_the_offered_key() {
+    reset_leads_to_the_offered_key(None).await;
+}
+
+/// The same from an older key that is still dialed, after the current one did not answer.
+#[tokio::test(start_paused = true)]
+async fn a_stream_reset_at_an_older_key_leads_to_the_offered_key() {
+    reset_leads_to_the_offered_key(Some(key(82, 3))).await;
+}
+
+/// The key the contact was added by resets the stream; `current`, which nobody serves, is
+/// its current key when given.
+async fn reset_leads_to_the_offered_key(current: Option<PeerKey>) {
     let net = ScriptNet::default();
     let mut side = started(&net).await;
     let mut new = start(&net, 82, 2, &[side.key]).await;
@@ -291,10 +303,16 @@ async fn a_stream_reset_while_it_opens_leads_to_the_offered_key() {
         target: new.key,
         asker: state::AddressId::new(9),
     });
-    for command in [
+    let moved = current.into_iter().flat_map(|key| {
+        [
+            state::Command::AddKey { contact, key },
+            state::Command::SetCurrentKey { contact, key },
+        ]
+    });
+    for command in moved.chain([
         state::Command::SetTrust { contact, trust },
         state::Command::SetOffered { contact, offered },
-    ] {
+    ]) {
         model.apply(command).expect("the command applies");
     }
     journal.memory.append(vec![Record::Model(model.snapshot())]);
@@ -313,7 +331,8 @@ async fn a_stream_reset_while_it_opens_leads_to_the_offered_key() {
         matches!(body, EventBody::ContactFollowed(view) if view.result == FollowResult::Followed)
     });
     assert!(followed, "{events:?}");
-    assert_eq!(dialed(&net, side.key)[..2], [old, new.key]);
+    let order: Vec<PeerKey> = current.into_iter().chain([old, new.key]).collect();
+    assert_eq!(dialed(&net, side.key)[..order.len()], order[..]);
     new.join().await;
 }
 
