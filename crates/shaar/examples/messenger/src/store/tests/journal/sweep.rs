@@ -39,7 +39,8 @@ fn script(first: &KeyLabel, second: &KeyLabel) -> Vec<Vec<Record>> {
     };
     vec![
         vec![change(address(1, first))],
-        vec![change(address(2, second))],
+        // Kept after the removal, so that no later state equals an earlier one.
+        vec![change(address(2, second)), message(4, 4, "k")],
         vec![change(contact)],
         vec![message(1, 1, "a")],
         vec![change(removal), Record::Dropped(conversation)],
