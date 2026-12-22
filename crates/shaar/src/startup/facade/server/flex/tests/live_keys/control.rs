@@ -10,7 +10,6 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use tokio::net::TcpListener;
 
 use super::*;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 // The client-side control exchange and wire types are `cfg(test)` re-exports
 // of the network crate; `exchange` from the Direct fixtures is the payload
@@ -90,12 +89,10 @@ async fn raw_ask(connection: &iroh::endpoint::Connection) -> Vec<u8> {
         .await
         .expect("the request frame is written");
     send.finish().expect("the send side finishes");
-    let mut answer = Vec::new();
-    timeout(WAIT, recv.read_to_end(&mut answer))
+    timeout(WAIT, recv.read_to_end(4096))
         .await
         .expect("the answer arrives in time")
-        .expect("the answer is read");
-    answer
+        .expect("the answer is read")
 }
 
 /// Waits (bounded) until the live table holds `wanted` registered control

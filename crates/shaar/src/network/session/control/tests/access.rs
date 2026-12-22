@@ -27,16 +27,15 @@ async fn unknown_refused_and_paused_control_requests_all_get_access_denied() {
             .expect("key 3 is refused");
         let server_key = server.id();
         let mut harness = Harness::start(server);
+        let address = harness.address;
         let active = bind(2, &[server_key], 1).await;
         let refused = bind(3, &[server_key], 1).await;
         let unknown = bind(4, &[server_key], 1).await;
 
         let mut tasks = tokio::task::JoinSet::new();
         let (answer, ()) = tokio::join!(
-            exchange_control(&active, server_key, harness.address, &Request::AskProof),
-            async {
-                serve_inline(&harness, &mut tasks, next_control(&mut harness).await);
-            },
+            exchange_control(&active, server_key, address, &Request::AskProof),
+            serve_next(&mut harness, &mut tasks),
         );
         assert_eq!(answer, Ok(Answer::NoRotation), "an active peer is served");
 
@@ -46,8 +45,7 @@ async fn unknown_refused_and_paused_control_requests_all_get_access_denied() {
             ("refused", &refused),
             ("unknown", &unknown),
         ] {
-            let error =
-                exchange_control(client, server_key, harness.address, &Request::AskProof).await;
+            let error = exchange_control(client, server_key, address, &Request::AskProof).await;
             assert_eq!(
                 error,
                 Err(NetworkError::AccessDenied),
@@ -84,10 +82,11 @@ async fn remove_and_refused_close_open_controls_and_active_keeps_one() {
         let server_key = server.id();
         let client_key = key(2);
         let mut harness = Harness::start(server);
+        let address = harness.address;
         let client = bind(2, &[server_key], 1).await;
 
         // (a) A removal with close drains the open control.
-        let connection = dial_control(&client, server_key, harness.address).await;
+        let connection = dial_control(&client, server_key, address).await;
         let control = next_control(&mut harness).await;
         allowlist
             .remove(client_key, true)
@@ -98,7 +97,7 @@ async fn remove_and_refused_close_open_controls_and_active_keeps_one() {
 
         // (b) A refusal closes the next open control too.
         allowlist.allow(client_key).expect("the key is re-allowed");
-        let connection = dial_control(&client, server_key, harness.address).await;
+        let connection = dial_control(&client, server_key, address).await;
         let control = next_control(&mut harness).await;
         allowlist
             .set_access(client_key, KeyAccess::Refused)
@@ -112,7 +111,7 @@ async fn remove_and_refused_close_open_controls_and_active_keeps_one() {
         allowlist
             .set_access(client_key, KeyAccess::Active)
             .expect("the key is re-activated");
-        let connection = dial_control(&client, server_key, harness.address).await;
+        let connection = dial_control(&client, server_key, address).await;
         let control = next_control(&mut harness).await;
         allowlist
             .set_access(client_key, KeyAccess::Active)
@@ -137,7 +136,7 @@ async fn remove_and_refused_close_open_controls_and_active_keeps_one() {
 
         // (d) A KeepLive removal leaves the control open; a later closing
         // removal drains it.
-        let connection = dial_control(&client, server_key, harness.address).await;
+        let connection = dial_control(&client, server_key, address).await;
         let control = next_control(&mut harness).await;
         allowlist
             .remove(client_key, false)
@@ -181,27 +180,21 @@ async fn control_log_lines_are_fixed_and_carry_no_key() {
         let mut server = bind(1, &[client_key], 1).await;
         server.attach_control(ControlContext::new(ControlSlots::of(), gate.clone()));
         let mut harness = Harness::start(server);
+        let address = harness.address;
         let client = bind(2, &[server_key], 1).await;
 
+        let request = Request::Accept(acceptance);
         let mut tasks = tokio::task::JoinSet::new();
         let (answer, ()) = tokio::join!(
-            exchange_control(
-                &client,
-                server_key,
-                harness.address,
-                &Request::Accept(acceptance),
-            ),
-            async {
-                serve_inline(&harness, &mut tasks, next_control(&mut harness).await);
-            },
+            exchange_control(&client, server_key, address, &request,),
+            serve_next(&mut harness, &mut tasks),
         );
         assert_eq!(answer, Ok(Answer::Stale), "an acceptance is answered stale");
 
         join_tasks(&mut tasks).await;
 
         gate.close();
-        let error =
-            exchange_control(&client, server_key, harness.address, &Request::AskProof).await;
+        let error = exchange_control(&client, server_key, address, &Request::AskProof).await;
         assert_eq!(error, Err(NetworkError::AccessDenied));
         install_sink(None);
         client.close().await;

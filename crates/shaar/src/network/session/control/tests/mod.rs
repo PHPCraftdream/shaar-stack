@@ -148,7 +148,7 @@ async fn dial_control(client: &Endpoint, peer: PeerKey, address: SocketAddr) -> 
     let connecting = timeout(WAIT, dial)
         .await
         .expect("the control dial resolves in time")
-        .map_err(NetworkError::from_connect)
+        .map_err(|error| NetworkError::from_connect(error.into()))
         .expect("the control dial succeeds");
     timeout(WAIT, connecting)
         .await
@@ -177,13 +177,10 @@ async fn exchange_control(
     .expect("the control exchange resolves in time")
 }
 
-/// Serves `control` on the harness stop signal; the harness keeps the sender
-/// alive until `shutdown`, so the serve task stays parked for requests.
-fn serve_inline(
-    harness: &Harness,
-    tasks: &mut tokio::task::JoinSet<()>,
-    control: ControlConnection,
-) {
+/// Serves the next control connection on the harness stop signal; the harness keeps the
+/// sender alive until `shutdown`, so the serve task stays parked for requests.
+async fn serve_next(harness: &mut Harness, tasks: &mut tokio::task::JoinSet<()>) {
+    let control = next_control(harness).await;
     super::spawn_control(tasks, control, harness.stop.subscribe());
 }
 

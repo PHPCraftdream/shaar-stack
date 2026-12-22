@@ -515,6 +515,7 @@ async fn backend_metadata_exhaustion_is_capacity_not_a_generic_connect_failure()
             address,
             allowlist: Allowlist::default(),
             slots: AdmissionSlots::of(1),
+            control: None,
             custom: None,
             pending_cap: 1,
             pending: Pending::new(),

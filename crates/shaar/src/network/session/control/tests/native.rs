@@ -12,14 +12,13 @@ async fn control_answers_both_requests_without_using_a_session_slot() {
         server.attach_control(context());
         let server_key = server.id();
         let mut harness = Harness::start(server);
+        let address = harness.address;
         let client = bind(2, &[server_key], 1).await;
         let mut tasks = tokio::task::JoinSet::new();
 
         let (answer, ()) = tokio::join!(
-            exchange_control(&client, server_key, harness.address, &Request::AskProof),
-            async {
-                serve_inline(&harness, &mut tasks, next_control(&mut harness).await);
-            },
+            exchange_control(&client, server_key, address, &Request::AskProof),
+            serve_next(&mut harness, &mut tasks),
         );
         assert_eq!(answer, Ok(Answer::NoRotation));
         assert_eq!(
@@ -36,10 +35,8 @@ async fn control_answers_both_requests_without_using_a_session_slot() {
         };
         let request = Request::Accept(acceptance);
         let (answer, ()) = tokio::join!(
-            exchange_control(&client, server_key, harness.address, &request),
-            async {
-                serve_inline(&harness, &mut tasks, next_control(&mut harness).await);
-            },
+            exchange_control(&client, server_key, address, &request),
+            serve_next(&mut harness, &mut tasks),
         );
         assert_eq!(answer, Ok(Answer::Stale));
         assert_eq!(
@@ -50,7 +47,7 @@ async fn control_answers_both_requests_without_using_a_session_slot() {
 
         let (accepted, session) = tokio::join!(
             next_accepted(&mut harness),
-            client.connect(server_key, harness.address),
+            client.connect(server_key, address),
         );
         let session = session.expect("the data session connects");
         let Accepted::Data(server_session) = accepted else {
@@ -79,12 +76,13 @@ async fn full_data_pool_still_serves_control() {
         server.attach_control(context());
         let server_key = server.id();
         let mut harness = Harness::start(server);
+        let address = harness.address;
         let client_a = bind(2, &[server_key], 1).await;
         let client_b = bind(3, &[server_key], 1).await;
 
         let (accepted, session) = tokio::join!(
             next_accepted(&mut harness),
-            client_a.connect(server_key, harness.address),
+            client_a.connect(server_key, address),
         );
         let session = session.expect("client A connects");
         let Accepted::Data(server_session) = accepted else {
@@ -98,10 +96,8 @@ async fn full_data_pool_still_serves_control() {
 
         let mut tasks = tokio::task::JoinSet::new();
         let (answer, ()) = tokio::join!(
-            exchange_control(&client_b, server_key, harness.address, &Request::AskProof),
-            async {
-                serve_inline(&harness, &mut tasks, next_control(&mut harness).await);
-            },
+            exchange_control(&client_b, server_key, address, &Request::AskProof),
+            serve_next(&mut harness, &mut tasks),
         );
         assert_eq!(answer, Ok(Answer::NoRotation));
         assert_eq!(
@@ -127,6 +123,7 @@ async fn full_control_pool_still_serves_data_and_refuses_fifth_and_duplicate() {
         server.attach_control(context());
         let server_key = server.id();
         let mut harness = Harness::start(server);
+        let address = harness.address;
         assert_eq!(
             harness.slots.available_permits(),
             4,
@@ -142,18 +139,16 @@ async fn full_control_pool_still_serves_data_and_refuses_fifth_and_duplicate() {
         let mut dials = Vec::new();
         let mut controls = Vec::new();
         for client in &clients[..4] {
-            dials.push(dial_control(client, server_key, harness.address).await);
+            dials.push(dial_control(client, server_key, address).await);
             controls.push(next_control(&mut harness).await);
         }
-        let error =
-            exchange_control(&clients[4], server_key, harness.address, &Request::AskProof).await;
+        let error = exchange_control(&clients[4], server_key, address, &Request::AskProof).await;
         let err = error.expect_err("the fifth contact is refused");
         assert!(
             is_protocol_refusal(&err),
             "the fifth contact is refused with a protocol code: {err:?}"
         );
-        let error =
-            exchange_control(&clients[0], server_key, harness.address, &Request::AskProof).await;
+        let error = exchange_control(&clients[0], server_key, address, &Request::AskProof).await;
         let err = error.expect_err("a duplicate contact is refused");
         assert!(
             is_protocol_refusal(&err),
@@ -162,7 +157,7 @@ async fn full_control_pool_still_serves_data_and_refuses_fifth_and_duplicate() {
 
         let (accepted, session) = tokio::join!(
             next_accepted(&mut harness),
-            clients[0].connect(server_key, harness.address),
+            clients[0].connect(server_key, address),
         );
         let session = session.expect("data is still admitted while controls are held");
         let Accepted::Data(server_session) = accepted else {
@@ -214,9 +209,10 @@ async fn spawned_control_task_joins_and_stop_closes_the_connection() {
         server.attach_control(context());
         let server_key = server.id();
         let mut harness = Harness::start(server);
+        let address = harness.address;
         let client = bind(2, &[server_key], 1).await;
 
-        let connection = dial_control(&client, server_key, harness.address).await;
+        let connection = dial_control(&client, server_key, address).await;
         let mut tasks = tokio::task::JoinSet::new();
         let (stop_tx, stop_rx) = watch::channel(false);
         spawn_control(&mut tasks, next_control(&mut harness).await, stop_rx);

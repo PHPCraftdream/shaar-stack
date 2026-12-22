@@ -4,7 +4,7 @@
 //! connection on its own channel while the session channel stays empty. Real
 //! iroh endpoints and loopback UDP sockets, no model.
 
-use std::net::SocketAddrV4;
+use std::net::{SocketAddr, SocketAddrV4};
 
 use iroh::endpoint::Connection;
 use iroh::{EndpointAddr, TransportAddr};
@@ -55,7 +55,7 @@ async fn raw_control_connect(
         .inner
         .connect_with_opts(remote, CONTROL_ALPN, Default::default())
         .await
-        .map_err(NetworkError::from_connect)?;
+        .map_err(|error| NetworkError::from_connect(error.into()))?;
     connecting.await.map_err(NetworkError::from_handshake)
 }
 

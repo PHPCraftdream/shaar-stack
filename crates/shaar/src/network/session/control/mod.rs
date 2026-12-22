@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use iroh::endpoint::{Connection, ConnectionError, VarInt};
 use iroh::{Endpoint, EndpointAddr, TransportAddr};
-use tokio::io::{AsyncRead, AsyncWriteExt};
+use tokio::io::AsyncRead;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
 use super::{ACCESS_DENIED, ControlLease};
@@ -26,7 +26,9 @@ use crate::network::{Allowlist, CONTROL_ALPN, NetworkError, Session, observe};
 
 mod wire;
 
-pub(crate) use wire::{Acceptance, Answer, ReadError, Request};
+#[cfg(test)]
+pub(crate) use wire::Acceptance;
+pub(crate) use wire::{Answer, ReadError, Request};
 
 #[cfg(test)]
 mod tests;
@@ -482,7 +484,7 @@ pub(crate) async fn exchange(
     let dial = endpoint.connect_with_opts(remote, CONTROL_ALPN, Default::default());
     let connecting = match tokio::time::timeout(Duration::from_secs(10), dial).await {
         Ok(Ok(connecting)) => connecting,
-        Ok(Err(error)) => return Err(connect_failure(error)),
+        Ok(Err(error)) => return Err(connect_failure(error.into())),
         Err(_elapsed) => return Err(NetworkError::Deadline),
     };
     let connection = match tokio::time::timeout(Duration::from_secs(10), connecting).await {

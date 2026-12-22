@@ -12,7 +12,6 @@ use crate::path::{AdapterError, PathKind};
 use crate::startup::StartupError;
 use crate::startup::facade::{SdkError, attach_config_budget, attach_sdk_config_budget};
 use crate::startup::role::server::dispatch::{Dispatcher, admit_or_reject};
-use crate::startup::role::server_close::{RELAY_RESERVE_ATTEMPTS, reserve_pause};
 #[cfg(test)]
 use crate::startup::role::{RoleEvent, emit};
 
@@ -556,7 +555,10 @@ impl ServerRole {
     }
 
     /// Boxes the joined close continuation and awaits it; `parts.outcome` is seeded first.
-    async fn begin_close(&mut self, parts: Box<ServerParts>) -> Result<(), StartupError> {
+    pub(super) async fn begin_close(
+        &mut self,
+        parts: Box<ServerParts>,
+    ) -> Result<(), StartupError> {
         self.phase = ServerPhase::Closing(Box::pin(server_close::close_parts(*parts)));
         self.shutdown().await
     }
