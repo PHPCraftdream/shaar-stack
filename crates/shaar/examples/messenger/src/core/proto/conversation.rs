@@ -388,7 +388,7 @@ impl Conversation {
                     // dropped it: it is delivered again, once a stream.
                     if !self.seen[index].stored {
                         let told = std::mem::replace(&mut self.seen[index].reported, true);
-                        return Ok((!told).then(|| ConversationEvent::Text(message)));
+                        return Ok((!told).then_some(ConversationEvent::Text(message)));
                     }
                     let already_read = self.seen[index].read;
                     let needed = if already_read { 2 } else { 1 };
