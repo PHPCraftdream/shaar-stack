@@ -152,6 +152,8 @@ impl ServerBuilder {
     /// the Server runs; its joined shutdown deletes the mapping. Off by default, and refused by
     /// [`ServerBuilder::build`] without a network. It does not change
     /// [`ServerBuilder::publish_address`]: with `Off` the record does not carry the mapped port.
+    /// Behind a second NAT (a private or shared grant) the Server also sends TTL-limited probes
+    /// toward a public root name server and asks the next gateway found for a mapping.
     pub fn router_mapping(mut self) -> Self {
         self.router_mapping = RouterMapping::HomeRouter;
         self

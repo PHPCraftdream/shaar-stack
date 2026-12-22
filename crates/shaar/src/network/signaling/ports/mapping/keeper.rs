@@ -289,6 +289,8 @@ async fn keep<F, Fut>(
 {
     let mut held: Option<Mapping> = None;
     let mut known: Option<Gateway> = None;
+    // The router of the last grant: a failed renewal forgets `known`, not where to delete.
+    let mut granted_at: Option<Gateway> = None;
     let mut reported: Option<Outcome> = None;
     // Whether the last state published was `Pending`: watch receivers only keep the latest
     // value, so a consecutive identical `Pending` is suppressed until another state was seen.
@@ -372,6 +374,7 @@ async fn keep<F, Fut>(
                 }
                 let deadline = mapping.details.lease_deadline;
                 held = Some(mapping);
+                granted_at = Some(gateway);
                 if !wait_for_renewal(deadline, wait, &mut stopped, &state, &mut pending).await {
                     break 'keeping;
                 }
@@ -408,7 +411,7 @@ async fn keep<F, Fut>(
             () = sleep(wait) => {}
         }
     }
-    if let (Some(mapping), Some(gateway)) = (held, known)
+    if let (Some(mapping), Some(gateway)) = (held, granted_at)
         && is_live(&mapping)
     {
         let _ = release(gateway.address, gateway.local, &mapping).await;

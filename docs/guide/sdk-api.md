@@ -446,17 +446,21 @@ A Server from a configuration file has no mapping, the SDK does not read `SHAAR_
 and `build` refuses the call with `SdkError::Setup` for `Network::Direct`.
 
 The mapping is requested when the Server starts (a `start_paused` one too), renewed while it runs
-and deleted by the joined shutdown (`shutdown`, `wait` after `request_stop`) or after its handle is
-dropped. A dropped sink-free `run` future only signals the deletion, which happens if the caller's
-runtime keeps running. Deletion is best-effort: after a killed process the mapping lasts until its
-lease ends, and a router that grants only permanent UPnP mappings may keep it. The `LogSink` gets
+and deleted by the joined shutdown (`shutdown`, `wait` after `request_stop`). Dropping the handle,
+or a sink-free `run` future, only signals the stop: a program that exits right afterwards deletes
+nothing, so call `shutdown().await` before exit. Deletion is best-effort: after a killed process the
+mapping lasts until its lease ends, a router that grants only permanent UPnP mappings may keep it,
+and a stop while the first request is in flight does not delete what the router may already have
+granted. The `LogSink` gets
 `shaar: router mapping outcome=granted protocol=<pcp|nat-pmp|upnp> lifetime_s=<N>` or
 `shaar: router mapping outcome=unavailable reason=<...>`, one line per change of outcome, without
 an address or a port. A failed mapping does not stop the start; a loopback endpoint is not mapped.
 
 If the router grants a private or shared (carrier-grade) address, another NAT is in front of it.
 The Server then also tries to map through it, as the command line does: a few TTL-limited probes
-toward a root name server find the next gateway (`shaar: chain ...` lines).
+toward a root name server find the next gateway (`shaar: chain ...` lines). A process makes at
+most four such walks, one at a time, across all its Servers and restarts; a Server that is refused
+one (`shaar: chain trace outcome=refused reason=in-flight|cap-reached`) maps only its home router.
 
 What it does with `publish_address`:
 
@@ -464,7 +468,9 @@ What it does with `publish_address`:
   any external address**, so a client that only resolves the key learns nothing from the mapping.
   The forward helps only a peer that reaches the router's external address and port some other way.
 - `Plain` or `Encrypted`: the public entry of the record (the DHT-voted public IP with the local
-  port) takes the granted external port when the two differ.
+  port) takes the granted external port when the two differ. When the second-NAT mapping succeeds
+  with a public address, the outer router's granted address and port are published in place of
+  that voted entry.
 
 The mapping changes no admission rule: the allow list applies as before.
 
