@@ -16,6 +16,7 @@
 mod chain_tests;
 
 use std::net::{IpAddr, SocketAddrV4};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use tokio::{sync::watch, task::JoinHandle};
 
@@ -36,14 +37,21 @@ enum Wake {
     Mapping,
 }
 
+/// The gate's number of the next walk. The gate refuses a number it has seen and every
+/// orchestrator counts its episodes from 1, so the gate gets a process-wide number.
+fn next_walk() -> u64 {
+    static WALKS: AtomicU64 = AtomicU64::new(0);
+    WALKS.fetch_add(1, Ordering::Relaxed)
+}
+
 /// The production trace of one generation toward `destination`: the process-wide gate
 /// admits the walk, which runs on the blocking pool.
 fn production_trace(
     destination: SocketAddrV4,
-    generation: u64,
+    _generation: u64,
 ) -> impl std::future::Future<Output = Result<ChainTrace, GateRefusal>> + Send {
     let gate = process_gate();
-    async move { trace_on_blocking_pool(destination, gate, generation).await }
+    async move { trace_on_blocking_pool(destination, gate, next_walk()).await }
 }
 
 /// The orchestrator handle of the live role: the joined close stops the task, which

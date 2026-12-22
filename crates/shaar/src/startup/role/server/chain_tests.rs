@@ -18,14 +18,14 @@ use std::{
 
 use tokio::{net::UdpSocket, sync::watch, task::JoinHandle, time::Instant};
 
-use super::{ChainOrchestrator, run};
+use super::{ChainOrchestrator, next_walk, run};
 use crate::network::ports::chain::{AttemptBudget, ChainState};
 use crate::network::ports::mapping::{
     self, DEFAULT_TIMING, Gateway, Keeper, Mapping, MappingDetails, Protocol,
     tests::{LOCAL, is_pcp, pcp_answer},
 };
 use crate::network::ports::trace::{
-    ChainTrace, GateRefusal, Hop, HopClass, TraceEnd, trace_destination,
+    ChainTrace, GateRefusal, Hop, HopClass, TraceEnd, TraceGate, trace_destination,
 };
 use crate::startup::resources::SharedResources;
 use crate::startup::role::server_close::{ServerParts, close_parts};
@@ -530,4 +530,12 @@ async fn c3c4_the_close_stops_the_chain_before_the_single_gateway_keeper() {
         r1_release < r0_release,
         "the chain is released before the single-gateway mapping: {entries:?}"
     );
+}
+
+#[test]
+fn a_second_orchestrator_gets_its_walk_from_the_same_gate() {
+    let gate = TraceGate::default();
+    // Both orchestrators call their first episode 1; the numbers the gate sees differ.
+    drop(gate.try_begin(next_walk()).expect("the first walk"));
+    gate.try_begin(next_walk()).expect("the second walk");
 }

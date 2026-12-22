@@ -5,27 +5,37 @@
 
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
+use shaar_ygg::YggTransport;
 use tokio::sync::oneshot;
 
 use crate::{
+    config::{Fallback, PublishAddress},
+    identity::Identity,
     native_discovery::runtime::owner::LoopbackPeer,
     network::{
-        Allowlist, Limits, RelayFixture,
+        Allowlist, Limits, RelayFixture, ServiceStream,
         ports::mapping::{
-            Gateway, RouterMapping, State, Timing,
+            DEFAULT_TIMING, Gateway, RouterMapping, State, Timing,
             tests::{Fake, fake, is_pcp, pcp_answer},
         },
     },
-    startup::{ClientRole, RoleOptions, ServerRole},
+    startup::{
+        ClientRole, RoleOptions, ServerRole,
+        facade::{
+            Network, NetworkSpec, RunningServer, SdkError, Server, ServerBuilder,
+            tests::composed::local_transit_listener_seed,
+        },
+    },
 };
 
 use super::{
     super::fixtures::{
-        bootstrap_v4, client_role_config, echo_target, identity, pub_key_hex, server_role_config,
-        start_listener, tuned_policy,
+        SilentUdp, bootstrap_v4, client_role_config, echo_target, identity, pub_key_hex,
+        server_role_config, silent_udp, start_listener, tuned_policy,
     },
     helpers::assert_key_released_once,
 };
@@ -100,14 +110,19 @@ async fn granting_gateway() -> Fake {
     .await
 }
 
-fn options_for(gateway: &Fake) -> RoleOptions {
+/// The mapping setting that asks the fake `gateway` at this pace.
+fn through(gateway: &Fake, timing: Timing) -> RouterMapping {
     let gateway = Gateway {
         address: gateway.address,
         upnp: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9),
         local: IpAddr::V4(Ipv4Addr::LOCALHOST),
     };
+    RouterMapping::Gateway(gateway, timing)
+}
+
+fn options_for(gateway: &Fake) -> RoleOptions {
     RoleOptions {
-        router_mapping: RouterMapping::Gateway(gateway, PACE),
+        router_mapping: through(gateway, PACE),
         ..tuned_policy()
     }
 }
@@ -408,4 +423,145 @@ async fn a_started_client_maps_its_bound_port_and_its_close_deletes_the_mapping(
     })
     .await
     .expect("the client mapping case completes within the bound");
+}
+
+/// Seeds of the SDK facade cases: the marker keeps them apart from every one-byte seed.
+fn sdk_seed(tag: u8) -> [u8; 32] {
+    let mut seed = [tag; 32];
+    seed[..4].copy_from_slice(b"mpSk");
+    seed
+}
+
+/// The line of one grant, as the keeper words it.
+const GRANTED: &str = "shaar: router mapping outcome=granted protocol=pcp lifetime_s=7200";
+
+/// A composed SDK Server builder over loopback fixtures only.
+fn sdk_builder(tag: u8, bootstrap: SocketAddr, transit_port: u16) -> ServerBuilder {
+    Server::builder(Identity::from_seed(sdk_seed(tag)))
+        .handler(|_peer, _stream: ServiceStream| async {})
+        .network(Network::Custom(NetworkSpec {
+            bootstrap: vec![bootstrap.to_string()],
+            ygg_peers: vec![format!("tcp://127.0.0.1:{transit_port}")],
+            relay: None,
+        }))
+        .fallback(Fallback::Signal)
+        .publish_address(PublishAddress::Off)
+}
+
+/// A started SDK Server that opted in, with a gateway that grants [`FIRST`] for two hours,
+/// so no renewal falls due.
+struct Mapped {
+    gateway: Fake,
+    server: RunningServer,
+    lines: Arc<Mutex<Vec<String>>>,
+    transit: YggTransport,
+    _bootstrap: SilentUdp,
+}
+
+impl Mapped {
+    /// Starts the Server and waits until its `LogSink` has the grant.
+    async fn start(server_tag: u8, transit_tag: u8) -> Self {
+        let gateway = fake(|_, request| vec![pcp_answer(request, 0, FIRST)]).await;
+        let bootstrap = silent_udp();
+        let (transit, transit_port) = local_transit_listener_seed(sdk_seed(transit_tag)).await;
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&lines);
+        let server = sdk_builder(server_tag, bootstrap.address, transit_port)
+            .router_mapping()
+            .router_mapping_through(through(&gateway, DEFAULT_TIMING))
+            .log_sink(move |line: &str| sink.lock().unwrap().push(line.to_owned()))
+            .build()
+            .expect("the SDK Server builds")
+            .start()
+            .await
+            .expect("the SDK Server starts");
+        while !lines.lock().unwrap().iter().any(|line| line == GRANTED) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Self {
+            gateway,
+            server,
+            lines,
+            transit,
+            _bootstrap: bootstrap,
+        }
+    }
+
+    fn bound_port(&self) -> u16 {
+        let address = self.server.local_addr();
+        address.expect("a started Server has an address").port()
+    }
+}
+
+/// Asserts that the gateway saw only PCP MAP requests of one mapping of `port` (a resend is the
+/// same request), and returns whether one of them deletes it.
+fn deleted_the_only_mapping(gateway: &Fake, port: u16) -> bool {
+    let requests = gateway.requests();
+    for request in &requests {
+        assert!(
+            is_pcp(request) && request.len() == 60 && request[1] == 1,
+            "only PCP MAP requests"
+        );
+        assert_eq!(&request[24..36], &requests[0][24..36], "one mapping");
+        assert_eq!(request[40..42], port.to_be_bytes(), "of the bound port");
+    }
+    requests.iter().any(|request| request[4..8] == [0; 4])
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_sdk_server_with_router_mapping_reports_it_and_its_shutdown_releases_it() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let mapped = Mapped::start(0x01, 0x02).await;
+        let port = mapped.bound_port();
+        assert!(
+            !deleted_the_only_mapping(&mapped.gateway, port),
+            "the mapping is held while the Server serves"
+        );
+        mapped.server.shutdown().await.expect("server joined close");
+        assert!(
+            deleted_the_only_mapping(&mapped.gateway, port),
+            "the shutdown deletes the mapping"
+        );
+        let lines = mapped.lines.lock().unwrap().clone();
+        let reports = lines
+            .iter()
+            .filter(|line| line.starts_with("shaar: router mapping"));
+        assert_eq!(reports.collect::<Vec<_>>(), [GRANTED]);
+        mapped.transit.close().await.unwrap();
+    })
+    .await
+    .expect("the SDK mapping case completes within the bound");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_sdk_server_handle_still_releases_its_mapping() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let mapped = Mapped::start(0x03, 0x04).await;
+        let port = mapped.bound_port();
+        drop(mapped.server);
+        while !deleted_the_only_mapping(&mapped.gateway, port) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        mapped.transit.close().await.unwrap();
+    })
+    .await
+    .expect("the dropped SDK mapping case completes within the bound");
+}
+
+#[test]
+fn the_sdk_mapping_is_off_by_default_and_needs_a_network() {
+    // Nothing is started, so no router is asked, the real one included.
+    let bootstrap = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9);
+    let plain = sdk_builder(0x05, bootstrap, 9).build().unwrap();
+    assert_eq!(plain.router_mapping_setting(), RouterMapping::Off);
+    let opted = sdk_builder(0x06, bootstrap, 9).router_mapping();
+    assert_eq!(
+        opted.build().unwrap().router_mapping_setting(),
+        RouterMapping::HomeRouter
+    );
+    let direct = sdk_builder(0x07, bootstrap, 9)
+        .network(Network::Direct)
+        .router_mapping()
+        .build();
+    assert!(matches!(direct, Err(SdkError::Setup(_))), "{direct:?}");
 }
