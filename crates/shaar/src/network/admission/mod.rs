@@ -12,8 +12,9 @@ use tokio::sync::Semaphore;
 use crate::identity::{Identity, PeerKey};
 
 use super::{
-    ALPN, AdmissionPermit, AdmissionSlots, CONTROL_ALPN, ControlContext, FailureKind, NetworkError,
-    STREAM_LIMIT, STREAM_TRANSPORT_LIMIT, Session, signaling::ProbeHandle,
+    ALPN, AdmissionPermit, AdmissionSlots, CONTROL_ALPN, CONTROL_CONNECTIONS, ControlContext,
+    FailureKind, NetworkError, STREAM_LIMIT, STREAM_TRANSPORT_LIMIT, Session,
+    signaling::ProbeHandle,
 };
 
 // The `AdmissionSlots`/`AdmissionPermit` newtypes are defined in the parent
@@ -297,7 +298,7 @@ impl Endpoint {
             .portmapper_config(PortmapperConfig::Disabled)
             .net_report_config(NetReportConfig::minimal())
             .incoming_limits(limits.sessions, 16 * 1024, 512 * 1024)
-            .connection_limit(limits.sessions * 2)
+            .connection_limit(limits.sessions * 2 + CONTROL_CONNECTIONS)
             .transport_config(transport);
         let builder = match custom {
             Some(factory) => builder.add_custom_transport(factory.clone()),
