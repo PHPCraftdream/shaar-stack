@@ -61,6 +61,25 @@ export function createAddContactScreen() {
     });
   }
 
+  function pickPicture() {
+    if (checkBusy) return;
+    checkBusy = true;
+    checkError = null;
+    render(getState());
+    // The core shows the file dialog; the answer is the same as for a pasted code. The user
+    // may take longer than a request waits: a late answer is then lost, and the button works again.
+    command({ cmd: 'share_pick_picture' }).then((event) => {
+      checkBusy = false;
+      codeDraft = event.code || codeDraft;
+      announce(t('add_contact.checked'));
+      render(getState());
+    }).catch((error) => {
+      checkBusy = false;
+      checkError = { code: codeOf(error) };
+      render(getState());
+    });
+  }
+
   function addContact() {
     if (addBusy) return;
     const state = getState();
@@ -202,6 +221,13 @@ export function createAddContactScreen() {
             focus: 'add:check',
             busy: checkBusy,
             onClick: () => checkCode(),
+          }),
+          button(t('add_contact.pick_picture'), {
+            variant: 'secondary',
+            icon: 'plus',
+            focus: 'add:picture',
+            busy: checkBusy,
+            onClick: () => pickPicture(),
           }),
         ]),
       ]);

@@ -1,4 +1,4 @@
-import { command, getState, setRoute } from '../state.js';
+import { command, getState, loadConversation, setRoute } from '../state.js';
 import { DIRECTION_KEYS, MESSAGE_STATE_KEYS, t } from '../strings/index.js';
 import {
   button,
@@ -14,6 +14,12 @@ import {
 
 const MESSAGE_MAX_BYTES = 8192;
 
+/* 16 random bytes as hexadecimal digits: the id under which the core knows the message. */
+function newMessageId() {
+  const bytes = window.crypto.getRandomValues(new Uint8Array(16));
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
 export function createConversationScreen() {
   const root = el('section', { class: 'screen screen-conversation' });
   const encoder = typeof TextEncoder === 'function' ? new TextEncoder() : null;
@@ -21,6 +27,7 @@ export function createConversationScreen() {
   let lastLanguage = null;
   let draft = '';
   let sending = false;
+  let attempt = null;
   let sendError = null;
   let scroller = null;
   let statePanel = null;
@@ -99,9 +106,7 @@ export function createConversationScreen() {
         el('p', { class: 'panel-text error-text', text: sendError.text }),
       ]));
     } else {
-      // After a timeout the message may be queued already: no one-click repeat.
-      const retry = sendError.code === 'timeout' ? null : () => sendMessage();
-      statusNode.appendChild(errorPanel(sendError.code, retry));
+      statusNode.appendChild(errorPanel(sendError.code, () => sendMessage()));
     }
   }
 
@@ -128,9 +133,18 @@ export function createConversationScreen() {
     sending = true;
     sendError = null;
     refreshComposer();
-    command({ cmd: 'send_text', address_id: addressId, contact_id: contactId, text }).then(() => {
+    // The same text keeps its id until the core has answered: a repeat is not a second message.
+    if (!attempt || attempt.text !== text) attempt = { text, id: newMessageId() };
+    command({
+      cmd: 'send_text',
+      address_id: addressId,
+      contact_id: contactId,
+      message_id: attempt.id,
+      text,
+    }).then(() => {
       if (currentKey !== keyAtSend) return;
       sending = false;
+      attempt = null;
       if (draft === text && textarea) {
         draft = '';
         textarea.value = '';
@@ -170,8 +184,10 @@ export function createConversationScreen() {
 
   function updateMessages(messages) {
     if (!scroller || !list) return;
-    const nearBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 32;
+    const fromBottom = scroller.scrollHeight - scroller.scrollTop;
+    const nearBottom = fromBottom - scroller.clientHeight <= 32;
     const previousTop = scroller.scrollTop;
+    const first = list.firstChild;
     // Unchanged messages keep their node, so a screen reader announces only new ones.
     const next = new Map();
     let place = list.firstChild;
@@ -190,6 +206,8 @@ export function createConversationScreen() {
     }
     shown = next;
     if (nearBottom) scroller.scrollTop = scroller.scrollHeight;
+    // Older messages were put above: the text the reader sees stays where it is.
+    else if (first && list.firstChild !== first) scroller.scrollTop = scroller.scrollHeight - fromBottom;
     else scroller.scrollTop = previousTop;
   }
 
@@ -282,12 +300,23 @@ export function createConversationScreen() {
     if (olderBar) {
       const more = Boolean(slice.hasMore);
       olderBar.hidden = !more;
-      olderBar.textContent = more ? t('conversation.older_available') : '';
+      clear(olderBar);
+      if (more) {
+        olderBar.appendChild(button(t('conversation.older'), {
+          variant: 'ghost',
+          focus: 'conv:older',
+          busy: Boolean(slice.loadingOlder),
+          onClick: () => loadConversation(addressId, contactId, slice.messages[0].id),
+        }));
+      }
     }
     const messages = Array.isArray(slice.messages) ? slice.messages : [];
     if (statePanel) {
       clear(statePanel);
-      if (slice.status === 'loading' && messages.length === 0) {
+      if (slice.error) {
+        const before = slice.error.before;
+        statePanel.appendChild(errorPanel(slice.error.code, () => loadConversation(addressId, contactId, before)));
+      } else if (slice.status === 'loading' && messages.length === 0) {
         statePanel.appendChild(loadingPanel(t('conversation.loading')));
       } else if (messages.length === 0) {
         statePanel.appendChild(emptyPanel(t('conversation.empty')));
@@ -313,18 +342,23 @@ export function createConversationScreen() {
         return;
       }
       const key = addressId + ':' + contactId;
+      let load = false;
       if (key !== currentKey) {
         currentKey = key;
         lastLanguage = null;
         draft = '';
         sending = false;
+        attempt = null;
         sendError = null;
+        load = true;
       }
       if (state.language !== lastLanguage || !list) {
         lastLanguage = state.language;
         buildShell();
       }
       refresh(state);
+      // Last: the answer and the busy state come back through this very function.
+      if (load) loadConversation(addressId, contactId, null);
     },
   };
 }

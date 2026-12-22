@@ -1,6 +1,7 @@
 import {
   applyEvent,
   dismissNotice,
+  loadPage,
   navigate,
   setUiLanguage,
   subscribe,
@@ -75,6 +76,7 @@ buildNavigation();
 const initialLanguage = systemLanguage(typeof navigator !== 'undefined' ? navigator.language : 'en');
 setStringsLanguage(initialLanguage);
 setUiLanguage(initialLanguage);
+loadPage();
 
 function buildSkip() {
   skipButton = button(t('common.skip'), {

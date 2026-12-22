@@ -5,10 +5,10 @@ use serde::ser::{Serialize, SerializeMap, Serializer};
 use crate::bridge::ErrorCode;
 use crate::bridge::codec::{Fields, WireValue, string_item};
 use crate::bridge::view::{
-    AddressId, ContactId, MAX_ROTATION_CONTACTS, MAX_ROTATION_GROUPS, MessageText, RequestId,
-    ShareCodeText, parse_display_name,
+    AddressId, ContactId, MAX_ROTATION_CONTACTS, MAX_ROTATION_GROUPS, MessageId, MessageText,
+    RequestId, ShareCodeText, parse_display_name,
 };
-use crate::core::DisplayName;
+use crate::core::{DisplayName, proto};
 
 /// One command from the page: the request identifier and the intent.
 ///
@@ -24,6 +24,10 @@ pub struct Command {
 /// The closed set of page intents.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Action {
+    /// The page is loaded; the answer is the addresses snapshot, the contacts follow.
+    PageReady,
+    /// Create an address with a fresh key; it is not started.
+    AddressCreate { name: DisplayName },
     /// Start the server of one address.
     AddressStart { address_id: AddressId },
     /// Pause admission and withdraw the record, keeping live sessions.
@@ -43,6 +47,9 @@ pub enum Action {
     ShareExport { address_id: AddressId },
     /// Validate an imported share code text and return its fingerprint.
     ShareImport { code: ShareCodeText },
+    /// Let the user choose a QR picture; the core opens the dialog and reads the file, so
+    /// no path crosses the bridge.
+    SharePickPicture,
     /// Add a contact from a share code text.
     ContactAdd {
         address_id: AddressId,
@@ -70,10 +77,18 @@ pub enum Action {
         address_id: AddressId,
         contact_id: ContactId,
     },
-    /// Send a text message to a contact.
+    /// Ask for one page of a conversation: the newest one, or the one before a message.
+    ConversationPage {
+        address_id: AddressId,
+        contact_id: ContactId,
+        before: Option<MessageId>,
+    },
+    /// Send a text message to a contact. The page chooses the id (16 random bytes as 32
+    /// lowercase hexadecimal digits); repeating it does not send the text twice.
     SendText {
         address_id: AddressId,
         contact_id: ContactId,
+        message_id: MessageId,
         text: MessageText,
     },
     /// Preview a selective rotation without any effect.
@@ -119,6 +134,24 @@ impl Serialize for Command {
         let mut map = serializer.serialize_map(None)?;
         map.serialize_entry("id", &self.request_id)?;
         match &self.action {
+            Action::PageReady => map.serialize_entry("cmd", "page_ready")?,
+            Action::AddressCreate { name } => {
+                map.serialize_entry("cmd", "address_create")?;
+                map.serialize_entry("name", name.as_str())?;
+            }
+            Action::SharePickPicture => map.serialize_entry("cmd", "share_pick_picture")?,
+            Action::ConversationPage {
+                address_id,
+                contact_id,
+                before,
+            } => {
+                map.serialize_entry("cmd", "conversation_page")?;
+                map.serialize_entry("address_id", address_id)?;
+                map.serialize_entry("contact_id", contact_id)?;
+                if let Some(before) = before {
+                    map.serialize_entry("before", before)?;
+                }
+            }
             Action::AddressStart { address_id } => {
                 map.serialize_entry("cmd", "address_start")?;
                 map.serialize_entry("address_id", address_id)?;
@@ -199,11 +232,13 @@ impl Serialize for Command {
             Action::SendText {
                 address_id,
                 contact_id,
+                message_id,
                 text,
             } => {
                 map.serialize_entry("cmd", "send_text")?;
                 map.serialize_entry("address_id", address_id)?;
                 map.serialize_entry("contact_id", contact_id)?;
+                map.serialize_entry("message_id", message_id)?;
                 map.serialize_entry("text", text)?;
             }
             Action::RotationPreview {
@@ -226,6 +261,31 @@ pub(crate) fn command_from_wire(value: WireValue) -> Result<Command, ErrorCode> 
     let request_id = RequestId::from_string(fields.take_string("id")?)?;
     let command = fields.take_string("cmd")?;
     let action = match command.as_str() {
+        "page_ready" => {
+            fields.deny_unknown(&[])?;
+            Action::PageReady
+        }
+        "address_create" => {
+            fields.deny_unknown(&["name"])?;
+            Action::AddressCreate {
+                name: take_name(&mut fields)?,
+            }
+        }
+        "share_pick_picture" => {
+            fields.deny_unknown(&[])?;
+            Action::SharePickPicture
+        }
+        "conversation_page" => {
+            fields.deny_unknown(&["address_id", "contact_id", "before"])?;
+            Action::ConversationPage {
+                address_id: take_address_id(&mut fields)?,
+                contact_id: take_contact_id(&mut fields)?,
+                before: match fields.take("before") {
+                    None => None,
+                    Some(value) => Some(message_id_of(string_item(value)?)?),
+                },
+            }
+        }
         "address_start" => {
             fields.deny_unknown(&["address_id"])?;
             Action::AddressStart {
@@ -313,10 +373,11 @@ pub(crate) fn command_from_wire(value: WireValue) -> Result<Command, ErrorCode> 
             }
         }
         "send_text" => {
-            fields.deny_unknown(&["address_id", "contact_id", "text"])?;
+            fields.deny_unknown(&["address_id", "contact_id", "message_id", "text"])?;
             Action::SendText {
                 address_id: take_address_id(&mut fields)?,
                 contact_id: take_contact_id(&mut fields)?,
+                message_id: message_id_of(fields.take_string("message_id")?)?,
                 text: MessageText::from_string(fields.take_string("text")?)?,
             }
         }
@@ -342,6 +403,13 @@ fn take_address_id(fields: &mut Fields) -> Result<AddressId, ErrorCode> {
 
 fn take_contact_id(fields: &mut Fields) -> Result<ContactId, ErrorCode> {
     ContactId::from_string(fields.take_string("contact_id")?)
+}
+
+/// A message identifier in the form the conversation protocol can carry.
+fn message_id_of(text: String) -> Result<MessageId, ErrorCode> {
+    let id = MessageId::from_string(text)?;
+    proto::MessageId::try_from(&id)?;
+    Ok(id)
 }
 
 fn take_name(fields: &mut Fields) -> Result<DisplayName, ErrorCode> {
@@ -417,11 +485,15 @@ fn grouping_from_fields(mut fields: Fields) -> Result<Grouping, ErrorCode> {
 }
 
 pub(crate) fn validate_action(action: &Action) -> Result<(), ErrorCode> {
-    let Action::RotationPreview {
-        chosen, grouping, ..
-    } = action
-    else {
-        return Ok(());
+    let (chosen, grouping) = match action {
+        Action::RotationPreview {
+            chosen, grouping, ..
+        } => (chosen, grouping),
+        Action::SendText { message_id: id, .. }
+        | Action::ConversationPage {
+            before: Some(id), ..
+        } => return proto::MessageId::try_from(id).map(|_| ()),
+        _ => return Ok(()),
     };
     if chosen.is_empty() {
         return Err(ErrorCode::InvalidField);

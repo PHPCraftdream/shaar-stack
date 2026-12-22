@@ -38,6 +38,8 @@ const ALLOWED_FIELDS: &[&str] = &[
     "has_more",
     "direction",
     "text",
+    "message_id",
+    "before",
     "chosen",
     "grouping",
     "kind",
@@ -151,7 +153,11 @@ fn touch_grouping(grouping: &Grouping) -> &'static str {
 
 fn touch_action(action: &Action) -> &'static str {
     match action {
-        Action::AddressStart { .. }
+        Action::PageReady
+        | Action::SharePickPicture
+        | Action::AddressCreate { .. }
+        | Action::ConversationPage { .. }
+        | Action::AddressStart { .. }
         | Action::AddressPause { .. }
         | Action::AddressResume { .. }
         | Action::AddressStop { .. }
@@ -313,7 +319,16 @@ fn public_types_have_no_secret_fields_by_construction() {
         assert_eq!(touch_grouping(grouping), "grouping");
     }
 
+    let sent_id = MessageId::new("00112233445566778899aabbccddeeff").unwrap();
     let actions = [
+        Action::PageReady,
+        Action::SharePickPicture,
+        Action::AddressCreate { name: name.clone() },
+        Action::ConversationPage {
+            address_id: address_id.clone(),
+            contact_id: contact_id.clone(),
+            before: Some(sent_id.clone()),
+        },
         Action::AddressStart {
             address_id: address_id.clone(),
         },
@@ -364,6 +379,7 @@ fn public_types_have_no_secret_fields_by_construction() {
         Action::SendText {
             address_id: address_id.clone(),
             contact_id: contact_id.clone(),
+            message_id: sent_id,
             text: message_text.clone(),
         },
         Action::RotationPreview {

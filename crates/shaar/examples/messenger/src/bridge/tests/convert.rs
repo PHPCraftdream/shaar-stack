@@ -64,6 +64,10 @@ fn a_message_of_a_peer_reaches_the_page_unchanged() {
     bytes[15] = 0xff;
     let id = MessageId::from(proto::MessageId::from_bytes(bytes));
     assert_eq!(id.as_str(), "0a0000000000000000000000000000ff");
+    assert_eq!(
+        proto::MessageId::try_from(&id),
+        Ok(proto::MessageId::from_bytes(bytes))
+    );
 
     let longest = "ש".repeat(MESSAGE_TEXT_MAX_BYTES / 2);
     for text in ["שלום\n\tпривет \u{202E}", longest.as_str()] {

@@ -92,7 +92,17 @@ export function createShareScreen() {
       card.appendChild(el('p', { class: 'hint-text', text: t('share.hint') }));
       root.appendChild(card);
       root.appendChild(el('div', { class: 'qr-frame', role: 'img', 'aria-label': t('share.qr_label') }, [
-        el('img', { class: 'qr-image', alt: '', hidden: true }),
+        // The window serves the picture of an address beside the files of the page.
+        el('img', {
+          class: 'qr-image',
+          alt: '',
+          hidden: true,
+          src: 'qr/' + encodeURIComponent(addressId) + '.png',
+          onLoad: (event) => {
+            event.target.hidden = false;
+            event.target.nextSibling.hidden = true;
+          },
+        }),
         el('p', { class: 'qr-placeholder', text: t('share.qr_placeholder') }),
       ]));
     });

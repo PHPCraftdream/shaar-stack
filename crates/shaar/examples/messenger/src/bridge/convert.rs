@@ -61,6 +61,27 @@ impl From<proto::MessageId> for MessageId {
     }
 }
 
+impl TryFrom<&MessageId> for proto::MessageId {
+    type Error = ErrorCode;
+
+    fn try_from(id: &MessageId) -> Result<Self, ErrorCode> {
+        let digit = |byte: u8| match byte {
+            b'0'..=b'9' => Ok(byte - b'0'),
+            b'a'..=b'f' => Ok(byte - b'a' + 10),
+            _ => Err(ErrorCode::InvalidField),
+        };
+        let text = id.as_str().as_bytes();
+        if text.len() != 2 * MESSAGE_ID_BYTES {
+            return Err(ErrorCode::InvalidField);
+        }
+        let mut bytes = [0; MESSAGE_ID_BYTES];
+        for (byte, pair) in bytes.iter_mut().zip(text.as_chunks::<2>().0) {
+            *byte = digit(pair[0])? << 4 | digit(pair[1])?;
+        }
+        Ok(Self::from_bytes(bytes))
+    }
+}
+
 impl From<&proto::MessageText> for MessageText {
     fn from(text: &proto::MessageText) -> Self {
         Self::from_valid(text.as_str().to_owned())

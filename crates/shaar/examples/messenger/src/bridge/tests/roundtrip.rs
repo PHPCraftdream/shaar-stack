@@ -25,6 +25,10 @@ fn second_contact_id() -> ContactId {
     ContactId::new("c2").unwrap()
 }
 
+fn message_id() -> MessageId {
+    MessageId::new("00112233445566778899aabbccddeeff").unwrap()
+}
+
 fn share_code() -> ShareCodeText {
     ShareCodeText::new("shaar-3vQB7B6MrGQZaxCuFg4oh").unwrap()
 }
@@ -32,6 +36,51 @@ fn share_code() -> ShareCodeText {
 #[test]
 fn round_trips_every_command_byte_exact() {
     let cases = [
+        (
+            Command {
+                request_id: request_id(),
+                action: Action::PageReady,
+            },
+            r#"{"id":"r1","cmd":"page_ready"}"#,
+        ),
+        (
+            Command {
+                request_id: request_id(),
+                action: Action::SharePickPicture,
+            },
+            r#"{"id":"r1","cmd":"share_pick_picture"}"#,
+        ),
+        (
+            Command {
+                request_id: request_id(),
+                action: Action::AddressCreate {
+                    name: DisplayName::new("Home").unwrap(),
+                },
+            },
+            r#"{"id":"r1","cmd":"address_create","name":"Home"}"#,
+        ),
+        (
+            Command {
+                request_id: request_id(),
+                action: Action::ConversationPage {
+                    address_id: address_id(),
+                    contact_id: contact_id(),
+                    before: None,
+                },
+            },
+            r#"{"id":"r1","cmd":"conversation_page","address_id":"a1","contact_id":"c1"}"#,
+        ),
+        (
+            Command {
+                request_id: request_id(),
+                action: Action::ConversationPage {
+                    address_id: address_id(),
+                    contact_id: contact_id(),
+                    before: Some(message_id()),
+                },
+            },
+            r#"{"id":"r1","cmd":"conversation_page","address_id":"a1","contact_id":"c1","before":"00112233445566778899aabbccddeeff"}"#,
+        ),
         (
             Command {
                 request_id: request_id(),
@@ -161,10 +210,11 @@ fn round_trips_every_command_byte_exact() {
                 action: Action::SendText {
                     address_id: address_id(),
                     contact_id: contact_id(),
+                    message_id: message_id(),
                     text: MessageText::new("hello").unwrap(),
                 },
             },
-            r#"{"id":"r1","cmd":"send_text","address_id":"a1","contact_id":"c1","text":"hello"}"#,
+            r#"{"id":"r1","cmd":"send_text","address_id":"a1","contact_id":"c1","message_id":"00112233445566778899aabbccddeeff","text":"hello"}"#,
         ),
         (
             Command {
@@ -332,13 +382,14 @@ fn escapes_script_context_characters() {
         action: Action::SendText {
             address_id: address_id(),
             contact_id: contact_id(),
+            message_id: message_id(),
             text: MessageText::new("<a>&\u{2028}\u{2029}").unwrap(),
         },
     };
     let encoded = encode_command(&command).unwrap();
     assert_eq!(
         encoded,
-        r#"{"id":"r1","cmd":"send_text","address_id":"a1","contact_id":"c1","text":"\u003ca\u003e\u0026\u2028\u2029"}"#
+        r#"{"id":"r1","cmd":"send_text","address_id":"a1","contact_id":"c1","message_id":"00112233445566778899aabbccddeeff","text":"\u003ca\u003e\u0026\u2028\u2029"}"#
     );
     assert!(!encoded.contains('<'));
     assert!(!encoded.contains('>'));

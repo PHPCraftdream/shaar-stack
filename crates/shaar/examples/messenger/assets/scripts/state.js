@@ -101,6 +101,54 @@ export function openConversation(addressId, contactId) {
   notify();
 }
 
+export function setAddresses(addresses) {
+  state.addresses = addresses;
+  notify();
+}
+
+export function setConversation(key, change) {
+  const previous = state.conversations[key];
+  if (!previous) return;
+  state.conversations = Object.assign({}, state.conversations, {
+    [key]: Object.assign({}, previous, change),
+  });
+  notify();
+}
+
+/* Tells the core that the page is loaded; also the retry of a failed first load. */
+export function loadPage() {
+  setAddresses({ status: 'loading', items: [], error: null });
+  return command({ cmd: 'page_ready' }).catch((error) => {
+    const code = error && error.code ? error.code : 'internal';
+    setAddresses({ status: 'error', items: [], error: { code, retry: loadPage } });
+  });
+}
+
+/* Asks for the newest page, or with `before` for the page of older messages. */
+export function loadConversation(addressId, contactId, before) {
+  const key = addressId + ':' + contactId;
+  const intent = { cmd: 'conversation_page', address_id: addressId, contact_id: contactId };
+  if (before) intent.before = before;
+  setConversation(key, { loadingOlder: Boolean(before), error: null });
+  return request(intent).then((event) => {
+    if (event.type !== 'conversation') throw new Error('unexpected answer');
+    if (before) addOlderPage(key, event);
+    else applyEvent(event);
+    setConversation(key, { loadingOlder: false });
+  }).catch((error) => {
+    const code = error && error.code ? error.code : 'internal';
+    setConversation(key, { status: 'ready', loadingOlder: false, error: { code, before: before || null } });
+  });
+}
+
+function addOlderPage(key, event) {
+  const entry = state.conversations[key];
+  if (!entry) return;
+  const known = new Set(entry.messages.map((message) => message.id));
+  const older = event.messages.filter((message) => !known.has(message.id));
+  setConversation(key, { messages: older.concat(entry.messages), hasMore: Boolean(event.has_more) });
+}
+
 export function command(intent) {
   return request(intent).then((event) => {
     if (event && typeof event.type === 'string' && event.type !== 'error') {
@@ -147,7 +195,11 @@ export function applyEvent(event) {
       const entry = Object.assign({}, previous, {
         status: 'ready',
         messages: mergeMessages(previous.messages || [], incoming),
-        hasMore: Boolean(event.has_more),
+        // A newest page says nothing about what lies before older pages loaded already.
+        hasMore: incoming.length === 0 || previous.messages.length === 0
+          || previous.messages[0].id === incoming[0].id
+          ? Boolean(event.has_more)
+          : previous.hasMore,
         error: null,
       });
       state.conversations = Object.assign({}, state.conversations, { [key]: entry });

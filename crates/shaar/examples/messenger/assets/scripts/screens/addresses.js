@@ -15,6 +15,7 @@ import {
 export function createAddressesScreen() {
   const root = el('section', { class: 'screen screen-addresses' });
   const pending = new Map();
+  let creating = null;
 
   function codeOf(error) {
     return error && error.code ? error.code : 'internal';
@@ -73,6 +74,43 @@ export function createAddressesScreen() {
     });
   }
 
+  function askCreate() {
+    askDialog({
+      title: t('addresses.create.title'),
+      confirmLabel: t('addresses.create.confirm'),
+      input: {
+        label: t('addresses.rename.label'),
+        value: '',
+        maxLength: 64,
+        validate: nameProblem,
+      },
+    }).then((result) => {
+      if (result.confirmed) runCreate(result.value.trim());
+    });
+  }
+
+  function runCreate(name) {
+    if (creating && creating.busy) return;
+    creating = { busy: true, code: null, retry: null };
+    render(getState());
+    command({ cmd: 'address_create', name }).then(() => {
+      creating = null;
+      render(getState());
+    }).catch((error) => {
+      // After a timeout the address may exist already: no one-click repeat.
+      const code = codeOf(error);
+      creating = { busy: false, code, retry: code === 'timeout' ? null : () => runCreate(name) };
+      render(getState());
+    });
+  }
+
+  function nameProblem(value) {
+    const trimmed = value.trim();
+    if (!trimmed) return t('addresses.rename.empty');
+    if (Array.from(trimmed).length > 64) return t('addresses.rename.too_long');
+    return null;
+  }
+
   function confirmStop(address) {
     askDialog({
       title: t('addresses.confirm.stop.title'),
@@ -103,12 +141,7 @@ export function createAddressesScreen() {
         label: t('addresses.rename.label'),
         value: address.name || '',
         maxLength: 64,
-        validate: (value) => {
-          const trimmed = value.trim();
-          if (!trimmed) return t('addresses.rename.empty');
-          if (Array.from(trimmed).length > 64) return t('addresses.rename.too_long');
-          return null;
-        },
+        validate: nameProblem,
       },
     }).then((result) => {
       if (result.confirmed) runRename(address.id, result.value.trim());
@@ -173,6 +206,16 @@ export function createAddressesScreen() {
         root.appendChild(errorPanel(codeOf(error), error.retry));
         return;
       }
+      root.appendChild(el('div', { class: 'card-actions' }, [
+        button(t('addresses.create.action'), {
+          variant: 'primary',
+          icon: 'plus',
+          focus: 'addresses:create',
+          busy: Boolean(creating && creating.busy),
+          onClick: () => askCreate(),
+        }),
+      ]));
+      if (creating && creating.code) root.appendChild(errorPanel(creating.code, creating.retry));
       const items = Array.isArray(addresses.items) ? addresses.items : [];
       if (items.length === 0) {
         root.appendChild(emptyPanel(t('addresses.empty')));

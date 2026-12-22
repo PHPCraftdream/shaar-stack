@@ -160,10 +160,13 @@ fn the_page_sends_only_known_commands() {
         .iter()
         .flat_map(|(_, text)| between(text, "cmd: '", "'"))
         .collect();
-    assert_eq!(sent.len(), 15, "{sent:?}");
+    assert_eq!(sent.len(), 19, "{sent:?}");
     for name in sent {
-        let refusal = decode_command(&format!(r#"{{"id":"r1","cmd":"{name}"}}"#));
-        assert_eq!(refusal, Err(ErrorCode::MissingField), "{name}");
+        let bare = decode_command(&format!(r#"{{"id":"r1","cmd":"{name}"}}"#));
+        assert!(
+            matches!(bare, Ok(_) | Err(ErrorCode::MissingField)),
+            "{name}: {bare:?}"
+        );
     }
 }
 

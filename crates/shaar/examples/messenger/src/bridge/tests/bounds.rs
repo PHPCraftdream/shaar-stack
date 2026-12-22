@@ -71,7 +71,7 @@ fn refuses_nesting_above_the_depth_edge() {
         ErrorCode::NestingTooDeep
     );
 
-    let brackets_in_text = r#"{"id":"r1","cmd":"send_text","address_id":"a1","contact_id":"c1","text":"[[[[[[[[[[[[[[[[[[[["}"#;
+    let brackets_in_text = r#"{"id":"r1","cmd":"send_text","address_id":"a1","contact_id":"c1","message_id":"00112233445566778899aabbccddeeff","text":"[[[[[[[[[[[[[[[[[[[["}"#;
     assert!(decode_command(brackets_in_text).is_ok());
 }
 
@@ -260,18 +260,48 @@ fn refuses_invalid_values_without_echo() {
             ErrorCode::InvalidField,
         ),
         (
-            r#"{"id":"r1","cmd":"send_text","address_id":"a1","contact_id":"c1","text":""}"#
+            r#"{"id":"r1","cmd":"send_text","address_id":"a1","contact_id":"c1","message_id":"00112233445566778899aabbccddeeff","text":""}"#
                 .to_owned(),
             ErrorCode::InvalidField,
         ),
         (
             format!(
-                r#"{{"id":"r1","cmd":"send_text","address_id":"a1","contact_id":"c1","text":"{long_text}"}}"#
+                r#"{{"id":"r1","cmd":"send_text","address_id":"a1","contact_id":"c1","message_id":"00112233445566778899aabbccddeeff","text":"{long_text}"}}"#
             ),
             ErrorCode::InvalidField,
         ),
         (
-            r#"{"id":"r1","cmd":"send_text","address_id":"a1","contact_id":"c1","text":"a\u0007b"}"#
+            r#"{"id":"r1","cmd":"send_text","address_id":"a1","contact_id":"c1","message_id":"00112233445566778899aabbccddeeff","text":"a\u0007b"}"#
+                .to_owned(),
+            ErrorCode::InvalidField,
+        ),
+        (
+            r#"{"id":"r1","cmd":"send_text","address_id":"a1","contact_id":"c1","message_id":"m1","text":"x"}"#
+                .to_owned(),
+            ErrorCode::InvalidField,
+        ),
+        (
+            r#"{"id":"r1","cmd":"send_text","address_id":"a1","contact_id":"c1","message_id":"00112233445566778899aabbccddeef","text":"x"}"#
+                .to_owned(),
+            ErrorCode::InvalidField,
+        ),
+        (
+            r#"{"id":"r1","cmd":"send_text","address_id":"a1","contact_id":"c1","message_id":"00112233445566778899aabbccddeeff0","text":"x"}"#
+                .to_owned(),
+            ErrorCode::InvalidField,
+        ),
+        (
+            r#"{"id":"r1","cmd":"send_text","address_id":"a1","contact_id":"c1","message_id":"00112233445566778899AABBCCDDEEFF","text":"x"}"#
+                .to_owned(),
+            ErrorCode::InvalidField,
+        ),
+        (
+            r#"{"id":"r1","cmd":"send_text","address_id":"a1","contact_id":"c1","message_id":"00112233445566778899aabbccddeefg","text":"x"}"#
+                .to_owned(),
+            ErrorCode::InvalidField,
+        ),
+        (
+            r#"{"id":"r1","cmd":"conversation_page","address_id":"a1","contact_id":"c1","before":"m1"}"#
                 .to_owned(),
             ErrorCode::InvalidField,
         ),
