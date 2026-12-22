@@ -8,7 +8,9 @@
 
 #![forbid(unsafe_code)]
 
+use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::Pin;
 
 use tokio::sync::mpsc;
 
@@ -16,32 +18,96 @@ use super::super::client::{OPEN_QUEUE, tracked_open};
 use super::super::runtime::{self, Ready, Running};
 use super::super::{OpenedStream, PeerError, SdkError, WorkRole};
 use crate::identity::PeerKey;
+use crate::network::ForwardError;
+use crate::startup::role::LaneAddresses;
 use crate::startup::role::OpenReply;
 use crate::startup::role::server::dispatch::attached::AttachedStack;
 use crate::startup::role::server::dispatch::attached_role::AttachedRole;
 
-/// The candidates of a by-key lane whose record lookup answered `looked`. A lane that can
-/// stand by over Yggdrasil is built also when the lookup found no record or ended without an
-/// answer: it starts without candidates, as the ordinary Client dials its standby whatever
-/// its lookup answers. Every other answer stays.
-pub(super) fn lane_candidates(
-    stack: Option<&AttachedStack>,
-    peer: PeerKey,
-    looked: Result<Vec<SocketAddr>, SdkError>,
-) -> Result<Vec<SocketAddr>, SdkError> {
-    let dial = stack.and_then(|stack| stack.standby.as_ref());
-    or_standby(dial.is_some_and(|dial| dial.admits(peer)), looked)
+/// The record lookup of a by-key lane that can stand by over Yggdrasil. Such a lane is built
+/// without waiting for it, so that the standby does not: the answer feeds the lane's
+/// addresses, and a lane whose lookup found none and whose first open found no route does not
+/// stay.
+pub(super) struct Search {
+    addresses: LaneAddresses,
+    /// `None` once it has answered.
+    lookup: Option<Looking>,
+    missed: Option<PeerError>,
+    routed: bool,
 }
 
-fn or_standby(
-    standby: bool,
-    looked: Result<Vec<SocketAddr>, SdkError>,
-) -> Result<Vec<SocketAddr>, SdkError> {
-    match looked {
-        Err(SdkError::Peer(PeerError::NotFound | PeerError::LookupFailed)) if standby => {
-            Ok(Vec::new())
+/// The running lookup of a [`Search`].
+pub(super) type Looking = Pin<Box<dyn Future<Output = Result<Vec<SocketAddr>, SdkError>> + Send>>;
+
+impl Search {
+    pub(super) fn new(addresses: LaneAddresses, lookup: Looking) -> Self {
+        Self {
+            addresses,
+            lookup: Some(lookup),
+            missed: None,
+            routed: false,
         }
-        looked => looked,
+    }
+
+    pub(super) fn is_looking(&self) -> bool {
+        self.lookup.is_some()
+    }
+
+    /// Resolves once, when the lookup answers; never after that. cancel-safe: YES — the
+    /// lookup stays.
+    pub(super) async fn answered(&mut self) {
+        let Some(lookup) = self.lookup.as_mut() else {
+            return std::future::pending().await;
+        };
+        let looked = lookup.as_mut().await;
+        self.lookup = None;
+        if let Err(SdkError::Peer(missed)) = &looked {
+            self.missed = Some(*missed);
+        }
+        self.addresses.found(looked.unwrap_or_default());
+    }
+
+    /// Whether the answer gave addresses.
+    pub(super) fn found(&self) -> bool {
+        !self.addresses.is_missing()
+    }
+
+    pub(super) fn route_found(&mut self) {
+        self.routed = true;
+    }
+
+    /// Why the lookup gave none, for a lane that has had no route.
+    pub(super) fn missed(&self) -> Option<PeerError> {
+        self.missed.filter(|_| !self.routed)
+    }
+
+    /// Whether the lane goes when its caller gives up: it has had no route and no record.
+    pub(super) fn forsaken(&self) -> bool {
+        !self.routed && (self.is_looking() || self.missed.is_some())
+    }
+}
+
+/// Whether an open failed for want of a route.
+pub(super) fn no_route(error: &SdkError) -> bool {
+    matches!(
+        error,
+        SdkError::Forward(
+            ForwardError::PathUnavailable
+                | ForwardError::Deadline
+                | ForwardError::AccessDenied
+                | ForwardError::Capacity
+        )
+    )
+}
+
+/// What an open of a lane that goes for want of a record answers: the lookup's own answer,
+/// but a typed refusal stays what it is.
+pub(super) fn unfound_answer(error: &SdkError, missed: PeerError) -> SdkError {
+    match error {
+        SdkError::Forward(refusal @ (ForwardError::AccessDenied | ForwardError::Capacity)) => {
+            SdkError::Forward(*refusal)
+        }
+        _ => SdkError::Peer(missed),
     }
 }
 
@@ -66,8 +132,9 @@ impl AttachedClient {
         stack: AttachedStack,
         own_key: PeerKey,
         peer: PeerKey,
-        addresses: Vec<SocketAddr>,
+        addresses: impl Into<LaneAddresses>,
     ) -> Result<Self, SdkError> {
+        let addresses = addresses.into();
         let (opener, requests) = mpsc::channel::<OpenReply>(OPEN_QUEUE);
         let sink = stack.sink.clone();
         let running = runtime::spawn_with_role(
@@ -111,17 +178,41 @@ impl AttachedClient {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn a_missed_lookup_counts_only_for_a_lane_without_a_route() {
+        let addresses = LaneAddresses::looking();
+        let lookup = std::future::ready(Err(SdkError::Peer(PeerError::NotFound)));
+        let mut search = Search::new(addresses.clone(), Box::pin(lookup));
+        assert!(search.is_looking() && search.forsaken() && search.missed().is_none());
+        search.answered().await;
+        assert!(!search.is_looking() && !search.found() && search.forsaken());
+        assert_eq!(search.missed(), Some(PeerError::NotFound));
+        assert!(futures::poll!(Box::pin(search.answered())).is_pending());
+        search.route_found();
+        assert!(search.missed().is_none() && !search.forsaken());
+
+        let lookup = std::future::ready(Ok(vec![SocketAddr::from(([127, 0, 0, 1], 9))]));
+        let mut search = Search::new(addresses, Box::pin(lookup));
+        search.answered().await;
+        assert!(search.found() && search.missed().is_none() && !search.forsaken());
+    }
+
     #[test]
-    fn only_a_lane_with_a_standby_is_built_without_a_record() {
-        for missing in [PeerError::NotFound, PeerError::LookupFailed] {
-            let looked = or_standby(true, Err(SdkError::Peer(missing)));
-            assert!(matches!(looked, Ok(candidates) if candidates.is_empty()));
-            let looked = or_standby(false, Err(SdkError::Peer(missing)));
-            assert!(matches!(looked, Err(SdkError::Peer(error)) if error == missing));
+    fn an_unfound_lane_answers_the_lookup_and_keeps_a_typed_refusal() {
+        let missed = PeerError::LookupFailed;
+        for error in [ForwardError::PathUnavailable, ForwardError::Deadline] {
+            let error = SdkError::Forward(error);
+            assert!(no_route(&error));
+            let answer = unfound_answer(&error, missed);
+            assert!(matches!(answer, SdkError::Peer(kept) if kept == missed));
         }
-        let closed = or_standby(true, Err(SdkError::Closed));
-        assert!(matches!(closed, Err(SdkError::Closed)));
-        let found = vec![SocketAddr::from(([127, 0, 0, 1], 9))];
-        assert_eq!(or_standby(true, Ok(found.clone())).ok(), Some(found));
+        for refusal in [ForwardError::AccessDenied, ForwardError::Capacity] {
+            let error = SdkError::Forward(refusal);
+            assert!(no_route(&error));
+            let answer = unfound_answer(&error, missed);
+            assert!(matches!(answer, SdkError::Forward(kept) if kept == refusal));
+        }
+        assert!(!no_route(&SdkError::Forward(ForwardError::LimitReached)));
+        assert!(!no_route(&SdkError::Closed));
     }
 }

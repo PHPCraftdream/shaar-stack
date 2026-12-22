@@ -18,6 +18,7 @@ use crate::path::{ConfigError, Dialer, PolicyConfig, StandbyOwner};
 use crate::startup::StartupError;
 pub(crate) use client::OpenReply;
 use dialers::ErasedClientOwner;
+pub(in crate::startup) use dialers::LaneAddresses;
 use dialers::RouteLink;
 
 /// Tuning for the client path policy. Production binaries use

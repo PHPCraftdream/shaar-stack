@@ -3,6 +3,7 @@
 //! the lane finds the record. Without a standby the lookup's answer stays.
 
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use tokio::time::timeout;
 
@@ -60,10 +61,12 @@ async fn a_first_dial_with_an_unreachable_dht_stands_by_and_later_goes_native() 
     );
     let mut peer_a = started(a_server).await;
 
-    // Nothing answers the lookup.
-    let opened = timeout(WAIT * 4, peer_a.connect(PeerTarget::by_key(key(B))))
+    // Nothing answers the lookup: the standby does not wait for it, so the first dial is
+    // inside the failover criterion of 10 s.
+    let dialed = peer_a.connect(PeerTarget::by_key(key(B)));
+    let opened = timeout(Duration::from_secs(10), dialed)
         .await
-        .expect("the first dial resolves in time")
+        .expect("the standby serves inside the criterion")
         .expect("the first dial reaches B without a record");
     assert_eq!(opened.path(), StreamPath::YggdrasilStandby);
     let payload: &[u8] = b"no record yet";
@@ -81,7 +84,7 @@ async fn a_first_dial_with_an_unreachable_dht_stands_by_and_later_goes_native() 
             if path == StreamPath::Native {
                 break;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
         }
     };
     timeout(WAIT * 4, async {
@@ -181,6 +184,92 @@ async fn a_key_without_a_record_stays_not_found_unless_the_lane_can_stand_by() {
 
     stop(&mut peer_a).await;
     stop(&mut plain).await;
+    stop(&mut peer_b).await;
+    timeout(WAIT, transit.close())
+        .await
+        .expect("the transit closes in time")
+        .expect("the transit closes");
+    drop(bootstrap);
+}
+
+#[tokio::test]
+async fn first_dials_that_find_nothing_free_their_place_and_are_not_sticky() {
+    const A: u8 = 216;
+    const B: u8 = 217;
+    const ABSENT: u8 = 218;
+    const OTHER: u8 = 219;
+    let (mut bootstrap, bootstrap_address) = bootstrap_loopback().await;
+    let (transit, transit_port) = super::super::local_transit_listener_seed(transit_seed(62)).await;
+    let (b_probe, _b_signal) = Probe::new(None);
+    // B does not admit A yet: nothing of A is answered.
+    let b_server = composed_server_in(
+        Fallback::Standby,
+        B,
+        vec![key(OTHER)],
+        b_probe,
+        bootstrap_address,
+        transit_port,
+    );
+    let (mut peer_b, item_b, _) = start_recording(b_server, &mut bootstrap).await;
+    let (a_probe, _a_signal) = Probe::new(None);
+    let a_server = composed_server_in(
+        Fallback::Standby,
+        A,
+        vec![key(B), key(ABSENT)],
+        a_probe,
+        bootstrap_address,
+        transit_port,
+    );
+    // One destination place: a failed dial that kept it would refuse the next.
+    let mut peer_a = timeout(WAIT, Peer::start_with_limit(a_server, 1))
+        .await
+        .expect("the composed Peer A starts in time")
+        .expect("the composed Peer A starts");
+
+    let served = std::cell::Cell::new(0_u32);
+    let asked = key(B);
+    let case = async {
+        for absent in [ABSENT, B] {
+            let dialed = peer_a.connect(PeerTarget::by_key(key(absent))).await;
+            assert!(
+                matches!(dialed, Err(SdkError::Peer(PeerError::NotFound))),
+                "{dialed:?}"
+            );
+            assert_eq!(peer_a.destination_count(), 0, "the place is free");
+        }
+    };
+    // Each miss takes the whole dial bound of an open, 20 s.
+    timeout(WAIT * 6, async {
+        tokio::select! {
+            () = case => {}
+            _ = empty_server(&mut bootstrap, asked.as_bytes(), &served) => {
+                unreachable!("the empty responder serves until the case ends")
+            }
+        }
+    })
+    .await
+    .expect("the dials end in time");
+
+    // The same key, now with B answering: the record is looked up again and B is reached.
+    peer_b
+        .server_control()
+        .allow_key(key(A))
+        .expect("B admits A");
+    let opened = timeout(WAIT * 4, async {
+        tokio::select! {
+            opened = peer_a.connect(PeerTarget::by_key(key(B))) => opened,
+            _ = bootstrap.serve_record(&item_b) => unreachable!("serves until resolved"),
+        }
+    })
+    .await
+    .expect("the dial resolves in time")
+    .expect("the earlier miss did not stick");
+    assert_eq!(opened.path(), StreamPath::Native);
+    let payload: &[u8] = b"found later";
+    assert_reply(&exchange(opened, payload).await, key(A), payload);
+    assert_eq!(peer_a.destination_count(), 1);
+
+    stop(&mut peer_a).await;
     stop(&mut peer_b).await;
     timeout(WAIT, transit.close())
         .await

@@ -117,7 +117,7 @@ async fn greet(from: &Peer, to: PeerTarget) -> Result<(), Failure> {
 
 A composed Peer needs no such table: `PeerTarget::by_key(key)` (see [Messenger](#messenger-peer)). A destination holds one of the Peer's [destination places](#bounds) until `peer.forget(key)`.
 
-**Adding and removing a contact at run time** (not part of the example). `peer.server_control().allow_key(key)` admits a key and `remove_key(key, SessionClose::CloseLive)` removes it and closes its sessions (see [Server control](#server-control)). Both change the running Server only: write the contact file too, because a restart starts from it. On a Server with a network a key added at run time ranks last for a [fallback place](#fallback-places): it gets hole punching and Yggdrasil standby if one is free. `remove_key` does not touch the lane this program dials the contact with; `peer.forget(key)` does.
+**Adding and removing a contact at run time** (not part of the example). `peer.server_control().allow_key(key)` admits a key and `remove_key(key, SessionClose::CloseLive)` removes it and closes its sessions (see [Server control](#server-control)). Both change the running Server only: write the contact file too, because a restart starts from it. On a Server with a network a key added at run time ranks last for a [fallback place](#fallback-places): it gets hole punching and Yggdrasil standby if one is free. On the lane this program dials the contact with, `remove_key` takes the Yggdrasil standby from new streams and, with `CloseLive`, closes the session that the lane dialed over Yggdrasil; its native session stays, and `peer.forget(key)` ends the lane (written, not yet run).
 
 A contact that is refused gets the typed denial, also when the close of its session arrives before the open:
 
@@ -1073,16 +1073,21 @@ may still be dialed natively. Removing or refusing the destination takes the sta
 streams; what already runs over it goes on until it ends, or `remove_key` with `CloseLive` closes it,
 as it does every session that this Server dialed over Yggdrasil.
 
-**The first dial while the DHT cannot be reached** (written, not yet run). Where the lane has the
-standby, a lookup that finds no record (`NotFound`) or ends without an answer (`LookupFailed`) does
-not fail the first dial: the lane is built without addresses and reaches the destination over
-Yggdrasil, whose address follows from the key. This is what the ordinary Client does, whose standby
-dials whatever its lookup answers. While its native attempts go on, such a lane looks the record up
-again, 10 s after the last lookup ended, each walk bounded by 10 s and only when no other lookup of
-the Peer has the turn; once found, the native path takes over as above. The first dial still waits
-for its lookup (at most 30 s). A destination that is offline, or has never published, is then not
-answered with `NotFound` but by the dial's outcome, `PathUnavailable` or `Deadline`, and it keeps
-its destination place until `forget`. Without the standby the two errors stay as they are.
+**The first dial does not wait for the record** (written, not yet run). Where the lane can stand by,
+it is built at once and its lookup runs beside it, as the ordinary Client's does: the standby is
+dialed beside the first native attempt, which waits for the record at most 1 s where it can punch
+and 3 s otherwise. A native path that answers that attempt comes first; else the open goes over
+Yggdrasil, whose address follows from the key, once the attempt has ended (within 3 s), also while
+the DHT cannot be reached at all. A record that arrives later serves the later attempts, and the
+native path takes over as above. An open that finds no route before the lookup has answered waits
+for it and, with addresses, dials once more. A lookup that finds no record (`NotFound`) or ends
+without an answer (`LookupFailed`) does not fail a dial that the standby serves: while its native
+attempts go on, such a lane looks the record up again, 10 s after the last lookup ended, each walk
+bounded by 10 s and only when no other lookup of the Peer has the turn. When the first dial of such
+a lane ends without a route, the lane goes: the open answers `PeerError::NotFound` or
+`PeerError::LookupFailed` as the lookup did (a denial or a full pool stays what it is), the
+destination place is free again and the next open looks the record up anew. Without the standby the
+dial waits for its lookup and the two errors come from it.
 
 That leg has no birthday trial or relay negotiation; its dial and open
 failures stay `SdkError::Forward(..)`: a denial is `ForwardError::AccessDenied` and a full pool
@@ -1123,7 +1128,10 @@ may still be read) and undelivered bytes are lost. An open still waiting on that
 `connect` waiting behind the build goes to a new lane. A dropped `forget` leaves the lane retired:
 it takes no new opens and is asked to stop, and it may keep its slot until a later `forget` or
 `connect` of that key finishes the job (`wait` joins it otherwise). Separately, dropping a
-`connect` while it builds a lane frees the slot unless another call holds the same destination.
+`connect` while it builds a lane frees the slot unless another call holds the same destination. A
+lane that can stand by is built at once: a first open given up before its lane has a route, while
+no record is known, ends that lane too, and its place is taken back when another destination needs
+it (written, not yet run).
 
 `Peer::wait` is cancel-safe to resume and returns the Server outcome; destination Client outcomes
 are joined but not surfaced, except that a destination control task that panicked is reported as

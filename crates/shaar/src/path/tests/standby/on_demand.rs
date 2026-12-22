@@ -66,3 +66,33 @@ async fn a_returned_native_path_releases_the_fallback_and_a_new_loss_dials_it_ag
     assert_eq!(ms(rig.start), 120);
     assert_eq!(rig.fallback_dials()[1], (100, 130));
 }
+
+/// A lane that knows no address. Turns red if the fallback waits for the native attempt to
+/// fail before it is dialed, or carries payload before that attempt has ended.
+#[tokio::test(start_paused = true)]
+async fn before_native_the_fallback_is_dialed_at_once_and_waits_for_the_first_attempt() {
+    let mut rig = on_demand(&[Dial::Hang], &[Dial::Up(None)], roomy());
+    rig.owner = rig.owner.before_native();
+    assert_eq!(rig.owner.follow().await, Ok(PathKind::Yggdrasil));
+    assert_eq!(ms(rig.start), 30, "the attempt has ended");
+    assert_eq!(rig.fallback_dials(), [(0, 30)], "dialed beside it");
+}
+
+/// Turns red if a fallback that came up first takes the route from a native first attempt.
+#[tokio::test(start_paused = true)]
+async fn before_native_a_first_attempt_that_succeeds_comes_first() {
+    let slow = Dial::Slow {
+        ready_at_ms: 20,
+        loss: None,
+    };
+    let mut rig = on_demand(&[slow], &[Dial::Up(None)], roomy());
+    rig.owner = rig.owner.before_native();
+    assert_eq!(rig.owner.follow().await, Ok(PathKind::Native));
+    assert_eq!(ms(rig.start), 20);
+    assert!(cancelled_after(100, rig.owner.follow()).await);
+    assert_eq!(
+        log(&rig.fallback).links_dropped,
+        1,
+        "no standby beside native"
+    );
+}

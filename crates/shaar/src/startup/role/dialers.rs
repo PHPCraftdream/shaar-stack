@@ -253,7 +253,8 @@ impl<P: NativePort> NativeDialer<P> {
             // the record up again. A silent public address takes a whole attempt, so with a punch
             // link the next attempt leaves it out and punches; the one after dials it again.
             self.candidates.clear();
-            lane.addresses.list(&mut self.candidates);
+            let by = resolve_budget(Instant::now(), deadline, self.punch.is_some());
+            lane.addresses.list(&mut self.candidates, by).await;
             if self.punch.is_some() {
                 self.candidates
                     .retain(|a| candidate_is_local(*a) || !self.failed.contains(a));

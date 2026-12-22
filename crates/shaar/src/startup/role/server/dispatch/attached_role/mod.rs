@@ -4,8 +4,9 @@
 //! runs a punch desk, the role claims the link of its peer on it and punches over that
 //! (PDN-2). Where the Server holds a Yggdrasil payload endpoint, the role claims the
 //! payload binding of its peer and stands by over it, only while the native path is missing
-//! (PDN-3). A lane built without addresses, its record lookup having answered none, looks the
-//! record up again as its native attempts go on. The role builds no composition, endpoint,
+//! (PDN-3). A lane whose record lookup still runs, or answered none, dials that standby beside
+//! its first native attempt; after an answer of none it looks the record up again as its
+//! native attempts go on. The role builds no composition, endpoint,
 //! Mainline node, mapping keeper, registration of its own or relay reservation, and runs no
 //! birthday trial.
 
@@ -63,7 +64,7 @@ pub(crate) struct AttachedRole {
 impl AttachedRole {
     /// Takes the ONE attach guard, keeps the pre-built dial and the composition handle and
     /// claims the peer's punch link and payload binding.
-    pub(crate) fn new(stack: AttachedStack, peer: PeerKey, addresses: Vec<SocketAddr>) -> Self {
+    pub(crate) fn new(stack: AttachedStack, peer: PeerKey, addresses: LaneAddresses) -> Self {
         let AttachedStack {
             gate,
             dial,
@@ -79,7 +80,7 @@ impl AttachedRole {
             dial,
             resources,
             peer,
-            addresses: addresses.into(),
+            addresses,
             turn,
             claim: desk.map(|desk| desk.claim(peer)),
             standby: standby.map(|dial| (dial.claim(peer.to_iroh()), dial)),
@@ -90,7 +91,9 @@ impl AttachedRole {
     /// standby owner, which finds, watches and re-dials the native path for the life of the
     /// lane; each open answers a stream on the active route with its path kind, or the typed
     /// forwarding error, which is never fatal to the role. With a standby, the fallback is
-    /// dialed only once a native attempt has failed or the native link is lost.
+    /// dialed only once a native attempt has failed or the native link is lost; while no
+    /// address is known it is dialed at once, and carries payload once the first native
+    /// attempt has ended.
     /// cancel-safe: NO — an in-flight dial or open is abandoned on drop.
     pub(crate) async fn run(
         self,
@@ -111,6 +114,7 @@ impl AttachedRole {
         let (report, refusals) = watch::channel(None);
         let (known, lookups) = (addresses.clone(), resources.clone());
         let build = move || {
+            let early = addresses.is_missing();
             let lane = LaneDial {
                 addresses: addresses.clone(),
                 refusals: report.clone(),
@@ -124,9 +128,10 @@ impl AttachedRole {
                 None => (None, Mode::Signal),
             };
             let ygg = LaneYgg::new(ygg, peer, report.clone());
-            StandbyOwner::new(native, ygg, mode, PolicyConfig::default())
+            let owner = StandbyOwner::new(native, ygg, mode, PolicyConfig::default())
                 .expect("the default path policy is valid")
-                .on_demand()
+                .on_demand();
+            if early { owner.before_native() } else { owner }
         };
         let finding = async {
             known

@@ -103,6 +103,10 @@ where
     on_demand: bool,
     /// The last native attempt failed, or the native link was lost.
     native_missing: bool,
+    /// The first native attempt has not ended: the policy is not told of the fallback yet.
+    hold: bool,
+    /// A fallback link came up while held.
+    untold: bool,
     /// One slot: the policy has already expired an older unstarted attempt.
     native_cmd: Option<Cmd>,
     /// The policy reported the native budget spent; cleared only after a stable hold.
@@ -141,6 +145,8 @@ where
             standby: mode == Mode::Standby,
             on_demand: false,
             native_missing: false,
+            hold: false,
+            untold: false,
             native_cmd: None,
             native_exhausted: false,
             ready_seen: false,
@@ -157,6 +163,15 @@ where
     /// it once the native path carries payload again. Consumers' leases are not revoked.
     pub(crate) fn on_demand(mut self) -> Self {
         self.on_demand = true;
+        self
+    }
+
+    /// For an on-demand owner that knows no address yet: the fallback is dialed beside the
+    /// first native attempt, and carries payload only once that attempt has ended, so that a
+    /// native path that answers it comes first.
+    pub(crate) fn before_native(mut self) -> Self {
+        self.native_missing = true;
+        self.hold = true;
         self
     }
 

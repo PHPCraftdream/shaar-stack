@@ -86,6 +86,18 @@ where
         Ok(())
     }
 
+    /// Tells the policy of a fallback link that was held back, after the end of the first
+    /// native attempt was told.
+    fn tell_held(&mut self) -> Result<(), StandbyError> {
+        if !self.hold && std::mem::take(&mut self.untold) && self.fallback.link.is_some() {
+            self.step(Event::BackupReady {
+                backup: BackupId::YGGDRASIL,
+                generation: self.fallback.generation,
+            })?;
+        }
+        Ok(())
+    }
+
     /// Lets an on-demand fallback go once the native path carries payload: its dial or loss
     /// watch is cancelled, then its link is dropped and the policy is told.
     fn release_fallback(&mut self) -> Result<(), StandbyError> {
@@ -118,6 +130,7 @@ where
                     || !self.policy.accepts_attempt(cmd.attempt, self.millis(now))
                 {
                     self.native_missing = true;
+                    self.hold = false;
                     return Some(cmd.attempt);
                 }
                 #[cfg(test)]
@@ -171,6 +184,7 @@ where
             .accepts_attempt(attempt, self.millis(Instant::now()));
         // An install clears it; a cancelled task tells nothing.
         if !matches!(outcome, Outcome::Cancelled) {
+            self.hold = false;
             self.native_missing = !matches!(outcome, Outcome::Dialed(Ok(_)) if accepted);
         }
         match outcome {
@@ -223,6 +237,10 @@ where
                 let generation = self.fallback.install(link);
                 *failed_seen = false;
                 self.fallback.pause_until = None;
+                self.untold = self.hold;
+                if self.hold {
+                    return Event::Tick;
+                }
                 Event::BackupReady {
                     backup: BackupId::YGGDRASIL,
                     generation,
@@ -282,6 +300,7 @@ where
         let mut event = Event::Tick;
         loop {
             self.step(event)?;
+            self.tell_held()?;
             self.release_fallback()?;
             observe(self.route_id().is_some());
             if let Some(attempt) = self.start_work(Instant::now()) {

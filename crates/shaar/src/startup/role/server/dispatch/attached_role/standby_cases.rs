@@ -14,6 +14,11 @@ use super::*;
 /// The session limit of every Server here.
 const LIMIT: usize = 8;
 
+/// The bound of a wait that a close frame ends. A lost one leaves it to the idle timeout of
+/// a Yggdrasil session, about 30 s, so the bound is above it; a large transfer of a debug
+/// build has it too.
+const LONG: Duration = WAIT.saturating_mul(3);
+
 /// The seeds of this file alone: an Yggdrasil key is used once in the test process.
 fn seed(tag: u8) -> [u8; 32] {
     let mut seed = [tag; 32];
@@ -141,7 +146,7 @@ async fn until(what: &str, holds: impl Fn() -> bool) {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     };
-    timeout(WAIT, held).await.expect(what);
+    timeout(LONG, held).await.expect(what);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -347,7 +352,7 @@ async fn denied(dial: &YggDial, peer: PeerKey) {
         .await
         .expect("the denial answers within the bound");
     let error = match dialed {
-        Ok(session) => timeout(WAIT, session.closed())
+        Ok(session) => timeout(LONG, session.closed())
             .await
             .expect("the denial closes the session"),
         Err(error) => error,
@@ -451,7 +456,7 @@ async fn a_removal_with_its_sessions_is_read_as_denied_and_closes_dialed_session
             served(&session, key_a).await;
             // B removes A: the close reaches A before B lets the binding go.
             table_b.remove(key_a, true).expect("A is removed");
-            let error = timeout(WAIT, session.closed())
+            let error = timeout(LONG, session.closed())
                 .await
                 .expect("the close arrives");
             assert_eq!(error, NetworkError::AccessDenied);
@@ -462,7 +467,7 @@ async fn a_removal_with_its_sessions_is_read_as_denied_and_closes_dialed_session
             let session = connected(&dial_a, key_b).await;
             served(&session, key_a).await;
             table_a.remove(key_b, true).expect("B is removed");
-            timeout(WAIT, session.closed())
+            timeout(LONG, session.closed())
                 .await
                 .expect("the dialed session is closed");
             drop(session);
@@ -626,7 +631,7 @@ async fn a_finished_stream_dropped_on_a_replaced_standby_still_arrives_whole() {
                 held.shutdown().await.expect("request finish");
                 drop(held);
             };
-            timeout(WAIT, written)
+            timeout(LONG, written)
                 .await
                 .expect("the payload is written");
             let whole = async {
@@ -638,7 +643,7 @@ async fn a_finished_stream_dropped_on_a_replaced_standby_still_arrives_whole() {
                     }
                 }
             };
-            let request = timeout(WAIT, whole).await.expect("the payload arrives");
+            let request = timeout(LONG, whole).await.expect("the payload arrives");
             assert!(request == payload, "an exact payload");
             until("the standby is let go", || {
                 a.slots.available_permits() == LIMIT - 1

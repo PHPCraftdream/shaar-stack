@@ -105,32 +105,53 @@ impl NativePort for NativeDial {
     }
 }
 
-/// The candidate addresses of a lane: those of its one record lookup or, for a lane built
-/// without any, those that a later lookup finds. Clones share them.
+/// The candidate addresses of a lane: those of its record lookup, awaited by the first native
+/// attempts while it still runs, or, for a lane whose lookup found none, those that a later
+/// lookup finds. Clones share them.
 #[derive(Clone)]
 pub(crate) struct LaneAddresses {
-    known: tokio::sync::watch::Sender<Arc<[SocketAddr]>>,
+    /// `None` while the lane's first lookup runs.
+    known: tokio::sync::watch::Sender<Option<Arc<[SocketAddr]>>>,
     /// A native attempt found none and asks for a lookup.
     wanted: Arc<tokio::sync::Notify>,
 }
 
 impl From<Vec<SocketAddr>> for LaneAddresses {
     fn from(addresses: Vec<SocketAddr>) -> Self {
-        Self {
-            known: tokio::sync::watch::Sender::new(addresses.into()),
-            wanted: Arc::default(),
-        }
+        let lane = Self::looking();
+        lane.found(addresses);
+        lane
     }
 }
 
 impl LaneAddresses {
-    /// Adds the known addresses to `candidates`; with none known, asks for a lookup.
-    pub(crate) fn list(&self, candidates: &mut Vec<SocketAddr>) {
-        let known = self.known.borrow();
-        if known.is_empty() {
-            self.wanted.notify_one();
+    /// Those of a lane that is built while its record lookup still runs.
+    pub(crate) fn looking() -> Self {
+        Self {
+            known: tokio::sync::watch::Sender::new(None),
+            wanted: Arc::default(),
         }
-        candidates.extend_from_slice(&known);
+    }
+
+    /// Takes the answer of a lookup, empty for one that found nothing.
+    pub(crate) fn found(&self, addresses: Vec<SocketAddr>) {
+        self.known.send_replace(Some(addresses.into()));
+    }
+
+    /// Whether no address is known, not yet or not at all.
+    pub(crate) fn is_missing(&self) -> bool {
+        self.known.borrow().as_ref().is_none_or(|a| a.is_empty())
+    }
+
+    /// Adds the known addresses to `candidates`, waiting until `budget` for a first lookup
+    /// that still runs; with none, asks for another lookup.
+    pub(crate) async fn list(&self, candidates: &mut Vec<SocketAddr>, budget: Instant) {
+        let mut answer = self.known.subscribe();
+        let _ = timeout_at(budget, answer.wait_for(Option::is_some)).await;
+        match self.known.borrow().as_deref() {
+            None | Some([]) => self.wanted.notify_one(),
+            Some(known) => candidates.extend_from_slice(known),
+        }
     }
 
     /// Runs the lookups that attempts ask for, one at a time and each only `pause` after the
@@ -140,11 +161,13 @@ impl LaneAddresses {
     where
         F: std::future::Future<Output = Option<Vec<SocketAddr>>>,
     {
-        while self.known.borrow().is_empty() {
+        while self.is_missing() {
             tokio::time::sleep(pause).await;
             self.wanted.notified().await;
-            if let Some(found) = lookup().await {
-                self.known.send_replace(found.into());
+            if self.is_missing()
+                && let Some(found) = lookup().await
+            {
+                self.found(found);
             }
         }
     }
