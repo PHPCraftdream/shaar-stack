@@ -578,9 +578,11 @@ Under the owner decision of 2026-12-21 ("Нужно проверить"), the pr
 
 **Open points for the owner.** (1) The calibration namespace: the `chain` group does not instantiate it and reuses its slot for inner router R1; correction wanted if the control must run in every group. (2) The follow-up status of `chain-loss`: resolved on 2026-12-21; the owner decided the privileged case must be proved and `chain-loss-refused-signal` is in the `chain` group. (3) True silence (`none`) instead of a fake refusal for the silent outer hop: the honest mechanism is chosen; confirmation wanted.
 
-## Peer group (amendment, proposed and reviewed 2026-12-22; not run)
+## Peer group (amendment, proposed and reviewed 2026-12-22; first case passed)
 
-Nothing in this section has been executed. It adds one dispatch group, `peer`, that proves the key-only lane of an SDK `Peer` through two NATs. North-star steps: 2 (the key only), 4 (punch with direct QUIC data) and 6 (allowlist). The same disposable runner, tools, cleanup controls, evidence rules and bounds apply, with no public peer.
+Run 51088639906 on `e1dcf92c` (2026-12-22, fork, dispatched under the standing permission of 2026-12-16):
+`peer-added-signal` and the three cleanup controls passed, inside the bounds below. It is the first punch of
+an SDK `Peer` lane through two NATs of the fixture; it says nothing about a real network. This section adds one dispatch group, `peer`, that proves the key-only lane of an SDK `Peer` through two NATs. North-star steps: 2 (the key only), 4 (punch with direct QUIC data) and 6 (allowlist). The same disposable runner, tools, cleanup controls, evidence rules and bounds apply, with no public peer.
 
 **Exception to "normal binaries", this group only.** Both ends of the product case are `shaar-peer-probe` (`crates/shaar/probes/peer.rs`): a CI-built, non-test program on the public SDK only, behind the feature `peer-probe` of package `shaar`, built from the same source and lock, with `shaar-native-gate` OFF (checked on its own build) and recorded in the product manifest. It reads `DIAL`, `ALLOW` and `STOP` lines on stdin and prints one result line per `DIAL` and `ALLOW`, without keys, addresses or error text. The three cleanup controls stay on the normal Server and Client.
 
