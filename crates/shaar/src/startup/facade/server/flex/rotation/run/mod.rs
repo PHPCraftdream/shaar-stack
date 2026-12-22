@@ -1,5 +1,6 @@
-//! The journal of the selective rotations of an application and the pure state
-//! machine over it (FLEX-L8a): no file, clock, randomness or secret.
+//! The journal of the selective rotations of an application: the pure state
+//! machine over it (FLEX-L8a), its file and its single owner task (FLEX-L8b).
+//! The record and the state machine use no file, clock, randomness or secret.
 //!
 //! A contact goes `planned -> offered | cancelled`, `offered -> moved |
 //! cancelled | cut` and `moved -> cut`; `cancelled` and `cut` are final. Every
@@ -14,9 +15,11 @@
 
 #![cfg_attr(
     not(test),
-    expect(dead_code, reason = "the L8b executor does not use the journal yet")
+    expect(dead_code, reason = "the L8c host does not use the journal yet")
 )]
 
+mod file;
+mod owner;
 mod record;
 #[cfg(test)]
 mod tests;
@@ -339,7 +342,8 @@ impl Journal {
 
     /// Drops a finished rotation with its moved and cut entries, so the journal
     /// no longer restores or refuses them. An unknown id changes nothing, so a
-    /// repeat is harmless.
+    /// repeat is harmless. A cut key leaves `cuts` here: the application must
+    /// drop it from its own contact list first.
     pub(crate) fn forget(&self, id: RotationId, now: u64) -> Result<Self, JournalError> {
         if self.is_finished(id, now) == Some(false) {
             return Err(JournalError::Unfinished);
@@ -354,6 +358,19 @@ impl Journal {
         self.rotations
             .get(&id)
             .map(|rotation| rotation.finished(now))
+    }
+
+    /// The hard-cut contacts of `source`, each once: a contact has one entry that
+    /// is not cancelled. `restore` omits them, so before the source starts the
+    /// host (FLEX-L8c) must remove these keys from its allowed keys.
+    pub(crate) fn cuts(&self, source: PeerKey) -> Vec<PeerKey> {
+        self.rotations
+            .values()
+            .filter(|rotation| rotation.source == source)
+            .flat_map(Rotation::members)
+            .filter(|&(_, _, state)| state == MemberState::Cut)
+            .map(|(_, contact, _)| contact)
+            .collect()
     }
 
     /// The offered and moved contacts of `source`, each once, as the Server

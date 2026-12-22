@@ -38,6 +38,7 @@ pub use provision::{
     resolve_data_dir, role_dir, set_config_network, set_config_value, unset_config_key,
     write_replacing,
 };
+pub(crate) use store::open_private_new;
 pub use store::seal::{Cost as KeyCost, DEFAULT_COST as DEFAULT_KEY_COST};
 pub use store::share::ShareCodeError;
 
