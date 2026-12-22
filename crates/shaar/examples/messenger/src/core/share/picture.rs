@@ -97,10 +97,17 @@ fn decode(file: &[u8]) -> Result<(usize, usize, Vec<u8>), PictureError> {
         .map_err(|_| PictureError::NotAPicture)?;
     let gray: Vec<u8> = match frame.color_type {
         ColorType::Grayscale => pixels,
-        ColorType::GrayscaleAlpha => pixels.chunks_exact(2).map(|p| over(p[0], p[1])).collect(),
-        ColorType::Rgb => pixels.chunks_exact(3).map(luma).collect(),
+        ColorType::GrayscaleAlpha => pixels
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|p| over(p[0], p[1]))
+            .collect(),
+        ColorType::Rgb => pixels.as_chunks::<3>().0.iter().map(|p| luma(p)).collect(),
         ColorType::Rgba => pixels
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|p| over(luma(p), p[3]))
             .collect(),
         ColorType::Indexed => return Err(PictureError::NotAPicture),
