@@ -53,6 +53,7 @@ use tokio::task::JoinHandle;
 
 use super::Server;
 use super::attached::AttachedClient;
+pub use super::lane::PeerError;
 use super::lane::{
     Claim, LANE_QUEUE, Lane, LaneClient, LaneHandle, Lanes, peer_down, run_lane, start_client,
 };
@@ -74,43 +75,6 @@ pub const MAX_PEERS: usize = 16;
 /// holds at most one connection, so a sweep over many contacts leaves the connections of
 /// the Server's endpoint to its sessions.
 const ROTATION_REQUESTS: usize = 4;
-
-/// Why a [`Peer`] refused a connect or could not resolve a key.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PeerError {
-    /// A Direct Peer has no Mainline lookup for [`Peer::resolve`].
-    NotComposed,
-    /// The looked-up key has no published address record.
-    NotFound,
-    /// The address record lookup ended without an answer.
-    LookupFailed,
-    /// The destination peer could not be reached by this open.
-    PeerDown,
-    /// The Peer already holds [`MAX_PEERS`] distinct destination Clients.
-    LimitReached {
-        /// The bound that was reached; always [`MAX_PEERS`].
-        limit: usize,
-    },
-}
-
-impl fmt::Display for PeerError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::NotComposed => f.write_str("a Direct Peer has no Mainline lookup"),
-            Self::NotFound => f.write_str("no address record was found for the key"),
-            Self::LookupFailed => f.write_str("the address record lookup failed"),
-            Self::PeerDown => f.write_str("the destination peer could not be reached"),
-            Self::LimitReached { limit } => {
-                write!(
-                    f,
-                    "the Peer holds at most {limit} distinct destination Clients"
-                )
-            }
-        }
-    }
-}
-
-impl std::error::Error for PeerError {}
 
 /// One destination: the Server's key and, for a Direct target, its reachable
 /// native address. A key-only target has no stored address; a composed Peer
@@ -444,7 +408,7 @@ impl Peer {
         key: PeerKey,
         fresh: bool,
     ) -> Result<Vec<SocketAddr>, SdkError> {
-        if self.stopping.load(Ordering::SeqCst) {
+        if self.stop_asked() {
             return Err(SdkError::Closed);
         }
         if self.direct {
@@ -488,7 +452,7 @@ impl Peer {
         &self,
         target: PeerTarget,
     ) -> Result<Route, SdkError> {
-        if self.stopping.load(Ordering::SeqCst) {
+        if self.stop_asked() {
             return Err(SdkError::Closed);
         }
         if let Some(address) = target.address() {
@@ -607,15 +571,20 @@ impl Peer {
     async fn build_lane_client(&self, target: PeerTarget) -> Result<LaneClient, SdkError> {
         match target.address() {
             Some(address) => Ok(LaneClient::Direct(
-                start_client(&self.identity, target.key(), address)
-                    .await
-                    .map_err(|error| {
-                        if peer_down(&error) {
-                            SdkError::Peer(PeerError::PeerDown)
-                        } else {
-                            error
-                        }
-                    })?,
+                start_client(
+                    &self.identity,
+                    target.key(),
+                    address,
+                    self.server_stop.clone(),
+                )
+                .await
+                .map_err(|error| {
+                    if peer_down(&error) {
+                        SdkError::Peer(PeerError::PeerDown)
+                    } else {
+                        error
+                    }
+                })?,
             )),
             None => {
                 let addresses = self.resolve_addresses(target.key(), true).await?;

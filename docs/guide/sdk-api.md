@@ -552,15 +552,26 @@ destination's lane resolves the key's published record once through the Peer's o
 composition (one absolute lookup deadline of 30 s) and dials the record's native candidate
 addresses through the live Server's native stack. The attached Client role uses the Client's
 native dial: public addresses first, the next one started 250 ms after a silent one, 1 s for a
-private or local address, 3 s per attempt, up to 6 attempts with a backoff of 500 ms to 4 s, all
-under one 20 s total bound per open. The lane never looks the record up again. It keeps the
-session it found, watches it and dials a lost path again; once the attempts are spent it stops
-until the next open. That leg has no key-directed punching, relay negotiation or Yggdrasil
-standby; its dial and open failures stay `SdkError::Forward(..)`: a denial is
-`ForwardError::AccessDenied` and a full pool `Capacity`, both at once; a peer that does not
-answer is `PathUnavailable` when the attempts are spent, or `Deadline` when the 20 s end first
-(a key mismatch at the dialed address is one of these). A refusal that shows up only as a
-failed native path is also `PathUnavailable`. A stopped Peer, a Server that has ended, a
+private or local address, 3 s per attempt, up to 6 attempts with a backoff of 500 ms to 4 s. The
+lane never looks the record up again. It keeps the session it found, watches it and dials a lost
+path again; once the attempts are spent, or after a refusal, it dials no more until the next open.
+
+The 20 s bound of an open covers only the wait for a route, that is for a direct session to the
+destination. It does not cover the record lookup of the first open (30 s), the wait behind earlier
+opens in the lane's queue, or the setup of the stream on the session found (which has its own
+bound). A caller that needs one total bound sets its own timeout around `connect`.
+
+One dial of a lane holds one session slot of the Server's pool of 32, however many addresses it
+tries, so 16 lanes dialing for the first time take half of the pool and leave the rest to inbound
+sessions. A stream keeps its session: a lane holds the session of its last stream and one
+superseded session (whose paths were lost) while they are open, and releases each as soon as it
+ends. Those held sessions come on top of the slot of a dial.
+
+That leg has no key-directed punching, relay negotiation or Yggdrasil standby; its dial and open
+failures stay `SdkError::Forward(..)`: a denial is `ForwardError::AccessDenied` and a full pool
+`Capacity`, both at once; a peer that does not answer is `PathUnavailable` when the attempts are
+spent, or `Deadline` when the 20 s end first (a key mismatch at the dialed address is one of
+these). A stopped Peer, a Server that has ended, a
 missing attach stack, or an attached lane whose role ended answers `SdkError::Closed`. The
 role's operator lines go to the Server's `LogSink`, labelled `shaar-client`. While the attached role
 lives it holds one attach guard on
@@ -598,8 +609,9 @@ are joined but not surfaced, except that a destination control task that panicke
 
 A stop requested through `peer.server_control().request_stop()` ends every destination lane,
 Direct and key-only, as `Peer::request_stop` does: pending and later opens answer
-`SdkError::Closed` and the lanes' streams are cut, so the Server's close does not wait out the
-bound of an attached lane. Call `wait()` to observe the outcome.
+`SdkError::Closed`, also one whose Direct lane is still starting, the lanes' streams are cut and
+rotation requests are refused, so the Server's close does not wait out the bound of an attached
+lane. Call `wait()` to observe the outcome.
 
 Dropping a `Peer` without `request_stop()` and `wait()` still winds the stack down: the
 dropped `RunningServer` sends its best-effort stop signal, each lane's stop sender goes

@@ -4,6 +4,7 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use iroh_base::PublicKey;
 use tokio::time::{Instant, timeout_at};
@@ -12,18 +13,23 @@ use crate::identity::PeerKey;
 use crate::native_discovery::runtime::owner::RuntimeError;
 use crate::network::observe::{ResolveObservation, RoutePath, client_route, elapsed_ms, emit};
 use crate::network::{
-    ForwardError, ForwardStats, LocalForward, NativeDial, NetworkError, ProbeHandle, Session,
-    SignaledEndpoint, YggEndpoint,
+    DialSlot, ForwardError, ForwardStats, LocalForward, NativeDial, NetworkError, ProbeHandle,
+    Session, SignaledEndpoint, YggEndpoint,
 };
 use crate::path::{DialError, Dialer, PathKind, Route, StandbyError, StandbyOwner};
 
 /// The native socket a `NativeDialer` works over: the Client's own endpoint, or the dial
 /// handle that a live Server lends to its attached role, which has no signaling carrier.
 pub(crate) trait NativePort: Clone + 'static {
+    /// What the candidates of one dial share of the admission pool.
+    type Slot: Clone + 'static;
+    /// Reserves that share before the first candidate starts.
+    fn reserve(&self) -> Result<Self::Slot, NetworkError>;
     /// One native connect to `peer` at `address`.
     /// cancel-safe: NO — the endpoint's outbound contract is inherited.
     async fn dial_native(
         &self,
+        slot: &Self::Slot,
         peer: PublicKey,
         address: SocketAddr,
     ) -> Result<Session, NetworkError>;
@@ -36,8 +42,16 @@ pub(crate) trait NativePort: Clone + 'static {
 }
 
 impl NativePort for Arc<SignaledEndpoint> {
+    /// Nothing is shared: every candidate of the Client takes its own slot, as before.
+    type Slot = ();
+
+    fn reserve(&self) -> Result<(), NetworkError> {
+        Ok(())
+    }
+
     async fn dial_native(
         &self,
+        _slot: &(),
         peer: PublicKey,
         address: SocketAddr,
     ) -> Result<Session, NetworkError> {
@@ -58,12 +72,19 @@ impl NativePort for Arc<SignaledEndpoint> {
 }
 
 impl NativePort for NativeDial {
+    type Slot = DialSlot;
+
+    fn reserve(&self) -> Result<DialSlot, NetworkError> {
+        NativeDial::reserve(self)
+    }
+
     async fn dial_native(
         &self,
+        slot: &DialSlot,
         peer: PublicKey,
         address: SocketAddr,
     ) -> Result<Session, NetworkError> {
-        self.dial(PeerKey::from_iroh(peer), address).await
+        self.dial_in(slot, PeerKey::from_iroh(peer), address).await
     }
 
     fn probes(&self) -> ProbeHandle {
@@ -84,19 +105,59 @@ impl NativePort for NativeDial {
 pub(crate) struct LaneDial {
     pub(crate) addresses: Arc<[SocketAddr]>,
     pub(crate) refusals: tokio::sync::watch::Sender<Option<NetworkError>>,
+    /// The peer ended a link of this dialer with its access denial: it dials no more.
+    pub(crate) denied: bool,
 }
 
-/// Tells the attached role a refusal that a retry cannot help: the peer denied the key, the
-/// admission pool is full or the endpoint is closed.
-pub(crate) fn note_refusal(
-    refusals: &tokio::sync::watch::Sender<Option<NetworkError>>,
-    error: NetworkError,
-) {
-    if matches!(
-        error,
-        NetworkError::AccessDenied | NetworkError::Capacity | NetworkError::Closed
-    ) {
-        refusals.send_replace(Some(error));
+impl LaneDial {
+    /// Tells the role at once what no later candidate or attempt can help.
+    pub(crate) fn tell(&self, error: NetworkError) {
+        self.refusals.send_replace(Some(error));
+    }
+
+    /// A lost link that the peer ended with its access denial.
+    pub(crate) fn lost(&mut self, link: &Session) {
+        if link.is_denied() {
+            self.denied = true;
+            self.tell(NetworkError::AccessDenied);
+        }
+    }
+
+    /// The refusals of one candidate phase.
+    pub(crate) fn phase(&self) -> PhaseRefusals {
+        PhaseRefusals {
+            refusals: self.refusals.clone(),
+            full: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+/// The refusals of the candidates of one attempt: a denial and a closed endpoint are told at
+/// once, a full pool only after every candidate ended without a session, since one of the
+/// others may still connect.
+#[derive(Clone)]
+pub(crate) struct PhaseRefusals {
+    refusals: tokio::sync::watch::Sender<Option<NetworkError>>,
+    full: Arc<AtomicBool>,
+}
+
+impl PhaseRefusals {
+    /// The failure of one candidate.
+    pub(crate) fn candidate(&self, error: NetworkError) {
+        match error {
+            NetworkError::AccessDenied | NetworkError::Closed => {
+                self.refusals.send_replace(Some(error));
+            }
+            NetworkError::Capacity => self.full.store(true, Ordering::Release),
+            _ => {}
+        }
+    }
+
+    /// The end of the candidate list.
+    pub(crate) fn ended(&self, connected: bool) {
+        if !connected && self.full.load(Ordering::Acquire) {
+            self.refusals.send_replace(Some(NetworkError::Capacity));
+        }
     }
 }
 

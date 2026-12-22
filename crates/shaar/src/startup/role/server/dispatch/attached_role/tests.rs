@@ -28,7 +28,9 @@ struct World {
     dials: watch::Sender<u32>,
     closes: watch::Sender<u32>,
     /// Every link numbered up to this one has closed.
-    cut: Cell<u32>,
+    cut: watch::Sender<u32>,
+    /// Every closed link numbered up to this one was denied by the peer.
+    denied: Cell<u32>,
     /// Every link numbered up to this one has no path left.
     lost: watch::Sender<u32>,
     refusals: watch::Sender<Option<NetworkError>>,
@@ -43,7 +45,8 @@ impl World {
             live_links: Cell::new(0),
             dials: watch::channel(0).0,
             closes: watch::channel(0).0,
-            cut: Cell::new(0),
+            cut: watch::channel(0).0,
+            denied: Cell::new(0),
             lost: watch::channel(0).0,
             refusals: watch::channel(None).0,
         })
@@ -64,8 +67,14 @@ impl World {
 
     /// Every connection closes.
     fn cut_links(&self) {
-        self.cut.set(self.dials());
+        self.cut.send_replace(self.dials());
         self.lose_paths();
+    }
+
+    /// The peer closes every connection with its access denial.
+    fn deny_links(&self) {
+        self.denied.set(self.dials());
+        self.cut_links();
     }
 }
 
@@ -81,11 +90,22 @@ impl Drop for FakeLink {
     }
 }
 
-impl LaneLink<u32> for FakeLink {
+impl LaneLink for FakeLink {
     fn is_open(&self) -> bool {
-        self.number > self.world.cut.get()
+        self.number > *self.world.cut.borrow()
     }
 
+    fn is_denied(&self) -> bool {
+        self.number <= self.world.denied.get()
+    }
+
+    async fn ended(&self) {
+        let mut cut = self.world.cut.subscribe();
+        let _ = cut.wait_for(|cut| *cut >= self.number).await;
+    }
+}
+
+impl LaneStream<u32> for FakeLink {
     async fn open(&self) -> Result<u32, ForwardError> {
         match self.world.refuse_open.get() {
             Some(error) => {
@@ -125,6 +145,12 @@ impl Dialer for FakeDialer {
     async fn lost(&mut self, link: &FakeLink) {
         let mut lost = self.0.lost.subscribe();
         let _ = lost.wait_for(|lost| *lost >= link.number).await;
+        // As the real dialer does (`LaneDial::lost`).
+        if link.is_denied() {
+            self.0
+                .refusals
+                .send_replace(Some(NetworkError::AccessDenied));
+        }
     }
 
     async fn close(&mut self) -> Result<(), DialError> {
@@ -205,25 +231,124 @@ async fn opens_share_one_link_and_a_lost_link_is_dialed_again_by_the_next_open()
     assert_eq!(world.live_links.get(), 0, "the stop released the link");
 }
 
+/// Waits until the fake has dialed `count` times.
+async fn dialed(world: &World, count: u32) {
+    let mut dials = world.dials.subscribe();
+    dials
+        .wait_for(|dials| *dials == count)
+        .await
+        .expect("the lane dials");
+}
+
 #[tokio::test(start_paused = true)]
-async fn an_open_session_without_paths_is_kept_until_a_newer_one_serves() {
+async fn a_session_without_paths_is_kept_for_its_streams_until_it_ends() {
     let world = World::new(Next::Link);
     let script = Rc::clone(&world);
     with_lane(&world, |opens, stop| async move {
         assert_eq!(open(&opens).await, Ok((1, PathKind::Native)));
         script.lose_paths();
-        let mut dials = script.dials.subscribe();
-        dials
-            .wait_for(|dials| *dials == 2)
-            .await
-            .expect("the lost path is dialed again");
+        dialed(&script, 2).await;
         assert_eq!(script.live_links.get(), 2, "the stream's session stays");
         assert_eq!(open(&opens).await, Ok((2, PathKind::Native)));
+        assert_eq!(
+            script.live_links.get(),
+            2,
+            "a newer stream cuts no older one"
+        );
+        // The older connection ends; the idle lane releases its session. Under paused time the
+        // sleep ends only once the lane has nothing left to do.
+        script.cut.send_replace(1);
+        tokio::time::sleep(Duration::from_millis(1)).await;
         assert_eq!(script.live_links.get(), 1);
         Some(stop)
     })
     .await;
     assert_eq!(world.live_links.get(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_idle_lane_holds_one_session_after_a_loss_and_a_redial() {
+    let world = World::new(Next::Link);
+    let script = Rc::clone(&world);
+    with_lane(&world, |opens, stop| async move {
+        assert_eq!(open(&opens).await, Ok((1, PathKind::Native)));
+        script.cut_links();
+        dialed(&script, 2).await;
+        assert_eq!(script.live_links.get(), 1, "the ended session was released");
+        Some(stop)
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lane_keeps_no_more_than_two_sessions() {
+    let world = World::new(Next::Link);
+    let script = Rc::clone(&world);
+    with_lane(&world, |opens, stop| async move {
+        assert_eq!(open(&opens).await, Ok((1, PathKind::Native)));
+        for number in 2..=3 {
+            script.lose_paths();
+            dialed(&script, number).await;
+            assert_eq!(open(&opens).await, Ok((number, PathKind::Native)));
+            assert_eq!(script.live_links.get(), 2);
+        }
+        Some(stop)
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_denial_of_a_served_session_drops_the_owner_and_nothing_redials() {
+    let world = World::new(Next::Link);
+    let script = Rc::clone(&world);
+    with_lane(&world, |opens, stop| async move {
+        assert_eq!(open(&opens).await, Ok((1, PathKind::Native)));
+        script.deny_links();
+        // Virtual time, long past every backoff: a kept owner would have dialed.
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!((script.dials(), script.closes()), (1, 1));
+        assert_eq!(script.live_links.get(), 0);
+        assert_eq!(open(&opens).await, Ok((2, PathKind::Native)));
+        Some(stop)
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_denial_of_an_unserved_redial_drops_the_owner_and_nothing_redials() {
+    let world = World::new(Next::Link);
+    let script = Rc::clone(&world);
+    with_lane(&world, |opens, stop| async move {
+        assert_eq!(open(&opens).await, Ok((1, PathKind::Native)));
+        script.lose_paths();
+        dialed(&script, 2).await;
+        // Only the dialer learns of this one: no held session has ended.
+        script.denied.set(2);
+        script.lose_paths();
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!((script.dials(), script.closes()), (2, 1));
+        Some(stop)
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_background_dial_that_is_refused_is_not_repeated_before_the_next_open() {
+    for refusal in [NetworkError::AccessDenied, NetworkError::Capacity] {
+        let world = World::new(Next::Link);
+        let script = Rc::clone(&world);
+        with_lane(&world, |opens, stop| async move {
+            assert_eq!(open(&opens).await, Ok((1, PathKind::Native)));
+            script.next.set(Next::Refuse(refusal));
+            script.cut_links();
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            assert_eq!((script.dials(), script.closes()), (2, 1), "{refusal:?}");
+            script.next.set(Next::Link);
+            assert_eq!(open(&opens).await, Ok((3, PathKind::Native)));
+            Some(stop)
+        })
+        .await;
+    }
 }
 
 #[tokio::test(start_paused = true)]

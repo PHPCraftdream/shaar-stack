@@ -13,7 +13,7 @@ use crate::identity::{Identity, PeerKey};
 
 use super::{
     ALPN, AdmissionPermit, AdmissionSlots, CONTROL_ALPN, CONTROL_CONNECTIONS, ControlContext,
-    ControlPort, FailureKind, NetworkError, Offer, OfferFailure, STREAM_LIMIT,
+    ControlPort, DialSlot, FailureKind, NetworkError, Offer, OfferFailure, STREAM_LIMIT,
     STREAM_TRANSPORT_LIMIT, Session, signaling::ProbeHandle,
 };
 
@@ -555,7 +555,7 @@ pub(in crate::network) fn admit_slot(
     Ok(permit)
 }
 
-/// One outbound route shared by [`Endpoint::connect`] and the dial handle.
+/// One outbound route of [`Endpoint::connect`], under a slot of its own.
 /// cancel-safe: NO — a cancelled handshake is abandoned, not replayed.
 pub(in crate::network) async fn dial_route(
     inner: &iroh::Endpoint,
@@ -585,6 +585,60 @@ pub(in crate::network) async fn dial_route(
         .map_err(|_| NetworkError::Deadline)?
 }
 
+/// One candidate of a dial handle: [`dial_route`] under the slot that the candidates of the
+/// dial share. The checks and the path setup come before the session takes the slot, so a
+/// candidate that fails leaves it to the others, and a denial that surfaces during the path
+/// setup stays a denial.
+/// cancel-safe: NO — a cancelled handshake is abandoned, not replayed.
+pub(in crate::network) async fn dial_reserved(
+    inner: &iroh::Endpoint,
+    slots: &AdmissionSlots,
+    custom: Option<&Arc<SignalingTransport>>,
+    slot: &DialSlot,
+    peer: PeerKey,
+    address: SocketAddr,
+) -> Result<Session, NetworkError> {
+    let peer = peer.to_iroh();
+    let remote = EndpointAddr::from_parts(peer, [TransportAddr::Ip(address)]);
+    let connect = async {
+        let connection = inner
+            .connect(remote, ALPN)
+            .await
+            .map_err(NetworkError::from_connect)?;
+        check_remote(custom, &connection, &IncomingAddr::Ip(address), &peer)?;
+        if custom.is_some()
+            && let Err(error) = connection.ensure_native_path(address).await
+        {
+            return Err(if super::session::denied(&connection) {
+                NetworkError::AccessDenied
+            } else {
+                NetworkError::native_path(error)
+            });
+        }
+        // No await from here: the candidate that takes the slot is the answer of the dial.
+        let admission = slot.take().ok_or(NetworkError::Capacity)?;
+        let origin = super::session::Origin::new(PeerKey::from_iroh(inner.id()), slots);
+        Endpoint::session(origin, connection, admission)
+    };
+    tokio::time::timeout(HANDSHAKE_TIMEOUT, connect)
+        .await
+        .map_err(|_| NetworkError::Deadline)?
+}
+
+/// Refuses, and closes, a connection whose remote key or source is not the dialed one.
+fn check_remote(
+    custom: Option<&Arc<SignalingTransport>>,
+    connection: &iroh::endpoint::Connection,
+    source: &IncomingAddr,
+    peer: &PublicKey,
+) -> Result<(), NetworkError> {
+    if connection.remote_id() != *peer || !source_matches_custom(custom, source, peer) {
+        connection.close(VarInt::from_u32(2), b"");
+        return Err(NetworkError::PeerMismatch);
+    }
+    Ok(())
+}
+
 /// Finishes one outbound handshake: the identity/source check, the session
 /// provenance and the custom-path pruning retention.
 async fn finish_dial(
@@ -596,10 +650,7 @@ async fn finish_dial(
     peer: PublicKey,
     source: IncomingAddr,
 ) -> Result<Session, NetworkError> {
-    if connection.remote_id() != peer || !source_matches_custom(custom, &source, &peer) {
-        connection.close(VarInt::from_u32(2), b"");
-        return Err(NetworkError::PeerMismatch);
-    }
+    check_remote(custom, &connection, &source, &peer)?;
     // An unpublished Session closes the new connection if path setup fails or is cancelled.
     let origin = super::session::Origin::new(PeerKey::from_iroh(inner.id()), slots);
     let session = Endpoint::session(origin, connection, admission)?;

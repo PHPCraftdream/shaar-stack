@@ -30,7 +30,6 @@ use crate::path::{DialError, Dialer};
 use crate::startup::resources::{HeldLookup, SharedResources};
 
 use super::client::candidates::{candidate_is_local, dial_candidate_list, without_failed};
-use super::client::route_link::note_refusal;
 pub(crate) use super::client::route_link::{
     ErasedClientOwner, LaneDial, MissingYggDialer, NativePort, RouteLink, YggDialer,
 };
@@ -339,7 +338,7 @@ impl<P: NativePort> Dialer for NativeDialer<P> {
     /// cancel-safe: NO — handshakes may complete after cancellation; the
     /// abandoned link closes on drop and the candidate list stays consistent.
     async fn dial(&mut self, deadline: Instant) -> Result<Self::Link, DialError> {
-        if Instant::now() >= deadline {
+        if Instant::now() >= deadline || self.lane.as_ref().is_some_and(|lane| lane.denied) {
             return Err(DialError);
         }
         // A session that a birthday-trial hit made (leaf BDAY-2c-3) is the answer of this attempt:
@@ -438,10 +437,22 @@ impl<P: NativePort> Dialer for NativeDialer<P> {
                 ResolveObservation::from_answer(None)
             }
         };
+        // The candidates share what the port reserves: the attached role holds one slot per
+        // dial, so a full pool is met here, before any of them.
+        let slot = match self.endpoint.reserve() {
+            Ok(slot) => slot,
+            Err(error) => {
+                if let Some(lane) = &self.lane {
+                    lane.tell(error);
+                }
+                return Err(DialError);
+            }
+        };
         // One handle clone per candidate attempt (bounded by MAX_CANDIDATES) so
         // the connect future is owned and the seam stays injectable in tests.
         let endpoint = self.endpoint.clone();
-        let refusals = self.lane.as_ref().map(|lane| lane.refusals.clone());
+        let refusals = self.lane.as_ref().map(LaneDial::phase);
+        let (told, shared) = (refusals.clone(), slot.clone());
         let peer = self.peer;
         let listed = self.candidates.len();
         let local = self
@@ -467,17 +478,21 @@ impl<P: NativePort> Dialer for NativeDialer<P> {
                     events.record_trace("candidate", None);
                 }
                 let endpoint = endpoint.clone();
-                let refusals = refusals.clone();
+                let refusals = told.clone();
+                let slot = shared.clone();
                 async move {
-                    let connected = endpoint.dial_native(peer, address).await;
+                    let connected = endpoint.dial_native(&slot, peer, address).await;
                     if let (Some(refusals), Err(error)) = (&refusals, &connected) {
-                        note_refusal(refusals, *error);
+                        refusals.candidate(*error);
                     }
                     connected
                 }
             },
         )
         .await;
+        if let Some(refusals) = &refusals {
+            refusals.ended(matches!(connected, Ok(Some(_))));
+        }
         if listed > 0 {
             let connected = matches!(connected, Ok(Some(_)));
             emit(client_direct(
@@ -512,12 +527,14 @@ impl<P: NativePort> Dialer for NativeDialer<P> {
             let reflexive = self.resources.punch_address();
             let candidates = punch::local_candidates(self.endpoint.bound(), reflexive);
             let endpoint = self.endpoint.clone();
+            let shared = slot.clone();
             let epoch = self.punch_epoch;
             let scanner = self.scan_epoch.clone();
             let (punched, reason) = punch::client_attempt_reasoned(
                 channel,
                 move |address| {
                     let endpoint = endpoint.clone();
+                    let slot = shared.clone();
                     let scanner = scanner.clone();
                     async move {
                         punch::scan_then_connect(
@@ -528,7 +545,7 @@ impl<P: NativePort> Dialer for NativeDialer<P> {
                                 let probes = endpoint.probes();
                                 async move { probes.probe_any(peer, probe_addresses).await }
                             },
-                            |dial_address| endpoint.dial_native(peer, dial_address),
+                            |dial_address| endpoint.dial_native(&slot, peer, dial_address),
                         )
                         .await
                     }
@@ -625,6 +642,9 @@ impl<P: NativePort> Dialer for NativeDialer<P> {
         // no longer name it (leaf RESUME-2).
         let kept = link.hit_resume();
         link.native_lost().await;
+        if let Some(lane) = &mut self.lane {
+            lane.lost(link);
+        }
         emit(client_native_lost(
             link.established_age().map(duration_ms),
             link.loss_token(),

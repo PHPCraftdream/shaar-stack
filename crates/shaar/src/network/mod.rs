@@ -62,6 +62,24 @@ impl AdmissionSlots {
     }
 }
 
+/// One admission slot for the candidates of one outbound dial: the candidate whose session it
+/// becomes takes it, so a dial holds one slot however many addresses it tries.
+#[derive(Clone)]
+pub(crate) struct DialSlot(std::sync::Arc<std::sync::Mutex<Option<AdmissionPermit>>>);
+
+impl DialSlot {
+    fn of(permit: AdmissionPermit) -> Self {
+        Self(std::sync::Arc::new(std::sync::Mutex::new(Some(permit))))
+    }
+    /// The lock is held for the take alone, never across an await.
+    fn take(&self) -> Option<AdmissionPermit> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+}
+
 // The ownership of one admitted slot: a Session holds exactly one for its
 // lifetime; the raw permit never leaves the admission subtree.
 /// The ownership of one admitted session slot: a newtype over the raw tokio

@@ -166,3 +166,31 @@ async fn a_control_stop_ends_a_direct_lane_too() {
     assert_closed_clean(&mut a).await;
     stop(&mut b).await;
 }
+
+#[tokio::test]
+async fn a_control_stop_during_a_direct_lane_build_answers_closed() {
+    const A: u8 = 196;
+    const B: u8 = 197;
+    let silent = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("the silent socket binds");
+    let destination = PeerTarget::direct(key(B), silent.local_addr().expect("its address"));
+    let mut a = start_peer(A, Vec::new(), Probe::new(None).0).await;
+    {
+        let mut building = std::pin::pin!(a.connect(destination));
+        assert!(matches!(futures::poll!(building.as_mut()), Poll::Pending));
+        a.server_control().request_stop();
+        // Far below the dial budget of a Direct Client: the stop cuts the build.
+        let answered = timeout(WAIT, building)
+            .await
+            .expect("the build ends at the stop");
+        assert!(matches!(&answered, Err(SdkError::Closed)), "{answered:?}");
+    }
+    assert_eq!(a.destination_count(), 0, "the failed build freed its slot");
+    let asked = timeout(WAIT, a.ask_rotation(destination))
+        .await
+        .expect("the rotation request is refused at once");
+    assert!(matches!(&asked, Err(SdkError::Closed)), "{asked:?}");
+    assert_closed_clean(&mut a).await;
+    drop(silent);
+}

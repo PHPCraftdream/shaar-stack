@@ -9,8 +9,9 @@ use tokio::sync::watch;
 use crate::{
     identity::Identity,
     network::{
-        ALPN, AdmissionSlots, Allowlist, Answer, Endpoint, Limits, NetworkError, Request, Session,
-        admission::{dial_address, dial_route},
+        ALPN, AdmissionSlots, Allowlist, Answer, DialSlot, Endpoint, Limits, NetworkError, Request,
+        Session,
+        admission::{admit_slot, dial_address, dial_reserved},
         session::control::exchange,
     },
 };
@@ -203,27 +204,46 @@ impl NativeDial {
         self.address
     }
 
-    /// One outbound connect equal to the endpoint's own path (MES-1a): the
-    /// dial-address policy, one admission from the shared pool, the ALPN, the
-    /// remote identity and source check, the shared handshake timeout.
+    /// Reserves the one slot of the shared pool that the candidates of one dial share;
+    /// refused at once, without a queue, when the pool is full or the endpoint closed.
+    pub(crate) fn reserve(&self) -> Result<DialSlot, NetworkError> {
+        admit_slot(&self.inner, self.address, &self.slots).map(DialSlot::of)
+    }
+
+    /// One outbound connect equal to the endpoint's own path (MES-1a) under a reserved
+    /// slot: the dial-address policy, the ALPN, the remote identity and source check, the
+    /// shared handshake timeout.
     /// cancel-safe: NO — the endpoint's outbound contract is inherited.
-    pub(crate) async fn dial(
+    pub(crate) async fn dial_in(
         &self,
+        slot: &DialSlot,
         peer: PeerKey,
         address: SocketAddr,
     ) -> Result<Session, NetworkError> {
         if !dial_address(address) {
             return Err(NetworkError::InvalidAddress);
         }
-        dial_route(
+        dial_reserved(
             &self.inner,
-            self.address,
             &self.slots,
             self.custom.as_ref(),
+            slot,
             peer,
-            TransportAddr::Ip(address),
+            address,
         )
         .await
+    }
+
+    /// One dial of one address under its own slot, for the cases of the handle.
+    /// cancel-safe: NO — see [`Self::dial_in`].
+    #[cfg(test)]
+    pub(crate) async fn dial(
+        &self,
+        peer: PeerKey,
+        address: SocketAddr,
+    ) -> Result<Session, NetworkError> {
+        let slot = self.reserve()?;
+        self.dial_in(&slot, peer, address).await
     }
 
     /// One control request to `peer` at `address` (FLEX-L4c) under the dial-address

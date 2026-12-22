@@ -15,6 +15,7 @@
 //! the last [`Claim`] of a lane that never got a handle or task drops it.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,7 +26,6 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{JoinError, JoinHandle};
 
 use super::attached::AttachedClient;
-use super::peer::PeerError;
 use crate::identity::Identity;
 use crate::network::{ForwardError, NetworkError};
 use crate::startup::facade::{Client, Network, OpenedStream, PeerKey, RunningClient, SdkError};
@@ -35,6 +35,43 @@ use crate::startup::facade::{Client, Network, OpenedStream, PeerKey, RunningClie
 /// without limit; the stop signal is separate, so a full queue never delays
 /// `Peer::request_stop`.
 pub(super) const LANE_QUEUE: usize = 8;
+
+/// Why a [`Peer`](super::Peer) refused a connect or could not resolve a key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeerError {
+    /// A Direct Peer has no Mainline lookup for [`Peer::resolve`](super::Peer::resolve).
+    NotComposed,
+    /// The looked-up key has no published address record.
+    NotFound,
+    /// The address record lookup ended without an answer.
+    LookupFailed,
+    /// The destination peer could not be reached by this open.
+    PeerDown,
+    /// The Peer already holds [`MAX_PEERS`](super::MAX_PEERS) distinct destination Clients.
+    LimitReached {
+        /// The bound that was reached; always [`MAX_PEERS`](super::MAX_PEERS).
+        limit: usize,
+    },
+}
+
+impl fmt::Display for PeerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotComposed => f.write_str("a Direct Peer has no Mainline lookup"),
+            Self::NotFound => f.write_str("no address record was found for the key"),
+            Self::LookupFailed => f.write_str("the address record lookup failed"),
+            Self::PeerDown => f.write_str("the destination peer could not be reached"),
+            Self::LimitReached { limit } => {
+                write!(
+                    f,
+                    "the Peer holds at most {limit} distinct destination Clients"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for PeerError {}
 
 /// The registered destinations of a Peer, in registration order.
 #[derive(Default)]
@@ -269,18 +306,24 @@ fn gone_error(direct: bool, joined: &Result<(), SdkError>) -> SdkError {
     }
 }
 
-/// Builds and starts one Direct Client with a clone of the Peer identity.
+/// Builds and starts one Direct Client with a clone of the Peer identity. A stop
+/// request of the Server cuts the start short with [`SdkError::Closed`].
+/// cancel-safe: NO — as `Client::start`.
 pub(super) async fn start_client(
     identity: &Identity,
     key: PeerKey,
     address: SocketAddr,
+    mut server_stopped: watch::Receiver<bool>,
 ) -> Result<RunningClient, SdkError> {
-    Client::builder(identity.clone(), key)
+    let client = Client::builder(identity.clone(), key)
         .server_address(address)
         .network(Network::Direct)
-        .build()?
-        .start()
-        .await
+        .build()?;
+    tokio::select! {
+        biased;
+        () = stop_requested(&mut server_stopped) => Err(SdkError::Closed),
+        started = client.start() => started,
+    }
 }
 
 /// Resolves once the lane is asked to stop, or when the Peer is dropped.
