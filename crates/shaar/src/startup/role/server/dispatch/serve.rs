@@ -51,7 +51,7 @@ pub(in crate::startup) async fn serve_streams_of(
     gate: Option<StreamGate>,
     stop: impl Future<Output = ()>,
 ) -> Result<ServeReport, ForwardError> {
-    match (plan, gate) {
+    let result = match (plan, gate) {
         (ServicePlan::Handler(handler), Some(gate)) => {
             let handler = Arc::clone(handler);
             session
@@ -66,5 +66,9 @@ pub(in crate::startup) async fn serve_streams_of(
         }
         (ServicePlan::Target(target), Some(gate)) => session.serve_gated(gate, *target, stop).await,
         (ServicePlan::Target(target), None) => session.serve(*target, stop).await,
+    };
+    if session.is_revoked() {
+        return Err(ForwardError::AccessDenied);
     }
+    result
 }

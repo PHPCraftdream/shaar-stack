@@ -21,7 +21,9 @@ use crate::path::PathKind;
 use crate::startup::facade::{ProgramBudget, ServerBudget};
 use crate::startup::role::StreamHandler;
 use crate::startup::role::server::dispatch::{Dispatcher, ServicePlan};
-use crate::startup::role::server_close::spawn_session_forced_path_loss_for_tests;
+use crate::startup::role::server_close::{
+    spawn_session, spawn_session_forced_path_loss_for_tests,
+};
 
 use super::helpers::{
     WAIT, bound, dialed, dispatch_one, marked, session_exchange, udp_socket, wait_until,
@@ -561,4 +563,87 @@ async fn hit_resume_refused_while_the_admission_gate_is_closed() {
     );
     assert!(serving.is_empty(), "the refused session task is joined");
     let _ = stop_tx.send(true);
+}
+
+/// Removing the key of a live HIT session ends its task at once: the local
+/// close must not be taken for a lost path and park a 20 s resume.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn removing_the_key_of_a_live_hit_session_parks_no_resume() {
+    let server = parked_gate_seed(0x03);
+    let client = parked_gate_seed(0x04);
+    let (server_key, client_key) = (PeerKey::of(&server), PeerKey::of(&client));
+    let limits = Limits::new(4).expect("limits build");
+    let slots = crate::network::AdmissionSlots::of(limits.sessions);
+    let (server_sink, mut accepted) = HitSink::channel(Handover::new(
+        &server,
+        &[client_key.to_iroh()],
+        limits,
+        slots.clone(),
+    ));
+    let (client_sink, mut dialed) = HitSink::channel(Handover::new(
+        &client,
+        &[server_key.to_iroh()],
+        limits,
+        crate::network::AdmissionSlots::of(limits.sessions),
+    ));
+    let (server_socket, server_address) = udp_socket().await;
+    let (client_socket, client_address) = udp_socket().await;
+    let (delivered, client_delivered) = tokio::join!(
+        server_sink.deliver(
+            server_socket,
+            client_address,
+            HitDirection::AcceptExpected(client_key.to_iroh()),
+        ),
+        client_sink.deliver(
+            client_socket,
+            server_address,
+            HitDirection::Dial(server_key.to_iroh()),
+        ),
+    );
+    assert!(delivered && client_delivered, "the hit handshake completes");
+    let mut client_session = dialed.recv().await.expect("the client hit arrives");
+    let server_session = accepted.recv().await.expect("the server hit arrives");
+    let allow = Allowlist::new(&[client_key]).expect("allowlist builds");
+    let entries = Arc::new(AtomicUsize::new(0));
+    let dispatcher = Dispatcher::new(
+        &server,
+        &slots,
+        &allow,
+        ServicePlan::of_handler(super::helpers::pong_handler(Arc::clone(&entries))),
+        None,
+    );
+    let admitted =
+        crate::startup::role::server::dispatch::admit_or_reject(&dispatcher, server_session)
+            .expect("the ingress admits the hit");
+    let (_stop_tx, stop_rx) = watch::channel(false);
+    let mut serving = JoinSet::new();
+    let parked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    spawn_session(
+        &mut serving,
+        PathKind::Native,
+        admitted.into_inner(),
+        dispatcher,
+        &stop_rx,
+        limits.sessions,
+        Arc::clone(&parked),
+        watch::channel(0).0,
+    );
+    let served = timeout(WAIT, session_exchange(&mut client_session, b"live"))
+        .await
+        .expect("the live hit answers in time")
+        .expect("the live hit serves");
+    assert_eq!(served.as_slice(), b"pong:live");
+    allow.remove(client_key, true).expect("the removal succeeds");
+    let (kind, outcome) = timeout(WAIT, serving.join_next())
+        .await
+        .expect("the task ends without waiting for a resume")
+        .expect("one session task was dispatched")
+        .expect("the session task does not panic");
+    assert_eq!(kind, PathKind::Native);
+    assert!(
+        matches!(outcome, Err(ForwardError::AccessDenied)),
+        "a removal is not a lost path: {outcome:?}"
+    );
+    assert_eq!(parked.load(Ordering::Relaxed), 0, "no resume is parked");
+    assert_eq!(allow.live_session_count(), 0);
 }

@@ -313,8 +313,12 @@ Server, and `UnknownKey` from `set_access` on an absent key. `KeyAccess` and
 `AccessError`, `KeyAccess` and `SessionClose` are root re-exports of the crate.
 
 A removed or refused contact sees exactly what an unknown key sees on every
-path: the same access-denied close code (`1`) with an empty reason, the typed
-`NetworkError::AccessDenied` and no new wire message, ALPN or close code. The
+path: the same access-denied close code (`1`) with an empty reason and no new
+wire message, ALPN or close code. Its Client gets a typed access-denied error:
+`NetworkError::AccessDenied` for a refused dial, `ForwardError::AccessDenied`
+for a session that a removal closed. `CloseLive` ends the transport: a handler
+that is still running sees its streams fail, but application code that touches
+no stream is not interrupted. The
 session registry sits under the same lock as the live table: a session
 registers only while its key is `Active` at that moment, so whoever takes the
 lock second between a registration and a removal decides, and a session parked
@@ -328,8 +332,8 @@ Two limits are deliberate: (a) on a Server with a network, a key added at run
 time is served over native QUIC only until a restart — the signaling carrier,
 relay-punch router, punch and spray channels and the Yggdrasil payload bindings
 were built once from the builder's start list; (b) a removed key loses its
-sessions at once with `CloseLive` and gets no new one, but its start-time punch
-worker and Yggdrasil binding live until the Server stops.
+sessions at once with `CloseLive` and gets no new one, but what was built for it
+at the start (the parts listed in (a)) lives until the Server stops.
 
 A paused Server looks to a client like an unknown or removed key: it refuses new
 sessions with the same access-denied close code and adds no wire message, ALPN

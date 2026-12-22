@@ -100,15 +100,17 @@ impl ServerControl {
     /// new sessions afterwards. [`SessionClose::CloseLive`] closes every live
     /// session of the key at once with the access-denied close code and an
     /// empty reason, so the removed contact observes what an unknown key
-    /// observes; [`SessionClose::KeepLive`] leaves the live sessions running
-    /// (a later [`Self::set_access`] with [`KeyAccess::Refused`] refuses new
-    /// ones only). The Server's own key is `OwnKey`, the pinned relay's peer
+    /// observes; [`SessionClose::KeepLive`] leaves the live sessions running,
+    /// and a later call with `CloseLive` still closes them. The Server's own key is `OwnKey`, the pinned relay's peer
     /// identity `Reserved`, and after `Stopping` or `Stopped` the call is
     /// `Closed`. Works while `Paused`.
     ///
-    /// A removed key loses its sessions at once with `CloseLive` and gets no
-    /// new one, but its start-time punch worker and Yggdrasil binding live
-    /// until the Server stops.
+    /// `CloseLive` ends the transport: a handler that is still running sees its
+    /// streams fail, but code of the application that touches no stream is not
+    /// interrupted. A later [`Self::allow_key`] admits the key again, also for
+    /// a handshake that began before the removal. What was built for the key
+    /// at the start (signaling peer, punch workers, Yggdrasil binding) admits
+    /// no session, but lives until the Server stops.
     /// cancel-safe: N/A — the removal and the close commit before the call
     /// returns.
     pub fn remove_key(&self, key: PeerKey, close: SessionClose) -> Result<(), AccessError> {

@@ -579,25 +579,23 @@ async fn the_ingress_registers_a_session_and_close_live_closes_only_that_keys_se
             1,
             "no refused session was registered"
         );
-        let _ = stop_tx.send(true);
-        let (mut clean, mut denied) = (0_usize, 0_usize);
-        while clean + denied < 2 {
-            let outcome = timeout(WAIT, serving.join_next())
-                .await
-                .expect("the dispatched sessions end in time")
-                .expect("a session task is present")
-                .expect("the session task does not panic");
-            match outcome {
-                Ok(_) => clean += 1,
-                Err(ForwardError::AccessDenied) => denied += 1,
-                Err(other) => panic!("unexpected session outcome: {other:?}"),
-            }
-        }
-        assert_eq!(
-            denied, 1,
-            "the removed key's session ended by the access-denied close"
+        // The removed session's task reports the removal, never a lost path.
+        let removed_outcome = timeout(WAIT, serving.join_next())
+            .await
+            .expect("the removed key's task ends without a stop")
+            .expect("a session task is present")
+            .expect("the session task does not panic");
+        assert!(
+            matches!(removed_outcome, Err(ForwardError::AccessDenied)),
+            "a removal is not a lost path: {removed_outcome:?}"
         );
-        assert_eq!(clean, 1, "the kept key's session ended cleanly");
+        let _ = stop_tx.send(true);
+        let kept_outcome = timeout(WAIT, serving.join_next())
+            .await
+            .expect("the kept key's task ends after the stop")
+            .expect("a session task is present")
+            .expect("the session task does not panic");
+        assert!(kept_outcome.is_ok(), "the kept key's session ended cleanly");
         wait_until(Duration::from_secs(5), || allow.live_session_count() == 0).await;
         assert_eq!(allow.live_sessions_of(&kept_key), 0);
         drop(removed_client);
