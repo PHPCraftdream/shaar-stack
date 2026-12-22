@@ -25,7 +25,7 @@ use crate::network::observe::{
 };
 use crate::network::signaling::punch::ScanEpoch;
 use crate::network::signaling::{RelayOperations, punch, spray};
-use crate::network::{NativeDial, NetworkError, Session, SignaledEndpoint};
+use crate::network::{NativeDial, Session, SignaledEndpoint};
 use crate::path::{DialError, Dialer};
 use crate::startup::resources::{HeldLookup, SharedResources};
 
