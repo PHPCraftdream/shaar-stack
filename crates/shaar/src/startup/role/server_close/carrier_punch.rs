@@ -40,13 +40,14 @@ pub(in crate::startup::role) fn spawn_carrier_responder(
     let nodes = parts.nodes.clone();
     let probes = endpoint.probe_handle();
     let (links, router) = punch::route(port, &peers);
+    let members = allowlist.clone();
     let context = SinkContext::capture();
     parts.punch_task = Some(tokio::spawn(context.wrap_gated(
         async move {
             // The router ends with the transport; the workers end once every link closed.
             tokio::select! {
                 () = router => {}
-                () = drive_links(links, provider, probes, sink, resources, nodes) => {}
+                () = drive_links(links, provider, probes, sink, resources, nodes, members) => {}
             }
         },
         WorkLane::Worker,

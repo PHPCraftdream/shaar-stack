@@ -510,8 +510,11 @@ async fn run_startup(
             .await;
         }
     };
-    let answer_to = app_peers.iter().map(|key| *key.as_bytes());
-    let bridge = Arc::new(YggBridge::new(transport, answer_to));
+    // Probe replies follow the live table: none for a removed or refused key.
+    let served = allowlist.clone();
+    let bridge = Arc::new(YggBridge::with_filter(transport, move |peer| {
+        served.contains_bytes(peer)
+    }));
     slot_lock(&shared.slot)
         .resources
         .as_mut()

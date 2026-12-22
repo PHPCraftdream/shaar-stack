@@ -4,6 +4,7 @@
 
 use std::net::TcpListener;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tokio::time::{Instant, sleep, timeout};
@@ -362,6 +363,35 @@ async fn payload_and_control_datagrams_reach_only_their_own_capability_and_count
         payload.len() <= DATAGRAM_QUEUE_CAPACITY,
         "a queue never exceeds its capacity"
     );
+
+    for bridge in [&client, &server] {
+        close_bridge_within(bridge).await;
+    }
+}
+
+#[tokio::test]
+async fn a_live_filter_stops_the_replies_while_it_refuses() {
+    let (listener, port) = start_listener(0xB3).await;
+    let dialer = start_dialer(0xB4, port).await;
+    let listener_key = listener.public_key();
+    let served = Arc::new(AtomicBool::new(true));
+    let live = Arc::clone(&served);
+    let server = YggBridge::with_filter(listener, move |_| live.load(Ordering::Acquire));
+    let client = YggBridge::new(dialer, []);
+
+    client
+        .probe(listener_key, BUDGET)
+        .await
+        .expect("answered while the filter admits");
+    served.store(false, Ordering::Release);
+    let outcome = client.probe(listener_key, SHORT).await;
+    assert_eq!(outcome, Err(ProbeError::TimedOut), "no Pong once refused");
+    assert!(server.ignored_frames() >= 1, "the refused probe is ignored");
+    served.store(true, Ordering::Release);
+    client
+        .probe(listener_key, BUDGET)
+        .await
+        .expect("answered again");
 
     for bridge in [&client, &server] {
         close_bridge_within(bridge).await;

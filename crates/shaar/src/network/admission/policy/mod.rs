@@ -7,6 +7,7 @@ use std::{
 use iroh::endpoint::{Connection, IncomingAddr, VarInt};
 use iroh_base::PublicKey;
 use libp2p_identity::PeerId;
+use tokio::sync::watch;
 
 use crate::identity::PeerKey;
 use crate::network::session::ACCESS_DENIED;
@@ -21,6 +22,7 @@ use super::{
 };
 
 mod places;
+pub(crate) use places::FALLBACK_PLACES;
 
 /// The most keys one table holds.
 const MAX_KEYS: usize = 256;
@@ -78,6 +80,8 @@ pub(in crate::network) struct Table {
     /// Admitted live session ids (never reused) and control connections (one per contact).
     sessions: Registry,
     controls: Registry,
+    /// Rises once per effective change of the keys, their access or their moves.
+    generation: watch::Sender<u64>,
 }
 
 impl Table {
@@ -95,6 +99,12 @@ impl Table {
     /// Whether the live session `id` is still registered.
     pub(in crate::network) fn is_registered(&self, id: u64) -> bool {
         self.sessions.contains(id)
+    }
+
+    /// Raises the generation; called under the write lock for each effective change.
+    pub(in crate::network) fn changed(&self) {
+        self.generation
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
     }
 
     /// The access state of `key`; `None` when the table does not hold it.
@@ -135,6 +145,7 @@ impl Default for Allowlist {
                 rotations: Rotations::default(),
                 sessions: Registry::default(),
                 controls: Registry::default(),
+                generation: watch::Sender::new(0),
             })),
         }
     }
@@ -190,6 +201,7 @@ impl Allowlist {
                 rotations: Rotations::default(),
                 sessions: Registry::default(),
                 controls: Registry::default(),
+                generation: watch::Sender::new(0),
             })),
         })
     }
@@ -202,6 +214,18 @@ impl Allowlist {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         table.access_of(key) == Some(KeyAccess::Active)
+    }
+
+    /// [`Self::contains`] for a key held as bytes: no point decompression.
+    pub(crate) fn contains_bytes(&self, key: &[u8; 32]) -> bool {
+        let table = self
+            .table
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let at = table
+            .entries
+            .binary_search_by(|entry| entry.key.as_bytes().cmp(key));
+        at.is_ok_and(|at| table.entries[at].access == KeyAccess::Active)
     }
 
     /// Owned snapshot of the [`KeyAccess::Active`] keys in ascending order,
@@ -249,6 +273,7 @@ impl Allowlist {
                         rank,
                     },
                 );
+                table.changed();
                 Ok(())
             }
         }
@@ -269,6 +294,7 @@ impl Allowlist {
             guard(&table, &key)?;
             if let Ok(at) = table.entries.binary_search_by(|entry| entry.key.cmp(&key)) {
                 table.entries.remove(at);
+                table.changed();
             }
             table.rotations.remove(&key);
             if close_live {
@@ -296,7 +322,10 @@ impl Allowlist {
             guard(&table, &key)?;
             match table.entries.binary_search_by(|entry| entry.key.cmp(&key)) {
                 Ok(at) => {
-                    table.entries[at].access = access;
+                    if table.entries[at].access != access {
+                        table.entries[at].access = access;
+                        table.changed();
+                    }
                     if access == KeyAccess::Refused {
                         table.controls.take_of(&key)
                     } else {

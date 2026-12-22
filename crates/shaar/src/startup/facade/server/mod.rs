@@ -79,6 +79,8 @@ pub struct Server {
     config: ServerConfig,
     identity: Identity,
     allow: AllowList,
+    /// The keys that take the fallback places first.
+    priority: Vec<PeerKey>,
     service: Service,
     address_key: Option<AddressKey>,
     log_sink: Option<SinkHandle>,
@@ -164,6 +166,7 @@ impl Server {
             .allow
             .to_network(super::peers::MAX_ENTRIES, own, reserved)
             .map_err(SdkError::Network)?;
+        live.prioritize(&self.priority);
         self.rotation.restore_into(&live)?;
         Ok(live)
     }
@@ -326,6 +329,7 @@ impl Server {
             mut config,
             identity,
             allow: _,
+            priority: _,
             service,
             address_key,
             log_sink: _,

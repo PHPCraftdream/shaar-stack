@@ -226,7 +226,11 @@ impl Allowlist {
             }
             RotationPhase::Moved => State::Moved(None),
         };
+        let moves = table.rotations.is_moved(&contact) != matches!(state, State::Moved(_));
         table.rotations.0.insert(contact, Slot { offer, state });
+        if moves {
+            table.changed();
+        }
         Ok(())
     }
 
@@ -312,6 +316,7 @@ impl Allowlist {
             State::Moved(_) => return,
         };
         slot.state = State::Moved(overtaken);
+        table.changed();
     }
 
     /// Ends the confirmation `flight`: the contact is moved when `confirmed` or when the
@@ -337,6 +342,10 @@ impl Allowlist {
         } else {
             State::Offered
         };
+        // A move that the record made was counted there.
+        if moved && !by_record {
+            table.changed();
+        }
         Some(moved)
     }
 

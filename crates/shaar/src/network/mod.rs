@@ -15,6 +15,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 pub use admission::{Allowlist, Endpoint, KeyAccess, Limits};
 // The live allowlist mutations and their typed refusal (L3a/L3b) stay crate-private.
 pub(crate) use admission::AccessError;
+pub(crate) use admission::FALLBACK_PLACES;
 pub(crate) use admission::Refusal;
 pub use session::MAX_SESSIONS_PER_KEY;
 // Narrow crate-private re-export: the composed startup builds the custom-only
