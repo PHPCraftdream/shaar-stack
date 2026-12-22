@@ -4,11 +4,15 @@
 use libp2p_identity::PeerId;
 use tokio::time::timeout;
 
-use super::direct::{WAIT, fresh_identity, loopback, server_builder, server_builder_for};
+use super::direct::{
+    WAIT, fresh_identity, loopback, pong_handler, server_builder, server_builder_for,
+};
 use super::{FixtureDir, identity};
 use crate::identity::Identity;
 use crate::startup::facade::peers::{MAX_BYTES, MAX_ENTRIES};
-use crate::startup::facade::{AllowList, AllowListError, KeyError, PeerKey, SdkError};
+use crate::startup::facade::{
+    AllowList, AllowListError, KeyError, PeerKey, SdkError, ServerBuilder,
+};
 use shaar::{HARD_PEER_LIMIT, MAX_PEERS, Peer, PeerError, PeerTarget};
 
 // RFC 8032 section 7.1 test-vector 1 public key.
@@ -308,6 +312,11 @@ async fn the_allow_command_lists_adds_and_removes_through_the_file() {
     assert_eq!(missing, "could not read allowlist");
 }
 
+/// A Server needs a service to build; no case here reaches it.
+fn serving(builder: ServerBuilder) -> ServerBuilder {
+    builder.handler(pong_handler(Default::default()))
+}
+
 /// Registers `limit` destinations and checks that one more is refused with that limit.
 fn assert_holds(peer: &Peer, limit: usize) {
     let count = u8::try_from(limit).expect("a small limit");
@@ -336,7 +345,9 @@ async fn joined(mut peer: Peer) {
 #[tokio::test]
 async fn a_peer_started_without_a_limit_holds_sixteen_destinations() {
     assert_eq!(MAX_PEERS, 16);
-    let server = server_builder().build().expect("the Server builds");
+    let server = serving(server_builder())
+        .build()
+        .expect("the Server builds");
     let peer = timeout(WAIT, Peer::start(server))
         .await
         .expect("the Peer starts in time")
@@ -349,7 +360,9 @@ async fn a_peer_started_without_a_limit_holds_sixteen_destinations() {
 async fn a_peer_holds_the_chosen_number_of_destinations_up_to_the_hard_limit() {
     assert_eq!(HARD_PEER_LIMIT, 32);
     for limit in [MAX_PEERS + 1, HARD_PEER_LIMIT] {
-        let server = server_builder().build().expect("the Server builds");
+        let server = serving(server_builder())
+            .build()
+            .expect("the Server builds");
         let peer = timeout(WAIT, Peer::start_with_limit(server, limit))
             .await
             .expect("the Peer starts in time")
@@ -361,7 +374,9 @@ async fn a_peer_holds_the_chosen_number_of_destinations_up_to_the_hard_limit() {
 
 #[tokio::test]
 async fn a_full_peer_refuses_a_second_key_until_the_first_is_forgotten() {
-    let server = server_builder().build().expect("the Server builds");
+    let server = serving(server_builder())
+        .build()
+        .expect("the Server builds");
     let peer = timeout(WAIT, Peer::start_with_limit(server, 1))
         .await
         .expect("the Peer starts in time")
@@ -391,7 +406,7 @@ async fn a_full_peer_refuses_a_second_key_until_the_first_is_forgotten() {
 /// Both values outside the range answer `Setup` for a Server of `own`.
 async fn assert_outside_range_refused(own: &Identity) {
     for limit in [0, HARD_PEER_LIMIT + 1] {
-        let server = server_builder_for(own.clone())
+        let server = serving(server_builder_for(own.clone()))
             .build()
             .expect("the Server builds");
         let outcome = timeout(WAIT, Peer::start_with_limit(server, limit))
@@ -412,7 +427,7 @@ async fn a_limit_outside_the_range_is_refused_before_the_key_lease() {
     let own = fresh_identity();
     assert_outside_range_refused(&own).await;
     // A refused start left nothing behind: the same key starts right after.
-    let server = server_builder_for(own.clone())
+    let server = serving(server_builder_for(own.clone()))
         .build()
         .expect("the Server builds");
     let holder = timeout(WAIT, Peer::start_with_limit(server, 1))

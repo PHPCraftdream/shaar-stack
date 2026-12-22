@@ -295,7 +295,9 @@ fn every_changed_byte_is_found() {
         let mut changed = full.clone();
         changed[at] ^= 0x02;
         // Past the two copies of its length, the last batch reads as a torn write.
-        if at >= last + 8 {
+        // The changed byte 5 of its length reads as the second copy of 0x20100, which is what
+        // a frame of that length leaves without its first two bytes: torn as well.
+        if at == last + 5 || at >= last + 8 {
             let disk = disk_of(Some(&changed), Some(&[]));
             assert_eq!(read(&disk, &sealer), Ok((vec![1], true)), "{at}");
             continue;

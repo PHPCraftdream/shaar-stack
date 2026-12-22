@@ -193,13 +193,14 @@ async fn a_lane_punches_to_a_key_its_server_does_not_admit_and_answers_it_nothin
         let mut run_a = std::pin::pin!(a.role.run(&mut shutdown_a));
         let mut run_b = std::pin::pin!(b.role.run(&mut shutdown_b));
         let case = async {
-            let admitted = async { echoed(opened(&to_b).await, key_a).await };
-            let unanswered = timeout(OPEN_BOUND, to_a.open());
-            let ((), refused) = tokio::join!(admitted, unanswered);
-            let error = refused
+            // B dials first: once A has dialed B, B's endpoint knows A's address, reaches it
+            // beside the punch and is refused there instead.
+            let error = timeout(OPEN_BOUND, to_a.open())
+                .await
                 .expect("the open answers within the bound")
                 .expect_err("A answers no offer of B");
             assert!(unreachable_failure(&error), "{error:?}");
+            echoed(opened(&to_b).await, key_a).await;
             let held = PunchChannel::open(&bridge_a, *key_b.as_bytes()).await;
             assert!(
                 matches!(held, Err(DatagramError::AlreadyRegistered)),
