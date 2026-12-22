@@ -1,0 +1,375 @@
+//! The pure conversation state machine: no I/O and no clock.
+
+use std::collections::VecDeque;
+use std::fmt;
+
+use shaar::identity::Identity;
+
+use crate::core::DisplayName;
+
+use super::wire::{Frame, Hello, IdentityCard, MessageId, MessageText, TextMessage, TimestampHint};
+
+/// Most unacknowledged messages held in the outbox.
+pub const MAX_OUTBOX_MESSAGES: usize = 256;
+/// Most unacknowledged text bytes held in the outbox (1 MiB).
+pub const MAX_OUTBOX_BYTES: usize = 1024 * 1024;
+/// Bounded window of message ids remembered for duplicate suppression.
+pub const DEDUP_WINDOW: usize = 512;
+/// Bound on queued control frames (Hello, acks and Bye) awaiting the driver.
+pub const MAX_PENDING_CONTROL: usize = DEDUP_WINDOW + 2;
+
+/// The conversation lifecycle.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConversationState {
+    /// No stream is attached; queued texts remain in the outbox.
+    Offline,
+    /// A stream is attached and the peer's Hello has not arrived yet.
+    AwaitingHello,
+    /// Both sides have sent Hello on the current stream.
+    Active,
+    /// A Bye ended the conversation, or a protocol violation closed it.
+    Closed,
+}
+
+/// One observable outcome of receiving a frame.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ConversationEvent {
+    /// The peer's Hello claim; display it, never trust it implicitly.
+    PeerHello(Hello),
+    /// A new incoming text, already de-duplicated.
+    Text(TextMessage),
+    /// The peer acknowledged delivery of one of our texts.
+    Received(MessageId),
+    /// The peer acknowledged reading one of our texts.
+    Read(MessageId),
+    /// The peer ended the conversation.
+    PeerBye,
+}
+
+/// Why the state machine refused an operation. Messages echo no input.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConversationError {
+    /// The conversation ended.
+    Closed,
+    /// The operation needs an attached stream.
+    NotConnected,
+    /// A stream is already attached.
+    AlreadyConnected,
+    /// The outbox or the pending control queue reached its bound.
+    Backpressure,
+    /// The sender-chosen message id is already pending in the outbox.
+    DuplicateMessageId,
+    /// The message id is not in the received-message window.
+    UnknownMessage,
+    /// A frame arrived outside its allowed conversation state.
+    UnexpectedFrame,
+}
+
+impl fmt::Display for ConversationError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Closed => formatter.write_str("the conversation is closed"),
+            Self::NotConnected => formatter.write_str("no stream is attached to the conversation"),
+            Self::AlreadyConnected => formatter.write_str("a stream is already attached"),
+            Self::Backpressure => formatter.write_str("the conversation bound is full"),
+            Self::DuplicateMessageId => {
+                formatter.write_str("the message id is already in the outbox")
+            }
+            Self::UnknownMessage => {
+                formatter.write_str("the message id is not in the receive window")
+            }
+            Self::UnexpectedFrame => formatter.write_str("the frame is not allowed in this state"),
+        }
+    }
+}
+
+impl std::error::Error for ConversationError {}
+
+struct OutboxEntry {
+    id: MessageId,
+    time: TimestampHint,
+    text: MessageText,
+    sent: bool,
+}
+
+struct SeenEntry {
+    id: MessageId,
+    read: bool,
+}
+
+/// Pure conversation state: bounded outbox, resend flags, duplicate window and control queue.
+pub struct Conversation {
+    local_hello: Hello,
+    peer_hello: Option<Hello>,
+    state: ConversationState,
+    outbox: VecDeque<OutboxEntry>,
+    outbox_bytes: usize,
+    control: VecDeque<Frame>,
+    seen: VecDeque<SeenEntry>,
+    read_events: VecDeque<MessageId>,
+}
+
+impl Conversation {
+    /// Creates a conversation from the local identity and display name.
+    pub fn new(identity: &Identity, display_name: DisplayName) -> Self {
+        Self {
+            local_hello: Hello::new(display_name, IdentityCard::new(identity)),
+            peer_hello: None,
+            state: ConversationState::Offline,
+            outbox: VecDeque::new(),
+            outbox_bytes: 0,
+            control: VecDeque::new(),
+            seen: VecDeque::new(),
+            read_events: VecDeque::new(),
+        }
+    }
+
+    /// The local Hello sent on every attached stream.
+    pub fn local_hello(&self) -> &Hello {
+        &self.local_hello
+    }
+
+    /// The latest peer Hello claim, when one arrived.
+    pub fn peer_hello(&self) -> Option<&Hello> {
+        self.peer_hello.as_ref()
+    }
+
+    /// The current lifecycle state.
+    pub fn state(&self) -> ConversationState {
+        self.state
+    }
+
+    /// Number of unacknowledged messages in the outbox.
+    pub fn outbox_len(&self) -> usize {
+        self.outbox.len()
+    }
+
+    /// Unacknowledged text bytes in the outbox.
+    pub fn outbox_bytes(&self) -> usize {
+        self.outbox_bytes
+    }
+
+    /// Whether the driver has a frame to send now.
+    pub fn has_outbound(&self) -> bool {
+        if !self.control.is_empty() {
+            return true;
+        }
+        if matches!(
+            self.state,
+            ConversationState::Offline | ConversationState::Closed
+        ) {
+            return false;
+        }
+        self.outbox.iter().any(|entry| !entry.sent)
+    }
+
+    /// Attaches a stream: queues Hello, re-sends read receipts and marks every outbox text for resend.
+    pub fn connect(&mut self) -> Result<(), ConversationError> {
+        match self.state {
+            ConversationState::Offline => {}
+            ConversationState::Closed => return Err(ConversationError::Closed),
+            ConversationState::AwaitingHello | ConversationState::Active => {
+                return Err(ConversationError::AlreadyConnected);
+            }
+        }
+        self.state = ConversationState::AwaitingHello;
+        self.control.clear();
+        self.control.push_back(Frame::Hello(self.local_hello.clone()));
+        for entry in &self.seen {
+            if entry.read {
+                self.control.push_back(Frame::Read(entry.id));
+            }
+        }
+        for entry in &mut self.outbox {
+            entry.sent = false;
+        }
+        Ok(())
+    }
+
+    /// Detaches the stream while keeping the outbox and the duplicate window.
+    pub fn disconnect(&mut self) {
+        self.control.clear();
+        if self.state != ConversationState::Closed {
+            self.state = ConversationState::Offline;
+        }
+    }
+
+    /// Queues one text while offline or active; enforces the message, byte and id bounds.
+    pub fn enqueue_text(
+        &mut self,
+        id: MessageId,
+        time: TimestampHint,
+        text: MessageText,
+    ) -> Result<(), ConversationError> {
+        if self.state == ConversationState::Closed {
+            return Err(ConversationError::Closed);
+        }
+        if self.outbox.iter().any(|entry| entry.id == id) {
+            return Err(ConversationError::DuplicateMessageId);
+        }
+        if self.outbox.len() >= MAX_OUTBOX_MESSAGES {
+            return Err(ConversationError::Backpressure);
+        }
+        let Some(total_bytes) = self.outbox_bytes.checked_add(text.len()) else {
+            return Err(ConversationError::Backpressure);
+        };
+        if total_bytes > MAX_OUTBOX_BYTES {
+            return Err(ConversationError::Backpressure);
+        }
+        self.outbox.push_back(OutboxEntry {
+            id,
+            time,
+            text,
+            sent: false,
+        });
+        self.outbox_bytes = total_bytes;
+        Ok(())
+    }
+
+    /// Marks a received text as read and queues one Read acknowledgement; repeat calls are no-ops.
+    pub fn mark_read(&mut self, id: MessageId) -> Result<(), ConversationError> {
+        if self.state == ConversationState::Closed {
+            return Err(ConversationError::Closed);
+        }
+        let Some(index) = self.seen.iter().position(|entry| entry.id == id) else {
+            return Err(ConversationError::UnknownMessage);
+        };
+        if self.seen[index].read {
+            return Ok(());
+        }
+        if self.control.len() >= MAX_PENDING_CONTROL {
+            return Err(ConversationError::Backpressure);
+        }
+        self.seen[index].read = true;
+        self.control.push_back(Frame::Read(id));
+        Ok(())
+    }
+
+    /// Applies one received frame and returns its observable event, if any.
+    pub fn receive(
+        &mut self,
+        frame: Frame,
+    ) -> Result<Option<ConversationEvent>, ConversationError> {
+        match self.state {
+            ConversationState::Closed => return Err(ConversationError::Closed),
+            ConversationState::Offline => return Err(ConversationError::NotConnected),
+            ConversationState::AwaitingHello | ConversationState::Active => {}
+        }
+        match frame {
+            Frame::Hello(hello) => {
+                if self.state != ConversationState::AwaitingHello {
+                    return Err(self.unexpected());
+                }
+                self.peer_hello = Some(hello.clone());
+                self.state = ConversationState::Active;
+                Ok(Some(ConversationEvent::PeerHello(hello)))
+            }
+            Frame::Bye => {
+                self.state = ConversationState::Closed;
+                self.control.clear();
+                Ok(Some(ConversationEvent::PeerBye))
+            }
+            Frame::Text(message) => {
+                if self.state != ConversationState::Active {
+                    return Err(self.unexpected());
+                }
+                let id = message.id();
+                if let Some(index) = self.seen.iter().position(|entry| entry.id == id) {
+                    let already_read = self.seen[index].read;
+                    let needed = if already_read { 2 } else { 1 };
+                    if self.control.len().saturating_add(needed) > MAX_PENDING_CONTROL {
+                        return Err(ConversationError::Backpressure);
+                    }
+                    self.control.push_back(Frame::Received(id));
+                    if already_read {
+                        self.control.push_back(Frame::Read(id));
+                    }
+                    return Ok(None);
+                }
+                if self.control.len() >= MAX_PENDING_CONTROL {
+                    return Err(ConversationError::Backpressure);
+                }
+                if self.seen.len() >= DEDUP_WINDOW {
+                    let _ = self.seen.pop_front();
+                }
+                self.seen.push_back(SeenEntry { id, read: false });
+                self.control.push_back(Frame::Received(id));
+                Ok(Some(ConversationEvent::Text(message)))
+            }
+            Frame::Received(id) => {
+                if self.state != ConversationState::Active {
+                    return Err(self.unexpected());
+                }
+                let Some(index) = self.outbox.iter().position(|entry| entry.id == id) else {
+                    return Ok(None);
+                };
+                let Some(entry) = self.outbox.remove(index) else {
+                    return Ok(None);
+                };
+                self.outbox_bytes = self.outbox_bytes.saturating_sub(entry.text.len());
+                Ok(Some(ConversationEvent::Received(id)))
+            }
+            Frame::Read(id) => {
+                if self.state != ConversationState::Active {
+                    return Err(self.unexpected());
+                }
+                if self.read_events.contains(&id) {
+                    return Ok(None);
+                }
+                if self.read_events.len() >= DEDUP_WINDOW {
+                    let _ = self.read_events.pop_front();
+                }
+                self.read_events.push_back(id);
+                Ok(Some(ConversationEvent::Read(id)))
+            }
+        }
+    }
+
+    /// Takes the next frame to send (control frames first, then unacked texts in order).
+    pub fn next_outbound(&mut self) -> Option<Frame> {
+        if let Some(frame) = self.control.pop_front() {
+            return Some(frame);
+        }
+        if matches!(
+            self.state,
+            ConversationState::Offline | ConversationState::Closed
+        ) {
+            return None;
+        }
+        for entry in &mut self.outbox {
+            if !entry.sent {
+                entry.sent = true;
+                return Some(Frame::Text(TextMessage::new(
+                    entry.id,
+                    entry.time,
+                    entry.text.clone(),
+                )));
+            }
+        }
+        None
+    }
+
+    /// Ends the conversation locally: queues Bye and makes later input an error.
+    pub fn say_bye(&mut self) -> Result<(), ConversationError> {
+        match self.state {
+            ConversationState::Closed => return Err(ConversationError::Closed),
+            ConversationState::Offline => return Err(ConversationError::NotConnected),
+            ConversationState::AwaitingHello | ConversationState::Active => {}
+        }
+        self.control.clear();
+        self.control.push_back(Frame::Bye);
+        self.state = ConversationState::Closed;
+        Ok(())
+    }
+
+    pub(crate) fn abort(&mut self) {
+        self.state = ConversationState::Closed;
+        self.control.clear();
+    }
+
+    fn unexpected(&mut self) -> ConversationError {
+        self.state = ConversationState::Closed;
+        self.control.clear();
+        ConversationError::UnexpectedFrame
+    }
+}

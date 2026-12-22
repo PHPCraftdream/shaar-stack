@@ -11,3 +11,4 @@ name = "shaar_messenger"
 
 [dependencies]
 shaar = { path = "../.." }
+tokio = { version = "=1.54.1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
