@@ -64,7 +64,6 @@ struct Fixture {
     server_pump: YggPump,
     client_bridge: YggBridge,
     server_bridge: YggBridge,
-    client_key: iroh_base::PublicKey,
 }
 
 async fn pair(client_seed: u8, server_seed: u8, sessions: usize) -> Fixture {
@@ -98,7 +97,6 @@ async fn pair(client_seed: u8, server_seed: u8, sessions: usize) -> Fixture {
         server_pump,
         client_bridge,
         server_bridge,
-        client_key,
     }
 }
 
