@@ -3,11 +3,11 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering::SeqCst;
 
-use super::super::{App, TestJournal, TestKeys, lock, settle, within};
-use super::{contacts_of, create, listed, remove, rename, save, saved_addresses, stopped};
+use super::super::{App, TestJournal, TestKeys, settle, within};
+use super::{contacts_of, create, listed, refused, remove, rename, save, saved_addresses, stopped};
 use crate::bridge::{Action, ErrorCode, Event, EventBody, RequestId};
 use crate::core::state::{self, RunState};
-use crate::runtime::{INPUT_QUEUE, MAX_GATED_EFFECTS, MAX_QUEUED_REPLIES, OUTPUT_QUEUE};
+use crate::runtime::{INPUT_QUEUE, MAX_QUEUED_REPLIES, MAX_UNSAVED, OUTPUT_QUEUE};
 
 #[tokio::test(start_paused = true)]
 async fn nothing_is_written_before_the_first_page_ready() {
@@ -168,25 +168,28 @@ async fn calls_in_flight_bound_the_input_and_the_addresses_are_bounded() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_journal_that_falls_behind_pauses_the_input() {
+async fn a_lost_journal_is_not_waited_for_as_one_that_falls_behind_is() {
     let mut app = App::new();
     app.ask(Action::PageReady).await;
+    app.ask(create("Home")).await;
     app.journal.held.store(true, SeqCst);
-    for number in 1..=MAX_GATED_EFFECTS {
-        app.ask(create("Home")).await;
-        app.ask(remove(&number.to_string())).await;
+    // Each rename is one unsaved revision.
+    for number in 1..=MAX_UNSAVED {
+        app.ask(rename("1", &format!("n{number}"))).await;
     }
-    let mut accepted = 0;
-    while app.try_send(Action::PageReady).is_some() {
-        accepted += 1;
-        assert!(accepted <= 200, "the input never pauses");
-        settle().await;
+    for new in [create("Work"), rename("1", "late")] {
+        let (id, events) = app.ask(new).await;
+        assert_eq!(events, [refused(id, ErrorCode::LimitExceeded)]);
     }
-    assert_eq!(accepted, INPUT_QUEUE);
+    // No key is made for what is refused.
+    assert_eq!(app.keys.created.load(SeqCst), 1);
 
-    app.journal.release();
-    assert!(!app.quiet().await.is_empty(), "the input is read again");
-    assert_eq!(lock(&app.keys.deleted).len(), MAX_GATED_EFFECTS);
+    app.journal.lose();
+    assert_eq!(app.quiet().await, [Event::push_error(ErrorCode::Internal)]);
+    let (id, events) = app.ask(rename("1", "late")).await;
+    assert_eq!(events, [listed(id, vec![stopped("1", "late")])]);
+    let (id, events) = app.ask(remove("1")).await;
+    assert_eq!(events, [listed(id, Vec::new())]);
 }
 
 #[tokio::test(start_paused = true)]

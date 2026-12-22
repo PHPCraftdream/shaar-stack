@@ -389,6 +389,42 @@ async fn bye_with_peer_frames_in_flight_ends_closed() {
     .expect("the leaving session finishes inside the timeout");
 }
 
+/// A written Bye may still be on its way, and the caller closes the connection once the
+/// driver returns: it returns only when the peer, having read the Bye, ends its side.
+#[tokio::test]
+async fn a_bye_is_waited_for_until_the_peer_ends_its_side() {
+    timeout(WAIT, async {
+        let id_a = identity(*b"pDrO", 15);
+        let id_b = identity(*b"pDrP", 16);
+        let mut a = Conversation::new(&id_a, display("Ada"), PeerKey::of(&id_b));
+        let (stream_a, stream_b) = tokio::io::duplex(1024);
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(CHANNEL);
+        let (evt_tx, _evt_rx) = mpsc::channel(CHANNEL);
+        let task = tokio::spawn(async move {
+            let result = drive(&mut a, stream_a, &mut cmd_rx, &evt_tx).await;
+            (a, result)
+        });
+        let mut reader = FrameReader::with_max(stream_b, MAX_FRAME_BYTES);
+        let mut inbound = Vec::new();
+        assert!(reader.recv_into(&mut inbound).await.expect("A's hello"));
+        cmd_tx
+            .send(DriverCommand::Bye)
+            .await
+            .expect("command channel stays open");
+        assert!(reader.recv_into(&mut inbound).await.expect("the Bye"));
+        assert_eq!(Frame::decode(&inbound), Ok(Some(Frame::Bye)));
+        let more = reader.recv_into(&mut inbound).await.expect("a clean end");
+        assert!(!more, "A has ended its side");
+        assert!(!task.is_finished(), "B has not ended its side");
+
+        drop(reader);
+        let (_, result) = task.await.expect("driver task does not panic");
+        assert!(matches!(&result, Ok(SessionEnd::Closed)), "{result:?}");
+    })
+    .await
+    .expect("the leaving session ends with the peer's side");
+}
+
 /// The stream ends at every byte of the peer's Hello: inside the frame it is `Truncated`,
 /// and the conversation connects again with its outbox.
 #[tokio::test]

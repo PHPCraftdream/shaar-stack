@@ -4,7 +4,7 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use shaar::PeerKey;
 use shaar::identity::Identity;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 
 use super::confirm::Unconfirmed;
@@ -183,6 +183,8 @@ pub(in crate::runtime::owner) struct SessionsState<S: Wire> {
     pub(super) dues: BTreeSet<(Instant, ContactId)>,
     /// Received texts whose records are not yet durable.
     pub(super) unconfirmed: Unconfirmed,
+    /// `true` while the sessions are to pass no event on.
+    hold: watch::Sender<bool>,
     /// Sessions started so far.
     pub(super) started: u64,
     /// The shutdown has begun: no walk and no session starts.
@@ -199,6 +201,7 @@ impl<S: Wire> SessionsState<S> {
             running: HashMap::new(),
             dues: BTreeSet::new(),
             unconfirmed: Unconfirmed::default(),
+            hold: watch::Sender::new(false),
             started: 0,
             stopped: false,
         }
@@ -212,6 +215,20 @@ impl<S: Wire> SessionsState<S> {
         message: MessageId,
     ) {
         self.unconfirmed.push(contact, revision, message);
+    }
+
+    pub(in crate::runtime::owner) fn set_hold(&self, hold: bool) {
+        self.hold
+            .send_if_modified(|held| std::mem::replace(held, hold) != hold);
+    }
+
+    pub(super) fn held(&self) -> bool {
+        *self.hold.borrow()
+    }
+
+    /// What a new session watches to know whether it is held.
+    pub(super) fn hold_signal(&self) -> watch::Receiver<bool> {
+        self.hold.subscribe()
     }
 
     /// When the earliest retry is due.
@@ -297,12 +314,25 @@ impl<S: Wire> SessionsState<S> {
         }
     }
 
-    pub(super) fn queue(&mut self, contact: ContactId) {
+    /// Puts the contact at the end of its line; `false` when it is there already.
+    pub(super) fn queue(&mut self, contact: ContactId) -> bool {
         if let Some(talk) = self.talks.get_mut(&contact)
             && !std::mem::replace(&mut talk.queued, true)
         {
             let line = self.lines.entry(talk.address).or_default();
             line.waiting.push_back(contact);
+            return true;
+        }
+        false
+    }
+
+    /// Moves the waiting contact at `from` forward to `to`.
+    pub(super) fn advance(&mut self, address: AddressId, from: usize, to: usize) {
+        if let Some(line) = self.lines.get_mut(&address)
+            && to < from
+            && let Some(contact) = line.waiting.remove(from)
+        {
+            line.waiting.insert(to, contact);
         }
     }
 

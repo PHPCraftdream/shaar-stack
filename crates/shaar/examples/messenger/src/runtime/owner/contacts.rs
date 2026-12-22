@@ -149,13 +149,19 @@ impl<E: Env> Owner<E> {
     }
 
     /// Answers a block or a removal once it is saved. The host has cut the keys already, so
-    /// the page is shown the change also when it cannot be saved, with an error beside it.
+    /// the page is shown the change also when it is not saved, with an error beside it: at
+    /// once while the journal is far behind.
     fn answer_cut(&mut self, ticket: Ticket, done: Result<AddressId, ErrorCode>) {
         let address = match done {
             Ok(address) => address,
             Err(code) => return self.output.fail(ticket, code),
         };
+        if self.behind() {
+            self.output.reply(ticket, Reply::Contacts(address));
+            return self.output.error((&StoreError::Failed).into());
+        }
         let revision = self.revision;
+        let ticket = self.output.park(ticket);
         self.after_durable(revision, move |owner: &mut Self, saved| {
             owner.output.reply(ticket, Reply::Contacts(address));
             if !saved {

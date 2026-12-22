@@ -116,7 +116,8 @@ impl std::error::Error for DriverError {
 ///
 /// After [`DriverCommand::Bye`] the peer's frames in flight are dropped, unacknowledged and
 /// so sent again in the next session, and the session ends with [`SessionEnd::Closed`] once
-/// Bye is written, the peer is gone or [`LEAVE_BOUND`] has passed. Every end leaves the
+/// the peer has ended its side after the Bye, or is gone, or [`LEAVE_BOUND`] has passed: so
+/// a caller may close the connection then without losing the Bye. Every end leaves the
 /// conversation ready for [`Conversation::connect`], except a protocol violation.
 ///
 /// cancel-safe: NO: dropping the future may leave a partial frame on the stream; close
@@ -146,7 +147,16 @@ where
     .await;
     conversation.disconnect();
     if let Some(deadline) = leave_by {
-        let _ = timeout_at(deadline, writer.into_inner().shutdown()).await;
+        let mut writer = writer.into_inner();
+        // A written Bye may still be on its way, and closing the connection then loses it:
+        // the peer ends its side once it has read it.
+        let _ = timeout_at(deadline, async {
+            if writer.shutdown().await.is_ok() {
+                let mut dropped = Vec::new();
+                while matches!(reader.recv_into(&mut dropped).await, Ok(true)) {}
+            }
+        })
+        .await;
     }
     end
 }

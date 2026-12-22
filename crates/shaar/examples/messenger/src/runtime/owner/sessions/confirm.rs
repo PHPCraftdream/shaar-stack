@@ -51,6 +51,11 @@ impl Unconfirmed {
         Some((contact, message))
     }
 
+    /// Whether a text of the contact is not yet durable.
+    pub(super) fn waits(&self, contact: ContactId) -> bool {
+        self.waiting.contains_key(&contact)
+    }
+
     pub(super) fn forget(&mut self, contact: ContactId) {
         let queue = self.waiting.remove(&contact);
         if let Some(&(first, _)) = queue.as_ref().and_then(VecDeque::front) {

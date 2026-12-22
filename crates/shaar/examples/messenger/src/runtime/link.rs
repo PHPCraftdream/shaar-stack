@@ -3,7 +3,7 @@
 //! never awaits one. Its last note carries the conversation back, so every event of a
 //! session precedes its end.
 
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use super::net::Wire;
 use crate::core::contacts::ContactId;
@@ -31,24 +31,34 @@ pub(super) enum Note {
 }
 
 /// Runs one session until the stream ends, or until `cut` is sent or dropped.
+///
+/// While `hold` is true no event is passed on, so the driver soon stops reading the peer. A
+/// text that is left when such a session ends is not taken over: it was not acknowledged,
+/// and its sender sends it again.
 pub(super) async fn run<S: Wire>(
     id: SessionId,
     mut conversation: Box<Conversation>,
     stream: S,
     mut commands: mpsc::Receiver<DriverCommand>,
     mut cut: oneshot::Receiver<()>,
+    mut hold: watch::Receiver<bool>,
     notes: mpsc::Sender<Note>,
 ) {
     let (events, mut reported) = mpsc::channel(EVENTS_QUEUE);
     let mut end = None;
     {
         let mut driver = std::pin::pin!(drive(&mut conversation, stream, &mut commands, &events));
+        let mut watched = true;
         loop {
+            let held = *hold.borrow_and_update();
             tokio::select! {
                 biased;
                 // Dropping the driver drops the stream with whatever it was writing.
                 _ = &mut cut => break,
-                Some(event) = reported.recv() => tell(&notes, Note::Event(id, event)).await,
+                changed = hold.changed(), if watched => watched = changed.is_ok(),
+                Some(event) = reported.recv(), if !held => {
+                    tell(&notes, Note::Event(id, event)).await;
+                }
                 done = &mut driver => {
                     end = Some(done);
                     break;
@@ -78,8 +88,11 @@ pub(super) async fn run<S: Wire>(
             _ => {}
         }
     }
+    let held = *hold.borrow();
     while let Ok(event) = reported.try_recv() {
-        tell(&notes, Note::Event(id, event)).await;
+        if !(held && matches!(event, ConversationEvent::Text(_))) {
+            tell(&notes, Note::Event(id, event)).await;
+        }
     }
     tell(&notes, Note::Ended(id, conversation, broke)).await;
 }

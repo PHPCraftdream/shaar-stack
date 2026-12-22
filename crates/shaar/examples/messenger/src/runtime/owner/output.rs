@@ -27,6 +27,7 @@ pub(super) type Chat = (AddressId, ContactId);
 pub(super) struct Ticket {
     request: RequestId,
     page: u64,
+    parked: bool,
 }
 
 /// An answer on its way out.
@@ -52,6 +53,8 @@ pub(super) struct Output {
     replies: VecDeque<(RequestId, Reply)>,
     /// Tickets not yet settled.
     owed: usize,
+    /// Of those, the ones that wait for the journal.
+    parked: usize,
     /// Codes to push, each once. They outlive a reload of the page.
     errors: VecDeque<ErrorCode>,
     /// The addresses changed.
@@ -79,9 +82,10 @@ impl Output {
         self.watched.clear();
     }
 
-    /// Whether another command may be read: the answers that wait are bounded.
+    /// Whether another command may be read: the answers that wait are bounded. Those that
+    /// wait for the journal do not count; the owner bounds them.
     pub(super) fn accepts_input(&self) -> bool {
-        self.replies.len() + self.owed < MAX_QUEUED_REPLIES
+        self.replies.len() + self.owed - self.parked < MAX_QUEUED_REPLIES
     }
 
     pub(super) fn ticket(&mut self, request: RequestId) -> Ticket {
@@ -89,12 +93,21 @@ impl Output {
         Ticket {
             request,
             page: self.page,
+            parked: false,
         }
+    }
+
+    /// The answer of this ticket waits for the journal from now on.
+    pub(super) fn park(&mut self, mut ticket: Ticket) -> Ticket {
+        self.parked += 1;
+        ticket.parked = true;
+        ticket
     }
 
     /// Ends the wait of a command; `None` when no page waits for its answer.
     pub(super) fn settle(&mut self, ticket: Ticket) -> Option<RequestId> {
         self.owed -= 1;
+        self.parked -= usize::from(ticket.parked);
         (self.ready && ticket.page == self.page).then_some(ticket.request)
     }
 

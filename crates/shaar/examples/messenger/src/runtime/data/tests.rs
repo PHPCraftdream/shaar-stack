@@ -440,6 +440,15 @@ fn removing_a_conversation_frees_its_bytes() {
 }
 
 #[test]
+fn the_conversations_listed_are_those_that_hold_a_message() {
+    let mut history = History::default();
+    send(&mut history, conv(1), 1, text("a")).unwrap();
+    receive(&mut history, conv(2), 2, text("b"));
+    history.remove(conv(1));
+    assert_eq!(history.conversations().collect::<Vec<_>>(), [conv(2)]);
+}
+
+#[test]
 fn replayed_records_give_the_same_history_and_a_retry_changes_nothing() {
     let mut history = History::default();
     let mut records = Vec::new();

@@ -1,23 +1,24 @@
 //! The hand-over to a session, on an owner without its loop and with the channel of the
 //! session's task in the case's hands. `acks` covers the confirmations, `panics` the calls
-//! that panic.
+//! that panic, `room` which session gives its lane away.
 
 mod acks;
 mod panics;
+mod room;
 
 use std::sync::Arc;
 
 use shaar::identity::Identity;
 use shaar::network::{ForwardError, NetworkError};
 use shaar::startup::facade::PeerError;
-use shaar::{AllowList, SdkError, ServingState};
+use shaar::{AllowList, FrameWriter, SdkError, ServingState};
 use tokio::sync::watch;
 
 use super::dial::{Verdict, verdict};
 use super::*;
 use crate::bridge::{self, Action, Command as PageCommand, RequestId, encode_command};
 use crate::core::contacts::{ConversationId, KeyLabel};
-use crate::core::proto::{Frame, MessageText, TextMessage};
+use crate::core::proto::{Frame, MAX_FRAME_BYTES, MessageText, TextMessage};
 use crate::core::state::{Command, Model, RunState};
 use crate::runtime::QrKeys;
 use crate::runtime::data::{
@@ -91,8 +92,12 @@ fn model() -> Model {
 
 /// An owner with that model and Bob's saved `history`.
 async fn owner_with(history: Vec<Record>) -> Owner<Seams> {
+    owner_of(model(), history).await
+}
+
+async fn owner_of(model: Model, history: Vec<Record>) -> Owner<Seams> {
     let journal = MemoryJournal::default();
-    journal.append(vec![Record::Model(model().snapshot())]);
+    journal.append(vec![Record::Model(model.snapshot())]);
     journal.append(history);
     let saved = journal.load().await;
     let (inbound, _) = mpsc::channel(1);
@@ -294,7 +299,8 @@ async fn what_the_driver_never_took_goes_to_the_next_stream() {
         contact: BOB,
         epoch: 1,
     };
-    let task = tokio::spawn(link::run(id, held, stream, inbox, cut_signal, notes));
+    let hold = watch::channel(false).1;
+    let task = tokio::spawn(link::run(id, held, stream, inbox, cut_signal, hold, notes));
     for _ in 0..16 {
         tokio::task::yield_now().await;
     }
@@ -310,6 +316,58 @@ async fn what_the_driver_never_took_goes_to_the_next_stream() {
     back.connect().expect("it is offline again");
     assert!(matches!(back.next_outbound(), Some(Frame::Hello(_))));
     assert!(matches!(back.next_outbound(), Some(Frame::Read(read)) if read == mid(1)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_held_session_passes_nothing_on_and_leaves_its_texts_to_be_sent_again() {
+    let (us, them) = (identity(0x71), identity(0x72));
+    let name = DisplayName::new("name").expect("the name is valid");
+    let conversation = Box::new(Conversation::new(&us, name, PeerKey::of(&them)));
+    let (_commands, inbox) = mpsc::channel(2);
+    let (_cut, cut_signal) = oneshot::channel();
+    let (notes, mut reported) = mpsc::channel(4);
+    let (hold, held) = watch::channel(true);
+    let (stream, far) = tokio::io::duplex(1024);
+    let id = SessionId {
+        contact: BOB,
+        epoch: 1,
+    };
+    let task = link::run(id, conversation, stream, inbox, cut_signal, held, notes);
+    let task = tokio::spawn(task);
+    let mut peer = FrameWriter::with_max(far, MAX_FRAME_BYTES);
+    let idle = || tokio::time::sleep(std::time::Duration::from_millis(1));
+    let hello_frame = hello().encode().expect("the hello encodes");
+    bounded(peer.send(&hello_frame))
+        .await
+        .expect("it is written");
+    idle().await;
+    assert!(reported.try_recv().is_err(), "nothing is passed on");
+
+    hold.send_replace(false);
+    let first = bounded(reported.recv()).await;
+    assert!(matches!(
+        first,
+        Some(Note::Event(_, ConversationEvent::PeerHello(_)))
+    ));
+
+    hold.send_replace(true);
+    idle().await;
+    let text_frame = arrived(1).encode().expect("the text encodes");
+    bounded(peer.send(&text_frame))
+        .await
+        .expect("it is written");
+    idle().await;
+    assert!(reported.try_recv().is_err(), "nothing is passed on");
+
+    drop(peer);
+    bounded(task).await.expect("the session ends");
+    let Some(Note::Ended(_, mut back, _)) = bounded(reported.recv()).await else {
+        panic!("the text is not passed on at the end either");
+    };
+    back.connect().expect("it is offline again");
+    back.receive(hello()).expect("the hello is allowed");
+    let again = back.receive(arrived(1)).expect("the text is allowed");
+    assert!(matches!(again, Some(ConversationEvent::Text(_))));
 }
 
 #[tokio::test]

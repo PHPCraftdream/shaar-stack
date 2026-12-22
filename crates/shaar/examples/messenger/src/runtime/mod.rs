@@ -20,7 +20,7 @@ use shaar::PeerKey;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
-use self::data::{Clock, Journal, KeyStore, PicturePicker};
+use self::data::{Clock, Journal, KeyStore, PicturePicker, Revision};
 use self::net::Net;
 use crate::bridge;
 use crate::core::share::to_picture;
@@ -34,8 +34,10 @@ pub const OUTPUT_QUEUE: usize = 32;
 const MAX_QUEUED_REPLIES: usize = 16;
 /// Most different error codes that wait to be pushed.
 const MAX_QUEUED_ERRORS: usize = 8;
-/// Effects waiting for the journal at which the owner stops reading commands.
+/// Effects waiting for the journal at which the owner takes on nothing new.
 const MAX_GATED_EFFECTS: usize = 64;
+/// Revisions not yet durable at which the owner takes on nothing new.
+const MAX_UNSAVED: Revision = 64;
 /// Most admitted streams waiting for the owner.
 const INBOUND_QUEUE: usize = 64;
 /// Most session notes waiting for the owner.

@@ -324,23 +324,64 @@ async fn a_contact_the_user_asks_for_goes_to_the_head_of_the_line() {
     let net = ScriptNet::default();
     let mut a = started(&net).await;
     let keys: Vec<PeerKey> = (1..=6).map(|index| key(78, index)).collect();
+    let hang = || {
+        for &nobody in &keys {
+            net.script_dial(nobody, Dial::Hang);
+        }
+    };
+    hang();
     for &nobody in &keys {
-        net.script_dial(nobody, Dial::Hang);
         a.app.ask(add(&code_of(nobody))).await;
     }
-    // Each accept is an act: the line holds the sixth before the fifth.
     for contact in 1..=6 {
         a.app.ask(accept_of(contact)).await;
     }
+    // An address that comes up lines its contacts up in their order: the fifth is next.
+    a.app
+        .ask(Action::AddressStop {
+            address_id: address(),
+        })
+        .await;
+    hang();
+    a.app
+        .ask(Action::AddressStart {
+            address_id: address(),
+        })
+        .await;
     a.app
         .ask(Action::ConversationPage {
             address_id: address(),
-            contact_id: numbered(5),
+            contact_id: numbered(6),
             before: None,
         })
         .await;
     a.app.ask(block_of(1)).await;
-    assert_eq!(dialed(&net, a.key).last(), Some(&keys[4]));
+    assert_eq!(dialed(&net, a.key).last(), Some(&keys[5]));
+}
+
+/// Sixteen held lanes, a text that waits and then a contact the user asks for.
+#[tokio::test(start_paused = true)]
+async fn a_retry_of_a_waiting_text_does_not_pass_one_the_user_asked_for() {
+    let net = ScriptNet::default();
+    let mut a = started(&net).await;
+    let mut peers = Vec::new();
+    for index in 1..=16 {
+        let peer = start(&net, 84, index, &[a.key]).await;
+        a.app.ask(add(&code_of(peer.key))).await;
+        peers.push(peer);
+    }
+    for contact in 1..=16 {
+        a.app.ask(accept_of(contact)).await;
+    }
+    let (waiting, asked) = (key(84, 101), key(84, 102));
+    a.app.ask(add(&code_of(waiting))).await;
+    a.app.ask(accept_of(17)).await;
+    a.app.ask(send_to(17, 1)).await;
+    a.app.ask(add(&code_of(asked))).await;
+    a.app.ask(accept_of(18)).await;
+
+    sleep(RETRY_FIRST).await;
+    assert_eq!(dialed(&net, a.key)[16..18], [asked, waiting]);
 }
 
 #[tokio::test(start_paused = true)]

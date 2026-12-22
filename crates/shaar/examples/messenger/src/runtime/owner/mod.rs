@@ -4,6 +4,10 @@
 //! spawned call comes back as a closure that the owner applies itself, and an effect that
 //! must follow a durable record waits in a queue for the journal. Each other module of this
 //! directory keeps its own state and handles its own commands.
+//!
+//! While the journal is far behind nothing new is taken on: a command that would add to it
+//! is refused and the sessions pass no event on. A stop, a pause, a block and a removal are
+//! never refused, and a lost journal is not waited for.
 
 mod addresses;
 mod contacts;
@@ -33,7 +37,7 @@ use super::data::{
 };
 use super::link::Note;
 use super::net::{Inbound, Net};
-use super::{INBOUND_QUEUE, MAX_GATED_EFFECTS, NOTES_QUEUE, QrKeys};
+use super::{INBOUND_QUEUE, MAX_GATED_EFFECTS, MAX_UNSAVED, NOTES_QUEUE, QrKeys};
 use crate::bridge::{Action, ErrorCode, decode_command};
 use crate::core::state::Model;
 
@@ -70,6 +74,8 @@ struct Owner<E: Env> {
     journal: E::Journal,
     /// The newest revision appended.
     revision: Revision,
+    /// The newest revision known to be durable.
+    saved: Revision,
     journal_lost: bool,
     /// False when the saved state could not be read: then nothing is changed or saved.
     loaded: bool,
@@ -105,8 +111,8 @@ pub(super) async fn run<N: Net, K: KeyStore, J: Journal, P: PicturePicker, C: Cl
         let saved = *durable.borrow();
         owner.release_gate(saved);
         let due: Option<Instant> = owner.sessions.next_due();
-        // A journal that falls behind stops the input, so the gate stays bounded.
-        let reads = owner.output.accepts_input() && owner.gate.len() < MAX_GATED_EFFECTS;
+        // Not stopped by the journal: a block or a removal is always read.
+        let reads = owner.output.accepts_input();
         tokio::select! {
             () = sink.closed() => break,
             permit = sink.reserve(), if owner.output.has_work() => {
@@ -140,6 +146,22 @@ pub(super) async fn run<N: Net, K: KeyStore, J: Journal, P: PicturePicker, C: Cl
     owner.close(durable, notes).await;
 }
 
+/// Whether a command takes on something new to save. A stop, a pause, a block, a removal
+/// and what only reads or marks are never refused.
+fn adds(action: &Action) -> bool {
+    matches!(
+        action,
+        Action::AddressCreate { .. }
+            | Action::AddressStart { .. }
+            | Action::AddressResume { .. }
+            | Action::AddressRename { .. }
+            | Action::ContactAdd { .. }
+            | Action::ContactRename { .. }
+            | Action::ContactAccept { .. }
+            | Action::SendText { .. }
+    )
+}
+
 /// The saved state as a model and its history.
 fn restored(saved: Result<Saved, StoreError>) -> Result<(Model, History), ErrorCode> {
     let saved = saved.map_err(|error| ErrorCode::from(&error))?;
@@ -167,6 +189,7 @@ impl<N: Net, K: KeyStore, J: Journal, P: PicturePicker, C: Clock> Owner<(N, K, J
             qr,
             journal,
             revision: 0,
+            saved: 0,
             journal_lost: false,
             loaded: false,
             calls: JoinSet::new(),
@@ -209,6 +232,9 @@ impl<E: Env> Owner<E> {
         let ticket = self.output.ticket(command.request_id);
         if !self.loaded {
             return self.output.fail(ticket, ErrorCode::Internal);
+        }
+        if self.behind() && adds(&command.action) {
+            return self.output.fail(ticket, ErrorCode::LimitExceeded);
         }
         match command.action {
             Action::PageReady => self.page_ready(ticket),
@@ -328,7 +354,15 @@ impl<E: Env> Owner<E> {
         self.gate.push_back((revision, Box::new(effect)));
     }
 
+    /// Whether the journal is so far behind that nothing new is taken on.
+    fn behind(&self) -> bool {
+        !self.journal_lost
+            && (self.revision.saturating_sub(self.saved) >= MAX_UNSAVED
+                || self.gate.len() >= MAX_GATED_EFFECTS)
+    }
+
     fn release_gate(&mut self, saved: Revision) {
+        self.saved = saved;
         while self
             .gate
             .front()
@@ -340,6 +374,7 @@ impl<E: Env> Owner<E> {
             effect(self, revision <= saved);
         }
         self.confirm_saved(saved);
+        self.sessions.set_hold(self.behind());
     }
 
     fn lose_journal(&mut self) {

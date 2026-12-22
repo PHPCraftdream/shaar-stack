@@ -168,6 +168,7 @@ impl<E: Env> Owner<E> {
         }
         // A repeated text waits too: its first record may not be durable yet.
         let revision = self.revision;
+        let ticket = self.output.park(ticket);
         self.after_durable(revision, move |owner: &mut Self, saved| {
             if !saved {
                 if new {

@@ -126,8 +126,10 @@ impl<E: Env> Owner<E> {
     }
 
     /// The host of an address is about to be asked to stop: walks are cancelled, sessions
-    /// say goodbye and nobody waits for a place any more.
+    /// say goodbye and nobody waits for a place any more. A held session is cut, since it
+    /// may not get to its goodbye while the journal is behind.
     pub(super) fn leave_address(&mut self, address: AddressId) {
+        let held = self.sessions.held();
         let sessions = &mut self.sessions;
         sessions.identities.remove(&address);
         let mut line = sessions.lines.get_mut(&address);
@@ -153,8 +155,10 @@ impl<E: Env> Owner<E> {
             {
                 line.lanes = line.lanes.saturating_sub(1);
             }
-            if let Some(session) = &mut talk.session {
-                session.say_bye();
+            match &mut talk.session {
+                Some(session) if held => session.cut(),
+                Some(session) => session.say_bye(),
+                None => {}
             }
         }
     }
@@ -318,7 +322,16 @@ impl<E: Env> Owner<E> {
         *self.sessions.running.entry(address).or_default() += 1;
         let id = SessionId { contact, epoch };
         let notes = self.sessions.notes.clone();
-        let task = link::run(id, conversation, wired.stream, inbox, cut_signal, notes);
+        let hold = self.sessions.hold_signal();
+        let task = link::run(
+            id,
+            conversation,
+            wired.stream,
+            inbox,
+            cut_signal,
+            hold,
+            notes,
+        );
         self.spawn_or(
             async move {
                 task.await;
@@ -328,7 +341,8 @@ impl<E: Env> Owner<E> {
             move |owner: &mut Self, panicked| {
                 if panicked {
                     owner.output.error(ErrorCode::Internal);
-                    owner.session_ended(id, None, false);
+                    // As a broken protocol: its pause grows, Hello or not.
+                    owner.session_ended(id, None, true);
                 }
             },
         );
@@ -406,7 +420,7 @@ impl<E: Env> Owner<E> {
     }
 
     /// A session is over; its conversation is lost when its task panicked. `broke` when
-    /// the peer broke the protocol.
+    /// the peer broke the protocol or the task panicked.
     fn session_ended(
         &mut self,
         id: SessionId,

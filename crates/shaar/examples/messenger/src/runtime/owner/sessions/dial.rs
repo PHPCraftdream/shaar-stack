@@ -2,8 +2,9 @@
 //!
 //! A trigger dials at once: an accept, an opened conversation, a new text, an address that
 //! came up or resumed. After an attempt that failed or a session that ended, nothing dials
-//! the contact sooner than `RETRY_FIRST`; a trigger inside that time dials when it is over,
-//! and so does one that arrived while the attempt that failed was running.
+//! the contact sooner than `RETRY_FIRST`; a trigger inside that time dials when it is over.
+//! An act of the user made while the attempt that then failed was running dials then too;
+//! other triggers of that time were answered by the attempt.
 //!
 //! By itself a contact is dialed again while texts wait: after a failure with a delay that
 //! doubles up to `RETRY_MAX`, until the peer has said Hello; after a refusal, which a
@@ -26,7 +27,8 @@
 //!
 //! An address runs at most `MAX_WALKS` walks and holds at most `MAX_LANES` dialed keys.
 //! Contacts beyond that wait in line, first come first served, but one the user asks for
-//! goes to the head. An address that comes up dials every contact with waiting texts and at
+//! goes to the head, and one with a waiting text for a lane goes ahead of those that have
+//! neither. An address that comes up dials every contact with waiting texts and at
 //! most `WAKE_QUIET` others. When the keys are all held and a text waits, the dialed session
 //! that has been idle longest, at least `EVICT_AFTER`, says goodbye. It had nothing to send,
 //! so it does not line up again: the lanes move only as far as texts ask for them.
@@ -57,6 +59,8 @@ impl<E: Env> Owner<E> {
             self.sessions.talk(contact, address).asked = true;
         }
         self.rouse(contact);
+        // Ahead of all who wait, at the act itself and not at a later look.
+        self.sessions.to_front(contact);
     }
 
     /// Dials a contact now, or when its pause is over. A live session needs nothing.
@@ -191,22 +195,41 @@ impl<E: Env> Owner<E> {
         if self.sessions.has_place(address) {
             return self.walk(contact, address);
         }
-        self.sessions.queue(contact);
+        let joined = self.sessions.queue(contact);
         let talk = self.sessions.talks.get(&contact);
-        if talk.is_some_and(|talk| talk.asked) {
+        // An act made before the contact could line up counts as it joins.
+        if joined && talk.is_some_and(|talk| talk.asked) {
             self.sessions.to_front(contact);
         }
         self.make_room(contact, address);
     }
 
+    /// A contact with a waiting text goes ahead of those only that are neither asked for nor
+    /// hold a waiting text: behind the last one before it that is either.
+    fn move_up(&mut self, contact: ContactId, address: AddressId) {
+        let Some(line) = self.sessions.lines.get(&address) else {
+            return;
+        };
+        let Some(at) = line.waiting.iter().position(|&other| other == contact) else {
+            return;
+        };
+        let keeps = |index: &usize| {
+            let other = line.waiting[*index];
+            let talk = self.sessions.talks.get(&other);
+            talk.is_some_and(|talk| talk.asked) || self.pending_texts(other).next().is_some()
+        };
+        let to = (0..at).rev().find(keeps).map_or(0, |last| last + 1);
+        self.sessions.advance(address, at, to);
+    }
+
     /// Every key is held and a text of `contact` waits: the dialed session idle longest, with
-    /// nothing handed over and nothing to send, says goodbye. With none idle long enough yet
-    /// the contact looks again later.
-    fn make_room(&mut self, contact: ContactId, address: AddressId) {
+    /// nothing handed over, nothing to send and nothing to confirm, says goodbye. With none
+    /// idle long enough yet the contact looks again later.
+    pub(super) fn make_room(&mut self, contact: ContactId, address: AddressId) {
         if !self.sessions.lanes_full(address) || self.pending_texts(contact).next().is_none() {
             return;
         }
-        self.sessions.to_front(contact);
+        self.move_up(contact, address);
         // One at a time: the lane being freed goes to the head of the line.
         if self.sessions.freeing(address) {
             return;
@@ -219,7 +242,9 @@ impl<E: Env> Owner<E> {
                 Some((session.used, other))
             })
             .filter(|&(_, other)| {
-                self.pending_texts(other).next().is_none() && !self.has_receipts(other)
+                !self.sessions.unconfirmed.waits(other)
+                    && !self.has_receipts(other)
+                    && self.pending_texts(other).next().is_none()
             })
             .min();
         let now = Instant::now();

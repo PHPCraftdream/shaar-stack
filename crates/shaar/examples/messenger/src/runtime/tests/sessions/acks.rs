@@ -5,10 +5,11 @@ use std::sync::atomic::Ordering::SeqCst;
 
 use super::super::scripted::ScriptNet;
 use super::super::{App, TestJournal, within};
-use super::{Side, boot, friends, opens, pushed, send, shown, view};
-use crate::bridge::{Action, MessageDirection, MessageState};
+use super::{Side, address, boot, contact, friends, named, opens, pushed, send, shown, view};
+use crate::bridge::{Action, AddressState, Event, EventBody, MessageDirection, MessageState};
 use crate::core::contacts::ConversationId;
 use crate::core::proto::RETRY_FIRST;
+use crate::runtime::MAX_UNSAVED;
 use crate::runtime::data::{Journal, Record};
 
 use MessageDirection::{Incoming, Outgoing};
@@ -25,6 +26,51 @@ async fn nothing_is_acknowledged_until_the_text_is_saved() {
 
     b.app.journal.release();
     pushed(&a.app.quiet().await, &[(1, Delivered)]);
+}
+
+/// Holds the journal of `side` and renames its contact until it is far behind.
+async fn fall_behind(side: &mut Side) {
+    side.app.journal.held.store(true, SeqCst);
+    for number in 1..=MAX_UNSAVED {
+        let name = named(&format!("n{number}"));
+        side.app
+            .ask(Action::ContactRename {
+                address_id: address(),
+                contact_id: contact(),
+                name,
+            })
+            .await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_journal_far_behind_takes_no_text_over_until_it_has_caught_up() {
+    let (_net, mut a, mut b) = friends().await;
+    fall_behind(&mut b).await;
+    a.app.ask(send(1)).await;
+    assert!(shown(&mut b.app).await.is_empty(), "not taken over");
+    assert_eq!(shown(&mut a.app).await, [view(1, Outgoing, Queued)]);
+
+    b.app.journal.release();
+    pushed(&a.app.quiet().await, &[(1, Delivered)]);
+    assert_eq!(shown(&mut b.app).await, [view(1, Incoming, Delivered)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_address_with_a_live_session_stops_while_its_journal_is_behind() {
+    let (_net, mut a, mut b) = friends().await;
+    fall_behind(&mut b).await;
+    a.app.ask(send(1)).await;
+    let stop = Action::AddressStop {
+        address_id: address(),
+    };
+    let (_, events) = b.app.ask(stop).await;
+    assert!(
+        matches!(events.last(), Some(Event { body: EventBody::Addresses(view), .. })
+            if view.addresses[0].state == AddressState::Stopped),
+        "{events:?}"
+    );
+    b.app.journal.release();
 }
 
 /// B stops for good with a text it has not saved, and comes back with what it had saved

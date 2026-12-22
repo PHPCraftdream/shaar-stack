@@ -253,6 +253,11 @@ impl History {
         })
     }
 
+    /// The conversations that hold a message, in no particular order.
+    pub fn conversations(&self) -> impl Iterator<Item = ConversationId> {
+        self.threads.keys().copied()
+    }
+
     /// The message with `id` in `conversation`.
     pub fn entry(&self, conversation: ConversationId, id: MessageId) -> Option<&Entry> {
         let thread = self.threads.get(&conversation)?;

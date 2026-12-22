@@ -15,8 +15,8 @@ use super::{
 use crate::bridge::{Action, ContactState, ErrorCode, Event, Grouping};
 use crate::core::contacts::{self, ContactPhase, TrustState};
 use crate::core::state::{self, Model};
-use crate::runtime::MAX_GATED_EFFECTS;
 use crate::runtime::data::MemoryPicker;
+use crate::runtime::{MAX_GATED_EFFECTS, MAX_UNSAVED};
 
 #[tokio::test]
 async fn a_host_gets_what_changed_while_the_address_was_down_or_starting() {
@@ -98,6 +98,39 @@ async fn an_older_accept_never_admits_a_newer_one() {
     stage.journal.release();
     stage.bench.settle();
     assert_eq!(stage.allowed(), [peer(1)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_journal_far_behind_takes_nothing_new_and_refuses_no_block_or_removal() {
+    let (mut app, _) = app_with(ScriptNet::default(), 1).await;
+    app.ask(add(1, peer(1), "Bob")).await;
+    app.ask(add(1, peer(2), "Eve")).await;
+    app.journal.held.store(true, SeqCst);
+    // Each rename is one unsaved revision.
+    for number in 1..=MAX_UNSAVED {
+        app.ask(rename(1, 1, &format!("n{number}"))).await;
+    }
+    for new in [accept(1, 1), add(1, peer(3), "Eli"), rename(1, 1, "late")] {
+        let (request, events) = app.ask(new).await;
+        assert_eq!(events, [refused(request, ErrorCode::LimitExceeded)]);
+    }
+
+    // Answered at once, with the error that says it is not saved.
+    let name = format!("n{MAX_UNSAVED}");
+    let blocked = view(1, &name, peer(1), ContactState::Blocked);
+    let pending = view(2, "Eve", peer(2), ContactState::Pending);
+    let not_saved = Event::push_error(ErrorCode::Internal);
+    let (request, events) = app.ask(block(1, 1)).await;
+    let both = listed(request, 1, vec![blocked.clone(), pending]);
+    assert_eq!(events, [both, not_saved.clone()]);
+    let (request, events) = app.ask(remove(1, 2)).await;
+    assert_eq!(events, [listed(request, 1, vec![blocked]), not_saved]);
+
+    app.journal.release();
+    app.quiet().await;
+    let (request, events) = app.ask(rename(1, 1, "late")).await;
+    let late = view(1, "late", peer(1), ContactState::Blocked);
+    assert_eq!(events, [listed(request, 1, vec![late])]);
 }
 
 #[tokio::test(start_paused = true)]

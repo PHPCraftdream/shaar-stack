@@ -7,7 +7,7 @@ use std::sync::atomic::Ordering::SeqCst;
 use shaar::PeerKey;
 use shaar::identity::Identity;
 
-use super::{App, TestJournal, within};
+use super::{App, TestJournal, settle, within};
 use crate::bridge::{
     Action, AddressId, ContactId, ConversationPage, ErrorCode, Event, EventBody, MessageDirection,
     MessageId, MessageState, MessageStateView, MessageText, MessageView, RequestId,
@@ -15,6 +15,7 @@ use crate::bridge::{
 use crate::core::contacts::{self, ConversationId, KeyLabel, TrustState};
 use crate::core::state::{self, Command, Model};
 use crate::core::{DisplayName, proto};
+use crate::runtime::MAX_UNSAVED;
 use crate::runtime::data::{DeliveryState, History, Journal, Record};
 
 /// The conversation of contact 1, the accepted one of address 1.
@@ -271,6 +272,40 @@ async fn a_sent_text_is_answered_only_after_it_is_durable() {
         app.quiet().await,
         [answered(first, one.clone()), answered(again, one)]
     );
+}
+
+/// Sends that wait for a held journal do not stop the input; at the bound the next one is
+/// refused. `text_of` numbers the text of each send.
+async fn sends_wait_then_are_refused(text_of: fn(u64) -> u64) {
+    let mut app = ready(Vec::new()).await;
+    app.journal.held.store(true, SeqCst);
+    let mut waiting = Vec::new();
+    for number in 1..=MAX_UNSAVED {
+        waiting.push(app.send(send(text_of(number), "one")));
+        settle().await;
+    }
+    assert!(app.quiet().await.is_empty());
+    let (id, events) = app.ask(send(MAX_UNSAVED + 1, "more")).await;
+    assert_eq!(events, [refused(id, ErrorCode::LimitExceeded)]);
+
+    app.journal.release();
+    let answers = app.quiet().await;
+    let answered: Vec<RequestId> = answers
+        .iter()
+        .filter_map(|event| event.request_id.clone())
+        .collect();
+    assert_eq!(answered, waiting);
+}
+
+#[tokio::test(start_paused = true)]
+async fn unsaved_texts_are_bounded() {
+    sends_wait_then_are_refused(|number| number).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn answers_that_wait_for_one_record_are_bounded() {
+    // Only the first of them adds to the journal: the bound on what is gated holds.
+    sends_wait_then_are_refused(|_| 1).await;
 }
 
 #[tokio::test(start_paused = true)]
