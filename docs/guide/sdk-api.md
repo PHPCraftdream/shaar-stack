@@ -464,6 +464,20 @@ stays the typed `SdkError::Network(NetworkError::AccessDenied)` or `PeerMismatch
 destination keeps its lane: the attached role re-dials at every open, and its failures stay
 `SdkError::Forward(..)`.
 
+**Forgetting a destination.** `peer.forget(key).await` stops and joins the lane of `key` and frees
+its slot: `Ok(true)` when a lane was registered, `Ok(false)` when there was none,
+`SdkError::Closed` once the Peer was asked to stop (a panicked lane task answers
+`ForwardError::TaskFailure` after the slot is freed). The next `connect` builds a new lane; a
+key-only lane build always looks the record up on the network, not in the lookup cache, so a
+changed record is seen. **Forgetting cuts the streams already opened through the lane**, Direct and
+key-only alike: the lane's QUIC connection closes, later I/O on them fails (bytes already received
+may still be read) and undelivered bytes are lost. An open still waiting on that lane ends with
+`SdkError::Closed`, also one whose build is in flight (`forget` waits for that build to end); a
+`connect` waiting behind the build goes to a new lane. A dropped `forget` leaves the lane retired:
+it takes no new opens and is asked to stop, and it may keep its slot until a later `forget` or
+`connect` of that key finishes the job (`wait` joins it otherwise). Separately, dropping a
+`connect` while it builds a lane frees the slot unless another call holds the same destination.
+
 `Peer::wait` is cancel-safe to resume and returns the Server outcome; destination Client outcomes
 are joined but not surfaced, except that a destination control task that panicked is reported as
 `SdkError::Forward(ForwardError::TaskFailure)` and replaces the Server outcome.

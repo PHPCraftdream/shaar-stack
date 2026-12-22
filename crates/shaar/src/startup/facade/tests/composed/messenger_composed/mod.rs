@@ -350,4 +350,5 @@ async fn peer_away_and_back_rebuilds_the_direct_lane() {
     stop(&mut b2).await;
 }
 
+mod forget;
 mod key_only;
