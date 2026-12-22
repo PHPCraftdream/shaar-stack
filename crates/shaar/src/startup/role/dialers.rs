@@ -249,8 +249,8 @@ impl<P: NativePort> NativeDialer<P> {
         }
         let listed = self.candidates.len();
         let observation = if let Some(lane) = &mut self.lane {
-            // The lane's one lookup is the only one: nothing shrinks the list for good or looks
-            // the record up again. A silent public address takes a whole attempt, so with a punch
+            // The list is the lane's: nothing here shrinks it for good or looks the record up,
+            // the role does. A silent public address takes a whole attempt, so with a punch
             // link the next attempt leaves it out and punches; the one after dials it again.
             self.candidates.clear();
             let by = resolve_budget(Instant::now(), deadline, self.punch.is_some());

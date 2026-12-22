@@ -5,8 +5,9 @@
 //! (PDN-2). Where the Server holds a Yggdrasil payload endpoint, the role claims the
 //! payload binding of its peer and stands by over it, only while the native path is missing
 //! (PDN-3). A lane whose record lookup still runs, or answered none, dials that standby beside
-//! its first native attempt; after an answer of none it looks the record up again as its
-//! native attempts go on. The lane's path watch is told the path a new stream would take.
+//! its first native attempt. A native attempt that reaches nothing and a lost native link ask
+//! for another record lookup (PDN-8). The lane's path watch is told the path a new stream
+//! would take.
 //! The role builds no composition, endpoint, Mainline node, mapping keeper, registration of
 //! its own or relay reservation, and runs no birthday trial.
 
@@ -36,9 +37,11 @@ use crate::startup::role::server_close::DeskClaim;
 /// The total bound of one open while it waits for a route.
 const DIAL_BUDGET: Duration = Duration::from_secs(20);
 
-/// The pause before a lane without addresses looks its record up again, and between such
-/// lookups; one of them has this long for its walk too.
+/// The least time between two lookups that a lane makes again, and the most that it grows to
+/// while the addresses it knows reach nothing; one of them has [`RELOOKUP_BOUND`] for its
+/// walk.
 const RELOOKUP_PAUSE: Duration = Duration::from_secs(10);
+const RELOOKUP_CAP: Duration = Duration::from_secs(120);
 const RELOOKUP_BOUND: Duration = Duration::from_secs(10);
 
 /// The most sessions of an idle lane: the newest one and the one it superseded, which has lost
@@ -136,12 +139,9 @@ impl AttachedRole {
                 .on_demand();
             if early { owner.before_native() } else { owner }
         };
-        let finding = async {
-            known
-                .find(RELOOKUP_PAUSE, || relookup(&turn, &lookups, peer))
-                .await;
-            std::future::pending::<()>().await;
-        };
+        let finding = known.find(RELOOKUP_PAUSE, RELOOKUP_CAP, || {
+            relookup(&turn, &lookups, peer)
+        });
         tokio::select! {
             () = serve_opens(requests, stop, refusals, build, paths) => {}
             () = finding => {}
@@ -149,9 +149,9 @@ impl AttachedRole {
     }
 }
 
-/// One more lookup of the peer's record, skipped while another lookup of the Peer has the
-/// turn, so that it queues behind none. cancel-safe: NO — a dropped lookup is abandoned; its
-/// turn is freed.
+/// One more lookup of the peer's record; `None`, not run, while another lookup of the Peer
+/// has the turn, so that it queues behind none. A failed one gives no address.
+/// cancel-safe: NO — a dropped lookup is abandoned; its turn is freed.
 async fn relookup(
     turn: &Semaphore,
     resources: &SharedResources,
@@ -159,8 +159,12 @@ async fn relookup(
 ) -> Option<Vec<SocketAddr>> {
     let _turn = turn.try_acquire().ok()?;
     let deadline = Instant::now() + RELOOKUP_BOUND;
-    let resolved = resources.resolve_until(key, true, deadline).await.ok()?;
-    Some(resolved.addresses().to_vec())
+    let resolved = resources.resolve_until(key, true, deadline).await;
+    Some(
+        resolved
+            .map(|answer| answer.addresses().to_vec())
+            .unwrap_or_default(),
+    )
 }
 
 /// A routed link of the lane.

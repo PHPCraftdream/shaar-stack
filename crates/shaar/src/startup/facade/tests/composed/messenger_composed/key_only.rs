@@ -523,3 +523,69 @@ async fn failed_first_builds_never_exhaust_the_destination_bound() {
         .expect("the transit closes");
     drop(bootstrap);
 }
+
+/// Turns red if a lane keeps dialing the addresses of its one lookup (PDN-8). A's bootstrap
+/// serves A the captured records; each B publishes to a bootstrap of its own.
+#[tokio::test]
+async fn a_lane_that_lost_its_peer_follows_the_new_record_without_a_forget() {
+    const A: u8 = 180;
+    const B: u8 = 181;
+    let (mut bootstrap, bootstrap_address) = bootstrap_loopback().await;
+    let (mut first_dht, first_address) = bootstrap_loopback().await;
+    let (mut second_dht, second_address) = bootstrap_loopback().await;
+    let (transit, transit_port) = super::super::local_transit_listener_seed(transit_seed(44)).await;
+    let (first_probe, _first_signal) = Probe::new(None);
+    let first = composed_peer_server(B, vec![key(A)], first_probe, first_address, transit_port);
+    let (mut first_b, first_item, _) = start_recording(first, &mut first_dht).await;
+    let (a_probe, _a_signal) = Probe::new(None);
+    let mut a =
+        start_composed_peer(A, vec![key(B)], a_probe, bootstrap_address, transit_port).await;
+    let opened = connect_by_key(&a, key(B), &mut bootstrap, &first_item)
+        .await
+        .expect("A dials the first B by key");
+    assert_reply(&exchange(opened, b"first").await, key(A), b"first");
+    stop(&mut first_b).await;
+
+    let (second_probe, _second_signal) = Probe::new(None);
+    let second = composed_peer_server(B, vec![key(A)], second_probe, second_address, transit_port);
+    let (mut second_b, second_item, _) = start_recording(second, &mut second_dht).await;
+    let moved = async {
+        loop {
+            // Opens fail until the lane has looked the record up again.
+            match a.connect(PeerTarget::by_key(key(B))).await {
+                Ok(opened) => break opened,
+                Err(SdkError::Forward(_)) => {}
+                Err(other) => panic!("the lane must stay: {other:?}"),
+            }
+        }
+    };
+    let opened = timeout(WAIT * 4, async {
+        tokio::select! {
+            opened = moved => opened,
+            _ = bootstrap.serve_record(&second_item) => {
+                unreachable!("the record responder serves until the lane is back")
+            }
+        }
+    })
+    .await
+    .expect("the lane reaches the moved B in time");
+    assert_eq!(opened.path(), StreamPath::Native);
+    assert_reply(&exchange(opened, b"moved").await, key(A), b"moved");
+    assert_eq!(a.lane_builds(key(B)), 1, "the same lane");
+    assert_eq!(a.destination_count(), 1);
+    assert_eq!(a.attach_count(), Some(1));
+
+    // The next loss asks again, with no open; the stop does not wait for that walk.
+    stop(&mut second_b).await;
+    let target = n0_mainline::MutableItem::target_from_key(key(B).as_bytes(), None);
+    timeout(WAIT * 2, bootstrap.capture_get(target))
+        .await
+        .expect("the lost link asks for a lookup");
+    stop(&mut a).await;
+    assert_eq!(a.attach_count(), Some(0));
+    timeout(WAIT, transit.close())
+        .await
+        .expect("the transit closes in time")
+        .expect("the transit closes");
+    drop((bootstrap, first_dht, second_dht));
+}

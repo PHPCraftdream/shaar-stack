@@ -296,7 +296,8 @@ async fn forgetting_a_key_only_lane_looks_the_changed_record_up_again() {
         .expect("A dials the first B by key");
     assert_reply(&exchange(opened, b"first").await, key(A), b"first");
     stop(&mut first_b).await;
-    // The lane keeps the addresses of its one lookup, where nothing listens now.
+    // A's bootstrap answers no further lookup: the lane keeps its addresses, where nothing
+    // listens now.
     let stale = timeout(WAIT * 4, a.connect(PeerTarget::by_key(key(B))))
         .await
         .expect("the stale open resolves in time")

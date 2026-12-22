@@ -108,14 +108,21 @@ impl NativePort for NativeDial {
 }
 
 /// The candidate addresses of a lane: those of its record lookup, awaited by the first native
-/// attempts while it still runs, or, for a lane whose lookup found none, those that a later
-/// lookup finds. Clones share them.
+/// attempts while it still runs, and then those of the lookups that the lane's attempts ask
+/// for. Clones share them.
 #[derive(Clone)]
 pub(crate) struct LaneAddresses {
     /// `None` while the lane's first lookup runs.
     known: tokio::sync::watch::Sender<Option<Arc<[SocketAddr]>>>,
-    /// A native attempt found none and asks for a lookup.
-    wanted: Arc<tokio::sync::Notify>,
+    asked: tokio::sync::watch::Sender<Asked>,
+}
+
+/// What the native attempts of a lane ask of its lookups.
+#[derive(Clone, Copy, Default)]
+struct Asked {
+    lookup: bool,
+    /// How many times a link was reached.
+    reached: u32,
 }
 
 impl From<Vec<SocketAddr>> for LaneAddresses {
@@ -131,13 +138,26 @@ impl LaneAddresses {
     pub(crate) fn looking() -> Self {
         Self {
             known: tokio::sync::watch::Sender::new(None),
-            wanted: Arc::default(),
+            asked: tokio::sync::watch::Sender::new(Asked::default()),
         }
     }
 
-    /// Takes the answer of a lookup, empty for one that found nothing.
+    /// Takes a lookup's answer, empty for a first one that found none. Addresses withdraw
+    /// a request made before them.
     pub(crate) fn found(&self, addresses: Vec<SocketAddr>) {
+        if !addresses.is_empty() {
+            self.asked.send_modify(|asked| asked.lookup = false);
+        }
         self.known.send_replace(Some(addresses.into()));
+    }
+
+    /// A native attempt has ended, or a native link was lost: without a link a lookup is
+    /// asked for; a reached one withdraws that and starts the pause between lookups over.
+    pub(crate) fn attempted(&self, reached: bool) {
+        self.asked.send_modify(|asked| {
+            asked.lookup = !reached;
+            asked.reached = asked.reached.wrapping_add(u32::from(reached));
+        });
     }
 
     /// Whether no address is known, not yet or not at all.
@@ -159,27 +179,52 @@ impl LaneAddresses {
         let _ = timeout_at(budget, answer.wait_for(Option::is_some)).await;
         let known = self.known.borrow();
         match known.as_deref() {
-            None | Some([]) => self.wanted.notify_one(),
+            None | Some([]) => self.attempted(false),
             Some(known) => candidates.extend_from_slice(known),
         }
         known.is_some()
     }
 
-    /// Runs the lookups that attempts ask for, one at a time and each only `pause` after the
-    /// one before, until addresses are known. cancel-safe: YES — a dropped lookup frees what
-    /// it holds.
-    pub(crate) async fn find<F>(&self, pause: Duration, mut lookup: impl FnMut() -> F)
+    /// Runs the lookups that attempts ask for, one at a time, for the life of the lane. One
+    /// starts no sooner than `pause` after the one before; while addresses are known that
+    /// gap doubles up to `cap`, until a link is reached. An answer without addresses drops
+    /// none. A `walk` that gives `None` did not run and is asked for again.
+    /// cancel-safe: YES — a dropped lookup frees what it holds.
+    pub(crate) async fn find<F>(&self, pause: Duration, cap: Duration, mut walk: impl FnMut() -> F)
     where
         F: std::future::Future<Output = Option<Vec<SocketAddr>>>,
     {
-        while self.is_missing() {
-            tokio::time::sleep(pause).await;
-            self.wanted.notified().await;
-            if self.is_missing()
-                && let Some(found) = lookup().await
-            {
-                self.found(found);
+        let mut asks = self.asked.subscribe();
+        let (mut last, mut wait, mut links) = (Instant::now(), Duration::ZERO, 0);
+        loop {
+            let Asked { lookup, reached } = *asks.borrow_and_update();
+            if std::mem::replace(&mut links, reached) != reached {
+                wait = Duration::ZERO;
             }
+            let missing = self.is_missing();
+            let due = last + if missing { pause } else { wait.max(pause) };
+            if !lookup || Instant::now() < due {
+                // The sender lives in `self`: the wait cannot fail.
+                tokio::select! {
+                    _ = asks.changed() => {}
+                    () = tokio::time::sleep_until(due), if lookup => {}
+                }
+                continue;
+            }
+            self.asked.send_modify(|asked| asked.lookup = false);
+            match walk().await {
+                Some(found) => {
+                    // Not `found`: a request made during the walk, as by a loss, stays.
+                    if !found.is_empty() {
+                        self.known.send_replace(Some(found.into()));
+                    }
+                    if !missing {
+                        wait = (wait * 2).clamp(pause, cap);
+                    }
+                }
+                None => self.attempted(false),
+            }
+            last = Instant::now();
         }
     }
 }
@@ -213,11 +258,14 @@ impl LaneDial {
         self.refusals.send_replace(Some(error));
     }
 
-    /// A lost link that the peer ended with its access denial.
+    /// A lost link: one that the peer ended with its access denial stops the dialer, any
+    /// other asks for a lookup, since the peer may have moved.
     pub(crate) fn lost(&mut self, link: &Session) {
         if link.is_denied() {
             self.denied = true;
             self.tell(NetworkError::AccessDenied);
+        } else {
+            self.addresses.attempted(false);
         }
     }
 
@@ -226,6 +274,7 @@ impl LaneDial {
         PhaseRefusals {
             refusals: self.refusals.clone(),
             full: Arc::new(AtomicBool::new(false)),
+            addresses: self.addresses.clone(),
         }
     }
 }
@@ -237,6 +286,7 @@ impl LaneDial {
 pub(crate) struct PhaseRefusals {
     refusals: tokio::sync::watch::Sender<Option<NetworkError>>,
     full: Arc<AtomicBool>,
+    addresses: LaneAddresses,
 }
 
 impl PhaseRefusals {
@@ -251,8 +301,9 @@ impl PhaseRefusals {
         }
     }
 
-    /// The end of the candidate list.
+    /// The end of a candidate list or of a punch round.
     pub(crate) fn ended(&self, connected: bool) {
+        self.addresses.attempted(connected);
         if !connected && self.full.load(Ordering::Acquire) {
             self.refusals.send_replace(Some(NetworkError::Capacity));
         }
