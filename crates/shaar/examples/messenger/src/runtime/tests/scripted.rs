@@ -63,6 +63,8 @@ struct Script {
     links: Vec<Link>,
     dials: HashMap<PeerKey, VecDeque<Dial>>,
     failed_starts: HashMap<PeerKey, fn() -> SdkError>,
+    /// What the last start of each host named for the places.
+    places: HashMap<PeerKey, Vec<PeerKey>>,
     calls: Vec<Call>,
 }
 
@@ -198,6 +200,11 @@ impl ScriptNet {
         }
     }
 
+    /// The keys the last start of `host` named for the places.
+    pub(super) fn places(&self, host: PeerKey) -> Option<Vec<PeerKey>> {
+        self.lock().places.get(&host).cloned()
+    }
+
     /// Every call so far, in order.
     pub(super) fn calls(&self) -> Vec<Call> {
         self.lock().calls.clone()
@@ -231,6 +238,7 @@ impl Net for ScriptNet {
         &self,
         identity: Identity,
         allow: AllowList,
+        places: Vec<PeerKey>,
         start_paused: bool,
         inbox: Inbox<DuplexStream>,
     ) -> Result<ScriptHost, SdkError> {
@@ -240,6 +248,7 @@ impl Net for ScriptNet {
             host: key,
             paused: start_paused,
         });
+        script.places.insert(key, places);
         if let Some(error) = script.failed_starts.remove(&key) {
             return Err(error());
         }
@@ -444,7 +453,14 @@ async fn a_scripted_start_failure_applies_once() {
     net.fail_start(key(33, 1), || SdkError::Closed);
     let (sender, _inbound) = mpsc::channel(1);
     let inbox = Inbox::new(AddressId::new(1), sender);
-    let failed = within(net.start(identity(33, 1), AllowList::empty(), false, inbox)).await;
+    let failed = within(net.start(
+        identity(33, 1),
+        AllowList::empty(),
+        Vec::new(),
+        false,
+        inbox,
+    ))
+    .await;
     assert!(matches!(failed, Err(SdkError::Closed)));
     start(&net, 33, 1, &[]).await.join().await;
 }
@@ -496,7 +512,7 @@ async fn a_start_list_above_the_capacity_is_refused_as_the_composed_shape_does()
     let allow = AllowList::new((1..=17).map(|index| key(36, index))).expect("the list is valid");
     let (sender, _inbound) = mpsc::channel(1);
     let inbox = Inbox::new(AddressId::new(1), sender);
-    let refused = within(net.start(identity(36, 0), allow, false, inbox)).await;
+    let refused = within(net.start(identity(36, 0), allow, Vec::new(), false, inbox)).await;
     assert!(matches!(
         refused,
         Err(SdkError::Startup(StartupError::TooManyAppPeers {

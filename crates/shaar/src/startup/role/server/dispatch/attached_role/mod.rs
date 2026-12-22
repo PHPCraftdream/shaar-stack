@@ -4,9 +4,11 @@
 //! runs a punch desk, the role claims the link of its peer on it and punches over that
 //! (PDN-2). Where the Server holds a Yggdrasil payload endpoint, the role claims the
 //! payload binding of its peer and stands by over it, only while the native path is missing
-//! (PDN-3). A lane whose record lookup still runs, or answered none, dials that standby beside
-//! its first native attempt. A native attempt that reaches nothing and a lost native link ask
-//! for another record lookup (PDN-8); the Peer's lanes queue for these, with a rest between.
+//! (PDN-3). An open that took a native link which dies under it moves to that standby once the
+//! owner routes to it. A lane whose record lookup still runs, or answered none, dials that
+//! standby beside its first native attempt. A native attempt that reaches nothing and a lost
+//! native link ask for another record lookup (PDN-8); the Peer's lanes queue for these, with a
+//! rest between.
 //! The lane's path watch is told the path a new stream would take.
 //! The role builds no composition, endpoint, Mainline node, mapping keeper, registration of
 //! its own or relay reservation, and runs no birthday trial.
@@ -15,7 +17,7 @@
 
 use std::future::Future;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use iroh_base::EndpointId;
@@ -174,6 +176,10 @@ trait LaneLink {
     fn is_open(&self) -> bool;
     /// Whether the peer ended the link with its access denial.
     fn is_denied(&self) -> bool;
+    /// Whether the link ended with nothing said by either side.
+    fn fell_silent(&self) -> bool {
+        !self.is_open() && !self.is_denied()
+    }
     /// Resolves once the link has ended. cancel-safe: YES.
     async fn ended(&self);
 }
@@ -191,6 +197,10 @@ impl LaneLink for Session {
 
     fn is_denied(&self) -> bool {
         Session::is_denied(self)
+    }
+
+    fn fell_silent(&self) -> bool {
+        Session::fell_silent(self)
     }
 
     async fn ended(&self) {
@@ -482,8 +492,9 @@ async fn idle<D, F>(
     }
 }
 
-/// One open: a stream on the active route, found or awaited under [`DIAL_BUDGET`]. `None`
-/// stands for a closed lane.
+/// One open: a stream on the active route, found or awaited under [`DIAL_BUDGET`]. Under a
+/// standby, an open that its native link cannot answer any more is made again on the owner's
+/// next route. `None` stands for a closed lane.
 async fn open_one<S, D, F>(
     owner: &mut Option<StandbyOwner<D, F>>,
     held: &mut Held<D::Link, F::Link>,
@@ -510,42 +521,112 @@ where
     if refused || stale {
         discard(owner, paths).await;
     }
-    let routed = route_of(owner, build, refusals, paths);
-    let route = match tokio::time::timeout(DIAL_BUDGET, routed).await {
-        Ok(Ok(route)) => route,
-        Ok(Err(error)) => return error.map(Err),
-        // The owner stays: its schedule goes on for the next open. A refusal noted in this
-        // very poll stays unread for the idle wait.
-        Err(_) => return Some(Err(ForwardError::Deadline)),
-    };
-    // What was noted on the way to this route is spent with it.
-    refusals.mark_unchanged();
-    let users = held.users(&route);
-    let (opened, kind) = match &route {
-        Route::Native(link) => (link.open(users.subscribe()).await, PathKind::Native),
-        Route::Yggdrasil(link) => (link.open(users.subscribe()).await, PathKind::Yggdrasil),
-    };
-    if state_of(&route).0 {
-        held.keep(route, users);
-    } else {
-        // Releases the dead session's admission slot before the answer.
-        drop(route);
-        held.release_ended();
-        discard(owner, paths).await;
+    let deadline = Instant::now() + DIAL_BUDGET;
+    // The native link that the last open of this call was given up on.
+    let mut left = None;
+    loop {
+        let routed = route_of(owner, build, refusals, paths, left.as_ref());
+        let route = match tokio::time::timeout_at(deadline, routed).await {
+            Ok(Ok(route)) => route,
+            Ok(Err(error)) => return error.map(Err),
+            // The owner stays: its schedule goes on for the next open. A refusal noted in this
+            // very poll stays unread for the idle wait.
+            Err(_) => return Some(Err(ForwardError::Deadline)),
+        };
+        // What was noted on the way to this route is spent with it.
+        refusals.mark_unchanged();
+        let users = held.users(&route);
+        let opening = open_on(&route, users.subscribe(), owner, paths);
+        // An open made again is cut at the dial deadline; the first has its own setup bound.
+        let opened = match left {
+            Some(_) => tokio::time::timeout_at(deadline, opening)
+                .await
+                .unwrap_or(Some(Err(ForwardError::Deadline))),
+            None => opening.await,
+        };
+        let Some(opened) = opened else {
+            // Neither the session given up nor its slot is held over the wait for a route.
+            if let Route::Native(link) = &route {
+                left = Some(Arc::downgrade(link));
+            }
+            drop(route);
+            let denied = held.release_ended();
+            // A refusal noted while the open was pending answers it.
+            let noted =
+                refusals.has_changed().unwrap_or(false) && ends_owner(*refusals.borrow(), owner);
+            if noted || denied {
+                discard(owner, paths).await;
+            }
+            if noted {
+                return (*refusals.borrow_and_update()).map(forward_error).map(Err);
+            }
+            continue;
+        };
+        let kind = match &route {
+            Route::Native(_) => PathKind::Native,
+            Route::Yggdrasil(_) => PathKind::Yggdrasil,
+        };
+        if state_of(&route).0 {
+            held.keep(route, users);
+        } else {
+            // Releases the dead session's admission slot before the answer.
+            drop(route);
+            held.release_ended();
+            discard(owner, paths).await;
+        }
+        return Some(opened.map(|stream| (stream, kind)));
     }
-    Some(opened.map(|stream| (stream, kind)))
+}
+
+/// The open on the link of `route`; a native one that a standby backs is opened beside the
+/// owner, and answers `None` once it cannot be answered there, since the owner moved to another
+/// route or the link fell silent. The standby carries nothing before the owner routes to it.
+/// Trade-offs: an open given up may have reached the peer, which then sees a stream without a
+/// payload; with neither path, the call may wait to its dial deadline.
+/// cancel-safe: NO — the open is abandoned on drop; the owner keeps its progress.
+async fn open_on<S, D, F>(
+    route: &Route<D::Link, F::Link>,
+    user: watch::Receiver<()>,
+    owner: &mut Option<StandbyOwner<D, F>>,
+    paths: &watch::Sender<Option<StreamPath>>,
+) -> Option<Result<S, ForwardError>>
+where
+    D: Dialer + 'static,
+    D::Link: LaneStream<S> + 'static,
+    F: Dialer + 'static,
+    F::Link: LaneStream<S> + 'static,
+{
+    let link = match route {
+        Route::Native(link) => link,
+        Route::Yggdrasil(link) => return Some(link.open(user).await),
+    };
+    let Some(live) = owner.as_mut().filter(|live| live.has_standby()) else {
+        return Some(link.open(user).await);
+    };
+    let mut open = std::pin::pin!(link.open(user));
+    tokio::select! {
+        biased;
+        opened = &mut open => Some(opened).filter(|it| it.is_ok() || !link.fell_silent()),
+        moved = live.follow_observing_route(|path| report(paths, path)) => match moved {
+            Ok(_) => None,
+            // A spent owner has nothing else: the open keeps its own answer.
+            Err(_) => Some(open.await),
+        },
+    }
 }
 
 /// The active route of the lane, building an owner when there is none. An owner kept from an
 /// earlier open that turns out to be spent is replaced once, so every open gets a whole dial
 /// budget unless its own bound ends first. A typed refusal answers at once and drops the
-/// owner: nothing retries it until the next open. `Err(None)` is a closed owner.
+/// owner: nothing retries it until the next open. `Err(None)` is a closed owner. The native
+/// link `left` is no route any more, though the owner may not have seen its end yet.
 /// cancel-safe: YES — the progress stays in the owner.
 async fn route_of<D, F>(
     owner: &mut Option<StandbyOwner<D, F>>,
     build: &mut impl FnMut() -> StandbyOwner<D, F>,
     refusals: &mut watch::Receiver<Option<NetworkError>>,
     paths: &watch::Sender<Option<StreamPath>>,
+    left: Option<&Weak<D::Link>>,
 ) -> Result<Route<D::Link, F::Link>, Option<ForwardError>>
 where
     D: Dialer + 'static,
@@ -556,7 +637,9 @@ where
     loop {
         let fresh = owner.is_none();
         let live = owner.get_or_insert_with(&mut *build);
-        if let Some(route) = live.route() {
+        if let Some(route) = live.route()
+            && !matches!(&route, Route::Native(a) if left.map(Weak::as_ptr) == Some(Arc::as_ptr(a)))
+        {
             return Ok(route);
         }
         let advanced = tokio::select! {

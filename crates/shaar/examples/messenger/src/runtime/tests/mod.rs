@@ -300,9 +300,15 @@ async fn launch<N: Net>(
     let (sender, inbound) = mpsc::channel(queue);
     let allow = AllowList::new(allow.iter().copied()).expect("the test list is valid");
     let inbox = Inbox::new(address, sender.clone());
-    let host = within(net.start(identity(case, index), allow, start_paused, inbox))
-        .await
-        .expect("the host starts");
+    let host = within(net.start(
+        identity(case, index),
+        allow,
+        Vec::new(),
+        start_paused,
+        inbox,
+    ))
+    .await
+    .expect("the host starts");
     Node {
         key: key(case, index),
         address,
@@ -574,7 +580,8 @@ async fn join_alone_stops_the_host_and_frees_its_key<N: Net>(net: N) {
     let a = start(&net, 9, 1, &[]).await;
     let (sender, _inbound) = mpsc::channel(1);
     let inbox = Inbox::new(a.address, sender);
-    let second = within(net.start(identity(9, 1), AllowList::empty(), false, inbox)).await;
+    let second =
+        within(net.start(identity(9, 1), AllowList::empty(), Vec::new(), false, inbox)).await;
     assert!(matches!(
         second,
         Err(SdkError::Address(AddressError::KeyInUse))

@@ -240,12 +240,15 @@ impl<E: Env> Owner<E> {
     /// Always paused: the host admits and publishes nothing until it is brought in line
     /// with the model of its arrival and resumed.
     fn start_host(&mut self, address: AddressId, identity: Identity, admitted: AllowList) {
+        let places = self.fallback_places(address, &admitted);
         let net = Arc::clone(&self.lifecycle.net);
         let inbox = Inbox::new(address, self.lifecycle.inbound.clone());
         let started_with = admitted.clone();
         self.spawn_or(
             async move {
-                let started = net.start(identity.clone(), admitted, true, inbox).await;
+                let started = net
+                    .start(identity.clone(), admitted, places, true, inbox)
+                    .await;
                 started
                     .map(|host| (identity, host))
                     .map_err(|error| ErrorCode::from(&error))
