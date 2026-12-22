@@ -248,7 +248,7 @@ async fn cancelled_native_transfer_retains_owners_and_retry_transfers_usable_end
     );
     assert_eq!(
         readiness.ygg,
-        crate::startup::YggPhase::BridgeOnly,
+        crate::startup::YggPhase::Admitted,
         "ygg ownership stays claimed during quiesce"
     );
 

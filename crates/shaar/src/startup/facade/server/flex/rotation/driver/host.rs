@@ -37,9 +37,9 @@ pub trait RotationHost: Send + Sync + 'static {
     ///
     /// Build a new Server with the contacts in its START list and name them with
     /// [`ServerBuilder::fallback_priority`](crate::ServerBuilder::fallback_priority),
-    /// at most 16. A Server with a network gives hole punching, Yggdrasil standby
-    /// and the relay carrier only to start keys with a place: a contact admitted
-    /// to a running Server, and one beyond the 16, reaches it over native QUIC only.
+    /// at most 16. A Server with a network gives the relay carrier only to start
+    /// keys with a place, and hole punching and Yggdrasil standby only to the keys
+    /// that hold a place then: a contact beyond the 16 reaches it over native QUIC only.
     fn target(
         &self,
         request: TargetRequest,

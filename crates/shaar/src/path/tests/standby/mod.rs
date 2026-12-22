@@ -6,5 +6,6 @@
 mod expedite;
 mod fakes;
 mod maintenance;
+mod on_demand;
 mod primary;
 mod retained;

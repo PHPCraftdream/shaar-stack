@@ -132,6 +132,14 @@ pub(in crate::startup::facade) fn class_receipt(class: &str) -> (usize, usize, u
         .unwrap_or((0, 0, 0))
 }
 
+/// Resolves once the supervisor thread has recorded its start: it does that in its own
+/// body, which nothing orders before a role runs. The caller bounds the wait.
+pub(in crate::startup::facade) async fn await_supervisor_start() {
+    while class_receipt("supervisor").2 == 0 {
+        tokio::task::yield_now().await;
+    }
+}
+
 /// Every ThreadId a probe class ever started (its OS-thread lifecycle
 /// receipt): a closure-entry ThreadId found here proves the tokio
 /// start/stop hooks really observed that OS thread.

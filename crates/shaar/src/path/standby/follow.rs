@@ -15,7 +15,7 @@ use super::super::owner::Dialer;
 #[cfg(test)]
 use super::NativeObservation;
 use super::side::{Done, Evidence, Outcome, State, evidence, finished};
-use super::{Cmd, StandbyError, StandbyOwner};
+use super::{Cmd, HOLD_BOUND, StandbyError, StandbyOwner};
 
 /// Route identity: kind and generation of the held link of that kind.
 type RouteId = Option<(PathKind, u64)>;
@@ -23,7 +23,7 @@ type RouteId = Option<(PathKind, u64)>;
 /// What ended one wait.
 enum Wake<D: Dialer, F: Dialer> {
     Native(Done<D>),
-    /// The idle native dialer holds a link for the next dial (leaf BDAY-6b).
+    /// The idle native dialer is ready for a dial ahead of the schedule ([`Dialer::ready`]).
     Ready,
     Fallback(Done<F>),
     Time,
@@ -86,6 +86,41 @@ where
         Ok(())
     }
 
+    /// Tells the policy of a fallback link that was held back, once the hold is over, after
+    /// what ended it was told.
+    fn tell_held(&mut self) -> Result<(), StandbyError> {
+        self.hold &= Instant::now() < self.started + HOLD_BOUND;
+        if !self.hold && std::mem::take(&mut self.untold) && self.fallback.link.is_some() {
+            self.step(Event::BackupReady {
+                backup: BackupId::YGGDRASIL,
+                generation: self.fallback.generation,
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Lets an on-demand fallback go once the native path carries payload: its dial or loss
+    /// watch is cancelled, then its link is dropped and the policy is told.
+    fn release_fallback(&mut self) -> Result<(), StandbyError> {
+        if !self.on_demand
+            || self.native.link.is_none()
+            || self.policy.active() != Some(PathKind::Native)
+        {
+            return Ok(());
+        }
+        self.fallback.pause_until = None;
+        if !self.fallback.is_idle() {
+            // The task hands the dialer back in a later wait.
+            self.fallback.cancel();
+        } else if self.fallback.link.take().is_some() {
+            self.step(Event::BackupDown {
+                backup: BackupId::YGGDRASIL,
+                generation: self.fallback.generation,
+            })?;
+        }
+        Ok(())
+    }
+
     /// Start work for each idle side. A native request that has expired is reported failed.
     fn start_work(&mut self, now: Instant) -> Option<u64> {
         if self.native.is_idle() {
@@ -95,6 +130,7 @@ where
                 if now >= cmd.deadline
                     || !self.policy.accepts_attempt(cmd.attempt, self.millis(now))
                 {
+                    self.native_missing = true;
                     return Some(cmd.attempt);
                 }
                 #[cfg(test)]
@@ -109,28 +145,31 @@ where
         if self.standby && self.fallback.is_idle() {
             if self.fallback.link.is_some() {
                 self.fallback.start_watch();
-            } else if self.fallback.pause_until.is_none_or(|at| now >= at) {
+            } else if self.fallback_wanted() && self.fallback.pause_until.is_none_or(|at| now >= at)
+            {
                 self.fallback.pause_until = None;
-                let limit = now + Duration::from_millis(self.config.attempt_timeout);
-                self.fallback.start_dial(0, limit);
+                // While held, the fallback leaves the native path its room.
+                if !self.hold || self.fallback.idle_dialer().is_some_and(|d| d.spare()) {
+                    let limit = now + Duration::from_millis(self.config.attempt_timeout);
+                    self.fallback.start_dial(0, limit);
+                }
             }
         }
         None
     }
 
     /// The next time something can change without new evidence: the policy's
-    /// wakeup or the end of the fallback retry pause.
+    /// wakeup, the end of the fallback retry pause or that of the hold.
     fn wake_at(&self) -> Option<Instant> {
         let policy = self.policy.next_wakeup().map(|at| self.instant(at));
-        let pause = if self.standby && self.fallback.is_idle() && self.fallback.link.is_none() {
-            self.fallback.pause_until
-        } else {
-            None
-        };
-        match (policy, pause) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        let pause =
+            if self.fallback_wanted() && self.fallback.is_idle() && self.fallback.link.is_none() {
+                self.fallback.pause_until
+            } else {
+                None
+            };
+        let held = self.hold.then(|| self.started + HOLD_BOUND);
+        [policy, pause, held].into_iter().flatten().min()
     }
 
     fn on_native(&mut self, done: Done<D>) -> Event {
@@ -139,11 +178,18 @@ where
             outcome,
             attempt,
         } = done;
+        let informed = dialer.informed();
         self.native.state = State::Idle(dialer);
         self.ready_seen = false;
         let accepted = self
             .policy
             .accepts_attempt(attempt, self.millis(Instant::now()));
+        // An install clears it; a cancelled task tells nothing.
+        if !matches!(outcome, Outcome::Cancelled) {
+            let up = matches!(outcome, Outcome::Dialed(Ok(_)) if accepted);
+            self.native_missing = !up;
+            self.hold &= !up && !informed;
+        }
         match outcome {
             Outcome::Dialed(Ok(link)) if accepted => {
                 let generation = self.native.install(link);
@@ -194,6 +240,10 @@ where
                 let generation = self.fallback.install(link);
                 *failed_seen = false;
                 self.fallback.pause_until = None;
+                self.untold = self.hold;
+                if self.hold {
+                    return Event::Tick;
+                }
                 Event::BackupReady {
                     backup: BackupId::YGGDRASIL,
                     generation,
@@ -253,6 +303,8 @@ where
         let mut event = Event::Tick;
         loop {
             self.step(event)?;
+            self.tell_held()?;
+            self.release_fallback()?;
             observe(self.route_id().is_some());
             if let Some(attempt) = self.start_work(Instant::now()) {
                 event = Event::AttemptFailed { attempt };

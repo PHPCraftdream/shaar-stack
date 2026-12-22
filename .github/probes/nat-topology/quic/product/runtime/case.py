@@ -20,6 +20,7 @@ import kernel  # noqa: E402
 import natprobe  # noqa: E402
 import network  # noqa: E402
 import observe  # noqa: E402
+import peer  # noqa: E402
 import processes  # noqa: E402
 import worker  # noqa: E402
 
@@ -309,6 +310,8 @@ class Run:
 
     def stop_all(self):
         sup, spec = self.sup, self.spec
+        if spec.get("flow") == "peer":
+            return peer.stop(self)
         expected, client_code = contract.final_client_exit(spec), None
         if self.client is not None:
             if expected == 0 and not self.client.exited:
@@ -326,6 +329,12 @@ class Run:
         for filler in self.fillers:
             sup.interrupt(filler)
             contract.require(sup.wait(filler, self.limit(30)) == 0, "filler Server did not shut down normally")
+        self.stop_fixtures()
+        return client_code
+
+    def stop_fixtures(self):
+        """The fixed target (its exact receipt) and the WAN helper, after the products of the case ended."""
+        sup, spec = self.sup, self.spec
         sup.send_stdin(self.target, ("STOP " + self.nonce + "\n").encode("ascii"))
         receipt = self.await_event(self.target, "SHAAR_NAT_RESULT", self.limit(20))
         target_expectation(spec, self.nonce, receipt)
@@ -334,7 +343,6 @@ class Run:
         stopper = self.python_worker("stop-wan", "wan", "stop", "--port", str(self.wan_ready["control_port"]))
         self.await_event(stopper, "SHAAR_NAT_RESULT", self.limit(20))
         contract.require(sup.wait(stopper, self.limit(20)) == 0, "WAN control worker failed")
-        return client_code
 
     def fill_relay(self, index, allow):
         """An extra composed Server with its own identity: it holds one of the owned relay's two reservations."""
@@ -441,15 +449,16 @@ class Run:
         self.ev["observations"]["ipv6"] = {"hint": found[0]}
         return found[0]
 
-    def bring_up(self, after_live):
+    def provision(self):
+        """Keys, the WAN fixtures and the calibrated router tables: what every case starts from."""
         spec, ev = self.spec, self.ev
-        keys, ready = self.helper("keys", "wan", "keys", verify=False, SHAAR_NAT_DIRECTORY=str(self.work / "keys"))
-        contract.require(self.sup.wait(keys, self.limit(20)) == 0, "identity provisioning helper failed")
+        helper, keys = self.helper("keys", "wan", "keys", verify=False, SHAAR_NAT_DIRECTORY=str(self.work / "keys"))
+        contract.require(self.sup.wait(helper, self.limit(20)) == 0, "identity provisioning helper failed")
         for name in ("server.key", "client.key"):
             status = (self.work / "keys" / name).stat()
             contract.require(status.st_uid == self.uid and status.st_mode & 0o777 == 0o600, "provisioned key ownership/mode differs")
         ev["observations"]["key_files"] = "owned by the unprivileged helper identity, mode 0600"
-        self.server_key, client_key = ready["server_key"], ready["client_key"]
+        self.server_key = keys["server_key"]
         self.wan, self.wan_ready = self.helper("wan", "wan", "wan", SHAAR_NAT_SERVICE_KEY=self.server_key,
                                                **({"SHAAR_NAT_DHT_OBSERVED": "1"} if spec.get("dht_observed") else {}))
         wan_started = time.monotonic()
@@ -457,6 +466,19 @@ class Run:
         self.ports = {"dht": ready["dht_port"], "relay": ready["relay_port"], "transit": ready["transit_port"]}
         ev["wan"] = {**self.ports, "control_port": ready["control_port"], "relay_peer": ready["relay_peer"]}
         self.before = self.calibrate_and_install(self.ports)
+        return keys, wan_started
+
+    def live_hook(self, after_live, **live):
+        """Records the live products for the cleanup controls, then runs the controller's live-phase hook."""
+        atomic(self.root / "records/children_started", {"nonce": self.nonce, "pids": {k: v.process.pid for k, v in live.items()}})
+        after_live()
+
+    def bring_up(self, after_live):
+        spec, ev = self.spec, self.ev
+        if spec.get("flow") == "peer":
+            return peer.bring_up(self, after_live)
+        keys, wan_started = self.provision()
+        client_key = keys["client_key"]
         if spec["net"] in contract.SEGMENT_NETS:
             kernel.isolate_segment(self.cfg, self.tools, self.limit(10))
         if spec["net"] == "ipv6":
@@ -467,7 +489,7 @@ class Run:
         contract.require(self.await_event(self.target, "SHAAR_NAT_READY", self.limit(20))["port"] == contract.TARGET_PORT,
                          "fixed target port differs")
         self.identity(self.target)
-        self.relay = None if spec.get("norelay") else ready["relay_peer"]
+        self.relay = None if spec.get("norelay") else self.wan_ready["relay_peer"]
         allow = self.owned_file("allowlist.txt", configs.allowlist_text(client_key))
         # One shared secret of the encrypted publication: the Server seals the record under it, the Client opens it with it.
         address_key = self.seed_key("address", 0xA7) if spec.get("publish") == "encrypted" else None
@@ -515,9 +537,7 @@ class Run:
         self.client = self.product("client", self.client_ns, client_cfg, extra=punch)
         contract.require(("server_address=" + (hint or "none")) in ev["markers"]["client"],
                          "Client must be configured with the Server key only (plus the IPv6 hint of the IPv6 cases)")
-        live = {"wan": self.wan, "target": self.target, "server": self.server, "client": self.client}
-        atomic(self.root / "records/children_started", {"nonce": self.nonce, "pids": {k: v.process.pid for k, v in live.items()}})
-        after_live()
+        self.live_hook(after_live, wan=self.wan, target=self.target, server=self.server, client=self.client)
 
     def run(self, after_live):
         spec, ev = self.spec, self.ev

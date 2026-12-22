@@ -6,6 +6,8 @@ use iroh::{EndpointAddr, TransportAddr, endpoint::IncomingAddr};
 use iroh_base::{CustomAddr, PublicKey};
 use shaar_ygg::{YggBridge, YggCarrier, YggPump};
 
+use fallback::Bindings;
+
 #[cfg(test)]
 use super::PendingHandshake;
 use super::{AdmissionPermit, Pending, park_handshake};
@@ -23,6 +25,8 @@ pub(crate) struct YggEndpoint {
     carrier: Arc<YggCarrier>,
     allowlist: Allowlist,
     slots: AdmissionSlots,
+    /// The claims and connections that the bindings are kept for ([`Self::follow_table`]).
+    bindings: Bindings,
     control: Option<ControlPort>,
     /// Concurrent inbound handshakes allowed before authentication.
     pending_cap: usize,
@@ -73,7 +77,8 @@ impl YggEndpoint {
             return Err(NetworkError::PeerMismatch);
         }
         let sessions = limits.sessions;
-        // Payload bindings follow the fallback places, not the whole table.
+        // Payload bindings follow the fallback places, not the whole table; a Server's follow
+        // them as they change ([`Self::follow_table`]).
         let peers: Vec<[u8; 32]> = allowlist
             .places()
             .iter()
@@ -97,6 +102,7 @@ impl YggEndpoint {
                 carrier,
                 allowlist,
                 slots,
+                bindings: Bindings::default(),
                 control: None,
                 pending_cap: sessions,
                 pending: Pending::new(),
@@ -138,26 +144,16 @@ impl YggEndpoint {
             return Err(NetworkError::AccessDenied);
         }
         let address = self.peer_address(&peer)?;
-        let source = IncomingAddr::Custom(address.clone());
         let admission = self.admit()?;
-        let remote = EndpointAddr::from_parts(peer, [TransportAddr::Custom(address)]);
-        let handshake = async {
-            let connection = self
-                .inner
-                .connect(remote, ALPN)
-                .await
-                .map_err(NetworkError::from_connect)?;
-            if connection.remote_id() != peer
-                || !self.source_matches(&source, &connection.remote_id())
-            {
-                connection.close(VarInt::from_u32(2), b"");
-                return Err(NetworkError::PeerMismatch);
-            }
-            super::Endpoint::session(self.origin(), connection, admission)
-        };
-        tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake)
-            .await
-            .map_err(|_| NetworkError::Deadline)?
+        handshake(
+            &self.inner,
+            &self.carrier,
+            self.origin(),
+            admission,
+            peer,
+            address,
+        )
+        .await
     }
 
     /// The local provenance recorded in every session this endpoint admits:
@@ -286,20 +282,22 @@ impl YggEndpoint {
             connection.close(VarInt::from_u32(ACCESS_DENIED), b"");
             return Err(NetworkError::AccessDenied);
         }
-        if !self.source_matches(&outcome.source, &peer) {
+        if !source_matches(&self.carrier, &outcome.source, &peer) {
             connection.close(VarInt::from_u32(2), b"");
             return Err(NetworkError::PeerMismatch);
         }
         if connection.alpn() == CONTROL_ALPN {
             let own = PeerKey::from_iroh(self.inner.id());
-            return classify_control(
+            let carried = connection.clone();
+            let control = classify_control(
                 connection,
                 PeerKey::from_iroh(peer),
                 own,
                 &self.allowlist,
                 self.control.as_ref().map(ControlPort::context),
-            )
-            .map(Accepted::Control);
+            )?;
+            self.bindings.carry(*peer.as_bytes(), carried);
+            return Ok(Accepted::Control(control));
         }
         if connection.alpn() != ALPN {
             connection.close(VarInt::from_u32(2), b"");
@@ -318,15 +316,10 @@ impl YggEndpoint {
         // ingress still runs in the accept loop, and a ROLE admission is
         // reported by the subsequent `SessionAdmitted` event.
         let session = super::Endpoint::session(self.origin(), connection, admission)?;
+        self.bindings
+            .carry(*peer.as_bytes(), session.close_handle());
         crate::network::observe::emit_str("shaar: ygg accept completed");
         Ok(Accepted::Data(session))
-    }
-
-    fn source_matches(&self, source: &IncomingAddr, peer: &PublicKey) -> bool {
-        let IncomingAddr::Custom(address) = source else {
-            return false;
-        };
-        self.carrier.authenticated_peer(address).ok().as_ref() == Some(peer.as_bytes())
     }
 
     /// cancel-safe: yes — both owners retain shutdown progress across cancellation.
@@ -339,11 +332,50 @@ impl YggEndpoint {
         self.pending.clear();
         #[cfg(test)]
         self.note_pending_change();
+        self.bindings.clear();
         self.inner.close().await;
         pump.close()
             .await
             .map_err(NetworkError::signaling_operation)
     }
+}
+
+/// One outbound handshake with `peer` at its carrier `address`, under an admitted slot.
+/// cancel-safe: NO — connection attempts may be completed remotely after cancellation.
+async fn handshake(
+    inner: &iroh::Endpoint,
+    carrier: &YggCarrier,
+    origin: super::super::session::Origin,
+    admission: AdmissionPermit,
+    peer: PublicKey,
+    address: CustomAddr,
+) -> Result<Session, NetworkError> {
+    let source = IncomingAddr::Custom(address.clone());
+    let remote = EndpointAddr::from_parts(peer, [TransportAddr::Custom(address)]);
+    let attempt = async {
+        let connection = inner
+            .connect(remote, ALPN)
+            .await
+            .map_err(NetworkError::from_connect)?;
+        if connection.remote_id() != peer
+            || !source_matches(carrier, &source, &connection.remote_id())
+        {
+            connection.close(VarInt::from_u32(2), b"");
+            return Err(NetworkError::PeerMismatch);
+        }
+        super::Endpoint::session(origin, connection, admission)
+    };
+    tokio::time::timeout(HANDSHAKE_TIMEOUT, attempt)
+        .await
+        .map_err(|_| NetworkError::Deadline)?
+}
+
+/// Whether `source` is the carrier address of `peer`.
+fn source_matches(carrier: &YggCarrier, source: &IncomingAddr, peer: &PublicKey) -> bool {
+    let IncomingAddr::Custom(address) = source else {
+        return false;
+    };
+    carrier.authenticated_peer(address).ok().as_ref() == Some(peer.as_bytes())
 }
 
 /// The builder of every custom-only endpoint (the Yggdrasil one and the hit one): no IP transport,
@@ -398,11 +430,12 @@ mod accept_tests;
 #[cfg(test)]
 mod control_tests;
 mod fallback;
+pub(crate) use fallback::{YggClaim, YggDial};
 #[cfg(test)]
 mod partial_trace;
 #[cfg(test)]
 mod standby_tests;
 #[cfg(test)]
-pub(in crate::network) use standby_tests::block::NativeGate;
+pub(crate) use standby_tests::block::NativeGate;
 #[cfg(test)]
 mod tests;

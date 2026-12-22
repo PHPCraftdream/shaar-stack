@@ -681,7 +681,7 @@ def load_tests(loader, tests, pattern):
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         tests.addTests(loader.loadTestsFromModule(module))
-    for filename in ("verdict_tests.py", "gateway_tests.py"):
+    for filename in ("verdict_tests.py", "gateway_tests.py", "peer_tests.py", "manifest_tests.py"):
         path = ROOT / ".github/probes/nat-topology/checks" / filename
         spec = importlib.util.spec_from_file_location("nat_checks_" + path.stem, path)
         module = importlib.util.module_from_spec(spec)

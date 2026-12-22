@@ -20,8 +20,9 @@
 //! addresses as Direct targets. A key-only target resolves the record once
 //! through that composition and dials its candidate addresses natively through
 //! the live Server's native stack, punching over the Server's punch desk where
-//! it runs one (relay-less, with Yggdrasil): a native path only, with no
-//! birthday trial, relay negotiation or Yggdrasil standby on the dialed leg. A
+//! it runs one (relay-less, with Yggdrasil), with no birthday trial or relay
+//! negotiation; where the Server holds a Yggdrasil payload endpoint (`standby`),
+//! the lane stands by over it while the native path is missing. A
 //! Direct Peer has no network object, so [`Peer::resolve`] and a key-only target answer
 //! [`PeerError::NotComposed`]; a Direct target is unchanged.
 //!
@@ -53,19 +54,17 @@ use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use super::Server;
-use super::attached::AttachedClient;
+use super::attached::{AttachedClient, Search};
 pub use super::lane::PeerError;
 use super::lane::{
-    Claim, LANE_QUEUE, Lane, LaneClient, LaneHandle, Lanes, lookup, peer_down, run_lane,
-    start_client, unavailable_lane, unless_stopped,
+    Claim, LANE_QUEUE, Lane, LaneClient, LaneHandle, Lanes, peer_down, record_addresses, run_lane,
+    start_client, unavailable_lane,
 };
 use crate::identity::Identity;
-use crate::native_discovery::RecordError;
-use crate::native_discovery::runtime::owner::{ResolveError, RuntimeError};
 use crate::network::{ForwardError, NativeDial};
 use crate::startup::facade::{OpenedStream, PeerKey, RunningServer, SdkError, ServerControl};
+use crate::startup::role::LaneAddresses;
 use crate::startup::role::server::dispatch::attached::AttachedStack;
-use iroh_base::EndpointId;
 
 /// The default number of distinct destination Clients one Peer holds;
 /// [`Peer::start_with_limit`] chooses another.
@@ -161,7 +160,7 @@ pub struct Peer {
     /// The [`ROTATION_REQUESTS`] slots of the rotation requests.
     rotation_slots: Semaphore,
     /// The one turn of the record lookups, taken in the order they asked.
-    lookup_turn: Semaphore,
+    lookup_turn: Arc<Semaphore>,
 }
 
 impl fmt::Debug for Peer {
@@ -199,10 +198,14 @@ impl Peer {
         let direct = server.config().network().is_none();
         let sink = server.log_sink.clone();
         let server = server.start().await?;
-        // The attached roles print through the Server's sink.
-        let stack = server
-            .attached_stack()
-            .map(|stack| AttachedStack { sink, ..stack });
+        // The attached roles print through the Server's sink and look up in the Peer's turn.
+        let lookup_turn = Arc::new(Semaphore::new(1));
+        let turn = Arc::clone(&lookup_turn);
+        let stack = server.attached_stack().map(|stack| AttachedStack {
+            sink,
+            turn,
+            ..stack
+        });
         let server_stop = server.stop_requests();
         Ok(Self {
             address,
@@ -217,7 +220,7 @@ impl Peer {
             failure: None,
             next: 0,
             rotation_slots: Semaphore::new(ROTATION_REQUESTS),
-            lookup_turn: Semaphore::new(1),
+            lookup_turn,
         })
     }
 
@@ -252,11 +255,14 @@ impl Peer {
     /// ([`PeerError::NotComposed`] for a Direct Peer, before any destination is
     /// registered), requires the live attach stack ([`SdkError::Closed`] when
     /// the Server has ended), and dials the key's record candidates natively
-    /// through the live Server's native stack, native paths only; its record lookup
+    /// through the live Server's native stack, with the Server's Yggdrasil
+    /// standby while the native path is missing, where it has one; its record lookup
     /// is a network one, never served from the lookup cache. A Direct
     /// destination that went away answers [`PeerError::PeerDown`], and the
     /// next open rebuilds its lane (the peer may have come back); a key-only
-    /// destination's errors stay `SdkError::Forward(..)`. A first build that
+    /// destination's errors stay `SdkError::Forward(..)`. A lane that can stand by
+    /// is built at once, its lookup beside it; one whose lookup finds nothing and whose
+    /// first open finds no route goes, and that open answers as the lookup did. A first build that
     /// fails (a lookup without a record, a failed lookup, a failed start) frees
     /// the destination slot again before the error returns, so failed dials
     /// never exhaust the destination limit; so does a dropped first build, unless
@@ -281,20 +287,33 @@ impl Peer {
                 return Err(SdkError::Closed);
             }
         }
-        let (claim, handle) = loop {
+        loop {
             let claim = self.claim(target.key())?;
-            let handle = self.lane_handle(&claim, target).await?;
-            if let Some(handle) = handle {
-                break (claim, handle);
+            let Some(handle) = self.lane_handle(&claim, target).await? else {
+                continue;
+            };
+            let (reply, answer) = oneshot::channel();
+            let answered = match handle.opens.send(reply).await {
+                Ok(()) => answer.await.ok(),
+                Err(_) => None,
+            };
+            // The lane ended for want of a record and a route: its place is freed here.
+            let unfound = claim.lane().is_unfound();
+            let Some(outcome) = answered else {
+                // It ended under this open, which asks a new one.
+                if unfound && !self.stop_asked() {
+                    continue;
+                }
+                let cut = self.stop_asked() || claim.lane().is_retired();
+                return Err(unavailable_lane(cut, target.address().is_some()));
+            };
+            if unfound {
+                let _starting = claim.lane().starting.lock().await;
+                // A panicked lane task has no caller of its own to be reported to here.
+                let _ = self.discard(&claim).await;
             }
-        };
-        let unavailable = || {
-            let cut = self.stop_asked() || claim.lane().is_retired();
-            unavailable_lane(cut, target.address().is_some())
-        };
-        let (reply, answer) = oneshot::channel();
-        handle.opens.send(reply).await.map_err(|_| unavailable())?;
-        answer.await.map_err(|_| unavailable())?
+            return outcome;
+        }
     }
 
     /// Stops and joins the destination lane of `key` and frees its slot, so the
@@ -365,11 +384,12 @@ impl Peer {
         }
         // A lane that ended is joined before its replacement starts.
         let _ = lane.joined().await;
-        let client = self.build_lane_client(target).await?;
+        let (client, search) = self.build_lane_client(target).await?;
         let (opens, commands) = mpsc::channel(LANE_QUEUE);
         let (stop, stopped) = watch::channel(false);
         let server_stop = self.server_stop.clone();
-        let lane_task = run_lane(client, commands, stopped, server_stop, Arc::downgrade(lane));
+        let weak = Arc::downgrade(lane);
+        let lane_task = run_lane(client, search, commands, stopped, server_stop, weak);
         let join = tokio::spawn(lane_task);
         lane.join
             .lock()
@@ -449,24 +469,8 @@ impl Peer {
         else {
             return Err(SdkError::Closed);
         };
-        let endpoint =
-            EndpointId::from_bytes(key.as_bytes()).expect("a PeerKey is an endpoint key");
-        let looked = lookup(&self.lookup_turn, &resources, endpoint, fresh);
-        match unless_stopped(self.server_stop.clone(), looked).await? {
-            Ok(resolved) => {
-                let addresses: Vec<SocketAddr> = resolved.addresses().to_vec();
-                if addresses.is_empty() {
-                    Err(SdkError::Peer(PeerError::NotFound))
-                } else {
-                    Ok(addresses)
-                }
-            }
-            Err(RuntimeError::Closed) => Err(SdkError::Closed),
-            Err(RuntimeError::Resolve(
-                ResolveError::Policy(RecordError::CacheMiss) | ResolveError::CacheMissAfterGrowth,
-            )) => Err(SdkError::Peer(PeerError::NotFound)),
-            Err(_) => Err(SdkError::Peer(PeerError::LookupFailed)),
-        }
+        let stop = self.server_stop.clone();
+        record_addresses(&self.lookup_turn, &resources, key, fresh, stop).await
     }
 
     /// The route of a control request to `target`, refusing what `connect` refuses: a
@@ -572,17 +576,7 @@ impl Peer {
     /// The registered destination lane of `key`, created under the limit.
     fn lane(&self, key: PeerKey) -> Result<Arc<Lane>, SdkError> {
         let mut lanes = self.lanes.lock().expect("the peer lane map lock");
-        if let Some(lane) = lanes.by_key.get(&key) {
-            return Ok(Arc::clone(lane));
-        }
-        let limit = lanes.limit;
-        if lanes.by_key.len() >= limit {
-            return Err(SdkError::Peer(PeerError::LimitReached { limit }));
-        }
-        let lane = Arc::new(Lane::new());
-        lanes.by_key.insert(key, Arc::clone(&lane));
-        lanes.order.push(Arc::clone(&lane));
-        Ok(lane)
+        lanes.register(key)
     }
 
     /// A claim on the destination lane of `key`, created under the limit.
@@ -590,18 +584,17 @@ impl Peer {
         Ok(Claim::new(&self.lanes, key, self.lane(key)?))
     }
 
-    /// Builds the lane client of a first-time target: a Direct Client for a
-    /// Direct target, or the attached Client role after one record lookup for
-    /// a key-only target.
-    async fn build_lane_client(&self, target: PeerTarget) -> Result<LaneClient, SdkError> {
-        match target.address() {
-            Some(address) => Ok(LaneClient::Direct(
-                start_client(
-                    &self.identity,
-                    target.key(),
-                    address,
-                    self.server_stop.clone(),
-                )
+    /// Builds the lane client of a first-time target: a Direct Client for a Direct target, or
+    /// the attached Client role for a key-only target. A lane that can stand by is built at
+    /// once, its record lookup handed back to run beside it; another one after its lookup.
+    async fn build_lane_client(
+        &self,
+        target: PeerTarget,
+    ) -> Result<(LaneClient, Option<Search>), SdkError> {
+        let key = target.key();
+        if let Some(address) = target.address() {
+            let stop = self.server_stop.clone();
+            let client = start_client(&self.identity, key, address, stop)
                 .await
                 .map_err(|error| {
                     if peer_down(&error) {
@@ -609,16 +602,30 @@ impl Peer {
                     } else {
                         error
                     }
-                })?,
-            )),
-            None => {
-                let addresses = self.resolve_addresses(target.key(), true).await?;
-                let stack = self.stack.clone().ok_or(SdkError::Closed)?;
-                Ok(LaneClient::Attached(
-                    AttachedClient::start(stack, self.address, target.key(), addresses).await?,
-                ))
-            }
+                })?;
+            return Ok((LaneClient::Direct(client), None));
         }
+        let stands_by = self.stack.as_ref().is_some_and(|stack| {
+            let dial = stack.standby.as_ref();
+            dial.is_some_and(|dial| dial.admits(key))
+        });
+        let resources = self.server.as_ref().and_then(RunningServer::resources);
+        let (addresses, search) = match resources.filter(|_| stands_by) {
+            Some(resources) => {
+                let addresses = LaneAddresses::looking();
+                let (turn, resources) = (Arc::clone(&self.lookup_turn), resources.clone());
+                let stop = self.server_stop.clone();
+                let lookup =
+                    Box::pin(
+                        async move { record_addresses(&turn, &resources, key, true, stop).await },
+                    );
+                (addresses.clone(), Some(Search::new(addresses, lookup)))
+            }
+            None => (self.resolve_addresses(key, true).await?.into(), None),
+        };
+        let stack = self.stack.clone().ok_or(SdkError::Closed)?;
+        let client = AttachedClient::start(stack, self.address, key, addresses).await?;
+        Ok((LaneClient::Attached(client), search))
     }
 
     /// Takes the next registered lane, if any; the index advances before the
@@ -642,6 +649,13 @@ impl Peer {
         &self,
     ) -> Option<crate::startup::role::server::dispatch::attached::AttachGuard> {
         self.stack.as_ref().map(|stack| stack.gate.attach())
+    }
+
+    /// The composition of this Peer's Server (test seam only).
+    #[cfg(test)]
+    pub(crate) fn composition(&self) -> Option<crate::startup::resources::SharedResources> {
+        let server = self.server.as_ref();
+        server.and_then(RunningServer::resources).cloned()
     }
 
     /// The number of registered destinations (test oracle only).

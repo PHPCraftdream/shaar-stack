@@ -483,6 +483,10 @@ impl ServerRole {
         if parts.punch_task.is_none() {
             server_close::spawn_responders(parts, &self.identity, &self.allowlist, self.limits);
         }
+        // In standby the Yggdrasil payload bindings follow the live table and the lanes (PDN-3).
+        if parts.bindings_task.is_none() {
+            parts.bindings_task = server_close::follow_payload_table(parts);
+        }
         let budget = parts.budget.clone();
         // The single ingress provenance of this Server: its local key, the
         // exact bound pool the sessions are served through, the live

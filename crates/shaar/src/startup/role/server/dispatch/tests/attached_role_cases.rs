@@ -547,3 +547,11 @@ mod lane_cases {
 mod punch_cases {
     include!("../attached_role/punch_cases.rs");
 }
+
+mod standby_cases {
+    include!("../attached_role/standby_cases.rs");
+}
+
+mod first_dial_cases {
+    include!("../attached_role/first_dial_cases.rs");
+}

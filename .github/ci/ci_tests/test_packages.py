@@ -70,5 +70,33 @@ class SdkExampleTests(unittest.TestCase):
         RUN.validate(result["targets"])
 
 
+class PeerProbeTests(unittest.TestCase):
+    PROBE = POLICY.target("shaar", kind="bin", name="shaar-peer-probe", features=("peer-probe",))
+
+    def test_the_probe_selects_its_own_target_with_its_feature(self):
+        result = POLICY.select(["crates/shaar/probes/peer.rs"])
+        self.assertEqual(result["targets"], [self.PROBE])
+        self.assertEqual(result["suites"], ["bin:shaar-peer-probe"])
+        self.assertTrue(result["selection"]["rust"])
+        self.assertFalse(result["selection"]["full"])
+        RUN.validate(result["targets"])
+        self.assertEqual(RUN.lint_arguments(self.PROBE), ["-p", "shaar", "--features", "peer-probe", "--all-targets"])
+        with self.assertRaisesRegex(ValueError, "features"):
+            RUN.validate([POLICY.target("shaar", kind="bin", name="shaar-peer-probe")])
+
+    def test_a_facade_change_also_checks_the_probe_and_other_sdk_changes_do_not(self):
+        facade = POLICY.select(["crates/shaar/src/startup/facade/server/peer.rs"])
+        self.assertIn(self.PROBE, facade["targets"])
+        RUN.validate(facade["targets"])
+        for path in ("crates/shaar/src/startup/role/client/mod.rs", "crates/shaar/src/path/mod.rs"):
+            with self.subTest(path=path):
+                self.assertNotIn(self.PROBE, POLICY.select([path])["targets"])
+
+    def test_full_runs_enable_the_probe_feature(self):
+        workflow = (Path(__file__).resolve().parents[2] / "workflows/ci.yml").read_text(encoding="utf-8")
+        self.assertIn("cargo clippy --workspace --all-targets --locked --features shaar/peer-probe", workflow)
+        self.assertIn("cargo test --workspace --locked --features shaar/peer-probe", workflow)
+
+
 if __name__ == "__main__":
     unittest.main()

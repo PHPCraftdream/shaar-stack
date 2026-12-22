@@ -14,7 +14,7 @@ import stat
 # (no network.signaling relay fields at all), "publish" ("plain": the Server publishes the voted reflexive endpoint),
 # "dht_denied" (Client-side DHT responses are dropped by the profile), "relay_punch" (the relay is pinned AND the punch must
 # rendezvous over the carrier link of the relay circuit: the Client reaches only the relay, so Ygg carries nothing).
-NETS = ("nat", "blocked", "lan", "dht-drop", "failover", "dnat", "mapped", "ipv6", "relay", "recover")
+NETS = ("nat", "blocked", "lan", "dht-drop", "failover", "dnat", "mapped", "ipv6", "relay", "recover", "peer")
 SEGMENT_NETS = ("lan", "ipv6")
 # Documentation-prefix IPv6 addresses of the two segment hosts (same plan as network.V6).
 V6 = {"rtr_a": "2001:db8:13::1", "rtr_b": "2001:db8:13::2"}
@@ -138,6 +138,11 @@ CASES = {
     "denied-native-signal": {**NATIVE, "mode": "signal", "flow": "denied-key", "client2_exit": 1},
     "recover-standby": {"mode": "standby", "server_ns": "wan", "net": "recover", "flow": "outage-recovery", "udp_blocked": False, "ygg_client_blocked": False,
                         "target_accepts": 1, "client_exit": 1, "client2_exit": 0},
+    # Peer group: two `shaar-peer-probe` ends instead of Server and Client (so no client_exit). `peer-a` dials by key from
+    # behind the Client-side router; `peer-b` allows it only after a first dial was refused. Oracle written before any run.
+    "peer-added-signal": {"mode": "signal", "server_ns": "host_b", "net": "peer", "flow": "peer", "udp_blocked": False,
+                          "nat": "cone", "norelay": True, "dht_observed": True, "publish": "plain", "ygg_client_blocked": False,
+                          "target_accepts": 1, "client_exit": None},
 }
 CHAIN_CASES = ("chain-full-signal", "chain-hop2-natpmp-only", "chain-hop2-refused-signal", "chain-hop2-silent-signal", "chain-loss-refused-signal")
 # Typed, address-free Server chain outcome lines (leaf PORT-CHAIN): one line per chain episode names why it closed.
@@ -184,6 +189,7 @@ SHIFTED_REPORTED_IP = "198.51.100.7"
 TRANSLATED_RANGE = (41010, 41020)
 # Long-lived owned children whose /proc privilege receipt is read; short-lived keys/app/stop workers are not sampled.
 IDENTITY_ROLES = ("wan", "target", "server", "client")
+PEER_ROLES = ("wan", "target", "peer-a", "peer-b")
 FAILOVER_SECONDS = 10.0
 RECOVERY_SECONDS = 40.0
 MAX_CHILDREN = 16
@@ -203,6 +209,9 @@ FAULT_QUOTA = 2 * 1024 * 1024
 RESERVE_FAIL = b"relay reservation failed at startup"
 REQUEST_PREFIX = b"shaar-controlled-request:"
 REPLY_PREFIX = b"shaar-fixed-target-reply:"
+# Products built with a feature: the source root and the exact feature list their provenance must show.
+FEATURE_PRODUCTS = {"shaar": ("/crates/shaar-server/src/cli/shaar.rs", ["unified"]),
+                    "shaar-peer-probe": ("/crates/shaar/probes/peer.rs", ["peer-probe"])}
 # Leaf L5 fixture part: the owned Mainline DHT fixture (the identity-helper "wan" role answering
 # on dht_port) can stamp every KRPC reply with the requester's compact IPv4 endpoint (the BEP 42
 # `ip` field), exactly like a real node. The fixture option is OFF by default and unreachable
@@ -273,6 +282,8 @@ def chain_server_needles(spec):
 
 
 def identity_roles(spec):
+    if spec.get("flow") == "peer":
+        return PEER_ROLES
     roles = [role for role in IDENTITY_ROLES if role != "client" or spec["client_exit"] is not None]
     if spec.get("flow") in ("denied-key", "outage-recovery"):
         roles.append("client2")
@@ -337,17 +348,19 @@ def validate_manifest(manifest, source):
     require(manifest.get("source_revision") == source and hex_value(source, 40), "product manifest source mismatch")
     require(manifest.get("normal_native_gate_enabled") is False, "normal product test gate must remain OFF")
     products = manifest.get("products", {})
-    require(set(products) == {"shaar-server", "shaar-client", "shaar", "identity-helper"}, "compiled product set mismatch")
+    require(set(products) == {"shaar-server", "shaar-client", "identity-helper", *FEATURE_PRODUCTS},
+            "compiled product set mismatch")
     for name, product in products.items():
         require(hex_value(product.get("sha256"), 64) and type(product.get("bytes")) is int
                 and 0 < product["bytes"] <= 1024 * 1024 * 1024, "product digest/size malformed")
         path = Path(product.get("executable", ""))
         require(path.is_absolute(), "product executable must be an absolute reviewed build artifact")
-        if name == "shaar":
+        if name in FEATURE_PRODUCTS:
+            source_path, features = FEATURE_PRODUCTS[name]
             require(product.get("profile_test") is False
-                    and product.get("source_path", "").replace(chr(92), "/").endswith("/crates/shaar-server/src/cli/shaar.rs")
-                    and product.get("features") == ["unified"],
-                    "unified shaar source/profile/features provenance mismatch")
+                    and product.get("source_path", "").replace(chr(92), "/").endswith(source_path)
+                    and product.get("features") == features,
+                    name + " source/profile/features provenance mismatch")
         elif name != "identity-helper":
             require(product.get("profile_test") is False
                     and product.get("source_path", "").replace(chr(92), "/").endswith("/crates/" + name + "/src/main.rs"),

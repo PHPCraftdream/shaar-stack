@@ -12,8 +12,8 @@ use tokio::time::{Instant, sleep, timeout};
 use crate::frame::{FRAME_LEN, Frame, Kind};
 use crate::test_support::{BUDGET, close_within, poll_until, start_dialer, start_listener};
 use crate::{
-    DATAGRAM_QUEUE_CAPACITY, DatagramSender, MAX_PENDING_PROBES, PeerDatagrams, ProbeError,
-    YggBridge, YggTransport,
+    DATAGRAM_QUEUE_CAPACITY, DatagramError, DatagramSender, MAX_PENDING_PROBES, PeerDatagrams,
+    ProbeError, YggBridge, YggCarrier, YggTransport,
 };
 
 /// A key nobody runs: probes to it can only time out.
@@ -396,4 +396,162 @@ async fn a_live_filter_stops_the_replies_while_it_refuses() {
     for bridge in [&client, &server] {
         close_bridge_within(bridge).await;
     }
+}
+
+#[tokio::test]
+async fn attach_cancellation_drops_partial_registrations() {
+    use std::future::Future;
+    use std::{future::poll_fn, task::Poll};
+
+    let (transport, _) = start_listener(0xD8).await;
+    let bridge = YggBridge::new(transport, []);
+    let peers = [[0x51; 32], [0x52; 32]];
+    let mut attaching = Box::pin(YggCarrier::attach(
+        &bridge,
+        bridge.public_key(),
+        &peers,
+        BUDGET,
+    ));
+    poll_fn(|cx| {
+        assert!(attaching.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    drop(attaching);
+    for peer in peers {
+        let capability = bridge.open_datagrams(peer, BUDGET).await.unwrap();
+        drop(capability);
+    }
+    let second = bridge.open_datagrams([0x52; 32], BUDGET).await.unwrap();
+    assert!(
+        YggCarrier::attach(
+            &bridge,
+            bridge.public_key(),
+            &[[0x53; 32], [0x52; 32]],
+            BUDGET,
+        )
+        .await
+        .is_err()
+    );
+    let first = bridge.open_datagrams([0x53; 32], BUDGET).await.unwrap();
+    assert!(matches!(
+        bridge.open_datagrams([0x52; 32], BUDGET).await,
+        Err(DatagramError::AlreadyRegistered)
+    ));
+    drop((first, second));
+    bridge.close().await.unwrap();
+}
+
+/// Counts the wakes of a receive poll.
+struct Wakes(std::sync::atomic::AtomicUsize);
+
+impl std::task::Wake for Wakes {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// The peer set of a carrier changes after the attach: a peer is bound, taken away and bound
+/// again at the same address, and the receive side of the bound endpoint follows it.
+#[tokio::test]
+async fn a_carrier_peer_set_changes_after_the_attach() {
+    use iroh::endpoint::transports::{CustomTransport, RecvInfo};
+    use std::io::{ErrorKind, IoSliceMut};
+    use std::task::{Context, Waker};
+
+    let (listener, port) = start_listener(0xB5).await;
+    let dialer = start_dialer(0xB6, port).await;
+    let (key, remote_key) = (listener.public_key(), dialer.public_key());
+    let bridge = YggBridge::new(listener, [remote_key]);
+    let remote = YggBridge::new(dialer, [key]);
+    remote.probe(key, BUDGET).await.expect("the path to us");
+    bridge.probe(remote_key, BUDGET).await.expect("our path");
+    let (carrier, mut pump) = YggCarrier::attach(&bridge, key, &[], BUDGET)
+        .await
+        .expect("a carrier with no peer yet");
+    let mut endpoint = carrier.bind().expect("the endpoint binds");
+    let unbound = carrier.peer_address(&remote_key).unwrap_err().kind();
+    assert_eq!(unbound, ErrorKind::NotConnected);
+
+    let wakes = Arc::new(Wakes(Default::default()));
+    let waker = Waker::from(Arc::clone(&wakes));
+    let mut bytes = [0; 16];
+    let mut metas = [noq_udp::RecvMeta::default()];
+    let mut infos = [RecvInfo::default()];
+    let polled = endpoint.poll_recv(
+        &mut Context::from_waker(&waker),
+        &mut [IoSliceMut::new(&mut bytes)],
+        &mut metas,
+        &mut infos,
+    );
+    assert!(polled.is_pending());
+    let peers = [remote_key];
+    let (address, set) = timeout(BUDGET, async {
+        tokio::join!(
+            carrier.bound(&remote_key),
+            carrier.set_peers(&bridge, &peers, BUDGET)
+        )
+    })
+    .await
+    .expect("the bind deadline");
+    set.expect("the peer is bound");
+    let address = address.expect("the waiter learns the address");
+    assert!(
+        wakes.0.load(Ordering::SeqCst) > 0,
+        "the added receiver woke the poll"
+    );
+
+    let capability = remote
+        .open_datagrams(key, BUDGET)
+        .await
+        .expect("the remote registers");
+    capability
+        .sender()
+        .send(b"after", BUDGET)
+        .await
+        .expect("the send");
+    let mut bufs = [IoSliceMut::new(&mut bytes)];
+    let received =
+        std::future::poll_fn(|cx| endpoint.poll_recv(cx, &mut bufs, &mut metas, &mut infos));
+    let count = timeout(BUDGET, received)
+        .await
+        .expect("the datagram arrives")
+        .expect("the receive");
+    assert_eq!(count, 1);
+    assert_eq!(&bytes[..metas[0].len], b"after");
+    assert_eq!(carrier.authenticated_peer(&address).unwrap(), remote_key);
+
+    carrier
+        .set_peers(&bridge, &[], BUDGET)
+        .await
+        .expect("the peer is taken away");
+    assert!(carrier.authenticated_peer(&address).is_err());
+    let again = bridge
+        .open_datagrams(remote_key, BUDGET)
+        .await
+        .expect("the registration was revoked");
+    let taken = carrier.set_peers(&bridge, &peers, BUDGET).await;
+    assert_eq!(taken.unwrap_err().kind(), ErrorKind::NotConnected);
+    drop(again);
+    carrier
+        .set_peers(&bridge, &peers, BUDGET)
+        .await
+        .expect("the peer is bound again");
+    assert_eq!(carrier.peer_address(&remote_key).unwrap(), address);
+
+    let repeated = carrier.set_peers(&bridge, &[DEAD_KEY; 2], BUDGET).await;
+    assert_eq!(repeated.unwrap_err().kind(), ErrorKind::InvalidInput);
+    let many: Vec<[u8; 32]> = (1..=17).map(|tag| [tag; 32]).collect();
+    let crowded = carrier.set_peers(&bridge, &many, BUDGET).await;
+    assert_eq!(crowded.unwrap_err().kind(), ErrorKind::InvalidInput);
+    assert_eq!(carrier.peer_address(&remote_key).unwrap(), address);
+
+    drop(endpoint);
+    let closed = timeout(BUDGET, carrier.bound(&remote_key))
+        .await
+        .expect("a closed carrier answers");
+    assert_eq!(closed.unwrap_err().kind(), ErrorKind::BrokenPipe);
+    pump.close().await.expect("the pump closes");
+    close_bridge_within(&bridge).await;
+    close_bridge_within(&remote).await;
 }

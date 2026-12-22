@@ -72,13 +72,16 @@ SHIFTED_CASES = ("dnat-mapped-shifted-signal",)
 # 2 routers each) = 30 + 8 = 38 MiB allocated, inside the 64 MiB phase bound (the setup-failure control starts no
 # traffic and takes no quota).
 CHAIN_CASES = ("chain-full-signal", "chain-hop2-natpmp-only", "chain-hop2-refused-signal", "chain-hop2-silent-signal", "chain-loss-refused-signal")
+# The peer group (leaf P13-PEER): one product case, 1*2*2 MiB + 2*2*2 MiB = 12 MiB; its controls stay on Server and Client.
+PEER_CASES = ("peer-added-signal",)
 GROUPS = {"base": PLAN,
           "nat": (PLAN[0], *map(product, NAT_CASES), *PLAN[-2:]),
           "faults": (PLAN[0], *map(product, FAULT_CASES), *PLAN[-2:]),
           "punch": (PLAN[0], *map(product, PUNCH_CASES), *PLAN[-2:]),
           "mapped": (PLAN[0], *map(product, MAPPED_CASES), *PLAN[-2:]),
           "shifted": (PLAN[0], *map(product, SHIFTED_CASES), *PLAN[-2:]),
-          "chain": (PLAN[0], *map(product, CHAIN_CASES), *PLAN[-2:])}
+          "chain": (PLAN[0], *map(product, CHAIN_CASES), *PLAN[-2:]),
+          "peer": (PLAN[0], *map(product, PEER_CASES), *PLAN[-2:])}
 
 
 def allocated(plan):

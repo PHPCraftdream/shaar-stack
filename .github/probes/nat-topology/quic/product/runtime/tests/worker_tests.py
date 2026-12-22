@@ -2,6 +2,7 @@
 
 import asyncio
 import importlib.util
+import io
 from pathlib import Path
 import socket
 import unittest
@@ -76,6 +77,22 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result, {"accepts": 1, "request_bytes": len(request), "reply_bytes": len(reply)})
         self.assertEqual(response["attempts"], 1)
         self.assertEqual(bound.fileno(), -1)
+
+    async def test_an_admission_is_announced_only_on_request(self):
+        for announce, admissions in ((True, 1), (False, 0)):
+            with self.subTest(announce=announce), mock.patch.object(worker.sys, "stderr", io.StringIO()) as errors:
+                bound, reader = self.bind(), asyncio.StreamReader(limit=64)
+                target = self.start(worker.target(NONCE, False, bound, reader, announce=announce))
+                await self.ready("target")
+                self.assertNotIn(worker.ADMITTED, errors.getvalue(), "nothing is announced before an admission")
+                await asyncio.wait_for(self.start(worker.app(NONCE, False, bound.getsockname()[1])), 5)
+                await self.ready("app")
+                await asyncio.wait_for(self.events.get(), 5)
+                self.stop(reader)
+                await asyncio.wait_for(target, 5)
+                await asyncio.wait_for(self.events.get(), 5)
+                # The loop may log its own warnings here, so only the announcements are counted.
+                self.assertEqual(errors.getvalue().count(worker.ADMITTED), admissions)
 
     async def test_denied_target_has_zero_admissions_until_terminal_stop(self):
         bound, reader = self.bind(), asyncio.StreamReader(limit=64)

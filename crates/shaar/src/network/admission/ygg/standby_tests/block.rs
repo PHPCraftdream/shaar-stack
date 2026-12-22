@@ -108,8 +108,8 @@ impl Drop for Finished {
     }
 }
 
-pub(in crate::network) struct NativeGate {
-    pub(in crate::network) address: SocketAddr,
+pub(crate) struct NativeGate {
+    pub(crate) address: SocketAddr,
     blocked: Arc<AtomicBool>,
     stop: oneshot::Sender<()>,
     task: JoinHandle<(usize, usize)>,
@@ -118,7 +118,7 @@ pub(in crate::network) struct NativeGate {
 
 impl NativeGate {
     /// cancel-safe: YES — no task exists until both owned loopback binds finish.
-    pub(in crate::network) async fn start(upstream: SocketAddr) -> Self {
+    pub(crate) async fn start(upstream: SocketAddr) -> Self {
         assert!(upstream.ip().is_loopback() && upstream.is_ipv4());
         let front = UdpSocket::bind("127.0.0.1:0")
             .await
@@ -199,10 +199,15 @@ impl NativeGate {
     }
 
     /// Starts silent loss without closing either endpoint or emitting an error.
-    pub(in crate::network) fn block(&self) -> Instant {
+    pub(crate) fn block(&self) -> Instant {
         let started = Instant::now();
         self.blocked.store(true, Ordering::SeqCst);
         started
+    }
+
+    /// Ends the silent loss: datagrams pass again from now on.
+    pub(crate) fn unblock(&self) {
+        self.blocked.store(false, Ordering::SeqCst);
     }
 
     /// Read handle of the relay counters; it never drives the relay.
@@ -213,7 +218,7 @@ impl NativeGate {
     }
 
     /// cancel-safe: NO — consumes the join handle; callers retain this stop to completion.
-    pub(in crate::network) async fn stop(self) -> (usize, usize) {
+    pub(crate) async fn stop(self) -> (usize, usize) {
         let _ = self.stop.send(());
         self.task.await.expect("gate task joins")
     }

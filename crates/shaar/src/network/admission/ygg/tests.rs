@@ -397,13 +397,17 @@ async fn source_attestation_requires_live_exact_carrier_address() {
     .unwrap();
     let address = endpoint.peer_address(&peer).unwrap();
     let source = IncomingAddr::Custom(address.clone());
-    assert!(endpoint.source_matches(&source, &peer));
-    assert!(!endpoint.source_matches(&source, &key(0xB3)));
+    assert!(source_matches(&endpoint.carrier, &source, &peer));
+    assert!(!source_matches(&endpoint.carrier, &source, &key(0xB3)));
     let forged = IncomingAddr::Custom(CustomAddr::from_parts(address.id(), &[0xA5; 16]));
-    assert!(!endpoint.source_matches(&forged, &peer));
-    assert!(!endpoint.source_matches(&IncomingAddr::Ip("127.0.0.1:1".parse().unwrap()), &peer));
+    assert!(!source_matches(&endpoint.carrier, &forged, &peer));
+    assert!(!source_matches(
+        &endpoint.carrier,
+        &IncomingAddr::Ip("127.0.0.1:1".parse().unwrap()),
+        &peer
+    ));
     pump.close().await.unwrap();
-    assert!(!endpoint.source_matches(&source, &peer));
+    assert!(!source_matches(&endpoint.carrier, &source, &peer));
     endpoint.close(&mut pump).await.unwrap();
     bridge.close().await.unwrap();
 }

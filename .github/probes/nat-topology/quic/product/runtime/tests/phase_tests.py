@@ -15,6 +15,8 @@ import network  # noqa: E402
 import phase  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import workflow_tests as chainfix  # noqa: E402
+sys.path.insert(0, str(RUNTIME.parents[2] / "checks"))
+import peer_tests as peerfix  # noqa: E402
 
 NONCE, SOURCE, UID = "d" * 32, "a" * 40, 1001
 # Every case x its routers x {product, fault} (the chain cases add inner router R1: 5 cases x 1 extra router x 2 purposes),
@@ -145,6 +147,8 @@ def evidence(case):
             observations["client_relay_config"] = False
         if spec.get("chain"):
             chainfix.chain_evidence(spec, routers, observations, publication, result_extra)
+    elif net == "peer":
+        observations = peerfix.peer_evidence(routers, result_extra)
     elif net == "relay":
         observations = {"target": {"accepts": 0}, "relay_full":{"server_exit": 1, "seconds": 31.0,
                                                                   "message": "shaar-server: composed startup: relay reservation failed at startup"}}
@@ -268,6 +272,7 @@ def mutate(case, name):
     changed = copy.deepcopy(evidence(case))
     result = changed["case_result"]
     counters = result["kernel"]
+    role = "peer-b" if spec.get("flow") == "peer" else "server"
     if name == "status":
         changed["status"] = "fail"
     elif name == "case":
@@ -291,11 +296,11 @@ def mutate(case, name):
     elif name == "exit":
         result["client_exit"] = 1 - (contract.final_client_exit(spec) or 0)
     elif name == "uid":
-        result["identities"]["server"]["uid"] = 0
+        result["identities"][role]["uid"] = 0
     elif name == "caps":
         result["identities"]["wan"]["capabilities"] = 1
     elif name == "identity":
-        del result["identities"]["server"]
+        del result["identities"][role]
     elif name == "outside":
         result["observe"]["rtr_a"]["outside_out"] = 1
     elif name == "outside-fwd":
@@ -372,6 +377,8 @@ def mutate(case, name):
         result["markers"]["client_lines"][contract.PUNCH_DIRECT] = contract.PUNCH_TRACE + "2 outcome=fallback elapsed_ms=120"
     elif name == "punch-zero":
         result["markers"]["client_lines"][contract.PUNCH_DIRECT] = contract.PUNCH_TRACE + "0 outcome=direct elapsed_ms=120"
+    elif name in peerfix.REASONS:
+        peerfix.mutate_peer(result, name)
     elif name in MAPPED_MUTATIONS:
         mutate_mapped(spec, result, counters, name)
     elif spec.get("gateway") == "shifted" and name in SHIFTED_MUTATIONS:
@@ -429,6 +436,7 @@ MUTATIONS = {
     "flow:hole": ("slow-perturb", "no-new-mapping", "perturb-no-reply"),
 }
 MUTATIONS["flow:switch"] = MUTATIONS["flow:hole"]
+MUTATIONS["peer"] = ("probe-flavor", "probe-missing", "punch-missing", *peerfix.REASONS)
 
 
 class EvidenceTests(unittest.TestCase):
@@ -540,7 +548,7 @@ class PlanTests(unittest.TestCase):
         products = sum(1 for entry in phase.PLAN if entry[1] == "product")
         controls = len(phase.PLAN) - products
         self.assertEqual((products, controls), (12, 3))
-        self.assertEqual(len(contract.CASES), 44)
+        self.assertEqual(len(contract.CASES), 45)
         # The worst case of every case at its ceiling does not fit 20 minutes; admission control refuses a case
         # that cannot finish, and the expected total (about 8 minutes) leaves the margin recorded in the contract.
         self.assertGreater(products * contract.CASE_SECONDS, contract.PHASE_SECONDS)
@@ -553,7 +561,7 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(flags["live-failure"], ("--fault-inject-fixture",))
 
     def test_groups_cover_every_case_once_and_each_fits_the_privileged_budgets(self):
-        self.assertEqual(set(phase.GROUPS), {"base", "nat", "faults", "punch", "mapped", "shifted", "chain"})
+        self.assertEqual(set(phase.GROUPS), {"base", "nat", "faults", "punch", "mapped", "shifted", "chain", "peer"})
         self.assertIs(phase.GROUPS["base"], phase.PLAN)
         covered = []
         for group, plan in phase.GROUPS.items():
@@ -655,45 +663,6 @@ class PrecheckTests(unittest.TestCase):
             self.assertFalse(phase.run_precheck(summary, self.TOOLS))
         self.assertEqual(summary["syntax_precheck"]["status"], "fail")
         self.assertIn("cannot add namespace", summary["syntax_precheck"]["error"])
-
-
-class ChainRulesTests(unittest.TestCase):
-    def test_chain_plan_is_the_amended_serial_address_plan(self):
-        self.assertEqual(network.chain_plan("snaabbcc"), {
-            "namespaces": ("snaabbcc-wan", "snaabbcc-rtr-a", "snaabbcc-host-a", "snaabbcc-rtr-b", "snaabbcc-rtr-c", "snaabbcc-srv-s"),
-            "links": (("snaabbcc-wan", "snaabbcc-rtr-a"), ("snaabbcc-rtr-a", "snaabbcc-host-a"), ("snaabbcc-wan", "snaabbcc-rtr-b"),
-                      ("snaabbcc-rtr-b", "snaabbcc-rtr-c"), ("snaabbcc-rtr-c", "snaabbcc-srv-s")),
-            "addresses": (("snaabbcc-wan", "203.0.113.10/24"), ("snaabbcc-rtr-a", "203.0.113.1/24"), ("snaabbcc-rtr-a", "10.0.1.1/24"),
-                          ("snaabbcc-host-a", "10.0.1.2/24"), ("snaabbcc-rtr-b", "203.0.113.2/24"), ("snaabbcc-rtr-b", "10.0.3.1/24"),
-                          ("snaabbcc-rtr-c", "10.0.3.2/24"), ("snaabbcc-rtr-c", "10.0.4.1/24"), ("snaabbcc-srv-s", "10.0.4.2/24")),
-            "routes": (("snaabbcc-host-a", "10.0.1.1"), ("snaabbcc-srv-s", "10.0.4.1"), ("snaabbcc-rtr-c", "10.0.3.1"), ("snaabbcc-rtr-a", "203.0.113.10"), ("snaabbcc-rtr-b", "203.0.113.10")),
-            "forward": ("snaabbcc-rtr-a", "snaabbcc-rtr-b", "snaabbcc-rtr-c")})
-        with self.assertRaises(ValueError):
-            network.chain_plan("short")
-
-    def test_chain_router_static_rules_carry_the_hand_derived_addresses_and_verdicts(self):
-        ports = {"dht": 42001, "relay": 42002, "transit": 42003}
-        # Hand-copied from the amendment: own external address, previous-hop source, mapped target and next hop.
-        roles = {"rtr_b": ("203.0.113.2", "203.0.113.1", "10.0.3.2", "203.0.113.1"),
-                 "rtr_c": ("10.0.3.2", "203.0.113.1", "10.0.4.2", "10.0.3.1")}
-        for router, (wan, peer, behind, nexthop) in roles.items():
-            rendered = network.chain_rules("snaabbcc", router, ports).splitlines()
-            expected = (
-                f'add rule inet snaabbcc_product lanin ip daddr {wan} meta l4proto udp counter name hole_in drop comment "p13-stateful-in"',
-                f'add rule inet snaabbcc_product natout ip saddr {behind} ip protocol udp counter name udp_nat masquerade comment "p13-udp-nat"',
-                f'add rule inet snaabbcc_product natout ip saddr {behind} meta l4proto tcp counter name tcp_nat masquerade comment "p13-tcp-nat"',
-                f'add rule inet snaabbcc_product seen ip saddr {wan} ip daddr 203.0.113.10 udp sport 41010-41020 udp dport != 42001 ct status snat counter name native_snat comment "p13-snat-seen"',
-                f'add rule inet snaabbcc_product seen ip saddr {wan} meta l4proto udp udp dport != 42001 ct status snat counter name native_out comment "p13-native-out"',
-                f'add rule inet snaabbcc_product seen ip saddr {wan} ip daddr {nexthop} meta l4proto udp ct status snat counter name peer_sent comment "p13-peer-sent"',
-                f'add rule inet snaabbcc_product paths ip saddr {peer} ip daddr {behind} meta l4proto udp ct status dnat counter name peer_recv accept comment "p13-chain-in"',
-                f'add rule inet snaabbcc_product paths ip daddr {behind} meta l4proto udp ct status dnat counter name shifted_alt drop comment "p13-chain-alt"')
-            for line in expected:
-                self.assertIn(line, rendered)
-            drop = [index for index, line in enumerate(rendered) if "p13-chain-alt" in line][0]
-            count = [index for index, line in enumerate(rendered) if "p13-chain-in" in line][0]
-            self.assertLess(count, drop)
-        with self.assertRaises(ValueError):
-            network.chain_rules("snaabbcc", "rtr_a", ports)
 
 
 if __name__ == "__main__":

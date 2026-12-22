@@ -351,6 +351,11 @@ async fn distinct_roles_exchange_and_stop_independently_child() {
         "submissions exceed B while closure entries stay at B"
     );
     assert_eq!(blocking_starts, 2, "only the two slot closures ran so far");
+    bounded(
+        "the supervisor start receipt settles in time",
+        probe::await_supervisor_start(),
+    )
+    .await;
     let (_, supervisor_peak, _) = probe::class_receipt("supervisor");
     let (_, host_peak, _) = probe::class_receipt("host");
     assert_eq!(

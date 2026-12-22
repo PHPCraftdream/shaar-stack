@@ -1,23 +1,132 @@
 //! The attached Client role handle (MES-1b): a sibling role under the shared
 //! generation that dials ONE key-only destination through the live Server's own
 //! `NativeDial` and opens handler streams through a bounded tracked-open
-//! channel. Native paths only, punched over the Server's punch desk where it
-//! runs one: no second composition, endpoint, mapping keeper, Mainline node,
-//! registration of its own, birthday trial, relay or Yggdrasil standby.
+//! channel. Native paths, punched over the Server's punch desk where it runs
+//! one, and the Yggdrasil standby over the Server's payload endpoint where it
+//! holds one: no second composition, endpoint, mapping keeper, Mainline node,
+//! registration of its own, birthday trial or relay.
 
 #![forbid(unsafe_code)]
 
+use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::Pin;
 
 use tokio::sync::mpsc;
 
 use super::super::client::{OPEN_QUEUE, tracked_open};
 use super::super::runtime::{self, Ready, Running};
-use super::super::{OpenedStream, SdkError, WorkRole};
+use super::super::{OpenedStream, PeerError, SdkError, WorkRole};
 use crate::identity::PeerKey;
+use crate::network::ForwardError;
+use crate::startup::role::LaneAddresses;
 use crate::startup::role::OpenReply;
 use crate::startup::role::server::dispatch::attached::AttachedStack;
 use crate::startup::role::server::dispatch::attached_role::AttachedRole;
+
+/// The record lookup of a by-key lane that can stand by over Yggdrasil. Such a lane is built
+/// without waiting for it, so that the standby does not: the answer feeds the lane's
+/// addresses, and a lane whose lookup found none and whose first open found no route does not
+/// stay.
+pub(super) struct Search {
+    addresses: LaneAddresses,
+    /// `None` once it has answered.
+    lookup: Option<Looking>,
+    missed: Option<PeerError>,
+    routed: bool,
+    /// An open was answered without a route.
+    failed: bool,
+}
+
+/// The running lookup of a [`Search`].
+pub(super) type Looking = Pin<Box<dyn Future<Output = Result<Vec<SocketAddr>, SdkError>> + Send>>;
+
+impl Search {
+    pub(super) fn new(addresses: LaneAddresses, lookup: Looking) -> Self {
+        Self {
+            addresses,
+            lookup: Some(lookup),
+            missed: None,
+            routed: false,
+            failed: false,
+        }
+    }
+
+    pub(super) fn is_looking(&self) -> bool {
+        self.lookup.is_some()
+    }
+
+    /// Resolves once, when the lookup answers; never after that. cancel-safe: YES — the
+    /// lookup stays.
+    pub(super) async fn answered(&mut self) {
+        let Some(lookup) = self.lookup.as_mut() else {
+            return std::future::pending().await;
+        };
+        let looked = lookup.as_mut().await;
+        self.lookup = None;
+        if let Err(SdkError::Peer(missed)) = &looked {
+            self.missed = Some(*missed);
+        }
+        self.addresses.found(looked.unwrap_or_default());
+    }
+
+    /// Whether the answer gave addresses.
+    pub(super) fn found(&self) -> bool {
+        !self.addresses.is_missing()
+    }
+
+    pub(super) fn route_found(&mut self) {
+        self.routed = true;
+    }
+
+    pub(super) fn open_failed(&mut self) {
+        self.failed = true;
+    }
+
+    /// Whether an open was already answered without a route and the lookup has since found no
+    /// record: a typed refusal does not wait for the lookup.
+    pub(super) fn failed_without_record(&self) -> bool {
+        self.failed && self.missed().is_some()
+    }
+
+    /// Why the lookup gave none, for a lane that has had no route.
+    pub(super) fn missed(&self) -> Option<PeerError> {
+        self.missed.filter(|_| !self.routed)
+    }
+
+    /// Whether the lane goes when its caller gives up: it has had no route and no record.
+    pub(super) fn forsaken(&self) -> bool {
+        !self.routed && (self.is_looking() || self.missed.is_some())
+    }
+}
+
+/// Whether an open ended because no path answered: the record may change that.
+pub(super) fn unanswered(error: &SdkError) -> bool {
+    matches!(
+        error,
+        SdkError::Forward(ForwardError::PathUnavailable | ForwardError::Deadline)
+    )
+}
+
+/// Whether an open failed without a route: unanswered, or refused with a typed answer.
+pub(super) fn no_route(error: &SdkError) -> bool {
+    let refused = matches!(
+        error,
+        SdkError::Forward(ForwardError::AccessDenied | ForwardError::Capacity)
+    );
+    refused || unanswered(error)
+}
+
+/// What an open of a lane that goes for want of a record answers: the lookup's own answer,
+/// but a typed refusal stays what it is.
+pub(super) fn unfound_answer(error: &SdkError, missed: PeerError) -> SdkError {
+    match error {
+        SdkError::Forward(refusal @ (ForwardError::AccessDenied | ForwardError::Capacity)) => {
+            SdkError::Forward(*refusal)
+        }
+        _ => SdkError::Peer(missed),
+    }
+}
 
 /// One attached Client role running in the shared generation (MES-1b).
 ///
@@ -40,8 +149,9 @@ impl AttachedClient {
         stack: AttachedStack,
         own_key: PeerKey,
         peer: PeerKey,
-        addresses: Vec<SocketAddr>,
+        addresses: impl Into<LaneAddresses>,
     ) -> Result<Self, SdkError> {
+        let addresses = addresses.into();
         let (opener, requests) = mpsc::channel::<OpenReply>(OPEN_QUEUE);
         let sink = stack.sink.clone();
         let running = runtime::spawn_with_role(
@@ -62,7 +172,7 @@ impl AttachedClient {
     }
 
     /// Opens one handler stream to the attached destination and reports the
-    /// native payload path; failures are typed as the Client facade's
+    /// payload path that carries it; failures are typed as the Client facade's
     /// `SdkError::Forward` or `SdkError::Closed`.
     pub(crate) async fn open(&self) -> Result<OpenedStream, SdkError> {
         let (stream, path) = tracked_open(&self.opener).await?;
@@ -78,5 +188,79 @@ impl AttachedClient {
     /// Resolves when the attached role is stopped and joined, exactly once.
     pub(crate) async fn wait(&mut self) -> Result<(), SdkError> {
         self.running.wait().await
+    }
+}
+
+#[cfg(test)]
+impl AttachedClient {
+    /// A client whose role answers every open with `refusal` and dials nothing.
+    pub(super) async fn refusing(refusal: ForwardError) -> Self {
+        let (opener, mut requests) = mpsc::channel::<OpenReply>(OPEN_QUEUE);
+        let role = move |stop: runtime::Stop, mut ready: Ready<()>| {
+            ready.announce(Ok(()));
+            async move {
+                let answer = async {
+                    while let Some(reply) = requests.recv().await {
+                        let _ = reply.send(Err(refusal));
+                    }
+                };
+                tokio::select! {
+                    () = stop.wait() => {}
+                    () = answer => {}
+                }
+                Ok(())
+            }
+        };
+        let running = runtime::spawn("shaar-refusing-client", None, role)
+            .await
+            .expect("the scripted role starts");
+        Self { opener, running }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_missed_lookup_counts_only_for_a_lane_without_a_route() {
+        let addresses = LaneAddresses::looking();
+        let lookup = std::future::ready(Err(SdkError::Peer(PeerError::NotFound)));
+        let mut search = Search::new(addresses.clone(), Box::pin(lookup));
+        assert!(search.is_looking() && search.forsaken() && search.missed().is_none());
+        search.answered().await;
+        assert!(!search.is_looking() && !search.found() && search.forsaken());
+        assert_eq!(search.missed(), Some(PeerError::NotFound));
+        assert!(futures::poll!(Box::pin(search.answered())).is_pending());
+        assert!(!search.failed_without_record());
+        search.open_failed();
+        assert!(search.failed_without_record());
+        search.route_found();
+        assert!(search.missed().is_none() && !search.forsaken());
+        assert!(!search.failed_without_record());
+
+        let lookup = std::future::ready(Ok(vec![SocketAddr::from(([127, 0, 0, 1], 9))]));
+        let mut search = Search::new(addresses, Box::pin(lookup));
+        search.answered().await;
+        assert!(search.found() && search.missed().is_none() && !search.forsaken());
+    }
+
+    #[test]
+    fn an_unfound_lane_answers_the_lookup_and_keeps_a_typed_refusal() {
+        let missed = PeerError::LookupFailed;
+        for error in [ForwardError::PathUnavailable, ForwardError::Deadline] {
+            let error = SdkError::Forward(error);
+            assert!(no_route(&error));
+            let answer = unfound_answer(&error, missed);
+            assert!(matches!(answer, SdkError::Peer(kept) if kept == missed));
+        }
+        for refusal in [ForwardError::AccessDenied, ForwardError::Capacity] {
+            let error = SdkError::Forward(refusal);
+            assert!(no_route(&error) && !unanswered(&error), "answered at once");
+            let answer = unfound_answer(&error, missed);
+            assert!(matches!(answer, SdkError::Forward(kept) if kept == refusal));
+        }
+        assert!(!no_route(&SdkError::Forward(ForwardError::LimitReached)));
+        assert!(!no_route(&SdkError::Closed));
     }
 }

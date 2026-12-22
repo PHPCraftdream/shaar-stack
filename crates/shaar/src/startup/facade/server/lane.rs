@@ -30,9 +30,12 @@ use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::task::{JoinError, JoinHandle};
 use tokio::time::Instant;
 
-use super::attached::AttachedClient;
+use super::attached::{AttachedClient, Search, no_route, unanswered, unfound_answer};
 use crate::identity::Identity;
-use crate::native_discovery::runtime::owner::{LOOKUP_BOUND, ResolvedAddresses, RuntimeError};
+use crate::native_discovery::RecordError;
+use crate::native_discovery::runtime::owner::{
+    LOOKUP_BOUND, ResolveError, ResolvedAddresses, RuntimeError,
+};
 use crate::network::{ForwardError, NetworkError};
 use crate::startup::facade::{Client, Network, OpenedStream, PeerKey, RunningClient, SdkError};
 use crate::startup::resources::SharedResources;
@@ -99,6 +102,26 @@ impl Lanes {
             order: Vec::new(),
             limit,
         }
+    }
+
+    /// The lane of `key`, registered under the limit. A full map first lets go of the lanes
+    /// that ended for want of a record and whose caller did not stay to free them.
+    pub(super) fn register(&mut self, key: PeerKey) -> Result<Arc<Lane>, SdkError> {
+        if let Some(lane) = self.by_key.get(&key) {
+            return Ok(Arc::clone(lane));
+        }
+        let limit = self.limit;
+        if self.by_key.len() >= limit {
+            self.by_key.retain(|_, lane| !lane.has_gone());
+            self.order.retain(|lane| !lane.has_gone());
+        }
+        if self.by_key.len() >= limit {
+            return Err(SdkError::Peer(PeerError::LimitReached { limit }));
+        }
+        let lane = Arc::new(Lane::new());
+        self.by_key.insert(key, Arc::clone(&lane));
+        self.order.push(Arc::clone(&lane));
+        Ok(lane)
     }
 
     /// Drops `lane` from both maps, only while `key` still maps to that lane.
@@ -170,6 +193,8 @@ pub(super) struct Lane {
     handle: Mutex<Option<LaneHandle>>,
     pub(super) starting: tokio::sync::Mutex<()>,
     retired: AtomicBool,
+    /// Retired by its own task: it found no record and no route.
+    unfound: AtomicBool,
     pub(super) join: Mutex<Option<JoinHandle<Result<(), SdkError>>>>,
     #[cfg(test)]
     pub(super) builds: std::sync::atomic::AtomicUsize,
@@ -222,6 +247,7 @@ impl Lane {
             handle: Mutex::new(None),
             starting: tokio::sync::Mutex::new(()),
             retired: AtomicBool::new(false),
+            unfound: AtomicBool::new(false),
             join: Mutex::new(None),
             #[cfg(test)]
             builds: std::sync::atomic::AtomicUsize::new(0),
@@ -257,6 +283,23 @@ impl Lane {
 
     pub(super) fn is_retired(&self) -> bool {
         self.retired.load(Ordering::SeqCst)
+    }
+
+    /// Retires a lane that found neither a record nor a route: its destination place is free
+    /// for another, and the next open of its key builds a new lane.
+    pub(super) fn unfound(&self) {
+        self.unfound.store(true, Ordering::SeqCst);
+        self.retire();
+    }
+
+    pub(super) fn is_unfound(&self) -> bool {
+        self.unfound.load(Ordering::SeqCst)
+    }
+
+    /// Whether an unfound lane's task has ended, so that nothing is left to join.
+    fn has_gone(&self) -> bool {
+        let join = self.join.lock().expect("the peer lane join lock");
+        self.is_unfound() && join.as_ref().is_none_or(JoinHandle::is_finished)
     }
 
     /// Whether the lane has neither a handle nor a task.
@@ -394,6 +437,35 @@ pub(super) async fn lookup(
     while_busy(deadline, || resources.resolve_until(key, fresh, deadline)).await
 }
 
+/// One lookup of `key`'s record in the Peer's turn, and what it is to a caller of the Peer:
+/// the addresses in record order, or the typed reason there are none. A stop of the Server
+/// ends it. cancel-safe: NO — see [`lookup`].
+pub(super) async fn record_addresses(
+    turn: &Semaphore,
+    resources: &SharedResources,
+    key: PeerKey,
+    fresh: bool,
+    server_stop: watch::Receiver<bool>,
+) -> Result<Vec<SocketAddr>, SdkError> {
+    let endpoint = EndpointId::from_bytes(key.as_bytes()).expect("a PeerKey is an endpoint key");
+    let looked = lookup(turn, resources, endpoint, fresh);
+    match unless_stopped(server_stop, looked).await? {
+        Ok(resolved) => {
+            let addresses: Vec<SocketAddr> = resolved.addresses().to_vec();
+            if addresses.is_empty() {
+                Err(SdkError::Peer(PeerError::NotFound))
+            } else {
+                Ok(addresses)
+            }
+        }
+        Err(RuntimeError::Closed) => Err(SdkError::Closed),
+        Err(RuntimeError::Resolve(
+            ResolveError::Policy(RecordError::CacheMiss) | ResolveError::CacheMissAfterGrowth,
+        )) => Err(SdkError::Peer(PeerError::NotFound)),
+        Err(_) => Err(SdkError::Peer(PeerError::LookupFailed)),
+    }
+}
+
 /// Asks `resolve` again while it answers that the resolver is busy, until `deadline`.
 async fn while_busy<T, Fut>(
     deadline: Instant,
@@ -438,12 +510,59 @@ async fn wanted<T, R>(reply: &mut oneshot::Sender<T>, open: impl Future<Output =
     }
 }
 
+/// One open of the client, beside the lane's record lookup while that runs. An open that finds
+/// no route before the lookup has answered waits for the answer and, when it gave addresses, is
+/// made once more. cancel-safe: NO — the open is abandoned on drop; the lookup stays.
+async fn open_beside(
+    client: &mut LaneClient,
+    search: &mut Option<Search>,
+) -> Result<OpenedStream, SdkError> {
+    let Some(search) = search else {
+        return client.open().await;
+    };
+    loop {
+        let outcome = {
+            let mut open = std::pin::pin!(client.open());
+            loop {
+                tokio::select! {
+                    outcome = &mut open => break outcome,
+                    () = search.answered() => {}
+                }
+            }
+        };
+        let too_early = match &outcome {
+            Ok(_) => {
+                search.route_found();
+                false
+            }
+            Err(error) => search.is_looking() && unanswered(error),
+        };
+        if too_early {
+            search.answered().await;
+            if search.found() {
+                continue;
+            }
+        }
+        return outcome;
+    }
+}
+
+/// Ends a lane that is to hold no place (`gone`) once no caller waits for it.
+fn leave(gone: bool, commands: &mpsc::Receiver<OpenReply>, lane: &Weak<Lane>) -> bool {
+    let leaves = gone && commands.is_empty();
+    if leaves && let Some(lane) = lane.upgrade() {
+        lane.unfound();
+    }
+    leaves
+}
+
 /// Owns one started destination client: opens streams in arrival order, answers
 /// every queued open, stops on the lane stop signal or a stop request of the
-/// Server, clears the lane handle when the client role ended on its own, and
-/// joins the client.
+/// Server, clears the lane handle when the client role ended on its own, ends a
+/// lane that found neither a record nor a route, and joins the client.
 pub(super) async fn run_lane(
     mut client: LaneClient,
+    mut search: Option<Search>,
     mut commands: mpsc::Receiver<OpenReply>,
     mut stopped: watch::Receiver<bool>,
     mut server_stopped: watch::Receiver<bool>,
@@ -455,10 +574,27 @@ pub(super) async fn run_lane(
             biased;
             () = either_stop(&mut stopped, &mut server_stopped) => break,
             command = commands.recv() => command,
+            () = async {
+                match &mut search {
+                    Some(search) => search.answered().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                // An open was answered before the lookup found no record.
+                let gone = search.as_ref().is_some_and(Search::failed_without_record);
+                if leave(gone, &commands, &lane) {
+                    break;
+                }
+                continue;
+            }
         };
         let Some(mut reply) = command else { break };
         // A caller that gave up while its open waited costs nothing.
         if reply.is_closed() {
+            let gone = search.as_ref().is_some_and(Search::forsaken);
+            if leave(gone, &commands, &lane) {
+                break;
+            }
             continue;
         }
         let outcome = tokio::select! {
@@ -467,9 +603,16 @@ pub(super) async fn run_lane(
                 let _ = reply.send(Err(SdkError::Closed));
                 break;
             }
-            outcome = wanted(&mut reply, client.open()) => outcome,
+            outcome = wanted(&mut reply, open_beside(&mut client, &mut search)) => outcome,
         };
-        let Some(outcome) = outcome else { continue };
+        let Some(outcome) = outcome else {
+            // A first dial that its caller gave up holds no place without a record.
+            let gone = search.as_ref().is_some_and(Search::forsaken);
+            if leave(gone, &commands, &lane) {
+                break;
+            }
+            continue;
+        };
         match outcome {
             Ok(opened) => {
                 let _ = reply.send(Ok(opened));
@@ -490,7 +633,26 @@ pub(super) async fn run_lane(
                 return joined;
             }
             Err(error) => {
-                let _ = reply.send(Err(error));
+                let missed = search.as_ref().and_then(Search::missed);
+                let Some(missed) = missed.filter(|_| no_route(&error)) else {
+                    if let Some(search) = search.as_mut().filter(|_| no_route(&error)) {
+                        search.open_failed();
+                    }
+                    let _ = reply.send(Err(error));
+                    continue;
+                };
+                // No record and no route: the lane goes, and the lookup's answer stands.
+                if let Some(lane) = lane.upgrade() {
+                    lane.unfound();
+                }
+                client.request_stop();
+                let joined = client.wait().await;
+                commands.close();
+                let _ = reply.send(Err(unfound_answer(&error, missed)));
+                while let Ok(queued) = commands.try_recv() {
+                    let _ = queued.send(Err(unfound_answer(&error, missed)));
+                }
+                return joined;
             }
         }
     }
@@ -499,160 +661,5 @@ pub(super) async fn run_lane(
 }
 
 #[cfg(test)]
-mod tests {
-    use std::cell::Cell;
-    use std::sync::Arc;
-    use std::time::Duration;
-
-    use tokio::sync::oneshot;
-    use tokio::time::Instant;
-
-    use super::{gone_error, peer_down, session_gone, wanted, while_busy};
-    use crate::native_discovery::runtime::owner::RuntimeError;
-    use crate::network::{FailureKind, ForwardError, NetworkError};
-    use crate::startup::facade::{PeerError, SdkError};
-
-    #[tokio::test(start_paused = true)]
-    async fn a_busy_resolver_is_asked_again_until_the_bound() {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let asked = Cell::new(0);
-        let answer = while_busy(deadline, || {
-            asked.set(asked.get() + 1);
-            std::future::ready(if asked.get() < 3 {
-                Err(RuntimeError::ResolveBusy)
-            } else {
-                Ok(asked.get())
-            })
-        })
-        .await;
-        assert!(matches!(answer, Ok(3)), "{answer:?}");
-        let held: Result<(), _> = while_busy(deadline, || {
-            std::future::ready(Err(RuntimeError::ResolveBusy))
-        })
-        .await;
-        assert!(matches!(held, Err(RuntimeError::ResolveBusy)), "{held:?}");
-        assert!(Instant::now() <= deadline, "no pause outlives the bound");
-        assert!(Instant::now() + Duration::from_secs(1) > deadline);
-    }
-
-    #[tokio::test]
-    async fn an_open_is_dropped_once_its_caller_gave_up() {
-        let (mut reply, answer) = oneshot::channel::<()>();
-        let alive = Arc::new(());
-        let held = Arc::clone(&alive);
-        let mut waiting = Box::pin(wanted(&mut reply, async move {
-            let _held = held;
-            std::future::pending::<()>().await;
-        }));
-        assert!(futures::poll!(waiting.as_mut()).is_pending());
-        drop(answer);
-        assert_eq!(waiting.await, None);
-        assert_eq!(Arc::strong_count(&alive), 1, "the open was dropped");
-    }
-
-    #[test]
-    fn peer_down_classifies_only_direct_reachability_failures() {
-        let cases = [
-            (SdkError::Network(NetworkError::Deadline), true),
-            (
-                SdkError::Network(NetworkError::Connect {
-                    kind: FailureKind::Refused,
-                }),
-                true,
-            ),
-            (
-                SdkError::Network(NetworkError::Handshake {
-                    kind: FailureKind::Closed,
-                }),
-                true,
-            ),
-            (
-                SdkError::Network(NetworkError::NativePath {
-                    kind: FailureKind::Unreachable,
-                }),
-                true,
-            ),
-            (SdkError::Network(NetworkError::AccessDenied), false),
-            (SdkError::Network(NetworkError::PeerMismatch), false),
-            (SdkError::Network(NetworkError::Capacity), false),
-            (SdkError::Closed, false),
-            (SdkError::Forward(ForwardError::Deadline), false),
-            (SdkError::Forward(ForwardError::PathUnavailable), false),
-            (SdkError::Peer(PeerError::NotFound), false),
-        ];
-        for (error, expected) in &cases {
-            assert_eq!(peer_down(error), *expected, "unexpected class of {error:?}");
-        }
-    }
-
-    #[test]
-    fn an_ended_lane_keeps_the_typed_denial_of_its_role_and_otherwise_reports_the_peer_down() {
-        let denied = Err(SdkError::Network(NetworkError::AccessDenied));
-        let mismatch = Err(SdkError::Network(NetworkError::PeerMismatch));
-        let ended = Err(SdkError::Network(NetworkError::Deadline));
-        let closed = SdkError::Closed;
-        assert!(matches!(
-            gone_error(true, &closed, &denied),
-            SdkError::Network(NetworkError::AccessDenied)
-        ));
-        assert!(matches!(
-            gone_error(true, &closed, &mismatch),
-            SdkError::Network(NetworkError::PeerMismatch)
-        ));
-        assert!(matches!(
-            gone_error(true, &closed, &ended),
-            SdkError::Peer(PeerError::PeerDown)
-        ));
-        assert!(matches!(
-            gone_error(true, &closed, &Ok(())),
-            SdkError::Peer(PeerError::PeerDown)
-        ));
-        assert!(matches!(
-            gone_error(false, &closed, &denied),
-            SdkError::Closed
-        ));
-        assert!(matches!(
-            gone_error(false, &closed, &Ok(())),
-            SdkError::Closed
-        ));
-        // The open heard the denial and the stop won over the role's own report of it.
-        let heard = SdkError::Forward(ForwardError::AccessDenied);
-        assert!(matches!(
-            gone_error(true, &heard, &Ok(())),
-            SdkError::Network(NetworkError::AccessDenied)
-        ));
-        let plain = SdkError::Forward(ForwardError::PeerClosed);
-        assert!(matches!(
-            gone_error(true, &plain, &Ok(())),
-            SdkError::Peer(PeerError::PeerDown)
-        ));
-    }
-
-    #[test]
-    fn only_a_gone_session_ends_a_lane_and_only_a_direct_lane_loses_it_to_the_peer() {
-        let closed = SdkError::Closed;
-        let peer_closed = SdkError::Forward(ForwardError::PeerClosed);
-        let path = SdkError::Forward(ForwardError::PathUnavailable);
-        let denied = SdkError::Forward(ForwardError::AccessDenied);
-        for (direct, error, expected) in [
-            (true, &closed, true),
-            (false, &closed, true),
-            (true, &peer_closed, true),
-            (true, &path, true),
-            (true, &denied, true),
-            (false, &peer_closed, false),
-            (false, &path, false),
-            (false, &denied, false),
-        ] {
-            assert_eq!(session_gone(direct, error), expected, "{direct} {error:?}");
-        }
-        for error in [
-            SdkError::Forward(ForwardError::Deadline),
-            SdkError::Forward(ForwardError::LimitReached),
-            SdkError::Forward(ForwardError::StreamReset),
-            SdkError::Peer(PeerError::NotFound),
-        ] {
-            assert!(!session_gone(true, &error), "{error:?} keeps the lane");
-        }
-    }
-}
+#[path = "lane_tests.rs"]
+mod tests;

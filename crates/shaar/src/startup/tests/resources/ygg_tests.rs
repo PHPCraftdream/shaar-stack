@@ -4,9 +4,9 @@
 //!     BOTH `Admitted`, with an authenticated bridge probe round trip
 //!     between them through the transit; (b) Signal mode with NONEMPTY
 //!     peers => `BridgeOnly` — the payload endpoint is NEVER built
-//!     (control-only); (c) Standby with an EMPTY peer set => `BridgeOnly`
-//!     (deferred, no fake peer invented). Clean shutdowns release every
-//!     claim.
+//!     (control-only); (c) Standby with an EMPTY peer set => a payload
+//!     endpoint with no binding (no fake peer invented). Clean shutdowns
+//!     release every claim.
 
 use std::net::SocketAddrV4;
 use std::time::Duration;
@@ -256,18 +256,23 @@ async fn signal_mode_with_peers_never_builds_the_payload() {
 }
 
 #[tokio::test]
-async fn standby_with_empty_peers_stays_bridge_only_without_payload() {
+async fn standby_with_empty_peers_builds_a_payload_with_no_binding() {
     let (transit, transit_port) = start_listener(0xE0).await;
     let transit_uri = format!("tcp://127.0.0.1:{transit_port}");
-    // Zero application peers in Standby mode: payload acquisition is
-    // deferred and NO fake peer is invented — the readiness phase proves
-    // the YggEndpoint is never constructed.
+    // Zero application peers in Standby mode: the payload endpoint is built
+    // with no binding, so that a key added later can get one; no fake peer
+    // is invented.
     let (mut start, resources) = compose_start(SEED_BRIDGE_ONLY, &transit_uri, &[], None).await;
 
     let readiness = resources.readiness().await;
-    assert_eq!(readiness.ygg, YggPhase::BridgeOnly, "deferred payload");
-    assert!(resources.take_ygg_payload().is_none());
-    assert_eq!(resources.ygg_phase(), YggPhase::BridgeOnly);
+    assert_eq!(readiness.ygg, YggPhase::Admitted, "a payload endpoint");
+    let (mut endpoint, mut pump) = resources.take_ygg_payload().expect("the payload pair");
+    let outside = identity(SEED_B).transport_key().public();
+    assert!(endpoint.peer_address(&outside).is_err(), "nobody is bound");
+    tokio::time::timeout(BUDGET, endpoint.close(&mut pump))
+        .await
+        .expect("the payload close deadline")
+        .expect("the payload closes");
 
     shutdown_clean(&mut start, "bridge-only shutdown").await;
     let readiness = resources.readiness().await;

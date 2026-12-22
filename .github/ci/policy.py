@@ -292,7 +292,8 @@ IDENTITY_PROCESS_INPUTS = frozenset(
         "composed/denial.rs", "composed/resources/mod.rs",
     ))
 # Bin targets whose tests only compile with manifest required-features enabled.
-REQUIRED_FEATURES = {("shaar-server", "bin", "shaar"): ("unified",)}
+REQUIRED_FEATURES = {("shaar-server", "bin", "shaar"): ("unified",),
+                     ("shaar", "bin", "shaar-peer-probe"): ("peer-probe",)}
 # Cases whose real-time windows lie near the 4 s path idle and the 5 s connection idle of the product. Each runs
 # in its own test process after the ordinary batches, so a loaded runner cannot starve its transport (FLAKE-NEG-W2).
 ISOLATED_CASES = frozenset({
@@ -307,6 +308,12 @@ def target(package, filters=("",), kind=None, name=None, features=None):
     if features:
         spec["features"] = sorted(set(features))
     return spec
+
+
+def peer_probe():
+    """The controlled network's probe of the SDK `Peer`: its own unit cases and all-target lint."""
+    return target("shaar", kind="bin", name="shaar-peer-probe",
+                  features=REQUIRED_FEATURES[("shaar", "bin", "shaar-peer-probe")])
 
 
 def select(paths, *, full=False):
@@ -338,6 +345,9 @@ def select(paths, *, full=False):
             owned = ["resolver"]
         elif path.endswith(".md") or path in {".gitignore", ".gitattributes", ".github/.gitattributes"}:
             owned = ["documentation"]
+        elif path.startswith("crates/shaar/probes/"):
+            add(peer_probe())
+            owned = ["bin:shaar-peer-probe"]
         elif path.startswith(".github/actions/prepare-sources/sdk-consumer/"):
             flags["sdk"] = True
             owned = ["sdk-consumer"]
@@ -466,6 +476,9 @@ def select(paths, *, full=False):
             "crates/shaar/tests/identity/process_smoke/composed/mod.rs",
         )):
             flags["sdk"] = True
+        # The probe is built on the facade; without this an SDK change could break it unseen.
+        if not full and path.startswith("crates/shaar/src/startup/facade/"):
+            add(peer_probe())
         if path.startswith("crates/shaar/src/identity/store"):
             flags["identity_probe"] = True
         if not full and path.startswith(PAGE_INPUTS) and not path.endswith(".md"):

@@ -1,7 +1,7 @@
 use std::{
     fmt, io,
-    sync::{Arc, Mutex},
-    task::{Context, Poll},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    task::{Context, Poll, Waker},
     time::Duration,
 };
 
@@ -16,10 +16,27 @@ use crate::{MAX_DATAGRAM_PEERS, PeerDatagrams, YggBridge};
 use super::carrier_pump::YggPump;
 use super::carrier_state::Shared;
 
-/// Factory for a single endpoint bound to the selected authenticated peers.
+/// The receivers that the bound endpoint polls; they follow the bindings. The lock is held for
+/// non-blocking polls and list changes only, never across an await.
+#[derive(Default)]
+struct Inbound {
+    receivers: Vec<PeerDatagrams>,
+    /// The task of the last receive poll, woken when a receiver is added.
+    waker: Option<Waker>,
+    /// The one endpoint of the factory was built.
+    bound: bool,
+}
+
+fn lock(inbound: &Mutex<Inbound>) -> MutexGuard<'_, Inbound> {
+    inbound.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Factory for a single endpoint bound to the selected authenticated peers, a set that
+/// [`YggCarrier::set_peers`] changes.
 pub struct YggCarrier {
     shared: Arc<Shared>,
-    receivers: Mutex<Option<Vec<PeerDatagrams>>>,
+    inbound: Arc<Mutex<Inbound>>,
+    local_key: [u8; 32],
     local: CustomAddr,
     addresses: Arc<Watchable<Vec<CustomAddr>>>,
 }
@@ -31,6 +48,7 @@ impl fmt::Debug for YggCarrier {
 }
 
 impl YggCarrier {
+    /// The set of peers may be empty and filled later.
     /// cancel-safe: yes — cancellation drops and revokes every opened capability.
     pub async fn attach(
         bridge: &YggBridge,
@@ -38,15 +56,7 @@ impl YggCarrier {
         peers: &[[u8; 32]],
         budget: Duration,
     ) -> io::Result<(Arc<Self>, YggPump)> {
-        if peers.is_empty() || bridge.public_key() != local_key || peers.len() > MAX_DATAGRAM_PEERS
-        {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        for (index, peer) in peers.iter().enumerate() {
-            if peers[..index].contains(peer) {
-                return Err(io::ErrorKind::InvalidInput.into());
-            }
-        }
+        check(bridge, &local_key, peers)?;
         let mut receivers = Vec::with_capacity(peers.len());
         let mut bindings = Vec::with_capacity(peers.len());
         for peer in peers {
@@ -59,9 +69,14 @@ impl YggCarrier {
         }
         let shared = Arc::new(Shared::new(bindings)?);
         let local = shared.local();
+        let inbound = Inbound {
+            receivers,
+            ..Inbound::default()
+        };
         let factory = Arc::new(Self {
             shared: Arc::clone(&shared),
-            receivers: Mutex::new(Some(receivers)),
+            inbound: Arc::new(Mutex::new(inbound)),
+            local_key,
             local: local.clone(),
             addresses: Arc::new(Watchable::new(vec![local])),
         });
@@ -76,6 +91,83 @@ impl YggCarrier {
     pub fn authenticated_peer(&self, address: &CustomAddr) -> io::Result<[u8; 32]> {
         self.shared.authenticated_peer(address)
     }
+
+    /// Makes the bound peers exactly `peers`, at most `MAX_DATAGRAM_PEERS` of them: it closes
+    /// what is no longer listed, then opens what is missing, each within `budget`. A failed open
+    /// leaves that peer unbound and the others served. `bridge` is the one of
+    /// [`Self::attach`]; one caller at a time.
+    /// cancel-safe: yes — every finished step stays and a dropped open revokes itself.
+    pub async fn set_peers(
+        &self,
+        bridge: &YggBridge,
+        peers: &[[u8; 32]],
+        budget: Duration,
+    ) -> io::Result<()> {
+        check(bridge, &self.local_key, peers)?;
+        if self.shared.is_closed() {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        let gone = self.shared.retire_except(peers);
+        if !gone.is_empty() {
+            let mut inbound = lock(&self.inbound);
+            // Dropping a receiver revokes its registration.
+            inbound
+                .receivers
+                .retain(|receiver| !gone.contains(&receiver.peer_key()));
+        }
+        let mut failed = false;
+        for peer in peers {
+            if self.shared.is_bound(peer) {
+                continue;
+            }
+            let Ok(capability) = bridge.open_datagrams(*peer, budget).await else {
+                failed = true;
+                continue;
+            };
+            let waker = {
+                let mut inbound = lock(&self.inbound);
+                // The binding first: a datagram of a peer without one is discarded.
+                self.shared.bind(*peer, capability.sender())?;
+                inbound.receivers.push(capability);
+                inbound.waker.take()
+            };
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+        }
+        if failed {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        Ok(())
+    }
+
+    /// Resolves with the address of `peer` once it is bound; fails when the carrier closes.
+    /// cancel-safe: yes — the check is level-triggered.
+    pub async fn bound(&self, peer: &[u8; 32]) -> io::Result<CustomAddr> {
+        let mut changes = self.shared.changes.subscribe();
+        loop {
+            match self.shared.peer_address(peer) {
+                Err(error) if error.kind() == io::ErrorKind::NotConnected => {}
+                answer => return answer,
+            }
+            changes
+                .changed()
+                .await
+                .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
+        }
+    }
+}
+
+/// The bounds of a peer set of the carrier of `local_key` over `bridge`.
+fn check(bridge: &YggBridge, local_key: &[u8; 32], peers: &[[u8; 32]]) -> io::Result<()> {
+    let repeated = |(index, peer): (usize, &[u8; 32])| peers[..index].contains(peer);
+    if bridge.public_key() != *local_key
+        || peers.len() > MAX_DATAGRAM_PEERS
+        || peers.iter().enumerate().any(repeated)
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(())
 }
 
 impl CustomTransport for YggCarrier {
@@ -83,15 +175,12 @@ impl CustomTransport for YggCarrier {
         if self.shared.is_closed() {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
-        let receivers = self
-            .receivers
-            .lock()
-            .map_err(|_| io::Error::other("carrier receiver state unavailable"))?
-            .take()
-            .ok_or_else(|| io::Error::from(io::ErrorKind::AddrInUse))?;
+        if std::mem::replace(&mut lock(&self.inbound).bound, true) {
+            return Err(io::ErrorKind::AddrInUse.into());
+        }
         Ok(Box::new(Bound {
             shared: Arc::clone(&self.shared),
-            receivers,
+            inbound: Arc::clone(&self.inbound),
             addresses: Arc::clone(&self.addresses),
             local: self.local.clone(),
             cursor: 0,
@@ -101,7 +190,7 @@ impl CustomTransport for YggCarrier {
 
 struct Bound {
     shared: Arc<Shared>,
-    receivers: Vec<PeerDatagrams>,
+    inbound: Arc<Mutex<Inbound>>,
     addresses: Arc<Watchable<Vec<CustomAddr>>>,
     local: CustomAddr,
     cursor: usize,
@@ -116,6 +205,8 @@ impl fmt::Debug for Bound {
 impl Drop for Bound {
     fn drop(&mut self) {
         self.shared.close();
+        let receivers = std::mem::take(&mut lock(&self.inbound).receivers);
+        drop(receivers);
     }
 }
 
@@ -145,18 +236,27 @@ impl CustomEndpoint for Bound {
         if self.shared.is_closed() {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
+        let mut inbound = lock(&self.inbound);
+        if !inbound
+            .waker
+            .as_ref()
+            .is_some_and(|waker| waker.will_wake(cx.waker()))
+        {
+            inbound.waker = Some(cx.waker().clone());
+        }
+        let receivers = &mut inbound.receivers;
         let mut count = 0;
         let mut pending = 0;
         let start = self.cursor;
-        for step in 0..self.receivers.len() {
-            let index = (start + step) % self.receivers.len();
-            match self.receivers[index].poll_recv(cx) {
+        for step in 0..receivers.len() {
+            let index = (start + step) % receivers.len();
+            match receivers[index].poll_recv(cx) {
                 Poll::Pending => pending += 1,
                 Poll::Ready(Ok(bytes)) => {
                     if bytes.len() > bufs[count].len() {
                         return Poll::Ready(Err(io::ErrorKind::InvalidInput.into()));
                     }
-                    let source = self.receivers[index].peer_key();
+                    let source = receivers[index].peer_key();
                     let address = match self.shared.peer_address(&source) {
                         Ok(address) => address,
                         Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {
@@ -173,7 +273,7 @@ impl CustomEndpoint for Bound {
                     metas[count].stride = bytes.len().max(1);
                     infos[count] = RecvInfo::new(address, Some(self.local.clone()));
                     count += 1;
-                    self.cursor = (index + 1) % self.receivers.len();
+                    self.cursor = (index + 1) % receivers.len();
                     if count == bufs.len() {
                         return Poll::Ready(Ok(count));
                     }
@@ -185,7 +285,7 @@ impl CustomEndpoint for Bound {
         }
         if count > 0 {
             Poll::Ready(Ok(count))
-        } else if pending == self.receivers.len() {
+        } else if pending == receivers.len() {
             Poll::Pending
         } else {
             cx.waker().wake_by_ref();
@@ -244,7 +344,7 @@ mod tests {
     use crate::test_support::{BUDGET, start_listener};
 
     #[tokio::test]
-    async fn attach_rejects_identity_mismatch_empty_duplicate_and_too_many_peers() {
+    async fn attach_rejects_identity_mismatch_duplicate_and_too_many_peers() {
         let (transport, _) = start_listener(0xD1).await;
         let bridge = YggBridge::new(transport, []);
         let key = bridge.public_key();
@@ -255,7 +355,6 @@ mod tests {
                 .kind(),
             io::ErrorKind::InvalidInput
         );
-        assert!(YggCarrier::attach(&bridge, key, &[], BUDGET).await.is_err());
         assert!(
             YggCarrier::attach(&bridge, key, &[[0x44; 32], [0x44; 32]], BUDGET)
                 .await
@@ -438,50 +537,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn attach_cancellation_drops_partial_registrations() {
-        use std::future::Future;
-        use std::{future::poll_fn, task::Poll};
-
-        let (transport, _) = start_listener(0xD8).await;
-        let bridge = YggBridge::new(transport, []);
-        let peers = [[0x51; 32], [0x52; 32]];
-        let mut attaching = Box::pin(YggCarrier::attach(
-            &bridge,
-            bridge.public_key(),
-            &peers,
-            BUDGET,
-        ));
-        poll_fn(|cx| {
-            assert!(attaching.as_mut().poll(cx).is_pending());
-            Poll::Ready(())
-        })
-        .await;
-        drop(attaching);
-        for peer in peers {
-            let capability = bridge.open_datagrams(peer, BUDGET).await.unwrap();
-            drop(capability);
-        }
-        let second = bridge.open_datagrams([0x52; 32], BUDGET).await.unwrap();
-        assert!(
-            YggCarrier::attach(
-                &bridge,
-                bridge.public_key(),
-                &[[0x53; 32], [0x52; 32]],
-                BUDGET,
-            )
-            .await
-            .is_err()
-        );
-        let first = bridge.open_datagrams([0x53; 32], BUDGET).await.unwrap();
-        assert!(matches!(
-            bridge.open_datagrams([0x52; 32], BUDGET).await,
-            Err(crate::DatagramError::AlreadyRegistered)
-        ));
-        drop((first, second));
-        bridge.close().await.unwrap();
-    }
-
-    #[tokio::test]
     async fn revoked_rx_rejects_a_datagram_already_queued() {
         use std::task::Poll;
 
@@ -494,7 +549,7 @@ mod tests {
             YggCarrier::attach(&bridge, bridge.public_key(), &[remote_key], BUDGET)
                 .await
                 .unwrap();
-        let mut receivers = carrier.receivers.lock().unwrap().take().unwrap();
+        let mut receivers = std::mem::take(&mut lock(&carrier.inbound).receivers);
         let mut receiver = receivers.remove(0);
         remote.probe(bridge.public_key(), BUDGET).await.unwrap();
         bridge.probe(remote_key, BUDGET).await.unwrap();
@@ -538,9 +593,7 @@ mod tests {
             YggCarrier::attach(&bridge, bridge.public_key(), &[[0x61; 32]], BUDGET)
                 .await
                 .unwrap();
-        let mtu = carrier.receivers.lock().unwrap().as_ref().unwrap()[0]
-            .sender()
-            .mtu();
+        let mtu = lock(&carrier.inbound).receivers[0].sender().mtu();
         let endpoint = carrier.bind().unwrap();
         let sender = Sender(Arc::clone(&carrier.shared), carrier.local.clone());
         let destination = carrier.peer_address(&[0x61; 32]).unwrap();

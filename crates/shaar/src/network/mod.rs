@@ -21,6 +21,11 @@ pub use session::MAX_SESSIONS_PER_KEY;
 // Narrow crate-private re-export: the composed startup builds the custom-only
 // payload endpoint from the admitted bridge (a production consumer exists).
 pub(crate) use admission::ygg::YggEndpoint;
+// The dial side of that endpoint, lent to the lanes of a live Server (PDN-3).
+pub(crate) use admission::ygg::{YggClaim, YggDial};
+// The native packet gate that the lane standby cases block and open.
+#[cfg(test)]
+pub(crate) use admission::ygg::NativeGate;
 // The slotless punch probe capability the server-side responders drive and
 // the native dial handle of a live Server (MES-1a): both live with the
 // endpoint family in the signaling subtree.

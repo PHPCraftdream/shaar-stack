@@ -85,6 +85,10 @@ struct Cmd {
     deadline: Instant,
 }
 
+/// The longest a held-back fallback waits for the native path, counted from the owner's start,
+/// so that a first open still ends within the failover criterion of 10 s.
+const HOLD_BOUND: Duration = Duration::from_secs(7);
+
 pub(crate) struct StandbyOwner<D, F>
 where
     D: Dialer + 'static,
@@ -99,11 +103,19 @@ where
     fallback: Side<F>,
     /// The fallback is dialed and may carry payload (`Mode::Standby`).
     standby: bool,
+    /// The fallback is held only while the native path is missing ([`Self::on_demand`]).
+    on_demand: bool,
+    /// The last native attempt failed, or the native link was lost.
+    native_missing: bool,
+    /// The native path has not had its first answer: the policy is not told of the fallback.
+    hold: bool,
+    /// A fallback link came up while held.
+    untold: bool,
     /// One slot: the policy has already expired an older unstarted attempt.
     native_cmd: Option<Cmd>,
     /// The policy reported the native budget spent; cleared only after a stable hold.
     native_exhausted: bool,
-    /// The idle native dialer announced a ready link and the policy was told; cleared when a
+    /// The idle native dialer announced it is ready and the policy was told; cleared when a
     /// native task ends, so a refused announcement cannot make `follow` spin (leaf BDAY-6b).
     ready_seen: bool,
     dialer_closed: bool,
@@ -135,6 +147,10 @@ where
             native: Side::new(dialer),
             fallback: Side::new(fallback),
             standby: mode == Mode::Standby,
+            on_demand: false,
+            native_missing: false,
+            hold: false,
+            untold: false,
             native_cmd: None,
             native_exhausted: false,
             ready_seen: false,
@@ -144,6 +160,35 @@ where
             #[cfg(test)]
             observer: None,
         })
+    }
+
+    /// In `Mode::Standby` the fallback is not dialed with the first native attempt: its dial
+    /// starts when an attempt has failed or the native link was lost, and the owner releases
+    /// it once the native path carries payload again. Consumers' leases are not revoked.
+    pub(crate) fn on_demand(mut self) -> Self {
+        self.on_demand = true;
+        self
+    }
+
+    /// For an on-demand owner that knows no address yet: the fallback is dialed beside the
+    /// first native attempts, while it leaves them room ([`Dialer::spare`]), and carries
+    /// payload only once native has had its chance: it is up, a dial that had what it needs
+    /// ([`Dialer::informed`]) has ended, or [`HOLD_BOUND`] has passed.
+    pub(crate) fn before_native(mut self) -> Self {
+        self.native_missing = true;
+        self.hold = true;
+        self
+    }
+
+    /// Whether a fallback dial may start now.
+    fn fallback_wanted(&self) -> bool {
+        self.standby && (!self.on_demand || (self.native.link.is_none() && self.native_missing))
+    }
+
+    /// Whether the fallback holds a link or a task of it runs, so that it may hold a session
+    /// slot.
+    pub(crate) fn standby_in_use(&self) -> bool {
+        self.fallback.link.is_some() || !self.fallback.is_idle()
     }
 
     /// The path designated to carry payload.

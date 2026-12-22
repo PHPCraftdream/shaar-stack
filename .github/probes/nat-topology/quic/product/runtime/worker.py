@@ -17,6 +17,7 @@ LIFETIME_SECONDS = 125
 MAX_DEADLINE = 85
 RESET = (errno.ECONNRESET, errno.ECONNABORTED, errno.EPIPE, errno.ENOTCONN)
 TRANSIENT = {errno.ECONNREFUSED, *RESET}
+ADMITTED = "p13-target-admitted"
 
 
 def payloads(nonce):
@@ -89,8 +90,9 @@ async def stop_frame(reader, nonce):
         raise ValueError("target stop frame must be nonce-bound and terminal")
 
 
-async def target(nonce, denied, bound, control, expected=None):
-    """expected: exact number of APP streams to accept (default 1, or 0 when denied); a further admission is a failure."""
+async def target(nonce, denied, bound, control, expected=None, announce=False):
+    """expected: exact number of APP streams to accept (default 1, or 0 when denied); a further admission is a failure.
+    announce: every admission also prints ADMITTED on stderr, so the controller sees it before STOP."""
     if expected is None:
         expected = 0 if denied else 1
     request, reply = payloads(nonce)
@@ -107,6 +109,8 @@ async def target(nonce, denied, bound, control, expected=None):
                 if accept in done:
                     stream, address = accept.result()
                     accepted += 1
+                    if announce:
+                        print(ADMITTED, file=sys.stderr, flush=True)
                     if address[0] != "127.0.0.1" or denied or accepted > expected:
                         stream.close()
                         raise ValueError("unexpected fixed-target TCP admission")
@@ -239,7 +243,7 @@ async def main(args):
     transport, _ = await asyncio.get_running_loop().connect_read_pipe(
         lambda: asyncio.StreamReaderProtocol(control), sys.stdin.buffer)
     try:
-        await target(args.nonce, args.deny, listener(TARGET_PORT), control, 0 if args.deny else args.accepts)
+        await target(args.nonce, args.deny, listener(TARGET_PORT), control, 0 if args.deny else args.accepts, args.announce)
     finally:
         transport.close()
 
@@ -254,4 +258,5 @@ if __name__ == "__main__":
     parser.add_argument("--attempts", type=int, default=MAX_ATTEMPTS)
     parser.add_argument("--pause", type=float, default=None)
     parser.add_argument("--accepts", type=int, default=1)
+    parser.add_argument("--announce", action="store_true")
     asyncio.run(main(parser.parse_args()))

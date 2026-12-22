@@ -16,6 +16,15 @@ path = "examples/contacts.rs"
 name = "native_graph_witness"
 path = "../../.github/probes/native-graph/fixture/witness.rs"
 
+# The CI probe of a `Peer` across processes in the controlled network; not a product.
+[features]
+peer-probe = []
+
+[[bin]]
+name = "shaar-peer-probe"
+path = "probes/peer.rs"
+required-features = ["peer-probe"]
+
 [dependencies]
 futures = "=0.3.34"
 iroh = { version = "=1.3.0", default-features = false, features = ["tls-ring", "unstable-custom-transports"] }

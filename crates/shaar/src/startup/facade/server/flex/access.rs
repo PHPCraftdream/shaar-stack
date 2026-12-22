@@ -86,13 +86,13 @@ impl ServerControl {
     /// `Stopped` the call is `Closed`. Works while `Paused`.
     ///
     /// On a relay-less Server with Yggdrasil, the punch and trial channels
-    /// follow the table: at most 16 keys hold a place, a key added at run time
-    /// ranks last and takes a free place only, and gets punching at once. The
-    /// Yggdrasil payload bindings and, with a pinned relay, the signaling
-    /// carrier, relay-punch router and its punch channels are built once, for
-    /// the start keys that hold a place; a start key that held one and is
-    /// removed and allowed again keeps them. A dial over what a key has none of
-    /// gets no typed refusal, only a timeout; native QUIC and the control
+    /// follow the table, and so do the Yggdrasil payload bindings in `standby`:
+    /// at most 16 keys hold a place, a key added at run time ranks last and takes
+    /// a free place only, and is served at once. With a pinned relay the
+    /// signaling carrier, relay-punch router and its punch channels are built
+    /// once, for the start keys that hold a place; a start key that held one and
+    /// is removed and allowed again keeps them. A dial over what a key has none
+    /// of gets no typed refusal, only a timeout; native QUIC and the control
     /// channel serve every key.
     /// cancel-safe: N/A — the change commits before the call returns.
     pub fn allow_key(&self, key: PeerKey) -> Result<(), AccessError> {
@@ -115,8 +115,11 @@ impl ServerControl {
     /// interrupted. A later [`Self::allow_key`] admits the key again, also for
     /// a handshake that began before the removal. A relay-less Server drops the
     /// key's punch worker, and with it a running trial, shortly after the call.
-    /// What else was built for the key at the start (signaling peer, carrier
-    /// punch workers, Yggdrasil binding) lives until the Server stops. Its relay
+    /// A session kept with `KeepLive` goes on over Yggdrasil too: the key's
+    /// payload binding stays until its last connection has closed, then goes
+    /// after a second in which the close frames leave.
+    /// What was built for the key at the start with a pinned relay (signaling
+    /// peer, carrier punch workers) lives until the Server stops. Its relay
     /// carrier link still comes up (the carrier admits the peers it was built
     /// with), but every handshake on it is refused, and nothing else serves the
     /// key: once the call has returned there is no punch or trial Answer, no new

@@ -521,7 +521,7 @@ jobs:
         shell: bash
         run: |
           if ${{ fromJSON(needs.plan.outputs.selection).full }}; then
-            cargo clippy --workspace --all-targets --locked -- -D warnings
+            cargo clippy --workspace --all-targets --locked --features shaar/peer-probe -- -D warnings
           else
             bash .github/ci/product.sh lint
           fi
@@ -576,7 +576,7 @@ jobs:
         run: |
           set -euo pipefail
           log="$RUNNER_TEMP/shaar-test.log"
-          if cargo test --workspace --locked >"$log" 2>&1; then
+          if cargo test --workspace --locked --features shaar/peer-probe >"$log" 2>&1; then
             status=0
           else
             status=$?

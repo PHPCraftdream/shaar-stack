@@ -2,8 +2,8 @@ use std::{
     collections::VecDeque,
     io,
     sync::{
-        Mutex,
-        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     task::{Context, Poll, Waker},
 };
@@ -24,25 +24,37 @@ struct Binding {
     peer: [u8; 32],
     address: CustomAddr,
     sender: DatagramSender,
+    /// Set before the carrier itself revokes the binding.
+    retired: Arc<AtomicBool>,
 }
 
 pub(crate) struct Outgoing {
     pub sender: DatagramSender,
     pub bytes: Vec<u8>,
+    /// Set: the send fails because the binding was taken away, which costs this datagram only.
+    pub retired: Arc<AtomicBool>,
 }
 
 struct State {
     queue: VecDeque<Outgoing>,
     waiters: Wakeups,
     closed: bool,
+    /// At most `MAX_DATAGRAM_PEERS`, one per peer.
+    bindings: Vec<Binding>,
+}
+
+impl State {
+    fn binding(&self, peer: &[u8; 32]) -> Option<&Binding> {
+        self.bindings.iter().find(|binding| &binding.peer == peer)
+    }
 }
 
 pub(crate) struct Shared {
-    bindings: Vec<Binding>,
     instance: u64,
     state: Mutex<State>,
     pub ready: Semaphore,
-    pub closed: watch::Sender<bool>,
+    /// Fires on every change of the bindings and on close.
+    pub changes: watch::Sender<()>,
     /// Datagrams the writer dropped on a refused or late send; it only reports, so relaxed is enough.
     dropped: AtomicU64,
 }
@@ -66,23 +78,23 @@ fn wake(waiters: Wakeups) {
     }
 }
 
-fn address(instance: u64, index: usize) -> CustomAddr {
-    let mut bytes = [0; 16];
+/// The address of a peer is stable for the life of the carrier, so a binding that is taken away
+/// and opened again is reached where it was.
+fn address(instance: u64, peer: &[u8; 32]) -> CustomAddr {
+    let mut bytes = [0; 40];
     bytes[..8].copy_from_slice(&instance.to_be_bytes());
-    let index = u64::try_from(index).expect("binding count is bounded");
-    bytes[8..].copy_from_slice(&index.to_be_bytes());
+    bytes[8..].copy_from_slice(peer);
     CustomAddr::from_parts(TYPE, &bytes)
 }
 
-fn decode(address: &CustomAddr) -> io::Result<(u64, usize)> {
-    if address.id() != TYPE || address.data().len() != 16 {
+fn decode(address: &CustomAddr) -> io::Result<(u64, [u8; 32])> {
+    if address.id() != TYPE || address.data().len() != 40 {
         return Err(error(io::ErrorKind::InvalidInput));
     }
     let data = address.data();
     let instance = u64::from_be_bytes(data[..8].try_into().expect("checked fixed size"));
-    let index = u64::from_be_bytes(data[8..].try_into().expect("checked fixed size"));
-    let index = usize::try_from(index).map_err(|_| error(io::ErrorKind::InvalidInput))?;
-    Ok((instance, index))
+    let peer = data[8..].try_into().expect("checked fixed size");
+    Ok((instance, peer))
 }
 
 impl Shared {
@@ -101,26 +113,74 @@ impl Shared {
             .map_err(|_| error(io::ErrorKind::Other))?;
         let bindings = bindings
             .into_iter()
-            .enumerate()
-            .map(|(index, (peer, sender))| Binding {
+            .map(|(peer, sender)| Binding {
                 peer,
-                address: address(instance, index),
+                address: address(instance, &peer),
                 sender,
+                retired: Arc::default(),
             })
             .collect();
-        let (closed, _) = watch::channel(false);
         Ok(Self {
-            bindings,
             instance,
             state: Mutex::new(State {
                 queue: VecDeque::with_capacity(QUEUE),
                 waiters: std::array::from_fn(|_| None),
                 closed: false,
+                bindings,
             }),
             ready: Semaphore::new(0),
-            closed,
+            changes: watch::Sender::new(()),
             dropped: AtomicU64::new(0),
         })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether `peer` has a binding.
+    pub(crate) fn is_bound(&self, peer: &[u8; 32]) -> bool {
+        self.lock().binding(peer).is_some()
+    }
+
+    /// Adds the binding of `peer`; refused on a closed or full carrier and for a bound peer.
+    pub(crate) fn bind(&self, peer: [u8; 32], sender: DatagramSender) -> io::Result<()> {
+        {
+            let mut state = self.lock();
+            if state.closed {
+                return Err(error(io::ErrorKind::BrokenPipe));
+            }
+            if state.bindings.len() >= MAX_DATAGRAM_PEERS || state.binding(&peer).is_some() {
+                return Err(error(io::ErrorKind::InvalidData));
+            }
+            let address = address(self.instance, &peer);
+            state.bindings.push(Binding {
+                peer,
+                address,
+                sender,
+                retired: Arc::default(),
+            });
+        }
+        self.changes.send_replace(());
+        Ok(())
+    }
+
+    /// Takes away every binding whose peer is not in `peers` and returns those peers. Their
+    /// datagrams still queued are lost; the caller then drops their receivers, which revokes.
+    pub(crate) fn retire_except(&self, peers: &[[u8; 32]]) -> Vec<[u8; 32]> {
+        let mut gone = Vec::new();
+        self.lock().bindings.retain(|binding| {
+            let kept = peers.contains(&binding.peer);
+            if !kept {
+                binding.retired.store(true, Ordering::Release);
+                gone.push(binding.peer);
+            }
+            kept
+        });
+        if !gone.is_empty() {
+            self.changes.send_replace(());
+        }
+        gone
     }
 
     /// Counts one dropped datagram and returns the number dropped so far, this one included.
@@ -135,8 +195,9 @@ impl Shared {
         self.dropped.load(Ordering::Relaxed)
     }
 
+    /// The carrier's own source address; it decodes as no peer.
     pub(crate) fn local(&self) -> CustomAddr {
-        address(self.instance, MAX_DATAGRAM_PEERS)
+        CustomAddr::from_parts(TYPE, &self.instance.to_be_bytes())
     }
 
     pub(crate) fn peer_address(&self, peer: &[u8; 32]) -> io::Result<CustomAddr> {
@@ -144,17 +205,15 @@ impl Shared {
         if state.closed {
             return Err(error(io::ErrorKind::BrokenPipe));
         }
-        let binding = self
-            .bindings
-            .iter()
-            .find(|binding| &binding.peer == peer)
+        let binding = state
+            .binding(peer)
             .ok_or_else(|| error(io::ErrorKind::NotConnected))?;
         binding.sender.status().map_err(datagram_error)?;
         Ok(binding.address.clone())
     }
 
     pub(crate) fn authenticated_peer(&self, address: &CustomAddr) -> io::Result<[u8; 32]> {
-        let (instance, index) = decode(address)?;
+        let (instance, peer) = decode(address)?;
         if instance != self.instance {
             return Err(error(io::ErrorKind::NotConnected));
         }
@@ -162,9 +221,8 @@ impl Shared {
         if state.closed {
             return Err(error(io::ErrorKind::BrokenPipe));
         }
-        let binding = self
-            .bindings
-            .get(index)
+        let binding = state
+            .binding(&peer)
             .filter(|binding| binding.address == *address)
             .ok_or_else(|| error(io::ErrorKind::NotConnected))?;
         binding.sender.status().map_err(datagram_error)?;
@@ -177,7 +235,7 @@ impl Shared {
         address: &CustomAddr,
         bytes: &[u8],
     ) -> Poll<io::Result<()>> {
-        let (instance, index) = match decode(address) {
+        let (instance, peer) = match decode(address) {
             Ok(decoded) => decoded,
             Err(failure) => return Poll::Ready(Err(failure)),
         };
@@ -193,8 +251,10 @@ impl Shared {
             if state.closed {
                 return Poll::Ready(Err(error(io::ErrorKind::BrokenPipe)));
             }
-            let Some(binding) = self.bindings.get(index).filter(|b| b.address == *address) else {
-                return Poll::Ready(Err(error(io::ErrorKind::NotConnected)));
+            // No binding: the datagram is lost, as any on an unreliable carrier. An error here
+            // could end the transport's endpoint for one peer that was taken away.
+            let Some(binding) = state.binding(&peer) else {
+                return Poll::Ready(Ok(()));
             };
             if let Err(failure) = binding.sender.status() {
                 return Poll::Ready(Err(datagram_error(failure)));
@@ -203,10 +263,12 @@ impl Shared {
                 return Poll::Ready(Err(error(io::ErrorKind::InvalidInput)));
             }
             if state.queue.len() < QUEUE {
-                state.queue.push_back(Outgoing {
+                let outgoing = Outgoing {
                     sender: binding.sender.clone(),
                     bytes: bytes.to_vec(),
-                });
+                    retired: Arc::clone(&binding.retired),
+                };
+                state.queue.push_back(outgoing);
                 Poll::Ready(Ok(()))
             } else if state
                 .waiters
@@ -251,22 +313,19 @@ impl Shared {
 
     pub(crate) fn close(&self) {
         let waiters = {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
+            let mut state = self.lock();
             if state.closed {
                 return;
             }
             state.closed = true;
             state.queue.clear();
+            for binding in &state.bindings {
+                binding.sender.revoke();
+            }
             std::mem::replace(&mut state.waiters, std::array::from_fn(|_| None))
         };
-        for binding in &self.bindings {
-            binding.sender.revoke();
-        }
         self.ready.close();
-        self.closed.send_replace(true);
+        self.changes.send_replace(());
         wake(waiters);
     }
 }

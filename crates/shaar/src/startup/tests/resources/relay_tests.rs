@@ -55,7 +55,7 @@ async fn bounded_reservation_succeeds_and_readiness_stays_truthful() {
     let before = resources.readiness().await;
     assert!(!before.relay_reserved, "configured relay starts unreserved");
     assert!(before.native_bound, "native endpoint remains bound");
-    assert_eq!(before.ygg, YggPhase::BridgeOnly);
+    assert_eq!(before.ygg, YggPhase::Admitted);
     let endpoint_id = resources
         .endpoint_for_tests(|endpoint| endpoint.id())
         .expect("composition owns its native endpoint");
@@ -150,7 +150,7 @@ async fn relay_less_composition_admits_without_a_reservation_phase() {
     );
     assert!(ready.native_bound, "native endpoint bound");
     assert!(ready.signal_bound.is_some(), "signaling endpoint bound");
-    assert_eq!(ready.ygg, YggPhase::BridgeOnly);
+    assert_eq!(ready.ygg, YggPhase::Admitted);
 
     tokio::time::timeout(BUDGET, start.shutdown())
         .await

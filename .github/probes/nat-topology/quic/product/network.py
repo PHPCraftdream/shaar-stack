@@ -59,6 +59,8 @@ PROFILES = {
     "ipv6-signal": {**_NATIVE, "lan": True, "v6": True}, "ipv6-standby": {**_NATIVE, "lan": True, "v6": True},
     "denied-native-signal": _NATIVE,
     "recover-standby": _FAILOVER,
+    # Two `Peer` probes behind the punch gateways: no relay, Ygg TCP open on both routers.
+    "peer-added-signal": _PUNCH,
 }
 CASES = set(PROFILES)
 

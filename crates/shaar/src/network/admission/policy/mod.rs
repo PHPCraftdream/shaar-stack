@@ -80,6 +80,8 @@ pub(in crate::network) struct Table {
     /// Admitted live session ids (never reused) and control connections (one per contact).
     sessions: Registry,
     controls: Registry,
+    /// The sessions that this side dialed, which a `CloseLive` removal closes with the rest.
+    dialed: Registry,
     /// Rises once per effective change of the keys, their access or their moves.
     generation: watch::Sender<u64>,
 }
@@ -99,6 +101,16 @@ impl Table {
     /// Whether the live session `id` is still registered.
     pub(in crate::network) fn is_registered(&self, id: u64) -> bool {
         self.sessions.contains(id)
+    }
+
+    /// Unregisters one dialed session id, idempotently.
+    pub(in crate::network) fn unregister_dialed(&mut self, id: u64) {
+        self.dialed.remove(id);
+    }
+
+    /// Whether the dialed session `id` is still registered.
+    pub(in crate::network) fn is_dialed(&self, id: u64) -> bool {
+        self.dialed.contains(id)
     }
 
     /// Raises the generation; called under the write lock for each effective change.
@@ -145,6 +157,7 @@ impl Default for Allowlist {
                 rotations: Rotations::default(),
                 sessions: Registry::default(),
                 controls: Registry::default(),
+                dialed: Registry::default(),
                 generation: watch::Sender::new(0),
             })),
         }
@@ -201,6 +214,7 @@ impl Allowlist {
                 rotations: Rotations::default(),
                 sessions: Registry::default(),
                 controls: Registry::default(),
+                dialed: Registry::default(),
                 generation: watch::Sender::new(0),
             })),
         })
@@ -298,7 +312,9 @@ impl Allowlist {
             }
             table.rotations.remove(&key);
             if close_live {
-                (table.sessions.take_of(&key), table.controls.take_of(&key))
+                let mut live = table.sessions.take_of(&key);
+                live.extend(table.dialed.take_of(&key));
+                (live, table.controls.take_of(&key))
             } else {
                 (Vec::new(), Vec::new())
             }
@@ -365,6 +381,24 @@ impl Allowlist {
             .insert_session(key, handle)
             .ok_or(Refusal::Full)?;
         Ok(SessionLease::new(Arc::clone(&self.table), id))
+    }
+
+    /// Registers one session that this side dialed to `key`, only while `key` is Active, so that
+    /// a `CloseLive` removal closes it too. It counts toward no limit of the key.
+    pub(crate) fn register_dialed(
+        &self,
+        key: PeerKey,
+        handle: Connection,
+    ) -> Result<SessionLease, Refusal> {
+        let mut table = self
+            .table
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if table.access_of(&key) != Some(KeyAccess::Active) {
+            return Err(Refusal::Inactive);
+        }
+        let id = table.dialed.insert(key, handle).ok_or(Refusal::Full)?;
+        Ok(SessionLease::dialed(Arc::clone(&self.table), id))
     }
 
     /// Registers one control connection of `key`: only while `key` is Active and holds none yet.

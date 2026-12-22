@@ -102,6 +102,11 @@ pub(super) struct FakeDial {
     close_ready_at: Option<u64>,
     ready_at: Option<u64>,
     ready_calls: usize,
+    /// The first this many dials had nothing to start from.
+    uninformed: usize,
+    made: usize,
+    /// No room to run beside another dial.
+    crowded: bool,
 }
 
 impl FakeDial {
@@ -123,6 +128,9 @@ impl FakeDial {
             close_ready_at: None,
             ready_at: None,
             ready_calls: 0,
+            uninformed: 0,
+            made: 0,
+            crowded: false,
         };
         (dialer, shared)
     }
@@ -137,6 +145,18 @@ impl FakeDial {
     /// The wait is absolute, so an interrupted close resumes where it left off.
     pub(super) fn slow_close(mut self, ready_at_ms: u64) -> Self {
         self.close_ready_at = Some(ready_at_ms);
+        self
+    }
+
+    /// The first `count` dials end without having had what a direct path starts from.
+    pub(super) fn uninformed(mut self, count: usize) -> Self {
+        self.uninformed = count;
+        self
+    }
+
+    /// No room to be dialed beside another path.
+    pub(super) fn crowded(mut self) -> Self {
+        self.crowded = true;
         self
     }
 
@@ -176,6 +196,7 @@ impl Dialer for FakeDial {
                 done: false,
             }
         };
+        self.made += 1;
         let result = match self.script.pop_front().unwrap_or(Dial::Fail) {
             Dial::Up(loss) => Ok(self.link(loss)),
             Dial::Fail => Err(DialError),
@@ -189,6 +210,14 @@ impl Dialer for FakeDial {
         let ended = self.offset(Instant::now());
         lock(&self.shared).completed.push((ended, result.is_ok()));
         result
+    }
+
+    fn informed(&self) -> bool {
+        self.made > self.uninformed
+    }
+
+    fn spare(&self) -> bool {
+        !self.crowded
     }
 
     /// A spin shows as too many calls: the owner asks again only after a native task ended.

@@ -1,5 +1,6 @@
 """CI-only contracts of the PCP gateway of the mapped-port cases (leaf DIRECT-T): the wire layout the product's codec reads, the
-state machine, the nft text and the serve loop with a fake socket and a fake nft. No namespace, kernel or product runs here."""
+state machine, the nft text and the serve loop with a fake socket and a fake nft; and the static rules of the chain routers.
+No namespace, kernel or product runs here."""
 
 import contextlib
 import importlib.util
@@ -13,6 +14,9 @@ PATH = Path(__file__).resolve().parents[1] / "quic/product/gateway.py"
 spec = importlib.util.spec_from_file_location("product_gateway", PATH)
 gateway = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(gateway)
+spec = importlib.util.spec_from_file_location("gateway_network", PATH.parent / "network.py")
+network = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(network)
 
 CLIENT, WAN, NONCE = "10.0.2.2", "203.0.113.2", bytes([9] * 12)
 PREFIX_ARGS = ["--nonce", "a" * 32, "--prefix", "snaabbcc", "--nft", "/usr/sbin/nft", "--listen", "10.0.2.1", "--wan", WAN,
@@ -374,6 +378,45 @@ class ServeTests(unittest.TestCase):
         self.assertEqual(ops, ["map", "switch", "refused", "delete"])
         self.assertEqual(ops.count("switch"), 1)
         self.assertEqual(calls[-1][0], ["delete", "table", "inet", "snaabbcc_mapgw"])
+
+
+class ChainRulesTests(unittest.TestCase):
+    def test_chain_plan_is_the_amended_serial_address_plan(self):
+        self.assertEqual(network.chain_plan("snaabbcc"), {
+            "namespaces": ("snaabbcc-wan", "snaabbcc-rtr-a", "snaabbcc-host-a", "snaabbcc-rtr-b", "snaabbcc-rtr-c", "snaabbcc-srv-s"),
+            "links": (("snaabbcc-wan", "snaabbcc-rtr-a"), ("snaabbcc-rtr-a", "snaabbcc-host-a"), ("snaabbcc-wan", "snaabbcc-rtr-b"),
+                      ("snaabbcc-rtr-b", "snaabbcc-rtr-c"), ("snaabbcc-rtr-c", "snaabbcc-srv-s")),
+            "addresses": (("snaabbcc-wan", "203.0.113.10/24"), ("snaabbcc-rtr-a", "203.0.113.1/24"), ("snaabbcc-rtr-a", "10.0.1.1/24"),
+                          ("snaabbcc-host-a", "10.0.1.2/24"), ("snaabbcc-rtr-b", "203.0.113.2/24"), ("snaabbcc-rtr-b", "10.0.3.1/24"),
+                          ("snaabbcc-rtr-c", "10.0.3.2/24"), ("snaabbcc-rtr-c", "10.0.4.1/24"), ("snaabbcc-srv-s", "10.0.4.2/24")),
+            "routes": (("snaabbcc-host-a", "10.0.1.1"), ("snaabbcc-srv-s", "10.0.4.1"), ("snaabbcc-rtr-c", "10.0.3.1"), ("snaabbcc-rtr-a", "203.0.113.10"), ("snaabbcc-rtr-b", "203.0.113.10")),
+            "forward": ("snaabbcc-rtr-a", "snaabbcc-rtr-b", "snaabbcc-rtr-c")})
+        with self.assertRaises(ValueError):
+            network.chain_plan("short")
+
+    def test_chain_router_static_rules_carry_the_hand_derived_addresses_and_verdicts(self):
+        ports = {"dht": 42001, "relay": 42002, "transit": 42003}
+        # Hand-copied from the amendment: own external address, previous-hop source, mapped target and next hop.
+        roles = {"rtr_b": ("203.0.113.2", "203.0.113.1", "10.0.3.2", "203.0.113.1"),
+                 "rtr_c": ("10.0.3.2", "203.0.113.1", "10.0.4.2", "10.0.3.1")}
+        for router, (wan, peer, behind, nexthop) in roles.items():
+            rendered = network.chain_rules("snaabbcc", router, ports).splitlines()
+            expected = (
+                f'add rule inet snaabbcc_product lanin ip daddr {wan} meta l4proto udp counter name hole_in drop comment "p13-stateful-in"',
+                f'add rule inet snaabbcc_product natout ip saddr {behind} ip protocol udp counter name udp_nat masquerade comment "p13-udp-nat"',
+                f'add rule inet snaabbcc_product natout ip saddr {behind} meta l4proto tcp counter name tcp_nat masquerade comment "p13-tcp-nat"',
+                f'add rule inet snaabbcc_product seen ip saddr {wan} ip daddr 203.0.113.10 udp sport 41010-41020 udp dport != 42001 ct status snat counter name native_snat comment "p13-snat-seen"',
+                f'add rule inet snaabbcc_product seen ip saddr {wan} meta l4proto udp udp dport != 42001 ct status snat counter name native_out comment "p13-native-out"',
+                f'add rule inet snaabbcc_product seen ip saddr {wan} ip daddr {nexthop} meta l4proto udp ct status snat counter name peer_sent comment "p13-peer-sent"',
+                f'add rule inet snaabbcc_product paths ip saddr {peer} ip daddr {behind} meta l4proto udp ct status dnat counter name peer_recv accept comment "p13-chain-in"',
+                f'add rule inet snaabbcc_product paths ip daddr {behind} meta l4proto udp ct status dnat counter name shifted_alt drop comment "p13-chain-alt"')
+            for line in expected:
+                self.assertIn(line, rendered)
+            drop = [index for index, line in enumerate(rendered) if "p13-chain-alt" in line][0]
+            count = [index for index, line in enumerate(rendered) if "p13-chain-in" in line][0]
+            self.assertLess(count, drop)
+        with self.assertRaises(ValueError):
+            network.chain_rules("snaabbcc", "rtr_a", ports)
 
 
 if __name__ == "__main__":

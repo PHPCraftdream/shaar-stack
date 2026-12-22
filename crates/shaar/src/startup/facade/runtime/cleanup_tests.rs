@@ -583,6 +583,9 @@ async fn five_live_thread_ceiling_child() {
         (2, 2, 2),
         "submissions exceed B while closure entries stay at B"
     );
+    timeout(WAIT, probe::await_supervisor_start())
+        .await
+        .expect("the supervisor start receipt settles in time");
     let (_, supervisor_peak, _) = probe::class_receipt("supervisor");
     let (_, host_peak, _) = probe::class_receipt("host");
     assert_eq!(
