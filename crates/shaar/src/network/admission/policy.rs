@@ -23,6 +23,8 @@ use super::{
 const MAX_KEYS: usize = 256;
 
 /// The access state of one key in a live allowlist table.
+///
+/// More variants may be added in later versions: match with a wildcard arm.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyAccess {
@@ -75,6 +77,11 @@ impl Table {
     /// by a removal is a no-op.
     pub(in crate::network) fn unregister_session(&mut self, id: u64) {
         self.sessions.remove(id);
+    }
+
+    /// Whether the live session `id` is still registered.
+    pub(in crate::network) fn is_registered(&self, id: u64) -> bool {
+        self.sessions.contains(id)
     }
 }
 

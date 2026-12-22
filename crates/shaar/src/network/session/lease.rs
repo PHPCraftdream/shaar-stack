@@ -86,6 +86,13 @@ impl Registry {
         handles
     }
 
+    /// Whether `id` is still registered.
+    pub(in crate::network) fn contains(&self, id: u64) -> bool {
+        self.sessions
+            .binary_search_by_key(&id, |live| live.id)
+            .is_ok()
+    }
+
     /// The number of registered live sessions.
     #[cfg(test)]
     pub(in crate::network) fn len(&self) -> usize {
@@ -112,6 +119,13 @@ impl SessionLease {
     /// The lease of the session `id` registered in `table`.
     pub(in crate::network) fn new(table: Arc<RwLock<Table>>, id: u64) -> Self {
         Self { table, id }
+    }
+
+    /// Whether a removal closed this session: only a removal unregisters a
+    /// session whose lease is still alive.
+    pub(crate) fn is_revoked(&self) -> bool {
+        let table = self.table.read().unwrap_or_else(PoisonError::into_inner);
+        !table.is_registered(self.id)
     }
 
     /// The monotonic, never-reused id of the registered session.

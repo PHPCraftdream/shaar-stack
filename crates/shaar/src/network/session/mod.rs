@@ -82,6 +82,12 @@ impl Session {
         self.connection.clone()
     }
 
+    /// Whether a removal of the peer's key closed this session. The local close
+    /// looks like a lost path to the serve loop; this tells them apart.
+    pub(crate) fn is_revoked(&self) -> bool {
+        self.lease.as_ref().is_some_and(SessionLease::is_revoked)
+    }
+
     /// Attaches the live-table registration when the ingress admits this
     /// session; dropping the session unregisters it.
     pub(crate) fn attach_lease(&mut self, lease: SessionLease) {
