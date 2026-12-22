@@ -60,8 +60,9 @@ pub use server::flex::{
     RotationTarget, ServerControl, ServerEvent, ServingState, SessionClose, plan_rotation,
 };
 pub use server::flex::{
-    ContactProgress, GroupFailure, GroupStatus, RotationHost, RotationStage, RotationStatus,
-    RotationView, Rotator, RotatorError, TargetFailure, TargetRequest, TargetServer,
+    ContactProgress, GroupFailure, GroupStatus, JournalSeal, RotationHost, RotationStage,
+    RotationStatus, RotationView, Rotator, RotatorError, TargetFailure, TargetRequest,
+    TargetServer,
 };
 pub use server::flex::{Domain, KeyRotationProof, RotationError, Signature};
 pub use server::flex::{RotationConfirm, RotationOffer, RotationOfferError, RotationPhase};
