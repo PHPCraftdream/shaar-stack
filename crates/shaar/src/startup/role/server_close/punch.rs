@@ -8,6 +8,7 @@
 
 use std::net::{SocketAddr, SocketAddrV4};
 use std::pin::Pin;
+use std::time::Duration;
 
 use futures::future::{Either, Ready, ready, select_all};
 use futures::{StreamExt, stream::FuturesUnordered};
