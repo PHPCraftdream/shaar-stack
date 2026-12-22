@@ -775,6 +775,9 @@ there or the destination is dialing it by key too. The dialer need not allow the
 answers none of its offers. While the lane lives, the destination takes one of the 16 punch links of
 this Server, and with all of them in use it takes that of the last place holder, which gets it back
 when the lane ends. A key without a record is still `NotFound`: nothing is punched without a lookup answer.
+A silent public address takes a whole attempt, so a punching lane leaves the addresses that just
+failed out of its next attempt and punches in it; the attempt after that dials them again, as does
+the first one after a lost path.
 
 That leg has no birthday trial, relay negotiation or Yggdrasil standby; its dial and open
 failures stay `SdkError::Forward(..)`: a denial is `ForwardError::AccessDenied` and a full pool

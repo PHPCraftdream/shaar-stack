@@ -25,7 +25,7 @@ use crate::network::observe::{
 };
 use crate::network::signaling::punch::ScanEpoch;
 use crate::network::signaling::{RelayOperations, punch, spray};
-use crate::network::{NativeDial, Session, SignaledEndpoint};
+use crate::network::{Session, SignaledEndpoint};
 use crate::path::{DialError, Dialer};
 use crate::startup::resources::{HeldLookup, SharedResources};
 use crate::startup::role::server_close::DeskLink;
@@ -149,11 +149,11 @@ impl NativeDialer {
     }
 }
 
-impl NativeDialer<NativeDial> {
-    /// The attached role's dialer over the handle its Server lends: the lane's addresses and
+impl<P: NativePort> NativeDialer<P> {
+    /// The attached role's dialer over the port its Server lends: the lane's addresses and
     /// its punch link only, with no relay, birthday trial or hit handover.
     pub(in crate::startup::role) fn attached(
-        dial: NativeDial,
+        dial: P,
         peer: PublicKey,
         resources: SharedResources,
         lane: LaneDial,
@@ -177,9 +177,7 @@ impl NativeDialer<NativeDial> {
     pub(in crate::startup::role) fn has_trial(&self) -> bool {
         self.spray.is_some()
     }
-}
 
-impl<P: NativePort> NativeDialer<P> {
     /// A dialer with no candidate and no phase beyond the direct one.
     fn over(
         endpoint: P,
@@ -250,10 +248,14 @@ impl<P: NativePort> NativeDialer<P> {
         }
         let listed = self.candidates.len();
         let observation = if let Some(lane) = &self.lane {
-            // The lane's one lookup is the only one: a timed-out address or a lost link neither
-            // shrinks the list nor looks the record up again.
+            // The lane's one lookup is the only one: nothing shrinks the list for good or looks
+            // the record up again. A silent public address takes a whole attempt, so with a punch
+            // link the next attempt leaves out what failed and punches; the one after dials it again.
             self.candidates.clear();
             self.candidates.extend_from_slice(&lane.addresses);
+            if self.punch.is_some() {
+                without_failed(&mut self.candidates, &self.failed);
+            }
             self.failed.clear();
             ResolveObservation::cached(self.candidates.len(), 0)
         } else if listed > 0 {

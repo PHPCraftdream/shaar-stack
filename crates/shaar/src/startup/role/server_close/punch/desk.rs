@@ -283,7 +283,6 @@ impl DeskHandle {
 }
 
 /// The dialer's side of the desk.
-#[cfg_attr(not(test), allow(dead_code, reason = "lanes dial over the desk"))]
 impl DeskHandle {
     /// Links `peer` for as long as the claim is held; never refused. A claimed key
     /// comes before the places, so a claim may take the link of the last of them.
@@ -314,7 +313,6 @@ pub(in crate::startup) struct DeskClaim {
     peer: [u8; 32],
 }
 
-#[cfg_attr(not(test), allow(dead_code, reason = "lanes dial over the desk"))]
 impl DeskClaim {
     /// A punch link for one dialer, with a fresh Answer queue; an earlier link of
     /// the key reads as closed. A key whose registration failed is tried again.
@@ -357,7 +355,6 @@ pub(in crate::startup) struct DeskLink {
     answers: mpsc::Receiver<Vec<u8>>,
 }
 
-#[cfg_attr(not(test), allow(dead_code, reason = "lanes dial over the desk"))]
 impl DeskLink {
     /// The epoch of the next punch attempt with this key; it rises across links.
     pub(in crate::startup::role) fn next_epoch(&self) -> u32 {

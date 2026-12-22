@@ -25,7 +25,6 @@ pub(super) use punch::spawn_responders;
 #[cfg(test)]
 pub(crate) use punch::take_production_hit_sink_for_tests;
 // The dialer side of the punch desk, for the lanes.
-#[allow(unused_imports)]
 pub(in crate::startup) use punch::{DeskClaim, DeskHandle, DeskLink};
 
 use tokio::sync::watch;

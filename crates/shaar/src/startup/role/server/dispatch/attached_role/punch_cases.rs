@@ -2,13 +2,19 @@
 // lanes are given only a silent direct candidate, so a session can only come from the punch.
 // Included into a module of `attached_role_cases.rs`, so no inner doc comment is allowed here.
 
+use iroh_base::PublicKey;
 use shaar_ygg::DatagramError;
+use tokio::time::Instant;
 
 use crate::network::signaling::punch::PunchChannel;
-use crate::network::{RotationOffer, RotationPhase};
+use crate::network::{
+    DialSlot, NativeDial, NetworkError, ProbeHandle, RotationOffer, RotationPhase, Session,
+    SignaledEndpoint,
+};
+use crate::path::{Dialer, Mode, PolicyConfig, Route, StandbyOwner};
 use crate::startup::facade::OpenedStream;
-use crate::startup::role::dialers::{LaneDial, NativeDialer};
-use crate::startup::role::server_close::set_punch_candidates_for_tests;
+use crate::startup::role::dialers::{LaneDial, MissingYggDialer, NativeDialer, NativePort};
+use crate::startup::role::server_close::{DeskHandle, set_punch_candidates_for_tests};
 
 use super::lane_cases::{started, stopped};
 use super::*;
@@ -89,10 +95,13 @@ async fn opened(client: &AttachedClient) -> OpenedStream {
         .expect("the lane punches to the destination")
 }
 
-/// One request and its exact reply: the handler saw `own` and the payload.
 async fn echoed(opened: OpenedStream, own: PeerKey) {
     assert_eq!(opened.path(), StreamPath::Native);
-    let mut stream = opened.into_stream();
+    exchanged(opened.into_stream(), own).await;
+}
+
+/// One request and its exact reply: the handler saw `own` and the payload.
+async fn exchanged(mut stream: ServiceStream, own: PeerKey) {
     let io = async {
         stream
             .write_all(b"punched")
@@ -264,4 +273,171 @@ async fn a_punched_dial_that_the_peer_refuses_answers_access_denied() {
     closed(a).await;
     closed(b).await;
     transit_closed(transit).await;
+}
+
+/// A public address by scope; it is never dialed for real.
+const PUBLIC: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)), 40_000);
+
+/// A port whose [`PUBLIC`] address stays silent: its dial ends only with the attempt, and no
+/// packet goes to it. Every other address is dialed for real.
+#[derive(Clone)]
+struct SilentPublic {
+    dial: NativeDial,
+    dialed: Arc<AtomicUsize>,
+}
+
+impl NativePort for SilentPublic {
+    type Slot = DialSlot;
+
+    fn reserve(&self) -> Result<DialSlot, NetworkError> {
+        self.dial.reserve()
+    }
+
+    async fn dial_native(
+        &self,
+        slot: &DialSlot,
+        peer: PublicKey,
+        address: SocketAddr,
+    ) -> Result<Session, NetworkError> {
+        if address == PUBLIC {
+            self.dialed.fetch_add(1, Ordering::SeqCst);
+            return std::future::pending().await;
+        }
+        self.dial.dial_native(slot, peer, address).await
+    }
+
+    fn probes(&self) -> ProbeHandle {
+        NativePort::probes(&self.dial)
+    }
+
+    fn bound(&self) -> SocketAddr {
+        NativePort::bound(&self.dial)
+    }
+
+    fn carrier(&self) -> Option<&Arc<SignaledEndpoint>> {
+        None
+    }
+}
+
+/// What a lane that looked up [`PUBLIC`] alone gives its dialer.
+fn public_lane() -> LaneDial {
+    LaneDial {
+        addresses: Arc::from([PUBLIC]),
+        refusals: tokio::sync::watch::channel(None).0,
+        denied: false,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lane_whose_public_address_stays_silent_punches_in_its_next_attempt() {
+    let (key_a, key_b) = (key_of(0xa1), key_of(0xa3));
+    let (transit, port) = transit_listener(attach_seed(0xa2)).await;
+    let (hits_a, hits_b) = (Arc::default(), Arc::default());
+    let of_a = Allowlist::new(&[key_b]).expect("A's allowlist builds");
+    let of_b = Allowlist::new(&[key_a]).expect("B's allowlist builds");
+    let mut a = punching_server(0xa1, port, of_a, &hits_a).await;
+    let mut b = punching_server(0xa3, port, of_b, &hits_b).await;
+    let stack_a = a.role.attached_stack().expect("A's attach stack");
+    let claim = stack_a.desk.as_ref().expect("A's desk").claim(key_b);
+    let dialed = Arc::new(AtomicUsize::new(0));
+    let silent = SilentPublic {
+        dial: stack_a.dial.clone(),
+        dialed: Arc::clone(&dialed),
+    };
+    let native = NativeDialer::attached(
+        silent,
+        key_b.to_iroh(),
+        stack_a.resources.clone(),
+        public_lane(),
+        Some(claim.link()),
+    );
+    // The owner of a lane, under the lane's own schedule.
+    let mut owner = StandbyOwner::new(
+        native,
+        MissingYggDialer,
+        Mode::Signal,
+        PolicyConfig::default(),
+    )
+    .expect("the default path policy is valid");
+    {
+        let mut shutdown_a = std::pin::pin!(std::future::pending::<()>());
+        let mut shutdown_b = std::pin::pin!(std::future::pending::<()>());
+        let mut run_a = std::pin::pin!(a.role.run(&mut shutdown_a));
+        let mut run_b = std::pin::pin!(b.role.run(&mut shutdown_b));
+        let case = async {
+            let found = async {
+                while owner.route().is_none() {
+                    owner
+                        .follow_observing_route(|_| {})
+                        .await
+                        .expect("the lane punches before its attempts are spent");
+                }
+            };
+            timeout(OPEN_BOUND, found)
+                .await
+                .expect("the lane finds a route");
+            let Some(Route::Native(link)) = owner.route() else {
+                panic!("a native route");
+            };
+            let stream = timeout(WAIT, link.open_stream())
+                .await
+                .expect("the stream opens in time")
+                .expect("the stream opens");
+            exchanged(stream, key_a).await;
+            drop(link);
+            owner.close().await.expect("the owner closes");
+        };
+        driving(run_a.as_mut(), driving(run_b.as_mut(), case)).await;
+    }
+    assert!(
+        dialed.load(Ordering::SeqCst) >= 1,
+        "the public address was dialed first"
+    );
+    assert_eq!(hits_b.load(Ordering::SeqCst), 1, "B served A once");
+    drop((owner, claim, stack_a));
+    closed(a).await;
+    closed(b).await;
+    transit_closed(transit).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_address_sits_out_one_attempt_and_only_under_a_punch_link() {
+    let key_b = key_of(0xa9);
+    let (mut role_a, config_a, transit_a, _bootstrap_a) =
+        start_live_role(0xa5, 0xa6, allow_of(0xaf), None).await;
+    let stack = role_a.attached_stack().expect("the attach stack");
+    for (punching, expected) in [(true, [1, 1, 2]), (false, [1, 2, 3])] {
+        // No owner serves this desk: every Offer is refused and no Answer comes.
+        let desk = DeskHandle::default();
+        let claim = desk.claim(key_b);
+        let dialed = Arc::new(AtomicUsize::new(0));
+        let silent = SilentPublic {
+            dial: stack.dial.clone(),
+            dialed: Arc::clone(&dialed),
+        };
+        let mut dialer = NativeDialer::attached(
+            silent,
+            key_b.to_iroh(),
+            stack.resources.clone(),
+            public_lane(),
+            punching.then(|| claim.link()),
+        );
+        let mut seen = [0; 3];
+        for count in &mut seen {
+            let deadline = Instant::now() + Duration::from_millis(300);
+            let attempt = timeout(WAIT, dialer.dial(deadline))
+                .await
+                .expect("the attempt ends");
+            assert!(attempt.is_err(), "nobody answers");
+            *count = dialed.load(Ordering::SeqCst);
+        }
+        assert_eq!(seen, expected, "punching: {punching}");
+    }
+    drop(stack);
+    timeout(CLOSE_BUDGET, role_a.shutdown())
+        .await
+        .expect("A closes within the budget")
+        .expect("A closes cleanly");
+    assert_binds_released(&config_a);
+    transit_closed(transit_a).await;
 }
