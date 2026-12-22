@@ -13,6 +13,8 @@ use std::net::SocketAddr;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 pub use admission::{Allowlist, Endpoint, Limits};
+// The live allowlist mutations and their typed refusal (L3a/L3b) stay crate-private.
+pub(crate) use admission::{AccessError, KeyAccess};
 // Narrow crate-private re-export: the composed startup builds the custom-only
 // payload endpoint from the admitted bridge (a production consumer exists).
 pub(crate) use admission::ygg::YggEndpoint;
@@ -136,5 +138,8 @@ pub(crate) fn bind_attempts(identity: &Identity, address: SocketAddr) -> Vec<Soc
 pub(crate) use admission::negotiation_frames::RoleFrames;
 #[cfg(test)]
 pub(crate) use error::raw_connect_trail;
+// The hit endpoint's armed accept seam is driven by the dispatch ingress race test (L3a).
+#[cfg(test)]
+pub(crate) use admission::hit::HitEndpoint;
 #[cfg(test)]
 pub(crate) use signaling::RelayFixture;

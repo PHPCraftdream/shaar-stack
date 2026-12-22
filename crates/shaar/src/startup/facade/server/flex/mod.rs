@@ -7,6 +7,7 @@
 //! the seed never leaves it.
 
 pub(in crate::startup::facade) mod control;
+mod planner;
 mod rotation;
 #[cfg(test)]
 mod tests;
@@ -14,6 +15,10 @@ mod tests;
 use crate::identity::{Identity, PeerKey};
 
 pub use control::{ControlError, PublicationFailure, ServerControl, ServerEvent, ServingState};
+pub use planner::{
+    Contact, ContactState, Grouping, PlanError, RotationBounds, RotationGroup, RotationPlan,
+    RotationRequest, RotationTarget, plan_rotation,
+};
 pub use rotation::{KeyRotationProof, RotationError};
 
 /// The protocol domain a signature is bound to.

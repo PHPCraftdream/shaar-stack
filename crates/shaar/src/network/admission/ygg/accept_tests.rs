@@ -9,7 +9,7 @@
 //! dropped future loses the handshake and the client's connect can never
 //! complete.
 
-use shaar_ygg::YggBridge;
+use shaar_ygg::{YggBridge, YggConfig, YggError, YggTransport};
 use tokio::sync::watch;
 
 use super::tests::{dialer, identity, listener};
@@ -408,4 +408,142 @@ async fn close_while_parked_drops_the_pending_handshake() {
     })
     .await
     .expect("close-while-parked deadline");
+}
+
+fn live_seed(tag: u8) -> [u8; 32] {
+    let mut seed = [tag; 32];
+    seed[..4].copy_from_slice(b"l3aY");
+    seed[4] = tag;
+    seed
+}
+
+async fn live_listener(seed: [u8; 32]) -> (YggTransport, u16) {
+    for _ in 0..50 {
+        let socket = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("a local port reserve");
+        let port = socket.local_addr().expect("reserved port").port();
+        drop(socket);
+        let config = YggConfig {
+            seed,
+            listen: vec![format!("tcp://127.0.0.1:{port}")],
+            peers: Vec::new(),
+            allowed_public_keys: Vec::new(),
+            group_password: None,
+        };
+        match YggTransport::start(config).await {
+            Ok(transport) => return (transport, port),
+            Err(YggError::Start { .. }) => tokio::time::sleep(Duration::from_millis(20)).await,
+            Err(error) => panic!("live-key Ygg listener failed: {error}"),
+        }
+    }
+    panic!("no Ygg listener port available");
+}
+
+async fn live_dialer(seed: [u8; 32], port: u16) -> YggTransport {
+    YggTransport::start(YggConfig {
+        seed,
+        listen: Vec::new(),
+        peers: vec![format!("tcp://127.0.0.1:{port}")],
+        allowed_public_keys: Vec::new(),
+        group_password: None,
+    })
+    .await
+    .expect("the live-key Ygg dialer starts")
+}
+
+/// A parked Yggdrasil handshake whose key is removed before the release gate
+/// opens is refused at the endpoint with the typed access denial.
+#[tokio::test]
+async fn a_parked_yggdrasil_handshake_removed_before_the_endpoint_check_is_refused_there() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let server_identity = Identity::from_seed(live_seed(0x51));
+        let client_identity = Identity::from_seed(live_seed(0x52));
+        let (server_transport, port) = live_listener(live_seed(0x51)).await;
+        let client_transport = live_dialer(live_seed(0x52), port).await;
+        let server_bridge = YggBridge::new(server_transport, [client_identity.public_key_bytes()]);
+        let client_bridge = YggBridge::new(client_transport, [server_identity.public_key_bytes()]);
+        let server_key = PeerKey::from_iroh(server_identity.transport_key().public());
+        let client_key = PeerKey::from_iroh(client_identity.transport_key().public());
+        let allow = Allowlist::new(&[client_key]).expect("the server allowlist builds");
+        let (mut server, mut server_pump) = YggEndpoint::bind(
+            &server_identity,
+            &server_bridge,
+            allow.clone(),
+            Limits::new(1).expect("limits build"),
+        )
+        .await
+        .expect("the Ygg server binds");
+        let (mut client, mut client_pump) = YggEndpoint::bind(
+            &client_identity,
+            &client_bridge,
+            Allowlist::new(&[server_key]).expect("the client allowlist builds"),
+            Limits::new(1).expect("limits build"),
+        )
+        .await
+        .expect("the Ygg client binds");
+        let (gate_tx, gate_rx) = watch::channel(false);
+        server.install_release_gate_for_tests(gate_rx);
+        let parked = server.parked_for_tests();
+        let slots = server.slots_for_tests();
+        let server_id = server.id();
+        let mut connect = Box::pin(client.connect(server_id));
+        let mut accepting = Box::pin(server.accept());
+        tokio::select! {
+            result = &mut connect => panic!("client connect completed before the server parked the attempt: {result:?}"),
+            _ = until_parked(&parked, 1) => {}
+            result = client_pump.run() => panic!("client writer stopped: {result:?}"),
+            result = server_pump.run() => panic!("server writer stopped: {result:?}"),
+            result = &mut accepting => panic!("accept finished while the handshake should stay parked: {result:?}"),
+        }
+        assert_eq!(parked_now(&parked), 1, "the gated handshake stays parked");
+        allow.remove(client_key);
+        assert!(
+            !allow.contains(&client_key),
+            "the live table refuses the removed key"
+        );
+        gate_tx
+            .send(true)
+            .expect("the release reaches the parked handshake");
+        let (connected, accepted) = tokio::select! {
+            result = async { tokio::join!(connect.as_mut(), accepting.as_mut()) } => result,
+            result = client_pump.run() => panic!("client writer stopped: {result:?}"),
+            result = server_pump.run() => panic!("server writer stopped: {result:?}"),
+        };
+        assert!(
+            matches!(accepted, Err(NetworkError::AccessDenied)),
+            "the endpoint refuses the removed key at its own check: {accepted:?}"
+        );
+        match connected {
+            Ok(session) => {
+                let closed = tokio::time::timeout(Duration::from_secs(5), session.closed())
+                    .await
+                    .expect("the peer observes the close in time");
+                assert_eq!(
+                    closed,
+                    NetworkError::AccessDenied,
+                    "the peer observes the access-denied close code"
+                );
+                session.close();
+            }
+            Err(error) => assert_eq!(
+                error,
+                NetworkError::AccessDenied,
+                "the peer sees the typed access denial"
+            ),
+        }
+        assert_eq!(
+            slots.available_permits(),
+            1,
+            "a refused handshake holds no slot"
+        );
+        drop(connect);
+        drop(accepting);
+        let (client_close, server_close) =
+            tokio::join!(client.close(&mut client_pump), server.close(&mut server_pump));
+        client_close.expect("the Ygg client closes");
+        server_close.expect("the Ygg server closes");
+        client_bridge.close().await.expect("the client bridge closes");
+        server_bridge.close().await.expect("the server bridge closes");
+    })
+    .await
+    .expect("parked Yggdrasil handshake deadline");
 }

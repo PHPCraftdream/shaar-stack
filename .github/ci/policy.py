@@ -62,6 +62,7 @@ SUITES = {
     # The B3 dispatch boundary: the exact new dispatch test modules only.
     "server-dispatch": ("shaar", (
         "startup::role::server::dispatch::dispatch_tests::ingress_cases::",
+        "startup::role::server::dispatch::dispatch_tests::live_key_cases::",
         "startup::role::server::dispatch::dispatch_tests::charge_cases::",
         "startup::role::server::dispatch::dispatch_tests::panic_cases::",
         "startup::role::server::dispatch::dispatch_tests::close_cases::",
@@ -95,7 +96,7 @@ RULES = (
     ("crates/shaar-p2p/src/executor.rs", ("p2p-executor",)),
     ("crates/shaar-p2p/src/packet.rs", ("p2p-packet",)),
     ("crates/shaar/src/network/mod.rs", ("sdk-network",)),
-    ("crates/shaar/src/network/session.rs", ("sdk-network",)),
+    ("crates/shaar/src/network/session", ("sdk-network",)),
     ("crates/shaar/src/network/error.rs", ("sdk-network",)),
     ("crates/shaar-p2p/src/carrier/driver/runtime/protocols/", ("protocols",)),
     ("crates/shaar-p2p/src/carrier/driver/runtime/infrastructure_tests/identification.rs", ("protocols",)),

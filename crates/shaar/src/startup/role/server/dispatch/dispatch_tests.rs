@@ -21,3 +21,7 @@ mod panic_cases;
 #[cfg(test)]
 #[path = "tests/close_cases.rs"]
 mod close_cases;
+
+#[cfg(test)]
+#[path = "tests/live_key_cases.rs"]
+mod live_key_cases;

@@ -302,3 +302,100 @@ async fn a_withdraw_against_a_closed_owner_is_typed_and_a_second_pause_retries()
         .expect("the transit closes");
     drop(bootstrap);
 }
+
+/// A pause overtaking a resume whose PUT is still held withdraws the resumed
+/// generation and reports `ControlError::Superseded` through `ServerControl`.
+#[tokio::test]
+async fn a_pause_overtaking_a_held_resume_supersedes_it_through_server_control() {
+    let mut bootstrap = LoopbackPeer::bind().await;
+    let SocketAddr::V4(bootstrap_address) = bootstrap.address else {
+        unreachable!("the bootstrap fixture is IPv4 loopback");
+    };
+    let (transit, transit_port) = local_transit_listener_seed(pause_transit_seed(0x41)).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let builder = composed_server(
+        composed_identity(0x41),
+        &[composed_key(0x42)],
+        bootstrap_address,
+        transit_port,
+        calls,
+    );
+    let (server, first_addresses, first_sequence) =
+        start_composed_recording(builder, &mut bootstrap).await;
+    let resources = server
+        .resources()
+        .expect("the composed Server retains its resources")
+        .clone();
+    let control = server.control();
+    let published = wait_publication(&resources, |status| {
+        matches!(status, PublicationStatus::Published { .. })
+    })
+    .await;
+    let withdrawn_generation = published.generation() + 1;
+    timeout(WAIT, control.pause())
+        .await
+        .expect("pause resolves in time")
+        .expect("pause resolves after the withdraw");
+    assert_eq!(control.state(), ServingState::Paused);
+    let unavailable = wait_publication(&resources, |status| {
+        matches!(status, PublicationStatus::Unavailable { .. })
+    })
+    .await;
+    assert_eq!(unavailable.generation(), withdrawn_generation);
+    // Resume starts a fresh PUT and stays pending while the peer holds it.
+    let mut resume = Box::pin(control.resume());
+    let (_source, _transaction, signed, _item) = timeout(WAIT, async {
+        tokio::select! {
+            biased;
+            result = &mut resume => {
+                panic!("the resume resolved before its PUT was held: {result:?}")
+            }
+            held = bootstrap.capture_put_record() => held,
+        }
+    })
+    .await
+    .expect("the resumed PUT arrives in time");
+    let (addresses, sequence) = decode_record(&signed);
+    assert_eq!(
+        addresses, first_addresses,
+        "the resume publishes the current list"
+    );
+    assert!(
+        sequence > first_sequence,
+        "the resumed PUT is signed strictly newer"
+    );
+    let pending = wait_publication(&resources, |status| {
+        matches!(status, PublicationStatus::Pending { .. })
+    })
+    .await;
+    let pending_generation = pending.generation();
+    let (paused, resumed) = timeout(WAIT, async { tokio::join!(control.pause(), &mut resume) })
+        .await
+        .expect("the overtaking pause resolves in time");
+    paused.expect("the later pause withdraws");
+    assert_eq!(
+        resumed,
+        Err(ControlError::Superseded),
+        "the overtaken resume reports the typed Superseded error"
+    );
+    assert_eq!(control.state(), ServingState::Paused);
+    let after = wait_publication(&resources, |status| {
+        matches!(
+            status,
+            PublicationStatus::Unavailable { generation } if *generation > pending_generation
+        )
+    })
+    .await;
+    assert_eq!(
+        after.generation(),
+        pending_generation + 1,
+        "the later pause revoked the pending generation exactly once"
+    );
+    bootstrap.assert_no_put_for(QUIET).await;
+    clean_shutdown(server).await;
+    timeout(WAIT, transit.close())
+        .await
+        .expect("the transit closes in time")
+        .expect("the transit closes");
+    drop(bootstrap);
+}

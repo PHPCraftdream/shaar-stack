@@ -1,6 +1,6 @@
 //! The private Server ingress: Session provenance (local Server key and exact
-//! admission pool), peer authentication against the immutable allowed-key
-//! storage, and the live-session pool bound, before an admitted session
+//! admission pool), peer authentication against the live allowed-key table
+//! (one shared handle), and the live-session pool bound, before an admitted session
 //! exists.
 
 use std::sync::Arc;
@@ -22,7 +22,7 @@ pub(in crate::startup) enum Rejection {
     /// The authenticated peer key is this Server's own key: a foreign Server,
     /// never an allowlisted client of this Server.
     LocalKey,
-    /// The authenticated peer key is not in the immutable allowed-key storage.
+    /// The authenticated peer key is not Active in the live allowed-key table.
     NotAllowlisted,
     /// The Server's admission gate is closed to new sessions.
     Paused,
@@ -94,22 +94,22 @@ impl std::fmt::Debug for AdmissionGate {
 }
 
 /// The ingress provenance of one Server: its local key, the token of the one
-/// admission pool it serves through, a clone of the immutable allowed-key
-/// backing (the same allocation the endpoints authenticate against). The
+/// admission pool it serves through, and the ONE live allowed-key table the
+/// endpoints authenticate against (every clone shares the same handle). The
 /// live-session bound is the permit each session owns from that pool.
 #[derive(Clone)]
 pub(in crate::startup) struct Ingress {
     local: PeerKey,
     pool: usize,
-    allowed: Arc<[PeerKey]>,
+    allowed: Allowlist,
     gate: AdmissionGate,
 }
 
 impl Ingress {
     /// Copies the provenance from the identity, the exact bound pool the
     /// sessions are served through, and the allowlist the endpoints
-    /// authenticate against: the ingress holds a clone of the SAME backing
-    /// allocation, so both sides always read one immutable storage.
+    /// authenticate against: the ingress holds a clone of the SAME live
+    /// table handle, so both sides always read one shared storage.
     pub(in crate::startup) fn new(
         identity: &Identity,
         slots: &crate::network::AdmissionSlots,
@@ -118,7 +118,7 @@ impl Ingress {
         Self {
             local: PeerKey::of(identity),
             pool: Origin::pool_token(slots),
-            allowed: allowlist.backing().clone(),
+            allowed: allowlist.clone(),
             gate: AdmissionGate::new(),
         }
     }
@@ -151,7 +151,7 @@ impl Ingress {
         if peer == self.local {
             return Err(Rejection::LocalKey);
         }
-        if self.allowed.binary_search(&peer).is_err() {
+        if !self.allowed.contains(&peer) {
             return Err(Rejection::NotAllowlisted);
         }
         if !self.gate.is_open() {

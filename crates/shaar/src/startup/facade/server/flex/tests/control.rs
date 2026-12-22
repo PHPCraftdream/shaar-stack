@@ -9,6 +9,7 @@ use tokio::sync::{broadcast, watch};
 use tokio::time::timeout;
 
 use super::super::control::{ControlCell, EVENT_CAPACITY};
+use crate::network::Allowlist;
 use crate::startup::facade::RunningServer;
 use crate::startup::facade::tests::composed::local_transit_listener_seed;
 use crate::startup::facade::tests::composed::messenger::{
@@ -80,7 +81,7 @@ fn the_control_types_are_small_cloneable_values() {
 #[test]
 fn the_control_cell_follows_the_pause_resume_and_stop_table() {
     // Starting: pause and resume are refused before ready.
-    let cell = ControlCell::new(AdmissionGate::new());
+    let cell = ControlCell::new(AdmissionGate::new(), Allowlist::default());
     assert_eq!(cell.state(), ServingState::Starting);
     let mut events = cell.events();
     assert_eq!(
@@ -150,7 +151,7 @@ fn the_control_cell_follows_the_pause_resume_and_stop_table() {
     assert!(matches!(events.try_recv(), Err(TryRecvError::Empty)));
     // A start-paused cell is born in Paused with a closed gate and no event;
     // ready does not move it, and a stop from Paused gives Stopping, Stopped.
-    let paused = ControlCell::paused(AdmissionGate::closed());
+    let paused = ControlCell::paused(AdmissionGate::closed(), Allowlist::default());
     assert_eq!(paused.state(), ServingState::Paused);
     assert!(!paused.admission_open());
     let mut paused_events = paused.events();
@@ -172,7 +173,7 @@ fn the_control_cell_follows_the_pause_resume_and_stop_table() {
     );
     assert!(matches!(paused_events.try_recv(), Err(TryRecvError::Empty)));
     // A role that ends by itself while paused publishes only State(Stopped).
-    let ended = ControlCell::paused(AdmissionGate::closed());
+    let ended = ControlCell::paused(AdmissionGate::closed(), Allowlist::default());
     let mut ended_events = ended.events();
     ended.pause().expect("a repeated pause is Ok");
     ended.stopped();
@@ -186,7 +187,7 @@ fn the_control_cell_follows_the_pause_resume_and_stop_table() {
 
 #[test]
 fn the_event_stream_is_bounded_and_reports_lag() {
-    let cell = ControlCell::new(AdmissionGate::new());
+    let cell = ControlCell::new(AdmissionGate::new(), Allowlist::default());
     let mut events = cell.events();
     // One more event than the channel holds: the oldest is dropped for this
     // receiver, which reports the exact skip count and continues with the

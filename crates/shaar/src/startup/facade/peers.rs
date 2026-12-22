@@ -7,8 +7,10 @@ use std::fmt;
 use std::path::Path;
 use tokio::io::AsyncReadExt;
 
+use libp2p_identity::PeerId;
+
 use crate::identity::PeerKey;
-use crate::network::Allowlist;
+use crate::network::{Allowlist, NetworkError};
 
 /// Most entries a list may be built from, counted before deduplication.
 pub const MAX_ENTRIES: usize = 256;
@@ -156,8 +158,16 @@ impl AllowList {
         self.keys.binary_search(key).is_ok()
     }
 
-    pub(crate) fn to_network(&self) -> Allowlist {
-        Allowlist::new(&self.keys).expect("a list holds at most 256 keys")
+    /// The live network table this list starts: the same distinct sorted keys,
+    /// within `capacity` entries, with the Server's `own` key and the optional
+    /// pinned relay peer identity `reserved` refused by later mutations.
+    pub(crate) fn to_network(
+        &self,
+        capacity: usize,
+        own: PeerKey,
+        reserved: Option<PeerId>,
+    ) -> Result<Allowlist, NetworkError> {
+        Allowlist::live(&self.keys, capacity, own, reserved)
     }
 }
 

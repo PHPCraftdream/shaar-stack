@@ -13,6 +13,8 @@ use std::sync::{Arc, OnceLock};
 
 use tokio::sync::{broadcast, watch};
 
+use crate::identity::PeerKey;
+use crate::network::{AccessError, Allowlist, KeyAccess};
 use crate::startup::resources::{PublicationControl, PublicationControlError};
 use crate::startup::role::server::dispatch::AdmissionGate;
 
@@ -144,22 +146,29 @@ pub(in crate::startup::facade) struct ControlCell {
     events: broadcast::Sender<ServerEvent>,
     stop: watch::Sender<bool>,
     gate: AdmissionGate,
+    /// The live allowed-key table the endpoints and the ingress share; L3b
+    /// reads it through the control handle.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "L3b exposes the live key table")
+    )]
+    allowlist: Allowlist,
     publication: OnceLock<PublicationControl>,
 }
 
 impl ControlCell {
-    /// Creates a cell in [`ServingState::Starting`] with `gate`.
-    pub(in crate::startup::facade) fn new(gate: AdmissionGate) -> Self {
-        Self::with_state(ServingState::Starting, gate)
+    /// Creates a cell in [`ServingState::Starting`] with `gate` and `allowlist`.
+    pub(in crate::startup::facade) fn new(gate: AdmissionGate, allowlist: Allowlist) -> Self {
+        Self::with_state(ServingState::Starting, gate, allowlist)
     }
 
     /// Creates a cell already in [`ServingState::Paused`] with the closed
-    /// `gate`; no event is published at birth.
-    pub(in crate::startup::facade) fn paused(gate: AdmissionGate) -> Self {
-        Self::with_state(ServingState::Paused, gate)
+    /// `gate` and `allowlist`; no event is published at birth.
+    pub(in crate::startup::facade) fn paused(gate: AdmissionGate, allowlist: Allowlist) -> Self {
+        Self::with_state(ServingState::Paused, gate, allowlist)
     }
 
-    fn with_state(initial: ServingState, gate: AdmissionGate) -> Self {
+    fn with_state(initial: ServingState, gate: AdmissionGate, allowlist: Allowlist) -> Self {
         let (state, _) = watch::channel(initial);
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
         let (stop, _) = watch::channel(false);
@@ -168,6 +177,7 @@ impl ControlCell {
             events,
             stop,
             gate,
+            allowlist,
             publication: OnceLock::new(),
         }
     }
@@ -421,6 +431,52 @@ impl ServerControl {
             publication.resume().await.map_err(ControlError::from)?;
         }
         Ok(())
+    }
+
+    /// Crate-private for L3b: admits `key` as an Active client of the running
+    /// Server within the table's capacity. A key already present (Active or
+    /// Refused) succeeds without changing its state; the Server's own key and
+    /// the pinned relay's peer identity of a composed Server are the typed
+    /// refusals `OwnKey` and `Reserved`.
+    ///
+    /// On a composed Server a key added at run time is admitted on the native
+    /// QUIC path; the signaling carrier, relay-punch router, punch and spray
+    /// channels and the Yggdrasil payload bindings were built once from the
+    /// start list, so those paths serve it only after a restart. A key removed
+    /// at run time is refused on EVERY path for new sessions.
+    ///
+    /// Crate-private seam now; public documentation arrives with L3b.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "L3b exposes live key-table mutations")
+    )]
+    pub(crate) fn allow_key(&self, key: PeerKey) -> Result<(), AccessError> {
+        self.cell.allowlist.allow(key)
+    }
+
+    /// Crate-private for L3b: removes `key` from the live table (Active or
+    /// Refused), idempotently; every path then refuses it for new sessions.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "L3b exposes live key-table mutations")
+    )]
+    pub(crate) fn remove_key(&self, key: PeerKey) {
+        self.cell.allowlist.remove(key);
+    }
+
+    /// Crate-private for L3b: sets the access state of a key the live table
+    /// holds; an absent key is `AccessError::Absent`. Only an explicit
+    /// `KeyAccess::Active` reopens a Refused key.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "L3b exposes live key-table mutations")
+    )]
+    pub(crate) fn set_key_access(
+        &self,
+        key: PeerKey,
+        access: KeyAccess,
+    ) -> Result<(), AccessError> {
+        self.cell.allowlist.set_access(key, access)
     }
 
     /// Asks the Server to stop, synchronously and idempotently. It has the

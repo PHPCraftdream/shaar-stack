@@ -3,6 +3,7 @@
 
 mod control;
 mod crypto;
+mod live_keys;
 mod pause;
 mod pause_composed;
 mod pause_fixture;
