@@ -8,13 +8,19 @@
 //! that returns under the same key is reachable again. A key-only (attached)
 //! lane needs no rebuild because its role re-dials lazily at every open; its
 //! errors stay forwarding errors.
+//!
+//! A lane leaves the map in two ways: `Peer::forget` retires and joins it, or
+//! the last [`Claim`] of a lane that never got a handle or task drops it.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex, Weak};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::task::Poll;
 
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinError, JoinHandle};
 
 use super::attached::AttachedClient;
 use super::peer::PeerError;
@@ -35,12 +41,76 @@ pub(super) struct Lanes {
     pub(super) order: Vec<Arc<Lane>>,
 }
 
-/// One destination: its built lane handle, the lock serializing builds, the
-/// join of the lane task that owns the mutable Client handle, and the
-/// test-only successful-build counter.
+impl Lanes {
+    /// Drops `lane` from both maps, only while `key` still maps to that lane.
+    fn remove(&mut self, key: PeerKey, lane: &Arc<Lane>) {
+        if self
+            .by_key
+            .get(&key)
+            .is_some_and(|held| Arc::ptr_eq(held, lane))
+        {
+            self.by_key.remove(&key);
+            self.order
+                .retain(|registered| !Arc::ptr_eq(registered, lane));
+        }
+    }
+}
+
+/// One `connect` or `forget` call's hold of a registered lane. Both keep their
+/// clone only here, so the last call to leave a lane without a handle or task
+/// frees its slot, also when that call is dropped at an await.
+pub(super) struct Claim<'a> {
+    lanes: &'a Mutex<Lanes>,
+    key: PeerKey,
+    /// `Some` until the drop.
+    lane: Option<Arc<Lane>>,
+}
+
+impl<'a> Claim<'a> {
+    /// Takes over `lane`, the clone just read from `lanes` for `key`.
+    pub(super) fn new(lanes: &'a Mutex<Lanes>, key: PeerKey, lane: Arc<Lane>) -> Self {
+        Self {
+            lanes,
+            key,
+            lane: Some(lane),
+        }
+    }
+
+    pub(super) fn lane(&self) -> &Arc<Lane> {
+        self.lane.as_ref().expect("a claim holds its lane")
+    }
+
+    /// Frees the slot, unless the key already maps to another lane.
+    pub(super) fn remove(&self) {
+        self.lanes
+            .lock()
+            .expect("the peer lane map lock")
+            .remove(self.key, self.lane());
+    }
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        let mut lanes = self.lanes.lock().unwrap_or_else(PoisonError::into_inner);
+        // Declared after the guard, so this clone is released under the map
+        // lock: two calls leaving together cannot both count each other.
+        let Some(lane) = self.lane.take() else {
+            return;
+        };
+        // Three holders: the two map entries and this claim.
+        if Arc::strong_count(&lane) == 3 && lane.unused() {
+            lanes.remove(self.key, &lane);
+        }
+    }
+}
+
+/// One destination: its built lane handle, the lock serializing builds and
+/// retirement, the join of the lane task that owns the mutable Client handle,
+/// the retirement mark and the test-only successful-build counter.
 pub(super) struct Lane {
     handle: Mutex<Option<LaneHandle>>,
     pub(super) starting: tokio::sync::Mutex<()>,
+    retired: AtomicBool,
     pub(super) join: Mutex<Option<JoinHandle<Result<(), SdkError>>>>,
     #[cfg(test)]
     pub(super) builds: std::sync::atomic::AtomicUsize,
@@ -92,6 +162,7 @@ impl Lane {
         Self {
             handle: Mutex::new(None),
             starting: tokio::sync::Mutex::new(()),
+            retired: AtomicBool::new(false),
             join: Mutex::new(None),
             #[cfg(test)]
             builds: std::sync::atomic::AtomicUsize::new(0),
@@ -109,6 +180,46 @@ impl Lane {
     /// Installs a freshly built lane handle, replacing any old one.
     pub(super) fn install(&self, handle: LaneHandle) {
         *self.handle.lock().expect("the peer lane handle lock") = Some(handle);
+    }
+
+    /// Asks the installed lane task, if any, to stop.
+    pub(super) fn stop(&self) {
+        if let Some(handle) = self.current() {
+            let _ = handle.stop.send(true);
+        }
+    }
+
+    /// Marks the lane as forgotten and asks its task to stop. No new open uses
+    /// it; a builder that installs a handle later must see the mark and stop it.
+    pub(super) fn retire(&self) {
+        self.retired.store(true, Ordering::SeqCst);
+        self.stop();
+    }
+
+    pub(super) fn is_retired(&self) -> bool {
+        self.retired.load(Ordering::SeqCst)
+    }
+
+    /// Whether the lane has neither a handle nor a task.
+    fn unused(&self) -> bool {
+        self.current().is_none() && self.join.lock().expect("the peer lane join lock").is_none()
+    }
+
+    /// Joins the lane task, if any, in place: the join handle leaves the lane
+    /// only once the task has ended, so a cancelled caller leaves it for the
+    /// next one. A join handle keeps one waker: call this only while holding
+    /// `starting`. cancel-safe: YES.
+    pub(super) async fn joined(&self) -> Result<(), JoinError> {
+        std::future::poll_fn(|cx| {
+            let mut slot = self.join.lock().expect("the peer lane join lock");
+            let Some(join) = slot.as_mut() else {
+                return Poll::Ready(Ok(()));
+            };
+            let ended = std::task::ready!(Pin::new(join).poll(cx));
+            *slot = None;
+            Poll::Ready(ended.map(drop))
+        })
+        .await
     }
 }
 

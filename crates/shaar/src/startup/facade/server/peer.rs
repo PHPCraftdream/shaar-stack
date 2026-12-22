@@ -30,7 +30,7 @@
 //! `request_stop` stays synchronous. Its open queue is bounded and its stop
 //! signal is separate, so a full queue never delays a stop. A Direct lane
 //! whose destination went away answers [`PeerError::PeerDown`] and is rebuilt
-//! on the next open.
+//! on the next open. [`Peer::forget`] releases one destination lane.
 //!
 //! Error selection: the Peer-level outcomes (the destination limit, a Direct
 //! Peer asked to resolve, a lookup without a record and a lookup that ended
@@ -51,7 +51,7 @@ use tokio::task::JoinHandle;
 use super::Server;
 use super::attached::AttachedClient;
 use super::lane::{
-    LANE_QUEUE, Lane, LaneClient, LaneHandle, Lanes, peer_down, run_lane, start_client,
+    Claim, LANE_QUEUE, Lane, LaneClient, LaneHandle, Lanes, peer_down, run_lane, start_client,
 };
 use crate::identity::Identity;
 use crate::native_discovery::RecordError;
@@ -236,17 +236,20 @@ impl Peer {
     /// ([`PeerError::NotComposed`] for a Direct Peer, before any destination is
     /// registered), requires the live attach stack ([`SdkError::Closed`] when
     /// the Server has ended), and dials the key's record candidates natively
-    /// through the live Server's native stack, native only. A Direct
+    /// through the live Server's native stack, native only; its record lookup
+    /// is a network one, never served from the lookup cache. A Direct
     /// destination that went away answers [`PeerError::PeerDown`], and the
     /// next open rebuilds its lane (the peer may have come back); a key-only
     /// destination's errors stay `SdkError::Forward(..)`. A first build that
     /// fails (a lookup without a record, a failed lookup, a failed start) frees
     /// the destination slot again before the error returns, so failed dials
-    /// never exhaust [`MAX_PEERS`]. A new destination
+    /// never exhaust [`MAX_PEERS`]; so does a dropped first build, unless
+    /// another call holds the same destination. A new destination
     /// beyond [`MAX_PEERS`] is refused with [`PeerError::LimitReached`] before
     /// its lane starts. A stop request refuses new opens with
     /// [`SdkError::Closed`], and an open waiting for room in a lane's bounded
-    /// queue ends with [`SdkError::Closed`] when the stop arrives.
+    /// queue ends with [`SdkError::Closed`] when the stop arrives, as does an
+    /// open cut by [`Peer::forget`].
     /// cancel-safe: NO — cancellation abandons the caller's result; the
     /// destination may still observe the open.
     pub async fn connect(&self, target: PeerTarget) -> Result<OpenedStream, SdkError> {
@@ -261,63 +264,115 @@ impl Peer {
                 return Err(SdkError::Closed);
             }
         }
-        let lane = self.lane(target.key())?;
-        let handle = match lane.current() {
-            Some(handle) => handle,
-            None => {
-                let _starting = lane.starting.lock().await;
-                match lane.current() {
-                    Some(handle) => handle,
-                    None => {
-                        // A lane that ended is joined before its replacement starts.
-                        let ended = lane.join.lock().expect("the peer lane join lock").take();
-                        if let Some(ended) = ended {
-                            let _ = ended.await;
-                        }
-                        let client = match self.build_lane_client(target).await {
-                            Ok(client) => client,
-                            Err(error) => {
-                                self.forget_failed_lane(&lane, target.key());
-                                return Err(error);
-                            }
-                        };
-                        let (opens, commands) = mpsc::channel(LANE_QUEUE);
-                        let (stop, stopped) = watch::channel(false);
-                        let join = tokio::spawn(run_lane(
-                            client,
-                            commands,
-                            stopped,
-                            Arc::downgrade(&lane),
-                        ));
-                        lane.join
-                            .lock()
-                            .expect("the peer lane join lock")
-                            .replace(join);
-                        let handle = LaneHandle { opens, stop };
-                        lane.install(handle.clone());
-                        #[cfg(test)]
-                        lane.builds.fetch_add(1, Ordering::SeqCst);
-                        if self.stopping.load(Ordering::SeqCst) {
-                            let _ = handle.stop.send(true);
-                        }
-                        handle
-                    }
-                }
+        let (claim, handle) = loop {
+            let claim = self.claim(target.key())?;
+            let handle = self.lane_handle(&claim, target).await?;
+            if let Some(handle) = handle {
+                break (claim, handle);
             }
         };
+        let unavailable = || {
+            let cut = self.stopping.load(Ordering::SeqCst) || claim.lane().is_retired();
+            unavailable_lane(cut, target.address().is_some())
+        };
         let (reply, answer) = oneshot::channel();
-        handle.opens.send(reply).await.map_err(|_| {
-            unavailable_lane(
-                self.stopping.load(Ordering::SeqCst),
-                target.address().is_some(),
-            )
-        })?;
-        answer.await.map_err(|_| {
-            unavailable_lane(
-                self.stopping.load(Ordering::SeqCst),
-                target.address().is_some(),
-            )
-        })?
+        handle.opens.send(reply).await.map_err(|_| unavailable())?;
+        answer.await.map_err(|_| unavailable())?
+    }
+
+    /// Stops and joins the destination lane of `key` and frees its slot, so the
+    /// next [`Peer::connect`] of that key builds a new lane (a key-only target
+    /// looks its record up again). `Ok(true)` when a lane was registered at the
+    /// call, `Ok(false)` when there was none; [`SdkError::Closed`] once this
+    /// Peer was asked to stop. The Server, its allowlist and the other lanes
+    /// are not touched.
+    ///
+    /// Forgetting cuts the streams already opened through the lane, Direct and
+    /// key-only alike: the lane's QUIC connection closes, later I/O on them
+    /// fails (bytes already received may still be read) and bytes not yet
+    /// delivered are lost. Finish a stream before forgetting its key.
+    ///
+    /// An open of that lane still waiting for its answer ends with
+    /// [`SdkError::Closed`], also the one whose build is in flight; `forget`
+    /// waits for that build to end first. A `connect` still waiting behind the
+    /// build goes to a new lane. A panicked lane task answers
+    /// [`ForwardError::TaskFailure`] after the slot is freed.
+    ///
+    /// cancel-safe: YES for the state, not for the completion: a dropped call
+    /// leaves the lane retired, taking no new opens, its task asked to stop.
+    /// It may keep its slot until a later `forget` or `connect` of the key
+    /// finishes the job; [`Peer::wait`] joins it otherwise.
+    pub async fn forget(&self, key: PeerKey) -> Result<bool, SdkError> {
+        if self.stopping.load(Ordering::SeqCst) {
+            return Err(SdkError::Closed);
+        }
+        let registered = self
+            .lanes
+            .lock()
+            .expect("the peer lane map lock")
+            .by_key
+            .get(&key)
+            .cloned();
+        let Some(lane) = registered else {
+            return Ok(false);
+        };
+        let claim = Claim::new(&self.lanes, key, lane);
+        claim.lane().retire();
+        let _starting = claim.lane().starting.lock().await;
+        self.discard(&claim).await?;
+        Ok(true)
+    }
+
+    /// The claimed lane's handle, building the lane when it has none; `None`
+    /// when the lane was forgotten, so the caller claims the key again.
+    async fn lane_handle(
+        &self,
+        claim: &Claim<'_>,
+        target: PeerTarget,
+    ) -> Result<Option<LaneHandle>, SdkError> {
+        let lane = claim.lane();
+        if !lane.is_retired()
+            && let Some(handle) = lane.current()
+        {
+            return Ok(Some(handle));
+        }
+        let _starting = lane.starting.lock().await;
+        if lane.is_retired() {
+            // Also finishes a `forget` that was dropped; its caller is gone,
+            // so a panicked old task has nobody to be reported to.
+            let _ = self.discard(claim).await;
+            return Ok(None);
+        }
+        if let Some(handle) = lane.current() {
+            return Ok(Some(handle));
+        }
+        // A lane that ended is joined before its replacement starts.
+        let _ = lane.joined().await;
+        let client = self.build_lane_client(target).await?;
+        let (opens, commands) = mpsc::channel(LANE_QUEUE);
+        let (stop, stopped) = watch::channel(false);
+        let join = tokio::spawn(run_lane(client, commands, stopped, Arc::downgrade(lane)));
+        lane.join
+            .lock()
+            .expect("the peer lane join lock")
+            .replace(join);
+        let handle = LaneHandle { opens, stop };
+        lane.install(handle.clone());
+        #[cfg(test)]
+        lane.builds.fetch_add(1, Ordering::SeqCst);
+        // Read after the install: a `forget` that missed the handle is seen here.
+        if lane.is_retired() || self.stopping.load(Ordering::SeqCst) {
+            let _ = handle.stop.send(true);
+        }
+        Ok(Some(handle))
+    }
+
+    /// Joins a retired lane's task and frees its slot. The caller holds the
+    /// lane's `starting` lock.
+    async fn discard(&self, claim: &Claim<'_>) -> Result<(), SdkError> {
+        let joined = claim.lane().joined().await;
+        claim.remove();
+        joined.map_err(|_| SdkError::Forward(ForwardError::TaskFailure))
     }
 
     /// Resolves `key`'s address record through this Peer's own Server composition.
@@ -336,7 +391,7 @@ impl Peer {
     /// negotiation and Yggdrasil standby for the dialed leg are not part of
     /// this step. cancel-safe: NO — cancellation abandons the caller's result.
     pub async fn resolve(&self, key: PeerKey) -> Result<Vec<PeerTarget>, SdkError> {
-        let addresses = self.resolve_addresses(key).await?;
+        let addresses = self.resolve_addresses(key, false).await?;
         Ok(addresses
             .into_iter()
             .map(|address| PeerTarget::direct(key, address))
@@ -346,12 +401,18 @@ impl Peer {
     /// Resolves `key`'s native candidate addresses through this Peer's own
     /// Server composition, in record order, with one absolute deadline at the
     /// existing lookup bound; shared by [`Peer::resolve`] and the key-only
-    /// lane's one lookup. A Direct Peer answers [`PeerError::NotComposed`]; a
-    /// key without a record answers [`PeerError::NotFound`]; a lookup that ends
-    /// without an answer answers [`PeerError::LookupFailed`]; a stopped Peer or
-    /// a closed Server answers [`SdkError::Closed`]. cancel-safe: NO —
+    /// lane's one lookup, which is `fresh` (never served from the cache, so a
+    /// forgotten lane sees a changed record). A Direct Peer answers
+    /// [`PeerError::NotComposed`]; a key without a record answers
+    /// [`PeerError::NotFound`]; a lookup that ends without an answer answers
+    /// [`PeerError::LookupFailed`]; a stopped Peer or a closed Server answers
+    /// [`SdkError::Closed`]. cancel-safe: NO —
     /// cancellation abandons the caller's result.
-    async fn resolve_addresses(&self, key: PeerKey) -> Result<Vec<SocketAddr>, SdkError> {
+    async fn resolve_addresses(
+        &self,
+        key: PeerKey,
+        fresh: bool,
+    ) -> Result<Vec<SocketAddr>, SdkError> {
         if self.stopping.load(Ordering::SeqCst) {
             return Err(SdkError::Closed);
         }
@@ -372,7 +433,7 @@ impl Peer {
         let endpoint =
             EndpointId::from_bytes(key.as_bytes()).expect("a PeerKey is an endpoint key");
         let deadline = tokio::time::Instant::now() + LOOKUP_BOUND;
-        match resources.resolve_until(endpoint, false, deadline).await {
+        match resources.resolve_until(endpoint, fresh, deadline).await {
             Ok(resolved) => {
                 let addresses: Vec<SocketAddr> = resolved.addresses().to_vec();
                 if addresses.is_empty() {
@@ -403,9 +464,7 @@ impl Peer {
         }
         let lanes = self.lanes.lock().expect("the peer lane map lock");
         for lane in &lanes.order {
-            if let Some(handle) = lane.current() {
-                let _ = handle.stop.send(true);
-            }
+            lane.stop();
         }
         drop(lanes);
         if let Some(server) = self.server.as_mut() {
@@ -469,9 +528,14 @@ impl Peer {
         Ok(lane)
     }
 
+    /// A claim on the destination lane of `key`, created under the limit.
+    fn claim(&self, key: PeerKey) -> Result<Claim<'_>, SdkError> {
+        Ok(Claim::new(&self.lanes, key, self.lane(key)?))
+    }
+
     /// Builds the lane client of a first-time target: a Direct Client for a
     /// Direct target, or the attached Client role after one record lookup for
-    /// a key-only target. The caller forgets the lane slot when this fails.
+    /// a key-only target.
     async fn build_lane_client(&self, target: PeerTarget) -> Result<LaneClient, SdkError> {
         match target.address() {
             Some(address) => Ok(LaneClient::Direct(
@@ -486,7 +550,7 @@ impl Peer {
                     })?,
             )),
             None => {
-                let addresses = self.resolve_addresses(target.key()).await?;
+                let addresses = self.resolve_addresses(target.key(), true).await?;
                 let stack = self.stack.clone().ok_or(SdkError::Closed)?;
                 Ok(LaneClient::Attached(
                     AttachedClient::start(stack, self.address, target.key(), addresses).await?,
@@ -495,36 +559,10 @@ impl Peer {
         }
     }
 
-    /// Forgets a destination whose FIRST build failed before the lane
-    /// obtained a handle; otherwise the slot would stay registered forever
-    /// with no handle and no join, and failed dials to momentarily down
-    /// peers would exhaust [`MAX_PEERS`]. The removal is safe against
-    /// [`Peer::wait`]: `wait` walks `Lanes::order` through `self.next`, but
-    /// it takes `&mut self` and so cannot run concurrently with this
-    /// `connect(&self)`; the lane-map lock below is the only concurrent
-    /// reader of the maps. The lane is dropped from BOTH maps only when it
-    /// is provably unused: under the lane-map lock it has no installed
-    /// handle, no stored join, and exactly THREE strong holders — the
-    /// `by_key` entry, the `order` entry and this call's own clone. A
-    /// concurrent connect for the same key holds a fourth clone while it
-    /// waits on the lane's starting lock, so it keeps the lane and the slot
-    /// until its own failure. A lane whose build SUCCEEDED and later ended
-    /// is never forgotten here.
-    fn forget_failed_lane(&self, lane: &Arc<Lane>, key: PeerKey) {
-        let used = lane.current().is_some()
-            || lane.join.lock().expect("the peer lane join lock").is_some();
-        let mut lanes = self.lanes.lock().expect("the peer lane map lock");
-        if used || Arc::strong_count(lane) != 3 {
-            return;
-        }
-        lanes.by_key.remove(&key);
-        lanes
-            .order
-            .retain(|registered| !Arc::ptr_eq(registered, lane));
-    }
-
     /// Takes the next registered lane, if any; the index advances before the
     /// lane's join is awaited, so a resumed wait never reconciles it twice.
+    /// No removal can shift the index: removals happen in `connect` and
+    /// `forget`, which cannot overlap `wait` and, after a stop, claim nothing.
     fn advance(&mut self) -> Option<Arc<Lane>> {
         let lane = {
             let lanes = self.lanes.lock().expect("the peer lane map lock");
@@ -555,17 +593,13 @@ impl Peer {
     /// The number of successful lane builds for `key` (test oracle only).
     #[cfg(test)]
     pub(crate) fn lane_builds(&self, key: PeerKey) -> usize {
-        let lane = self
-            .lanes
+        // Read under the map lock: a clone would count as a holder of the lane.
+        self.lanes
             .lock()
             .expect("the peer lane map lock")
             .by_key
             .get(&key)
-            .cloned();
-        match lane {
-            Some(lane) => lane.builds.load(Ordering::SeqCst),
-            None => 0,
-        }
+            .map_or(0, |lane| lane.builds.load(Ordering::SeqCst))
     }
 
     /// Registers one destination without starting a Client (test oracle only).
@@ -575,11 +609,12 @@ impl Peer {
     }
 }
 
-/// The error of an open whose lane handle vanished: a stopping Peer answers
-/// [`SdkError::Closed`]; otherwise a Direct destination is reported down and
-/// a key-only destination stays [`SdkError::Closed`].
-fn unavailable_lane(stopping: bool, direct: bool) -> SdkError {
-    if !stopping && direct {
+/// The error of an open whose lane handle vanished: a lane `cut` by a stopping
+/// Peer or by `forget` answers [`SdkError::Closed`]; otherwise a Direct
+/// destination is reported down and a key-only destination stays
+/// [`SdkError::Closed`].
+fn unavailable_lane(cut: bool, direct: bool) -> SdkError {
+    if !cut && direct {
         SdkError::Peer(PeerError::PeerDown)
     } else {
         SdkError::Closed

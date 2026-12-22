@@ -28,7 +28,7 @@ fn loopback_of(address: SocketAddr) -> SocketAddr {
 }
 
 /// An owned loopback Mainline bootstrap and its IPv4 socket address.
-async fn bootstrap_loopback() -> (LoopbackPeer, SocketAddrV4) {
+pub(super) async fn bootstrap_loopback() -> (LoopbackPeer, SocketAddrV4) {
     let bootstrap = LoopbackPeer::bind().await;
     let SocketAddr::V4(address) = bootstrap.address else {
         unreachable!("the bootstrap fixture is IPv4 loopback");
@@ -38,7 +38,7 @@ async fn bootstrap_loopback() -> (LoopbackPeer, SocketAddrV4) {
 
 /// Serves `item` to one by-key connect and returns its outcome inside four times [`WAIT`]
 /// (the lookup, the candidate walk and the handshake have product bounds of 30, 20 and 10 s).
-async fn connect_by_key(
+pub(super) async fn connect_by_key(
     peer: &Peer,
     destination: PeerKey,
     bootstrap: &mut LoopbackPeer,
@@ -57,7 +57,7 @@ async fn connect_by_key(
 }
 
 /// Writes one request, finishes it and reads the full reply under [`WAIT`].
-async fn exchange(opened: OpenedStream, payload: &[u8]) -> Vec<u8> {
+pub(super) async fn exchange(opened: OpenedStream, payload: &[u8]) -> Vec<u8> {
     let mut stream = opened.into_stream();
     let io = async {
         stream.write_all(payload).await.expect("the request write");
