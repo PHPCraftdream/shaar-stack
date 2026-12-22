@@ -179,11 +179,7 @@ async fn the_first_success_ends_the_walk_after_the_failed_key_is_released() {
 #[tokio::test]
 async fn every_curable_error_releases_its_key_and_all_failures_return_in_order() {
     let tags: Vec<u8> = (1..=9).collect();
-    let replies: Vec<(u8, Reply)> = tags
-        .iter()
-        .copied()
-        .zip(CURABLE.map(Reply::Fail))
-        .collect();
+    let replies: Vec<(u8, Reply)> = tags.iter().copied().zip(CURABLE.map(Reply::Fail)).collect();
     let fake = Fake::new(&replies);
     let Err(WalkError::AllFailed(failed)) = run(&fake, &tags).await else {
         panic!("every key fails");
@@ -245,10 +241,7 @@ async fn a_failed_release_halts_the_walk() {
     assert_eq!(at, key(1));
     assert_eq!(cause.to_string(), panicked().to_string());
     assert_eq!(failed_keys(&failed), keys(&[1]));
-    assert_eq!(
-        fake.calls(),
-        [Call::Open(key(1)), Call::Release(key(1))]
-    );
+    assert_eq!(fake.calls(), [Call::Open(key(1)), Call::Release(key(1))]);
 }
 
 #[tokio::test]
@@ -291,8 +284,7 @@ async fn a_stop_sent_or_dropped_before_the_walk_makes_no_call() {
         } else {
             drop(stop_sender);
         }
-        let Err(WalkError::Cancelled { failed }) =
-            connect_contact(&fake, &keys(&[1]), stop).await
+        let Err(WalkError::Cancelled { failed }) = connect_contact(&fake, &keys(&[1]), stop).await
         else {
             panic!("a stopped walk is cancelled");
         };
@@ -306,24 +298,17 @@ async fn a_stop_during_a_release_opens_no_further_key() {
     let mut fake = Fake::new(&[(1, Reply::Fail(CURABLE[0])), (2, Reply::Answer)]);
     let (stop_sender, stop) = oneshot::channel();
     fake.on_release = Mutex::new(Some(stop_sender));
-    let Err(WalkError::Cancelled { failed }) =
-        connect_contact(&fake, &keys(&[1, 2]), stop).await
+    let Err(WalkError::Cancelled { failed }) = connect_contact(&fake, &keys(&[1, 2]), stop).await
     else {
         panic!("the stop cancels the walk");
     };
     assert_eq!(failed_keys(&failed), keys(&[1]));
-    assert_eq!(
-        fake.calls(),
-        [Call::Open(key(1)), Call::Release(key(1))]
-    );
+    assert_eq!(fake.calls(), [Call::Open(key(1)), Call::Release(key(1))]);
 }
 
 #[tokio::test]
 async fn no_key_is_dialed_twice_and_an_empty_order_dials_nothing() {
-    let fake = Fake::new(&[
-        (1, Reply::Fail(CURABLE[0])),
-        (2, Reply::Fail(CURABLE[1])),
-    ]);
+    let fake = Fake::new(&[(1, Reply::Fail(CURABLE[0])), (2, Reply::Fail(CURABLE[1]))]);
     let Err(WalkError::AllFailed(failed)) = run(&fake, &[1, 2, 1, 2, 1]).await else {
         panic!("both keys fail");
     };

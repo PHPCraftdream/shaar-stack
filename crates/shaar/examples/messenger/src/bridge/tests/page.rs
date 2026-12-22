@@ -252,7 +252,9 @@ fn the_page_sends_exactly_the_fields_of_the_bridge_commands() {
     // The one field a script adds after the literal.
     assert_eq!(added, ["before"]);
     let fields = members(&["address_id", "contact_id", "before"]);
-    accepted(&format!(r#"{{"id":"r1","cmd":"conversation_page"{fields}}}"#));
+    accepted(&format!(
+        r#"{{"id":"r1","cmd":"conversation_page"{fields}}}"#
+    ));
 }
 
 #[test]
