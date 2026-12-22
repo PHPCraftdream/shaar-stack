@@ -205,13 +205,13 @@ where
 pub(super) enum Evidence<T: Dialer> {
     /// The running task ended.
     Done(Done<T>),
-    /// The idle dialer holds a link for its next dial (leaf BDAY-6b).
+    /// The idle dialer is ready for a dial ahead of the schedule ([`Dialer::ready`]).
     Ready,
 }
 
-/// Evidence of the native side: the end of its task or, while it is idle and `ready_enabled`, a
-/// link its dialer holds. Pending otherwise. Cancel-safe: the state is untouched until the caller
-/// handles the result, and a ready link stays in the dialer.
+/// Evidence of the native side: the end of its task or, while it is idle and `ready_enabled`, its
+/// dialer being ready. Pending otherwise. Cancel-safe: the state is untouched until the caller
+/// handles the result, and what is ready stays in the dialer.
 pub(super) async fn evidence<T>(side: &mut Side<T>, ready_enabled: bool) -> Evidence<T>
 where
     T: Dialer + 'static,

@@ -1080,8 +1080,9 @@ and 3 s otherwise. The direct path has priority: the standby carries nothing unt
 an attempt that began with the answer of the lookup (the record's addresses, or none) has ended, or
 7 s have passed since the open began, so that the first open still ends within 10 s where the path
 is blocked, also while the DHT cannot be reached at all. Until then the standby is dialed only
-while a session slot stays free beside it for the native attempt. A record that arrives later serves
-the later attempts, and the native path takes over as above. An open that no path answered before
+while a session slot stays free beside it for the native attempt. A record that arrives after an
+attempt made without it is dialed at once, not after the retry pause, and the native path takes over
+as above. An open that no path answered before
 the lookup has answered waits for it and, with addresses, dials once more; a denial or a full pool
 is answered at once. A lookup that finds no record (`NotFound`) or ends
 without an answer (`LookupFailed`) does not fail a dial that the standby serves: while its native
@@ -1091,6 +1092,11 @@ a lane ends without a route, the lane goes: the open answers `PeerError::NotFoun
 `PeerError::LookupFailed` as the lookup did (a denial or a full pool stays what it is), the
 destination place is free again and the next open looks the record up anew. Without the standby the
 dial waits for its lookup and the two errors come from it.
+
+**Known limit: several first dials at once.** A Peer runs one record lookup at a time, while the 7 s
+of each lane run from its own first open. A destination whose lookup waits for the turn can therefore
+stand by over Yggdrasil although a direct path exists; its later opens go native once its record has
+arrived and the direct path is up.
 
 That leg has no birthday trial or relay negotiation; its dial and open
 failures stay `SdkError::Forward(..)`: a denial is `ForwardError::AccessDenied` and a full pool

@@ -55,9 +55,10 @@ pub(crate) trait Dialer {
     /// `deadline`; a link completed after the deadline is closed, not returned.
     async fn dial(&mut self, deadline: Instant) -> Result<Self::Link, DialError>;
 
-    /// Resolves when a link is ready for the next dial without a search (leaf BDAY-6b). The
+    /// Resolves when the next dial has ahead of the schedule what it needs: a link held for it
+    /// (leaf BDAY-6b), or a lane's record that arrived after a dial without it (PDN-3). The
     /// default never resolves: a dialer with no such source is only dialed on the schedule.
-    /// cancel-safe: yes — a ready link stays in the dialer, dropping the future loses nothing.
+    /// cancel-safe: yes — what is ready stays in the dialer, dropping the future loses nothing.
     async fn ready(&mut self) {
         std::future::pending::<()>().await;
     }

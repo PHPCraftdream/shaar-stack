@@ -23,7 +23,7 @@ type RouteId = Option<(PathKind, u64)>;
 /// What ended one wait.
 enum Wake<D: Dialer, F: Dialer> {
     Native(Done<D>),
-    /// The idle native dialer holds a link for the next dial (leaf BDAY-6b).
+    /// The idle native dialer is ready for a dial ahead of the schedule ([`Dialer::ready`]).
     Ready,
     Fallback(Done<F>),
     Time,

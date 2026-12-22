@@ -192,6 +192,33 @@ impl AttachedClient {
 }
 
 #[cfg(test)]
+impl AttachedClient {
+    /// A client whose role answers every open with `refusal` and dials nothing.
+    pub(super) async fn refusing(refusal: ForwardError) -> Self {
+        let (opener, mut requests) = mpsc::channel::<OpenReply>(OPEN_QUEUE);
+        let role = move |stop: runtime::Stop, mut ready: Ready<()>| {
+            ready.announce(Ok(()));
+            async move {
+                let answer = async {
+                    while let Some(reply) = requests.recv().await {
+                        let _ = reply.send(Err(refusal));
+                    }
+                };
+                tokio::select! {
+                    () = stop.wait() => {}
+                    () = answer => {}
+                }
+                Ok(())
+            }
+        };
+        let running = runtime::spawn("shaar-refusing-client", None, role)
+            .await
+            .expect("the scripted role starts");
+        Self { opener, running }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
