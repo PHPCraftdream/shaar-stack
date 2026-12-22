@@ -13,8 +13,8 @@ use shaar::{Contact as SdkContact, ContactState, PeerKey};
 
 use super::DisplayName;
 use super::state::{
-    AddressId, AddressSnapshot, Command, MAX_ADDRESSES, Model, ModelError, SNAPSHOT_VERSION,
-    Snapshot, ensure,
+    AddressId, AddressSnapshot, Command, MAX_ADDRESSES, MAX_CUT_MARKS, Model, ModelError,
+    SNAPSHOT_VERSION, Snapshot, ensure,
 };
 
 /// Keys one contact may hold unless the model's key limit is set otherwise.
@@ -475,6 +475,26 @@ impl Model {
         })
     }
 
+    /// The planner input that begins the offer to a redirecting contact again, for the
+    /// current key it has now: it is listed as active, else the planner refuses it as busy.
+    pub fn reoffer_input(&self, contact: ContactId) -> Result<RotationInput, ModelError> {
+        let Some(found) = self.contact(contact) else {
+            return Err(ModelError::UnknownContact(contact));
+        };
+        ensure(
+            found.phase() == ContactPhase::Redirecting,
+            ModelError::PhaseConflict(contact),
+        )?;
+        let mut input = self.rotation_input(found.address(), &[contact])?;
+        let key = found.keys().current();
+        for listed in &mut input.contacts {
+            if listed.key == key {
+                listed.state = ContactState::Active;
+            }
+        }
+        Ok(input)
+    }
+
     /// Restores one contact from a snapshot through the same rules as the commands.
     pub(crate) fn restore_contact(&mut self, contact: ContactSnapshot) -> Result<(), ModelError> {
         let Some((first, rest)) = contact.keys.split_first() else {
@@ -576,6 +596,14 @@ impl Model {
                 ModelError::Invariant("a non-active contact must be accepted"),
             )?;
         }
+        ensure(
+            self.cuts().count() <= MAX_CUT_MARKS,
+            ModelError::Invariant("cut mark count exceeds the bound"),
+        )?;
+        ensure(
+            self.cuts().all(|mark| self.address(mark.address).is_some()),
+            ModelError::Invariant("a cut mark names a missing address"),
+        )?;
         Ok(())
     }
 
@@ -601,6 +629,8 @@ impl Model {
             key_limit: self.key_limit(),
             addresses,
             contacts,
+            cuts: self.cuts().collect(),
+            rotations_expected: self.expects_rotations(),
         }
     }
 
@@ -632,6 +662,13 @@ impl Model {
         }
         for contact in snapshot.contacts {
             model.restore_contact(contact)?;
+        }
+        // After the contacts, so that restoring their keys marks nothing by itself.
+        for mark in snapshot.cuts {
+            model.restore_cut(mark)?;
+        }
+        if snapshot.rotations_expected {
+            model.apply(Command::ExpectRotations)?;
         }
         model.check()?;
         Ok(model)

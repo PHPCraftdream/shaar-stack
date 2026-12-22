@@ -15,7 +15,8 @@ use crate::core::contacts::{
 };
 use crate::core::proto::{MessageId, MessageText, TEXT_MAX_BYTES};
 use crate::core::state::{
-    AddressId, AddressSnapshot, Command, Model, RunState, SNAPSHOT_VERSION, Snapshot,
+    AddressId, AddressSnapshot, Command, CutMark, CutState, Model, RunState, SNAPSHOT_VERSION,
+    Snapshot,
 };
 use crate::runtime::data::{
     DeliveryState, Entry, History, HistoryError, Journal, MAX_HISTORY_BYTES,
@@ -158,7 +159,7 @@ fn command(rng: &mut Rng, keys: &[PeerKey]) -> Command {
     let contact = ContactId::new(1 + rng.below(6));
     let held = keys[4 + rng.below(8) as usize];
     let new_name = name(rng.pick(&NAMES));
-    match rng.below(16) {
+    match rng.below(19) {
         0 | 1 => {
             let own = rng.below(4);
             Command::AddAddress {
@@ -200,6 +201,9 @@ fn command(rng: &mut Rng, keys: &[PeerKey]) -> Command {
             wanted: rng.pick(&[RunState::Running, RunState::Paused, RunState::Stopped]),
         },
         14 => Command::BeginRedirect { contact },
+        15 => Command::CutKey { address, key: held },
+        16 => Command::LetBack { address, key: held },
+        17 => Command::ExpectRotations,
         _ => Command::CancelRedirect { contact },
     }
 }
@@ -449,7 +453,58 @@ fn model(addresses: Vec<AddressSnapshot>, contacts: Vec<ContactSnapshot>) -> Sna
         key_limit: 16,
         addresses,
         contacts,
+        cuts: Vec::new(),
+        rotations_expected: false,
     }
+}
+
+#[test]
+fn cut_marks_and_the_journal_flag_are_written_as_differences_and_replay() {
+    let mark = |address, number, state| CutMark {
+        address: AddressId::new(address),
+        key: key(number),
+        state,
+    };
+    // Marks stand ascending by key, then address.
+    let marked = |mut cuts: Vec<CutMark>, expected| {
+        cuts.sort_unstable_by_key(|mark| (mark.key, mark.address));
+        let addresses = vec![address(1, "addr-a"), address(2, "addr-b")];
+        Snapshot {
+            cuts,
+            rotations_expected: expected,
+            ..model(addresses, Vec::new())
+        }
+    };
+    let cut = vec![
+        mark(1, 5, CutState::Cut),
+        mark(2, 5, CutState::Cut),
+        mark(1, 6, CutState::LetBack),
+    ];
+    let mut log = Log::new();
+    let mut same = |snapshot: Snapshot| {
+        log.append(vec![Record::Model(snapshot.clone())]);
+        assert!(log.replay().saved().model == Some(snapshot.clone()));
+        // And from the parts of a new snapshot.
+        log.compact();
+        assert!(log.replay().saved().model == Some(snapshot));
+    };
+    same(marked(Vec::new(), false));
+    same(marked(cut.clone(), true));
+    // A changed state and a removed mark.
+    let mut left = cut.clone();
+    left.remove(1);
+    left[0].state = CutState::LetBack;
+    same(marked(left, true));
+    same(marked(Vec::new(), true));
+
+    let mut mirror = Mirror::default();
+    let first = vec![Record::Model(marked(cut.clone(), true))];
+    assert!(mirror.append(first).is_ok());
+    let unchanged = vec![Record::Model(marked(cut.clone(), true))];
+    assert!(mirror.append(unchanged).unwrap().is_empty());
+    let lifted = vec![Record::Model(marked(cut[..2].to_vec(), true))];
+    let changes = mirror.append(lifted).unwrap();
+    assert!(!changes.is_empty() && changes.removes());
 }
 
 #[test]

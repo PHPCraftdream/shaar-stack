@@ -5,12 +5,14 @@
 //! mutating anything, so a refused command leaves the model unchanged. The invariant check
 //! and the snapshot conversion live in the contact module. A snapshot carries public keys
 //! and key-store labels only, never a seed. The command and change sets live in `command`,
-//! the refusals in `error`.
+//! the refusals in `error`, the cut marks in `cuts`.
 
 mod command;
+mod cuts;
 mod error;
 
 pub use command::{Change, Command};
+pub use cuts::{CutMark, CutState, MAX_CUT_MARKS};
 pub use error::ModelError;
 pub(crate) use error::ensure;
 
@@ -116,6 +118,8 @@ pub struct Model {
     addresses: BTreeMap<AddressId, Address>,
     contacts: BTreeMap<ContactId, Contact>,
     key_limit: usize,
+    cuts: BTreeMap<cuts::CutPlace, CutState>,
+    rotations_expected: bool,
 }
 
 impl Model {
@@ -125,6 +129,8 @@ impl Model {
             addresses: BTreeMap::new(),
             contacts: BTreeMap::new(),
             key_limit: DEFAULT_KEY_LIMIT,
+            cuts: BTreeMap::new(),
+            rotations_expected: false,
         }
     }
 
@@ -252,6 +258,7 @@ impl Model {
                     changes.push(Change::ContactRemoved { contact });
                 }
                 self.addresses.remove(&address);
+                self.cuts.retain(|&(_, from), _| from != address);
                 changes.push(Change::AddressRemoved { address });
                 Ok(changes)
             }
@@ -325,10 +332,6 @@ impl Model {
             }
             Command::AddKey { contact, key } => {
                 let found = self.contact_ref(contact)?;
-                ensure(
-                    found.phase() == ContactPhase::Active,
-                    ModelError::PhaseConflict(contact),
-                )?;
                 ensure(!self.is_own_key(key), ModelError::OwnKey)?;
                 let address = found.address();
                 let repeated = self.contacts.values().any(|other| {
@@ -338,16 +341,34 @@ impl Model {
                 });
                 ensure(!repeated, ModelError::DuplicateKey)?;
                 let limit = self.key_limit;
+                let cut = self.following(self.contact_ref(contact)?.keys().keys(), key);
+                self.room_for(&cut)?;
                 self.contact_mut(contact)?.keys_mut().add(key, limit)?;
+                self.mark(cut, CutState::Cut)?;
                 Ok(vec![Change::ContactKeyAdded { contact, key }])
             }
             Command::RemoveKey { contact, key } => {
-                ensure(
-                    self.contact_ref(contact)?.phase() == ContactPhase::Active,
-                    ModelError::PhaseConflict(contact),
-                )?;
                 self.contact_mut(contact)?.keys_mut().remove(key)?;
                 Ok(vec![Change::ContactKeyRemoved { contact, key }])
+            }
+            Command::CutKey { address, key } => {
+                self.address_mut(address)?;
+                let changed = self.mark(self.covered(address, key), CutState::Cut)?;
+                let change = Change::CutMarked { address };
+                Ok(changed.then_some(change).into_iter().collect())
+            }
+            Command::LetBack { address, key } => {
+                self.address_mut(address)?;
+                let changed = self.mark(self.covered(address, key), CutState::LetBack)?;
+                let change = Change::CutLifted { address };
+                Ok(changed.then_some(change).into_iter().collect())
+            }
+            Command::ExpectRotations => {
+                if self.rotations_expected {
+                    return Ok(Vec::new());
+                }
+                self.rotations_expected = true;
+                Ok(vec![Change::RotationsExpected])
             }
             Command::SetKeyLimit { limit } => {
                 ensure(
@@ -368,10 +389,6 @@ impl Model {
             }
             Command::SetCurrentKey { contact, key } => {
                 let found = self.contact_ref(contact)?;
-                ensure(
-                    found.phase() == ContactPhase::Active,
-                    ModelError::PhaseConflict(contact),
-                )?;
                 ensure(found.keys().contains(key), ModelError::UnknownKey)?;
                 if found.keys().current() == key {
                     return Ok(Vec::new());
@@ -467,4 +484,8 @@ pub struct Snapshot {
     pub addresses: Vec<AddressSnapshot>,
     /// Every contact, in ascending id order.
     pub contacts: Vec<ContactSnapshot>,
+    /// Every cut mark, ascending by key and then address.
+    pub cuts: Vec<CutMark>,
+    /// Whether a rotation journal was ever begun.
+    pub rotations_expected: bool,
 }

@@ -55,12 +55,24 @@ pub enum Command {
         contact: ContactId,
         trust: TrustState,
     },
-    /// Adds a non-current public key to an active contact.
+    /// Adds a non-current public key to a contact, also while it is redirected: it may
+    /// change its own key then. The cut marks of the contact's keys follow to the new key,
+    /// and the command is refused when they do not fit.
     AddKey { contact: ContactId, key: PeerKey },
-    /// Makes one of an active contact's keys the current one.
+    /// Makes one of a contact's keys the current one, in any phase.
     SetCurrentKey { contact: ContactId, key: PeerKey },
-    /// Removes a non-current public key from an active contact.
+    /// Removes a non-current public key from a contact, in any phase: a full key set
+    /// must make room for a new key.
     RemoveKey { contact: ContactId, key: PeerKey },
+    /// Cuts `key`, and every key of the records holding it, from an address. Made durable
+    /// before the `Rotator` is asked to cut. A contact need not be on the address.
+    CutKey { address: AddressId, key: PeerKey },
+    /// Lets a cut contact back on an address, also against a cut that the rotation journal
+    /// still records.
+    LetBack { address: AddressId, key: PeerKey },
+    /// Records that a rotation journal exists from now on. Made durable before the first
+    /// rotation is begun.
+    ExpectRotations,
     /// Sets how many keys one contact may hold: 1 to
     /// [`MAX_KEYS_PER_CONTACT`](crate::core::contacts::MAX_KEYS_PER_CONTACT), never below
     /// the keys a contact already holds.
@@ -112,6 +124,12 @@ pub enum Change {
     ContactCurrentKey { contact: ContactId, key: PeerKey },
     /// A non-current key was removed from a contact.
     ContactKeyRemoved { contact: ContactId, key: PeerKey },
+    /// Keys were cut from an address.
+    CutMarked { address: AddressId },
+    /// Cut keys were let back on an address.
+    CutLifted { address: AddressId },
+    /// A rotation journal is expected from now on.
+    RotationsExpected,
     /// The key limit of the model changed.
     KeyLimit { limit: usize },
     /// A contact entered another rotation phase on its address.

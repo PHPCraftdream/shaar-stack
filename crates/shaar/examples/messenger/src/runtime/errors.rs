@@ -16,6 +16,7 @@ impl From<&ModelError> for ErrorCode {
         match error {
             ModelError::TooManyAddresses
             | ModelError::TooManyContacts
+            | ModelError::TooManyCutMarks
             | ModelError::TooManyKeys => Self::LimitExceeded,
             ModelError::UnknownAddress(_) => Self::UnknownAddress,
             ModelError::UnknownContact(_) | ModelError::ContactNotOnAddress { .. } => {
@@ -133,6 +134,7 @@ mod tests {
             (ModelError::TooManyAddresses, ErrorCode::LimitExceeded),
             (ModelError::TooManyContacts, ErrorCode::LimitExceeded),
             (ModelError::TooManyKeys, ErrorCode::LimitExceeded),
+            (ModelError::TooManyCutMarks, ErrorCode::LimitExceeded),
             (
                 ModelError::UnknownAddress(address),
                 ErrorCode::UnknownAddress,

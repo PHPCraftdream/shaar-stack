@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::mem;
 
+use shaar::PeerKey;
 use zeroize::Zeroizing;
 
 use super::codec::{self, Block, Counts, Op, Wiped};
@@ -12,7 +13,9 @@ use crate::core::contacts::{
     ContactId, ContactSnapshot, ConversationId, KeyLabel, MAX_CONTACTS_PER_ADDRESS,
     MAX_KEYS_PER_CONTACT,
 };
-use crate::core::state::{AddressId, AddressSnapshot, MAX_ADDRESSES, Snapshot};
+use crate::core::state::{
+    AddressId, AddressSnapshot, CutMark, MAX_ADDRESSES, MAX_CUT_MARKS, Snapshot,
+};
 use crate::runtime::data::{History, Record, Saved};
 
 /// Most contacts of a saved model.
@@ -28,18 +31,23 @@ pub(super) enum Change {
     AddressRemove(AddressId),
     ContactPut(ContactSnapshot),
     ContactRemove(ContactId),
+    CutPut(CutMark),
+    CutRemove(AddressId, PeerKey),
+    /// Whether a rotation journal is expected.
+    RotationsExpected(bool),
     RemovedKey(KeyLabel),
     /// Any record but a model.
     History(Record),
 }
 
 impl Change {
-    /// Whether it removes an address, a contact, a conversation or a key label.
+    /// Whether it removes an address, a contact, a cut mark, a conversation or a key label.
     pub(super) fn removes(&self) -> bool {
         matches!(
             self,
             Self::AddressRemove(_)
                 | Self::ContactRemove(_)
+                | Self::CutRemove(..)
                 | Self::RemovedKey(_)
                 | Self::History(Record::Dropped(_))
         )
@@ -52,6 +60,8 @@ impl Change {
             Self::KeyLimit { .. }
                 | Self::AddressPut(_)
                 | Self::ContactPut(_)
+                | Self::CutPut(_)
+                | Self::RotationsExpected(_)
                 | Self::RemovedKey(_)
                 | Self::History(Record::Appended(..))
         )
@@ -72,7 +82,7 @@ impl Changes {
         self.count == 0
     }
 
-    /// Whether it removed an address, a contact, a conversation or a key label.
+    /// Whether it removed an address, a contact, a cut mark, a conversation or a key label.
     pub fn removes(&self) -> bool {
         self.removes
     }
@@ -107,6 +117,8 @@ struct Model {
     key_limit: usize,
     addresses: BTreeMap<AddressId, AddressSnapshot>,
     contacts: BTreeMap<ContactId, ContactSnapshot>,
+    cuts: BTreeMap<(PeerKey, AddressId), CutMark>,
+    rotations_expected: bool,
 }
 
 impl Model {
@@ -122,6 +134,8 @@ impl Model {
             key_limit: self.key_limit,
             addresses: self.addresses.values().cloned().collect(),
             contacts: self.contacts.values().cloned().collect(),
+            cuts: self.cuts.values().copied().collect(),
+            rotations_expected: self.rotations_expected,
         }
     }
 }
@@ -188,6 +202,7 @@ impl Mirror {
     fn difference(&self, new: Snapshot) -> Result<Vec<Change>, CodecError> {
         if new.addresses.len() > MAX_ADDRESSES
             || new.contacts.len() > MAX_CONTACTS
+            || new.cuts.len() > MAX_CUT_MARKS
             || new.key_limit > MAX_KEYS_PER_CONTACT
             || new
                 .contacts
@@ -199,6 +214,7 @@ impl Mirror {
         // The merge walk needs both sides ascending by id.
         if !new.addresses.is_sorted_by(|a, b| a.id < b.id)
             || !new.contacts.is_sorted_by(|a, b| a.id < b.id)
+            || !new.cuts.is_sorted_by(|a, b| cut_place(a) < cut_place(b))
         {
             return Err(CodecError::Refused);
         }
@@ -219,10 +235,17 @@ impl Mirror {
         }
         let (gone_addresses, addresses) = merge(old.map(|m| &m.addresses), new.addresses, |a| a.id);
         let (gone_contacts, contacts) = merge(old.map(|m| &m.contacts), new.contacts, |c| c.id);
+        let (gone_cuts, cuts) = merge(old.map(|m| &m.cuts), new.cuts, cut_place);
         changes.extend(gone_addresses.into_iter().map(Change::AddressRemove));
         changes.extend(gone_contacts.into_iter().map(Change::ContactRemove));
+        let gone_cuts = gone_cuts.into_iter();
+        changes.extend(gone_cuts.map(|(key, address)| Change::CutRemove(address, key)));
         changes.extend(addresses.into_iter().map(Change::AddressPut));
         changes.extend(contacts.into_iter().map(Change::ContactPut));
+        changes.extend(cuts.into_iter().map(Change::CutPut));
+        if old.is_some_and(|m| m.rotations_expected) != new.rotations_expected {
+            changes.push(Change::RotationsExpected(new.rotations_expected));
+        }
         changes.extend(removed_keys.into_iter().map(Change::RemovedKey));
         Ok(changes)
     }
@@ -262,6 +285,25 @@ impl Mirror {
                 let model = self.model.as_mut().ok_or(CodecError::Refused)?;
                 model.contacts.remove(&id).ok_or(CodecError::Refused)?;
             }
+            Change::CutPut(mark) => {
+                let model = self.model.as_mut().ok_or(CodecError::Refused)?;
+                let place = cut_place(&mark);
+                if model.cuts.len() >= MAX_CUT_MARKS && !model.cuts.contains_key(&place) {
+                    return Err(CodecError::TooLarge);
+                }
+                model.cuts.insert(place, mark);
+            }
+            Change::CutRemove(address, key) => {
+                let model = self.model.as_mut().ok_or(CodecError::Refused)?;
+                model
+                    .cuts
+                    .remove(&(key, address))
+                    .ok_or(CodecError::Refused)?;
+            }
+            Change::RotationsExpected(expected) => {
+                let model = self.model.as_mut().ok_or(CodecError::Refused)?;
+                model.rotations_expected = expected;
+            }
             Change::RemovedKey(label) => {
                 if self.model.as_ref().is_some_and(|model| model.names(&label)) {
                     return Err(CodecError::Refused);
@@ -291,6 +333,8 @@ impl Mirror {
             model: model.is_some(),
             addresses: model.map_or(0, |m| m.addresses.len()),
             contacts: model.map_or(0, |m| m.contacts.len()),
+            cuts: model.map_or(0, |m| m.cuts.len()),
+            rotations_expected: model.is_some_and(|m| m.rotations_expected),
             removed_keys: self.removed_keys.len(),
             messages: self
                 .history
@@ -320,6 +364,12 @@ impl Mirror {
             for contact in model.contacts.values() {
                 cutter.push(&Op::contact(contact))?;
             }
+            for &mark in model.cuts.values() {
+                cutter.push(&Op::cut(mark))?;
+            }
+            if model.rotations_expected {
+                cutter.push(&Op::RotationsExpected(true))?;
+            }
         }
         for label in &self.removed_keys {
             cutter.push(&Op::removed_key(label))?;
@@ -337,6 +387,11 @@ impl Mirror {
         self.forgotten.clear();
         Ok(())
     }
+}
+
+/// A mark's id, in the order of a snapshot.
+fn cut_place(mark: &CutMark) -> (PeerKey, AddressId) {
+    (mark.key, mark.address)
 }
 
 fn find(labels: &[KeyLabel], label: &KeyLabel) -> Result<usize, usize> {
