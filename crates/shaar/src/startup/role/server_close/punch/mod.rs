@@ -8,7 +8,7 @@
 
 mod desk;
 
-pub(super) use desk::DeskHandle;
+pub(in crate::startup) use desk::{DeskClaim, DeskHandle, DeskLink};
 
 use std::net::{SocketAddr, SocketAddrV4};
 use std::pin::Pin;
@@ -19,7 +19,7 @@ use futures::{StreamExt, stream::FuturesUnordered};
 use iroh_base::PublicKey;
 use tokio::sync::mpsc;
 
-use super::spray::{Ground, Real, Spray};
+use super::spray::{Ground, Memory, Pace, Real, Spray};
 use crate::identity::Identity;
 use crate::network::observe::SinkContext;
 use crate::network::signaling::punch::{
@@ -301,8 +301,13 @@ fn spawn_responder(
     allowlist: &crate::network::Allowlist,
     sink: Option<HitSink>,
 ) {
-    // No bridge: nothing to answer offers over.
+    // A composition with a desk retained its bridge.
+    let Some(desk) = parts.desk.clone() else {
+        return;
+    };
     let Some(bridge) = parts.resources.ygg_bridge() else {
+        // Closing: no owner will run, so claims end now.
+        desk.stop();
         return;
     };
     let local = parts
@@ -321,7 +326,6 @@ fn spawn_responder(
         .expect("server holds the native endpoint while live")
         .probe_handle();
     let burst = move |batch| probe_batch(probes.clone(), batch);
-    let desk = parts.desk.clone();
     let members = allowlist.clone();
     let context = SinkContext::capture();
     let task = tokio::spawn(context.wrap_gated(
@@ -374,7 +378,8 @@ pub(super) async fn drive_links<L, P>(
     drive_workers(channels, provider, members, ground, burst).await;
 }
 
-/// The responder of one peer, with its link and its trial gated by `members`.
+/// The responder of one peer, with its link and its trial gated by `members`; it
+/// goes on from `memory`.
 fn responder<L, P, G>(
     peer: [u8; 32],
     provider: P,
@@ -382,6 +387,7 @@ fn responder<L, P, G>(
     link: L,
     ground: G,
     members: &Allowlist,
+    memory: Memory,
 ) -> impl std::future::Future<Output = ()> + use<L, P, G>
 where
     L: PunchLink + Send + Sync,
@@ -393,7 +399,10 @@ where
         provider,
         batches,
         Gated::new(link, members.clone(), peer),
-        Some(Spray::new(Gated::new(ground, members.clone(), peer))),
+        Some(Spray::recalling(
+            Gated::new(ground, members.clone(), peer),
+            memory,
+        )),
     )
 }
 
@@ -432,6 +441,7 @@ pub(super) async fn drive_workers<L, P, G, F, Fut>(
                 channel,
                 ground(key),
                 &members,
+                Memory::default(),
             ))
                 as Pin<Box<dyn std::future::Future<Output = ()> + Send>>)
         })
@@ -488,16 +498,9 @@ pub(super) async fn serve_peer_with<L, P, G>(
     P: Fn() -> Vec<SocketAddr> + Send,
     G: Ground,
 {
-    let mut last_epoch: Option<u32> = None;
-    // Per-peer burst rate limit (Finding 1a), on the tokio (pausable)
-    // monotonic clock.
-    let mut last_batch: Option<tokio::time::Instant> = None;
-    // Walk budget of this peer (leaf BURST-1): a walk of the next slice of the
-    // peer's port set costs megabytes of uplink, so it runs once per
-    // `punch::WALK_MIN_INTERVAL` and at most
-    // `punch::WALKS_PER_RUN` times; the bursts in between probe the offered candidates only.
-    let mut walks: u32 = 0;
-    let mut last_walk: Option<tokio::time::Instant> = None;
+    // The burst and walk state of this peer: the trial's memory, so that a key
+    // linked again goes on from it.
+    let memory = spray.as_ref().map(Spray::memory).unwrap_or_default();
     loop {
         let Some(raw) = channel.recv_raw().await else {
             // Link died: this peer's punching is disabled.
@@ -544,37 +547,61 @@ pub(super) async fn serve_peer_with<L, P, G>(
             }
             Err(SendError::Closed) => return,
         }
-        // One burst per peer per `punch::BURST_MIN_INTERVAL`; a full channel
-        // skips the batch. Special-range offers start no batch (nothing safe
-        // to probe), but they still reset the epoch tracking via the guard
-        // above.
-        if last_epoch != Some(offer.epoch)
-            && !batch_candidates.is_empty()
-            && last_batch.is_none_or(|started| started.elapsed() >= punch::BURST_MIN_INTERVAL)
-        {
-            // Stamp BEFORE the handover: at most one burst per interval per
-            // peer, even when the channel is full and the batch is skipped.
-            let now = tokio::time::Instant::now();
-            last_batch = Some(now);
-            last_epoch = Some(offer.epoch);
-            // Number 0 walks nothing; like the stamp above, a walk slot is spent at the handover.
-            let walk = walks < punch::WALKS_PER_RUN
-                && last_walk.is_none_or(|at| at.elapsed() >= punch::WALK_MIN_INTERVAL);
-            if walk {
-                walks += 1;
-                last_walk = Some(now);
-            }
-            let _ = batches.try_send(OfferBatch {
-                peer,
-                candidates: batch_candidates,
-                burst: if walk { walks } else { 0 },
-            });
-        } else if last_epoch != Some(offer.epoch) {
-            // Suppressed burst: still track the epoch so retries of the same
-            // epoch stay suppressed.
-            last_epoch = Some(offer.epoch);
-        }
+        hand_over(
+            &mut memory.lock().pace,
+            peer,
+            offer.epoch,
+            batch_candidates,
+            &batches,
+        );
     }
+}
+
+/// One burst per peer per [`punch::BURST_MIN_INTERVAL`] (Finding 1a); a full
+/// channel skips the batch. Special-range offers start no batch (nothing safe to
+/// probe), but they still reset the epoch tracking. Walk budget (leaf BURST-1): a
+/// walk of the next slice of the peer's port set costs megabytes of uplink, so it
+/// runs once per [`punch::WALK_MIN_INTERVAL`] and at most
+/// [`punch::WALKS_PER_RUN`] times; the bursts in between probe the offered
+/// candidates only.
+fn hand_over(
+    pace: &mut Pace,
+    peer: [u8; 32],
+    epoch: u32,
+    candidates: Vec<SocketAddr>,
+    batches: &mpsc::Sender<OfferBatch>,
+) {
+    if pace.last_epoch == Some(epoch) {
+        // The retries of one epoch start one burst only.
+        return;
+    }
+    // The tokio (pausable) monotonic clock.
+    let early = pace
+        .last_batch
+        .is_some_and(|started| started.elapsed() < punch::BURST_MIN_INTERVAL);
+    // A suppressed burst still tracks the epoch.
+    pace.last_epoch = Some(epoch);
+    if candidates.is_empty() || early {
+        return;
+    }
+    // Stamp BEFORE the handover: at most one burst per interval per peer, even
+    // when the channel is full and the batch is skipped.
+    let now = tokio::time::Instant::now();
+    pace.last_batch = Some(now);
+    // Number 0 walks nothing; like the stamp above, a walk slot is spent here.
+    let walk = pace.walks < punch::WALKS_PER_RUN
+        && pace
+            .last_walk
+            .is_none_or(|at| at.elapsed() >= punch::WALK_MIN_INTERVAL);
+    if walk {
+        pace.walks += 1;
+        pace.last_walk = Some(now);
+    }
+    let _ = batches.try_send(OfferBatch {
+        peer,
+        candidates,
+        burst: if walk { pace.walks } else { 0 },
+    });
 }
 
 /// Consumes bounded probe batches and runs at most

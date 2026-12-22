@@ -188,7 +188,7 @@ fn offers_go_to_the_responder_and_answers_to_the_claim() {
 }
 
 #[test]
-fn the_book_keeps_the_dial_state_over_links_and_drops_the_least_used() {
+fn the_book_keeps_the_state_of_a_key_over_links_and_never_drops_a_claimed_one() {
     let desk = DeskHandle::default();
     let claim = desk.claim(key(100));
     let link = claim.link();
@@ -203,7 +203,13 @@ fn the_book_keeps_the_dial_state_over_links_and_drops_the_least_used() {
     for tag in 0..64 {
         desk.claim(key(200 + tag)).link().next_epoch();
     }
-    assert_eq!(link.next_epoch(), 1, "64 later keys pushed it out");
+    assert_eq!(link.next_epoch(), 3, "a claimed key keeps its page");
+    // Released, it goes as the least used one.
+    drop((link, claim));
+    for tag in 0..64 {
+        desk.claim(key(300 + tag)).link().next_epoch();
+    }
+    assert_eq!(desk.claim(key(100)).link().next_epoch(), 1);
 }
 
 #[tokio::test]
@@ -341,6 +347,15 @@ async fn an_answer_reaches_the_claim_and_a_refused_key_gets_no_answer() {
             got.kind == Kind::Answer && got.epoch == 1
         })
         .await;
+        // The responder paces its bursts in the page of the key.
+        timeout(BUDGET, async {
+            let peer = *peer_key.as_bytes();
+            while desk.page(peer, |page| page.memory.lock().pace.last_epoch) != Some(1) {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the responder uses the memory of the page");
         let kinds = answer_claim(&channel, &message(Kind::Answer, 7), &mut link).await;
         assert!(kinds.iter().all(|kind| *kind == Kind::Answer));
 
@@ -377,4 +392,98 @@ async fn an_answer_reaches_the_claim_and_a_refused_key_gets_no_answer() {
     })
     .await
     .expect("the desk exchange finishes");
+}
+
+async fn wait_failures(desk: &DeskHandle, at_least: usize) {
+    timeout(Duration::from_secs(120), async {
+        while desk.failures() < at_least {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the registration fails that often");
+}
+
+#[tokio::test]
+async fn an_abort_before_the_first_poll_closes_the_claim_queues() {
+    let server = lone_bridge(5).await;
+    let desk = DeskHandle::default();
+    let claim = desk.claim(key(31));
+    let mut link = claim.link();
+    let owner = tokio::spawn(desk.clone().run(
+        Arc::clone(&server),
+        Allowlist::default(),
+        provider,
+        |_| NoTrial,
+        |_| std::future::ready(()),
+    ));
+    // Nothing yields between the spawn and the abort: the task is never polled.
+    owner.abort();
+    assert!(owner.await.is_err());
+    let received = timeout(BUDGET, link.recv_raw()).await;
+    assert_eq!(received.expect("the queue closes"), None);
+    assert_eq!(link.send_raw(b"late", BUDGET).await, Err(SendError::Closed));
+    server.close().await.expect("the bridge closes");
+}
+
+#[tokio::test]
+async fn a_place_whose_registration_failed_is_tried_again_on_time() {
+    let server = lone_bridge(6).await;
+    let linked = *key(32).as_bytes();
+    let held = PunchChannel::open(&server, linked)
+        .await
+        .expect("the capability is taken first");
+    let members = Allowlist::new(&[key(32)]).expect("list builds");
+    let (desk, owner) = start_desk(&server, members);
+    wait_failures(&desk, 1).await;
+    drop(held);
+    wait_linked(&desk, &[linked]).await;
+    stop(owner, &server).await;
+}
+
+#[tokio::test]
+async fn timed_retries_end_and_a_new_dialer_link_retries_once_more() {
+    let server = lone_bridge(7).await;
+    let linked = *key(33).as_bytes();
+    let held = PunchChannel::open(&server, linked)
+        .await
+        .expect("the capability is taken first");
+    // The waits between the retries pass without being slept.
+    tokio::time::pause();
+    let (desk, owner) = start_desk(&server, Allowlist::default());
+    let claim = desk.claim(key(33));
+    // The first attempt and every timed retry fail; the claim may add one more.
+    wait_failures(&desk, 1 + RETRIES as usize).await;
+    sleep(Duration::from_secs(300)).await;
+    let attempts = desk.failures();
+    assert!(attempts <= 2 + RETRIES as usize, "{attempts} attempts");
+    sleep(Duration::from_secs(300)).await;
+    assert_eq!(desk.failures(), attempts, "the timed retries are bounded");
+    drop(held);
+    sleep(Duration::from_secs(1)).await;
+    assert!(
+        desk.linked().is_empty(),
+        "nothing retries by itself any more"
+    );
+    let _link = claim.link();
+    wait_linked(&desk, &[linked]).await;
+    stop(owner, &server).await;
+}
+
+#[tokio::test]
+async fn a_dead_link_is_removed_and_its_claim_stays() {
+    let server = lone_bridge(8).await;
+    let (desk, owner) = start_desk(&server, Allowlist::default());
+    let claim = desk.claim(key(34));
+    let linked = *key(34).as_bytes();
+    wait_linked(&desk, &[linked]).await;
+    let mut link = claim.link();
+    // The bridge revokes every registration.
+    server.close().await.expect("the bridge closes");
+    wait_linked(&desk, &[]).await;
+    let sent = link.send_raw(b"nobody", BUDGET).await;
+    assert_eq!(sent, Err(SendError::Refused));
+    let queued = timeout(RESEND, link.recv_raw()).await;
+    assert!(queued.is_err(), "the claim's queue stays open");
+    stop(owner, &server).await;
 }

@@ -9,15 +9,14 @@ use std::future::{Future, poll_fn};
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::task::Poll;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
-use futures::future::join_all;
 use iroh_base::PublicKey;
 use shaar_ygg::{PeerDatagrams, YggBridge};
 use tokio::sync::{Notify, mpsc};
 
-use super::super::spray::Ground;
+use super::super::spray::{Ground, Memory};
 use super::{BATCH_CHANNEL_CAPACITY, rechecked, responder, run_batches};
 use crate::identity::PeerKey;
 use crate::network::observe;
@@ -33,8 +32,14 @@ const MAX_LINKS: usize = FALLBACK_PLACES;
 /// Datagrams queued for the responder of a link, and for its claim; a full queue
 /// drops, and the sender repeats its message.
 const QUEUE: usize = 8;
-/// Peers whose dial state is kept; the one used longest ago is dropped.
+/// Peers whose dial state is kept; the one used longest ago that is neither
+/// claimed nor linked is dropped.
 const BOOK: usize = 64;
+/// The wait before the first timed retry of a key that is not linked; it doubles.
+const RETRY_FIRST: Duration = Duration::from_secs(1);
+/// Timed retries until every wanted key was linked again; a claim, its release
+/// and each new dialer link retry besides.
+const RETRIES: u32 = 5;
 
 #[derive(Default)]
 struct State {
@@ -42,10 +47,21 @@ struct State {
     claims: Vec<Claim>,
     /// The send halves of the open registrations.
     links: Vec<([u8; 32], ChannelSender)>,
-    /// Dial state that outlives a claim, the least recently used first.
+    /// Dial and responder state that outlives a link, the least recently used first.
     book: VecDeque<Page>,
-    /// The owner task has ended.
+    /// No owner task will serve the desk any more.
     stopped: bool,
+    /// Registrations that could not be opened, for the cases.
+    #[cfg(test)]
+    failures: usize,
+}
+
+impl State {
+    /// Whether `peer` is claimed or linked.
+    fn holds(&self, peer: &[u8; 32]) -> bool {
+        self.claims.iter().any(|claim| claim.peer == *peer)
+            || self.links.iter().any(|(linked, _)| linked == peer)
+    }
 }
 
 struct Claim {
@@ -58,6 +74,8 @@ struct Page {
     peer: [u8; 32],
     epoch: u32,
     scan: ScanEpoch,
+    /// The responder's cooldown and burst pace.
+    memory: Memory,
 }
 
 #[derive(Default)]
@@ -69,7 +87,7 @@ struct Shared {
 /// The handle of one desk; clones share it. Its lock covers short state only and
 /// is never held across an await.
 #[derive(Clone, Default)]
-pub(in crate::startup::role) struct DeskHandle {
+pub(in crate::startup) struct DeskHandle {
     shared: Arc<Shared>,
 }
 
@@ -83,7 +101,30 @@ impl DeskHandle {
 
     /// The owner task, run until it is aborted: it alone opens and closes the
     /// registrations and serves every link. The places of `members` are read once.
-    pub(super) async fn run<P, G, F, Fut>(
+    /// The queues close when the future is dropped, also before its first poll.
+    pub(super) fn run<P, G, F, Fut>(
+        self,
+        bridge: Arc<YggBridge>,
+        members: Allowlist,
+        provider: P,
+        ground: impl Fn(PublicKey) -> G,
+        burst: F,
+    ) -> impl Future<Output = ()>
+    where
+        P: Fn() -> Vec<SocketAddr> + Clone + Send + 'static,
+        G: Ground,
+        F: Fn(OfferBatch) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let stop = Stop(self.clone());
+        let serve = self.serve(bridge, members, provider, ground, burst);
+        async move {
+            let _stop = stop;
+            serve.await;
+        }
+    }
+
+    async fn serve<P, G, F, Fut>(
         self,
         bridge: Arc<YggBridge>,
         members: Allowlist,
@@ -96,72 +137,89 @@ impl DeskHandle {
         F: Fn(OfferBatch) -> Fut + Send + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
-        let _stop = Stop(self.clone());
         // Read once: a later change of the table does not change the links.
         let places: Vec<[u8; 32]> = members.places().iter().map(|k| *k.as_bytes()).collect();
         let (batches, batch_rx) = mpsc::channel::<OfferBatch>(BATCH_CHANNEL_CAPACITY);
         // It never ends while `batches` is held here.
         let mut bursts = std::pin::pin!(run_batches(batch_rx, rechecked(members.clone(), burst)));
         let mut links: Vec<Link> = Vec::with_capacity(MAX_LINKS);
+        let mut retries = 0;
         loop {
             let wanted = wanted(&self.claimed(), &places);
             // Close before open, so the bridge table never holds more than the wanted set.
             self.state().links.retain(|(peer, _)| wanted.contains(peer));
             links.retain(|link| wanted.contains(&link.peer));
-            let missing: Vec<[u8; 32]> = wanted
-                .into_iter()
-                .filter(|peer| links.iter().all(|link| link.peer != *peer))
-                .collect();
-            let bridge = &bridge;
-            let mut opening =
-                std::pin::pin!(join_all(missing.into_iter().map(|peer| async move {
-                    (peer, PunchChannel::open(bridge, peer).await)
-                })));
-            let opened = loop {
-                tokio::select! {
-                    opened = &mut opening => break opened,
-                    () = drive(&self, &mut links) => {}
-                    () = &mut bursts => return,
-                }
-            };
             let mut failed = false;
-            for (peer, channel) in opened {
-                let (Ok(channel), Ok(key)) = (channel, PublicKey::from_bytes(&peer)) else {
+            // One registration at a time: the bridge queues at most 16 requests.
+            for &peer in &wanted {
+                if links.iter().any(|link| link.peer == peer) {
+                    continue;
+                }
+                let mut opening = std::pin::pin!(PunchChannel::open(&bridge, peer));
+                let opened = loop {
+                    tokio::select! {
+                        opened = &mut opening => break opened,
+                        () = drive(&self, &mut links) => {}
+                        () = &mut bursts => return,
+                    }
+                };
+                let (Ok(channel), Ok(key)) = (opened, PublicKey::from_bytes(&peer)) else {
                     failed = true;
+                    #[cfg(test)]
+                    {
+                        self.state().failures += 1;
+                    }
                     continue;
                 };
                 let (sender, datagrams) = channel.split();
                 self.state().links.push((peer, sender.clone()));
                 let (queue, inbound) = mpsc::channel(QUEUE);
-                let link = WorkerLink { sender, inbound };
+                let memory = self.page(peer, |page| page.memory.clone());
                 let worker = responder(
                     peer,
                     provider.clone(),
                     batches.clone(),
-                    link,
+                    WorkerLink { sender, inbound },
                     ground(key),
                     &members,
+                    memory,
                 );
-                let pump = pump(self.clone(), peer, datagrams, queue);
-                // Dropping it releases the registration and aborts the trial.
-                let serve = Box::pin(async move {
-                    tokio::select! {
-                        () = pump => {}
-                        () = worker => {}
-                    }
+                links.push(Link {
+                    peer,
+                    pump: Box::pin(pump(self.clone(), peer, datagrams, queue)),
+                    worker: Some(Box::pin(worker)),
                 });
-                links.push(Link { peer, serve });
             }
             if failed {
                 observe::emit_str("shaar: punch registration unavailable");
             }
             loop {
+                let missing = wanted.len() > links.len();
+                if !missing {
+                    retries = 0;
+                }
                 tokio::select! {
                     () = self.shared.changed.notified() => break,
+                    () = tokio::time::sleep(RETRY_FIRST * (1 << retries)),
+                        if missing && retries < RETRIES =>
+                    {
+                        retries += 1;
+                        break;
+                    }
                     () = drive(&self, &mut links) => {}
                     () = &mut bursts => return,
                 }
             }
+        }
+    }
+
+    /// Closes the queues: no owner serves this desk any more.
+    pub(in crate::startup::role) fn stop(&self) {
+        let mut state = self.state();
+        state.stopped = true;
+        state.links.clear();
+        for claim in &mut state.claims {
+            claim.answers = None;
         }
     }
 
@@ -189,7 +247,8 @@ impl DeskHandle {
             .ok_or(SendError::Refused)
     }
 
-    /// Reads or updates the dial state of `peer`, which becomes the last used.
+    /// Reads or updates the state of `peer`, which becomes the last used. The page
+    /// of a claimed or linked key is never dropped.
     fn page<T>(&self, peer: [u8; 32], with: impl FnOnce(&mut Page) -> T) -> T {
         let mut state = self.state();
         let held = state.book.iter().position(|page| page.peer == peer);
@@ -199,10 +258,14 @@ impl DeskHandle {
                 peer,
                 epoch: 0,
                 scan: ScanEpoch::new(),
+                memory: Memory::default(),
             });
         let value = with(&mut page);
-        if state.book.len() == BOOK {
-            state.book.pop_front();
+        if state.book.len() >= BOOK {
+            let spare = state.book.iter().position(|old| !state.holds(&old.peer));
+            if let Some(at) = spare {
+                state.book.remove(at);
+            }
         }
         state.book.push_back(page);
         value
@@ -212,10 +275,15 @@ impl DeskHandle {
     fn linked(&self) -> Vec<[u8; 32]> {
         self.state().links.iter().map(|(peer, _)| *peer).collect()
     }
+
+    #[cfg(test)]
+    fn failures(&self) -> usize {
+        self.state().failures
+    }
 }
 
 /// The dialer's side of the desk.
-#[cfg_attr(not(test), expect(dead_code, reason = "D2 dials over the desk"))]
+#[cfg_attr(not(test), allow(dead_code, reason = "lanes dial over the desk"))]
 impl DeskHandle {
     /// Links `peer` for as long as the claim is held; never refused. A claimed key
     /// comes before the places, so a claim may take the link of the last of them.
@@ -241,15 +309,15 @@ impl DeskHandle {
 }
 
 /// One dialer's hold on the link of a key, released on drop.
-pub(in crate::startup::role) struct DeskClaim {
+pub(in crate::startup) struct DeskClaim {
     desk: DeskHandle,
     peer: [u8; 32],
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "D2 dials over the desk"))]
+#[cfg_attr(not(test), allow(dead_code, reason = "lanes dial over the desk"))]
 impl DeskClaim {
     /// A punch link for one dialer, with a fresh Answer queue; an earlier link of
-    /// the key reads as closed.
+    /// the key reads as closed. A key whose registration failed is tried again.
     pub(in crate::startup::role) fn link(&self) -> DeskLink {
         let (queue, answers) = mpsc::channel(QUEUE);
         let mut state = self.desk.state();
@@ -258,6 +326,7 @@ impl DeskClaim {
             claim.answers = listening;
         }
         drop(state);
+        self.desk.shared.changed.notify_one();
         DeskLink {
             desk: self.desk.clone(),
             peer: self.peer,
@@ -282,13 +351,13 @@ impl Drop for DeskClaim {
 
 /// A dialer's punch link over the desk: it sends over the registration of the key
 /// and receives the Answers only.
-pub(in crate::startup::role) struct DeskLink {
+pub(in crate::startup) struct DeskLink {
     desk: DeskHandle,
     peer: [u8; 32],
     answers: mpsc::Receiver<Vec<u8>>,
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "D2 dials over the desk"))]
+#[cfg_attr(not(test), allow(dead_code, reason = "lanes dial over the desk"))]
 impl DeskLink {
     /// The epoch of the next punch attempt with this key; it rises across links.
     pub(in crate::startup::role) fn next_epoch(&self) -> u32 {
@@ -320,24 +389,34 @@ impl PunchLink for DeskLink {
     }
 }
 
-/// Closes the queues as the owner task is dropped.
+/// Closes the queues as the owner's future is dropped.
 struct Stop(DeskHandle);
 
 impl Drop for Stop {
     fn drop(&mut self) {
-        let mut state = self.0.state();
-        state.stopped = true;
-        state.links.clear();
-        for claim in &mut state.claims {
-            claim.answers = None;
-        }
+        self.0.stop();
     }
 }
 
-/// One open registration: its pump and its responder.
+/// One open registration: its pump, and its responder, which a change of the
+/// table may drop while the claim goes on receiving.
 struct Link {
     peer: [u8; 32],
-    serve: Pin<Box<dyn Future<Output = ()> + Send>>,
+    pump: Pin<Box<dyn Future<Output = ()> + Send>>,
+    worker: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+}
+
+impl Link {
+    /// Ready once the registration or the responder's send half is gone.
+    fn poll(&mut self, context: &mut Context<'_>) -> Poll<()> {
+        if self.pump.as_mut().poll(context).is_ready() {
+            return Poll::Ready(());
+        }
+        match self.worker.as_mut() {
+            Some(worker) => worker.as_mut().poll(context),
+            None => Poll::Pending,
+        }
+    }
 }
 
 /// The responder's side of one link.
@@ -418,7 +497,7 @@ async fn pump(
 async fn drive(desk: &DeskHandle, links: &mut Vec<Link>) {
     let ended = poll_fn(|context| {
         for (at, link) in links.iter_mut().enumerate() {
-            if link.serve.as_mut().poll(context).is_ready() {
+            if link.poll(context).is_ready() {
                 return Poll::Ready(at);
             }
         }
