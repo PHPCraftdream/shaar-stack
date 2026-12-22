@@ -79,7 +79,7 @@ async fn full_duplex_drivers_finish_a_full_outbox_over_a_tiny_duplex_buffer() {
 
         let (stream_a, stream_b) = tokio::io::duplex(1024);
         let (a_cmd_tx, mut a_cmd_rx) = mpsc::channel(CHANNEL);
-        let (_b_cmd_tx, mut b_cmd_rx) = mpsc::channel(CHANNEL);
+        let (b_cmd_tx, mut b_cmd_rx) = mpsc::channel(CHANNEL);
         let (a_evt_tx, mut a_evt_rx) = mpsc::channel(CHANNEL);
         let (b_evt_tx, mut b_evt_rx) = mpsc::channel(CHANNEL);
         let a_task = tokio::spawn(async move {
@@ -122,6 +122,10 @@ async fn full_duplex_drivers_finish_a_full_outbox_over_a_tiny_duplex_buffer() {
                             assert_eq!(message.id(), id(n));
                             assert_eq!(message.text().as_str(), expected.as_str());
                             a_texts += 1;
+                            a_cmd_tx
+                                .send(DriverCommand::Stored(message.id()))
+                                .await
+                                .expect("the command channel stays open");
                         }
                         ConversationEvent::Received(message_id) => {
                             let n = u16::try_from(a_acks).expect("index fits");
@@ -150,6 +154,10 @@ async fn full_duplex_drivers_finish_a_full_outbox_over_a_tiny_duplex_buffer() {
                             assert_eq!(message.id(), id(n));
                             assert_eq!(message.text().as_str(), expected.as_str());
                             b_texts += 1;
+                            b_cmd_tx
+                                .send(DriverCommand::Stored(message.id()))
+                                .await
+                                .expect("the command channel stays open");
                         }
                         ConversationEvent::Received(message_id) => {
                             let n = u16::try_from(b_acks).expect("index fits");
@@ -235,9 +243,13 @@ async fn refused_commands_are_reported_and_the_session_keeps_delivering() {
             .send(DriverCommand::MarkRead(id(999)))
             .await
             .expect("command channel stays open");
+        cmd_tx
+            .send(DriverCommand::Stored(id(998)))
+            .await
+            .expect("command channel stays open");
 
         let mut refused = Vec::new();
-        for _ in 0..3 {
+        for _ in 0..4 {
             let event = evt_rx.recv().await.expect("event channel stays open");
             let (message_id, error) = match event {
                 ConversationEvent::NotQueued { id, error } => (id, error),
@@ -251,6 +263,7 @@ async fn refused_commands_are_reported_and_the_session_keeps_delivering() {
                 (id(256), ConversationError::Backpressure),
                 (id(0), ConversationError::DuplicateMessageId),
                 (id(999), ConversationError::UnknownMessage),
+                (id(998), ConversationError::UnknownMessage),
             ]
         );
 
@@ -447,6 +460,14 @@ async fn a_full_event_channel_does_not_block_commands_or_lose_a_text() {
                 .await
                 .expect("the frames fit the buffer");
         }
+        // Only a text that reached the channel can be named as stored.
+        while evt_rx.len() < 2 {
+            tokio::task::yield_now().await;
+        }
+        cmd_tx
+            .send(DriverCommand::Stored(id(0)))
+            .await
+            .expect("command channel stays open");
         let mut reader = FrameReader::with_max(read_b, MAX_FRAME_BYTES);
         let mut inbound = Vec::new();
         for expected_ack in [false, true] {

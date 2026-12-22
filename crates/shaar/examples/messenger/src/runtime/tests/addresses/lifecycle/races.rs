@@ -16,9 +16,10 @@ use super::{
 };
 use crate::bridge::{self, Action, AddressState, ErrorCode, Event};
 use crate::core::contacts::{ContactId, TrustState};
+use crate::core::proto::{MessageId, RETRY_FIRST};
 use crate::core::state::RunState;
 
-use AddressState::{Serving, Starting, Stopped, Stopping};
+use AddressState::{Paused, Serving, Starting, Stopped, Stopping};
 
 /// Home, stopped, with an accepted contact 1 and a pending contact 2.
 async fn with_contacts(net: &GatedNet) -> (App, PeerKey, [PeerKey; 2]) {
@@ -38,6 +39,15 @@ fn accept(contact: u64) -> Action {
     Action::ContactAccept {
         address_id: page_id("1"),
         contact_id: bridge::ContactId::from(ContactId::new(contact)),
+    }
+}
+
+fn send(number: u8) -> Action {
+    Action::SendText {
+        address_id: page_id("1"),
+        contact_id: bridge::ContactId::from(ContactId::new(1)),
+        message_id: MessageId::from_bytes([number; 16]).into(),
+        text: bridge::MessageText::new("hi").expect("the text is valid"),
     }
 }
 
@@ -102,11 +112,68 @@ async fn the_host_is_started_with_the_keys_of_the_moment_it_starts() {
     app.ask(start("1")).await;
     app.ask(block(1)).await;
     app.ask(accept(2)).await;
+    net.toggles.shut();
     net.loads.open();
-    assert_eq!(app.quiet().await, [pushed(home(Serving))]);
+    assert!(app.quiet().await.is_empty());
     assert_eq!(net.admitted(host), Some(vec![second]));
     let started = Call::Start { host, paused: true };
-    assert_eq!(net.calls(), [started, Call::Resume(host)]);
+    assert_eq!(
+        net.calls(),
+        [started],
+        "nothing is dialed before it is open"
+    );
+
+    net.toggles.open();
+    assert_eq!(app.quiet().await, [pushed(home(Serving))]);
+    let key = second;
+    assert_eq!(
+        net.calls(),
+        [
+            started,
+            Call::Resume(host),
+            Call::Open { host, key },
+            Call::Release { host, key },
+        ]
+    );
+}
+
+fn dials(net: &GatedNet) -> usize {
+    let calls = net.calls();
+    let opens = calls
+        .iter()
+        .filter(|call| matches!(call, Call::Open { .. }));
+    opens.count()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pause_left_behind_by_a_failed_resume_still_dials() {
+    let net = GatedNet::default();
+    let (mut app, _, _) = with_contacts(&net).await;
+    net.broken.store(true, SeqCst);
+    let (_, events) = app.ask(start("1")).await;
+    assert!(events.contains(&pushed(home(Paused))), "{events:?}");
+    assert_eq!(dials(&net), 1);
+
+    app.ask(send(1)).await;
+    tokio::time::sleep(RETRY_FIRST).await;
+    app.quiet().await;
+    assert_eq!(dials(&net), 2, "the retry is kept");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pause_dials_nobody_and_a_resume_does() {
+    let net = GatedNet::default();
+    let (mut app, _, _) = with_contacts(&net).await;
+    app.ask(start("1")).await;
+    assert_eq!(dials(&net), 1);
+    // The retry comes with nothing to send, so none is pending after it.
+    tokio::time::sleep(RETRY_FIRST).await;
+    app.quiet().await;
+
+    app.ask(pause("1")).await;
+    assert_eq!(dials(&net), 1, "a dial would show the user online");
+    app.ask(resume("1")).await;
+    assert_eq!(dials(&net), 2);
 }
 
 #[tokio::test(start_paused = true)]

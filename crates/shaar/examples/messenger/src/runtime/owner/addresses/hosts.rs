@@ -402,13 +402,13 @@ impl<E: Env> Owner<E> {
                     .and_then(|error| ErrorCode::try_from(&error).ok())
             },
             || Some(ErrorCode::Internal),
-            move |owner: &mut Self, failed| owner.toggle_done(address, failed),
+            move |owner: &mut Self, failed| owner.toggle_done(address, pause, failed),
         );
         true
     }
 
     /// The page then shows what the host does.
-    fn toggle_done(&mut self, address: AddressId, failed: Option<ErrorCode>) {
+    fn toggle_done(&mut self, address: AddressId, pause: bool, failed: Option<ErrorCode>) {
         match self.lifecycle.stage_mut(address) {
             Some(Stage::Up { toggling }) => *toggling = false,
             // The call held the host of an address that was stopped meanwhile.
@@ -424,8 +424,11 @@ impl<E: Env> Owner<E> {
             if let Some(code) = failed {
                 self.output.error(code);
             }
-            // Its contacts could not be dialed while it was on its way up.
-            self.wake_address(address);
+            // Its contacts could not be dialed while it was on its way up. Not after a
+            // pause: a dial would show them that the user is here.
+            if !pause {
+                self.wake_address(address);
+            }
         }
     }
 

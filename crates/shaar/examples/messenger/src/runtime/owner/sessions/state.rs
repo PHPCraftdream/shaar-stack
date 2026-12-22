@@ -1,15 +1,17 @@
 //! What the owner keeps about sessions.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use shaar::PeerKey;
 use shaar::identity::Identity;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
+use super::confirm::Unconfirmed;
 use crate::core::contacts::ContactId;
-use crate::core::proto::{Conversation, DriverCommand, MessageId};
+use crate::core::proto::{Conversation, DEDUP_WINDOW, DriverCommand, MessageId};
 use crate::core::state::AddressId;
+use crate::runtime::data::Revision;
 use crate::runtime::link::Note;
 use crate::runtime::net::Wire;
 
@@ -70,6 +72,8 @@ pub(super) struct Talk<S> {
     pub(super) offered: Option<Wired<S>>,
     pub(super) dial: Dial,
     pub(super) due: Option<Instant>,
+    /// Stored texts whose sender no session has been told of, oldest first.
+    pub(super) confirms: VecDeque<MessageId>,
     /// Woken while something was in the way: wake it again once that ends.
     pub(super) again: bool,
     /// The contact was removed: the entry goes once nothing runs for it.
@@ -85,9 +89,18 @@ impl<S> Talk<S> {
             offered: None,
             dial: Dial::Idle,
             due: None,
+            confirms: VecDeque::new(),
             again: false,
             gone: false,
         }
+    }
+
+    /// Bounded as the window of seen ids is: an older one is forgotten there too.
+    pub(super) fn keep_confirm(&mut self, message: MessageId) {
+        if self.confirms.len() >= DEDUP_WINDOW {
+            self.confirms.pop_front();
+        }
+        self.confirms.push_back(message);
     }
 
     pub(super) fn cancel_walk(&mut self) {
@@ -107,6 +120,8 @@ pub(in crate::runtime::owner) struct SessionsState<S: Wire> {
     pub(super) running: HashMap<AddressId, usize>,
     /// The retry times, earliest first; each is also in its talk.
     pub(super) dues: BTreeSet<(Instant, ContactId)>,
+    /// Received texts whose records are not yet durable.
+    pub(super) unconfirmed: Unconfirmed,
     /// Sessions started so far.
     pub(super) started: u64,
     /// The shutdown has begun: no walk and no session starts.
@@ -121,9 +136,20 @@ impl<S: Wire> SessionsState<S> {
             talks: HashMap::new(),
             running: HashMap::new(),
             dues: BTreeSet::new(),
+            unconfirmed: Unconfirmed::default(),
             started: 0,
             stopped: false,
         }
+    }
+
+    /// A received text whose record is in `revision`.
+    pub(in crate::runtime::owner) fn confirm_later(
+        &mut self,
+        contact: ContactId,
+        revision: Revision,
+        message: MessageId,
+    ) {
+        self.unconfirmed.push(contact, revision, message);
     }
 
     /// When the earliest retry is due.

@@ -6,9 +6,10 @@
 //! of one contact the newer wins when one side dialed both; else the one the smaller key
 //! dialed, so both ends keep the same stream.
 //!
-//! A peer's text is acknowledged on the wire before its record is durable: a crash in that
-//! window loses it. Closing it needs the driver to wait for the journal.
+//! A peer's text is acknowledged only once its record is durable (see `confirm`): a crash
+//! before that leaves it with its sender, which sends it again.
 
+mod confirm;
 mod state;
 #[cfg(test)]
 mod tests;
@@ -31,16 +32,16 @@ use crate::core::proto::{
     DriverCommand, MAX_OUTBOX_MESSAGES, MessageId, RETRY_FIRST, TimestampHint, WalkError,
     connect_contact,
 };
-use crate::core::state::{AddressId, RunState};
+use crate::core::state::AddressId;
 use crate::runtime::data::Entry;
 use crate::runtime::link::{self, Note, SessionId};
 use crate::runtime::net::{Inbound, Net};
 
 /// Longest wait at shutdown for the goodbyes of all sessions before they are cut.
 pub(super) const GOODBYE_BOUND: Duration = Duration::from_secs(4);
-/// One hand-over never finds the channel of a new session full: every outbox text, every
-/// read mark and the goodbye.
-const SESSION_COMMANDS: usize = MAX_OUTBOX_MESSAGES + DEDUP_WINDOW + 8;
+/// One hand-over never finds the channel of a new session full: 256 outbox texts, 512 read
+/// marks, 512 confirmations and the goodbye are 1281 commands, and 1288 fit.
+const SESSION_COMMANDS: usize = MAX_OUTBOX_MESSAGES + 2 * DEDUP_WINDOW + 8;
 /// The name sent to every contact; never the label of an address, which is the user's note.
 const OWN_NAME: &str = "Shaar";
 
@@ -73,7 +74,7 @@ impl<E: Env> Owner<E> {
     pub(super) fn on_note(&mut self, note: Note) {
         match note {
             Note::Event(id, event) => self.on_event(id, event),
-            Note::Ended(id, conversation) => self.session_ended(id, conversation),
+            Note::Ended(id, conversation) => self.session_ended(id, Some(conversation)),
         }
     }
 
@@ -223,6 +224,7 @@ impl<E: Env> Owner<E> {
     /// A contact was removed: what is kept for its conversation goes.
     pub(super) fn forget_talk(&mut self, contact: ContactId) {
         self.messages.forget(contact);
+        self.sessions.unconfirmed.forget(contact);
         self.hush_talk(contact);
         if let Some(talk) = self.sessions.talks.get_mut(&contact) {
             talk.gone = true;
@@ -230,28 +232,29 @@ impl<E: Env> Owner<E> {
         self.settle_talk(contact);
     }
 
-    /// The address of a contact that may have a session now: accepted, on a host that is
-    /// not stopping.
+    /// The address of a contact that may have a session now: accepted and saved so, on a
+    /// host that is not stopping.
     fn reachable(&self, contact: ContactId) -> Option<AddressId> {
         if self.sessions.stopped {
             return None;
         }
         let found = self.model.contact(contact)?;
         let address = found.address();
-        (found.trust() == TrustState::Accepted && self.lifecycle.hosts.contains_key(&address))
-            .then_some(address)
+        (found.trust() == TrustState::Accepted
+            && !self.contacts.awaits_save(contact)
+            && self.lifecycle.hosts.contains_key(&address))
+        .then_some(address)
     }
 
-    /// Whether an address is open for dialing: a host may be up and still held paused on
-    /// its way up.
+    /// Whether an address is open for dialing. A start in flight shows as `Starting` until
+    /// its host is resumed or stays paused; any pause after that leaves the address open.
     fn is_open(&self, address: AddressId) -> bool {
-        self.model
-            .address(address)
-            .is_some_and(|found| match found.serving() {
-                ServingState::Serving => true,
-                ServingState::Paused => found.wanted() == RunState::Paused,
-                _ => false,
-            })
+        self.model.address(address).is_some_and(|found| {
+            matches!(
+                found.serving(),
+                ServingState::Serving | ServingState::Paused
+            )
+        })
     }
 
     /// Dials the keys of a contact on a spawned call.
@@ -266,12 +269,13 @@ impl<E: Env> Owner<E> {
         let (stop, stopped) = oneshot::channel();
         self.sessions.talk(contact, address).dial = Dial::Walking(Some(stop));
         self.sessions.set_due(contact, None);
-        self.spawn(
+        self.spawn_or(
             async move {
                 let outcome = connect_contact(host.as_ref(), &order, stopped).await;
                 drop(host);
-                outcome
+                Some(outcome)
             },
+            || None,
             move |owner: &mut Self, outcome| owner.walked(contact, address, outcome),
         );
     }
@@ -280,13 +284,13 @@ impl<E: Env> Owner<E> {
         &mut self,
         contact: ContactId,
         address: AddressId,
-        outcome: Result<Connected<StreamOf<E>>, WalkError>,
+        outcome: Option<Result<Connected<StreamOf<E>>, WalkError>>,
     ) {
         if let Some(talk) = self.sessions.talks.get_mut(&contact) {
             talk.dial = Dial::Idle;
         }
         match outcome {
-            Ok(Connected { key, stream, .. }) => {
+            Some(Ok(Connected { key, stream, .. })) => {
                 let wired = Wired {
                     stream,
                     peer: key,
@@ -294,9 +298,14 @@ impl<E: Env> Owner<E> {
                 };
                 self.offer(contact, address, wired);
             }
-            Err(WalkError::Cancelled { .. }) => {}
+            Some(Err(WalkError::Cancelled { .. })) => {}
             // The policy leaf tells the failures apart and lets the delay grow.
-            Err(_) => self.schedule(contact),
+            Some(Err(_)) => self.schedule(contact),
+            // The walk panicked.
+            None => {
+                self.output.error(ErrorCode::Internal);
+                self.schedule(contact);
+            }
         }
         self.join_if_idle(address);
         self.settle_talk(contact);
@@ -352,13 +361,18 @@ impl<E: Env> Owner<E> {
             return;
         };
         self.sessions.talk(contact, address).dial = Dial::Releasing;
-        self.spawn(
+        self.spawn_or(
             async move {
                 // It fails only on a host that is ending, which frees its lanes itself.
                 let _ = host.release(key).await;
                 drop(host);
+                true
             },
-            move |owner: &mut Self, ()| {
+            || false,
+            move |owner: &mut Self, returned| {
+                if !returned {
+                    owner.output.error(ErrorCode::Internal);
+                }
                 if let Some(talk) = owner.sessions.talks.get_mut(&contact) {
                     talk.dial = Dial::Idle;
                 }
@@ -390,6 +404,10 @@ impl<E: Env> Owner<E> {
                 Err(_) => return self.output.error(ErrorCode::Internal),
             },
         };
+        // The peer sends again what it saw no acknowledgement of.
+        for message in talk.confirms.drain(..) {
+            let _ = conversation.confirm_stored(message);
+        }
         while let Some(message) = self.next_receipt(contact) {
             // Refused only for a text this conversation never received.
             let _ = conversation.mark_read(message);
@@ -432,9 +450,19 @@ impl<E: Env> Owner<E> {
         *self.sessions.running.entry(address).or_default() += 1;
         let id = SessionId { contact, epoch };
         let notes = self.sessions.notes.clone();
-        self.spawn(
-            link::run(id, conversation, wired.stream, inbox, cut_signal, notes),
-            |_: &mut Self, ()| {},
+        let task = link::run(id, conversation, wired.stream, inbox, cut_signal, notes);
+        self.spawn_or(
+            async move {
+                task.await;
+                false
+            },
+            || true,
+            move |owner: &mut Self, panicked| {
+                if panicked {
+                    owner.output.error(ErrorCode::Internal);
+                    owner.session_ended(id, None);
+                }
+            },
         );
     }
 
@@ -472,7 +500,8 @@ impl<E: Env> Owner<E> {
         }
     }
 
-    /// Hands over what did not fit before: read marks, then pending texts, oldest first.
+    /// Hands over what did not fit before: read marks, confirmations, then pending texts,
+    /// oldest first.
     fn top_up(&mut self, contact: ContactId) {
         let Some(session) = self.sessions.live(contact) else {
             return;
@@ -481,6 +510,7 @@ impl<E: Env> Owner<E> {
             return;
         }
         self.receipts_ready(contact);
+        self.confirms_ready(contact);
         let talk = self.sessions.talks.get(&contact);
         let Some(session) = talk.and_then(|talk| talk.session.as_ref()) else {
             return;
@@ -504,7 +534,8 @@ impl<E: Env> Owner<E> {
         }
     }
 
-    fn session_ended(&mut self, id: SessionId, conversation: Box<Conversation>) {
+    /// A session is over; its conversation is lost when its task panicked.
+    fn session_ended(&mut self, id: SessionId, conversation: Option<Box<Conversation>>) {
         let contact = id.contact;
         let Some(talk) = self.sessions.talks.get_mut(&contact) else {
             return;
@@ -512,7 +543,7 @@ impl<E: Env> Owner<E> {
         let Some(session) = talk.session.take_if(|session| session.epoch == id.epoch) else {
             return;
         };
-        talk.conversation = Some(conversation);
+        talk.conversation = conversation;
         let (address, replaced) = (talk.address, talk.offered.is_some());
         if let Some(count) = self.sessions.running.get_mut(&address) {
             *count = count.saturating_sub(1);
@@ -520,6 +551,8 @@ impl<E: Env> Owner<E> {
         if session.dialed {
             self.release(contact, address, session.peer);
         }
+        // What waited while the session was ending.
+        self.confirms_ready(contact);
         if replaced {
             self.start_session(contact);
         } else if !session.ending {

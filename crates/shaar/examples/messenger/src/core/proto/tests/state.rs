@@ -121,6 +121,12 @@ fn conversation_handshakes_orders_text_and_tracks_receipts() {
         assert_eq!(received.id(), *message_id);
         assert_eq!(received.text().as_str(), value);
         assert_eq!(received.text().has_bidi_controls(), index == 2);
+        assert_eq!(
+            b.next_outbound(),
+            None,
+            "not acknowledged before it is stored"
+        );
+        b.confirm_stored(*message_id).expect("B stores the text");
         let ack = b.next_outbound().expect("B queues a Received ack");
         assert_eq!(ack, Frame::Received(*message_id));
         let event = a.receive(ack).expect("A accepts the Received ack");
@@ -226,6 +232,9 @@ fn pending_control_backpressure_is_typed_and_recoverable() {
         let frame = text_frame(id(u16::try_from(n).expect("test id fits")), "x");
         let event = conversation.receive(frame).expect("within control bound");
         assert!(matches!(event, Some(ConversationEvent::Text(_))));
+        conversation
+            .confirm_stored(id(u16::try_from(n).expect("test id fits")))
+            .expect("the text is stored");
     }
     let blocked = text_frame(id(u16::try_from(accepted).expect("test id fits")), "x");
     assert_eq!(
@@ -392,6 +401,9 @@ fn an_honest_peer_never_exhausts_the_control_queue() {
         conversation
             .receive(text_frame(number(n), "x"))
             .expect("text is delivered");
+        conversation
+            .confirm_stored(number(n))
+            .expect("text is stored");
         while conversation.next_outbound().is_some() {}
         conversation.mark_read(number(n)).expect("text is read");
     }
@@ -446,6 +458,7 @@ fn a_bye_keeps_unsent_texts_and_the_duplicate_window_for_the_next_session() {
         conversation
             .receive(text_frame(id(1), "in"))
             .expect("text is delivered");
+        conversation.confirm_stored(id(1)).expect("text is stored");
         conversation
             .enqueue_text(id(2), time(1), text("out"))
             .expect("text is queued");
@@ -547,6 +560,7 @@ fn retarget_signs_for_the_new_key_and_keeps_the_outbox_and_the_seen_ids() {
     conversation
         .receive(text_frame(id(1), "in"))
         .expect("text is delivered");
+    conversation.confirm_stored(id(1)).expect("text is stored");
     conversation.mark_read(id(1)).expect("read");
     conversation
         .enqueue_text(id(2), time(1), text("out"))

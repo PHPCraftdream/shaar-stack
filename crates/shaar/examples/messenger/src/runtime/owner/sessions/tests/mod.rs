@@ -1,5 +1,9 @@
 //! The hand-over to a session, on an owner without its loop and with the channel of the
-//! session's task in the case's hands.
+//! session's task in the case's hands. `acks` covers the confirmations, `panics` the calls
+//! that panic.
+
+mod acks;
+mod panics;
 
 use std::sync::Arc;
 
@@ -11,7 +15,7 @@ use super::*;
 use crate::bridge::{self, Action, Command as PageCommand, RequestId, encode_command};
 use crate::core::contacts::{ConversationId, KeyLabel};
 use crate::core::proto::{Frame, MessageText, TextMessage};
-use crate::core::state::{Command, Model};
+use crate::core::state::{Command, Model, RunState};
 use crate::runtime::QrKeys;
 use crate::runtime::data::{
     History, Journal, MemoryClock, MemoryJournal, MemoryKeys, MemoryPicker, Record,
@@ -48,8 +52,8 @@ fn text(number: u64) -> DriverCommand {
     }
 }
 
-/// An owner with one stopped address, Bob on it, and Bob's saved `history`.
-async fn owner_with(history: Vec<Record>) -> Owner<Seams> {
+/// One stopped address with Bob on it, accepted.
+fn model() -> Model {
     let mut model = Model::empty();
     let name = DisplayName::new("name").expect("the name is valid");
     let commands = [
@@ -74,8 +78,13 @@ async fn owner_with(history: Vec<Record>) -> Owner<Seams> {
     for command in commands {
         model.apply(command).expect("the command applies");
     }
+    model
+}
+
+/// An owner with that model and Bob's saved `history`.
+async fn owner_with(history: Vec<Record>) -> Owner<Seams> {
     let journal = MemoryJournal::default();
-    journal.append(vec![Record::Model(model.snapshot())]);
+    journal.append(vec![Record::Model(model().snapshot())]);
     journal.append(history);
     let saved = journal.load().await;
     let (inbound, _) = mpsc::channel(1);
@@ -130,6 +139,34 @@ fn command(owner: &mut Owner<Seams>, action: Action) {
     let durable = owner.journal.durable();
     let saved = *durable.borrow();
     owner.release_gate(saved);
+}
+
+/// Bob's conversation with our address, attached once, which received text `number`.
+fn received(number: u64) -> Box<Conversation> {
+    let (us, them) = (identity(0x71), identity(0x72));
+    let name = DisplayName::new("name").expect("the name is valid");
+    let mut held = Conversation::new(&us, name.clone(), PeerKey::of(&them));
+    held.connect().expect("it was offline");
+    for frame in [hello(), arrived(number)] {
+        held.receive(frame).expect("the frame is allowed");
+    }
+    held.disconnect();
+    Box::new(held)
+}
+
+/// Bob's Hello for our address.
+fn hello() -> Frame {
+    let name = DisplayName::new("name").expect("the name is valid");
+    let theirs = Conversation::new(&identity(0x72), name, PeerKey::of(&identity(0x71)));
+    Frame::Hello(theirs.local_hello().clone())
+}
+
+fn message(number: u64) -> TextMessage {
+    TextMessage::new(mid(number), TimestampHint::from_unix_seconds(0), body())
+}
+
+fn arrived(number: u64) -> Frame {
+    Frame::Text(message(number))
 }
 
 fn send(owner: &mut Owner<Seams>, number: u64) {
@@ -216,7 +253,7 @@ async fn a_read_mark_is_taken_only_for_a_free_place() {
 async fn a_note_of_an_earlier_session_is_ignored() {
     let mut owner = owner_with(Vec::new()).await;
     let _inbox = session(&mut owner, 1);
-    let message = TextMessage::new(mid(1), TimestampHint::from_unix_seconds(0), body());
+    let message = message(1);
     let earlier = SessionId {
         contact: BOB,
         epoch: 0,
@@ -231,24 +268,12 @@ async fn a_note_of_an_earlier_session_is_ignored() {
 }
 
 #[tokio::test]
-async fn a_mark_the_driver_never_took_is_sent_by_the_next_stream() {
-    let (us, them) = (identity(0x73), identity(0x74));
-    let name = DisplayName::new("name").expect("the name is valid");
-    let mut held = Conversation::new(&us, name.clone(), PeerKey::of(&them));
-    let theirs = Conversation::new(&them, name, PeerKey::of(&us));
-    let message = TextMessage::new(mid(1), TimestampHint::from_unix_seconds(0), body());
-    held.connect().expect("it was offline");
-    for frame in [
-        Frame::Hello(theirs.local_hello().clone()),
-        Frame::Text(message),
-    ] {
-        held.receive(frame).expect("the frame is allowed");
-    }
-    held.disconnect();
-
-    let (commands, inbox) = mpsc::channel(1);
+async fn what_the_driver_never_took_goes_to_the_next_stream() {
+    let held = received(1);
+    let (commands, inbox) = mpsc::channel(2);
+    let place = commands.clone().try_reserve_owned().expect("there is room");
     commands
-        .try_send(DriverCommand::MarkRead(mid(1)))
+        .try_send(DriverCommand::Stored(mid(1)))
         .expect("there is room");
     let (cut, cut_signal) = oneshot::channel();
     drop(cut);
@@ -258,7 +283,13 @@ async fn a_mark_the_driver_never_took_is_sent_by_the_next_stream() {
         contact: BOB,
         epoch: 1,
     };
-    link::run(id, Box::new(held), stream, inbox, cut_signal, notes).await;
+    let task = tokio::spawn(link::run(id, held, stream, inbox, cut_signal, notes));
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!task.is_finished(), "a reserved place is waited for");
+    drop(place.send(DriverCommand::MarkRead(mid(1))));
+    task.await.expect("the session ends");
 
     let Some(Note::Ended(ended, mut back)) = reported.recv().await else {
         panic!("the session reports its end");
@@ -270,7 +301,7 @@ async fn a_mark_the_driver_never_took_is_sent_by_the_next_stream() {
 }
 
 #[tokio::test]
-async fn a_host_held_paused_on_its_way_up_is_not_dialed_from() {
+async fn a_start_in_flight_is_not_dialed_from_and_a_pause_left_behind_is() {
     let mut owner = owner_with(Vec::new()).await;
     let apply = |owner: &mut Owner<Seams>, command| {
         owner.model.apply(command).expect("the command applies");
@@ -284,7 +315,7 @@ async fn a_host_held_paused_on_its_way_up_is_not_dialed_from() {
         address: HOME,
         serving,
     };
-    apply(&mut owner, serving(ServingState::Paused));
+    apply(&mut owner, serving(ServingState::Starting));
     let (sender, _inbound) = mpsc::channel(1);
     let inbox = Inbox::new(HOME, sender);
     let started = owner
@@ -296,8 +327,9 @@ async fn a_host_held_paused_on_its_way_up_is_not_dialed_from() {
     owner.lifecycle.hosts.insert(HOME, host);
 
     owner.wake_address(HOME);
-    assert!(owner.calls.is_empty(), "the address is not open yet");
-    apply(&mut owner, serving(ServingState::Serving));
+    assert!(owner.calls.is_empty(), "the start is in flight");
+    // A resume that failed: still wanted running, and paused.
+    apply(&mut owner, serving(ServingState::Paused));
     owner.wake_address(HOME);
     assert_eq!(owner.calls.len(), 1, "one walk");
 }

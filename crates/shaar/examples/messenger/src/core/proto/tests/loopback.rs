@@ -168,6 +168,12 @@ async fn two_peers_exchange_hello_multilingual_text_and_resend_without_duplicate
         .expect("B finishes its sending side");
     drop(stream_b1);
     conversation_b.disconnect();
+    // B keeps the texts now, so it acknowledges them when A sends them again.
+    for id in [id_ru, id_he, id_emoji] {
+        conversation_b
+            .confirm_stored(id)
+            .expect("B stores the text");
+    }
 
     let (mut conversation_a, result_a1) = timeout(WAIT, a_task1)
         .await
@@ -390,7 +396,7 @@ async fn a_contact_with_a_dead_first_key_is_reached_by_the_second_and_gets_the_q
         .retarget(&identity_a, connected.key)
         .expect("the conversation is offline");
     let (a_cmd_tx, mut a_cmd_rx) = mpsc::channel(CHANNEL);
-    let (_b_cmd_tx, mut b_cmd_rx) = mpsc::channel(CHANNEL);
+    let (b_cmd_tx, mut b_cmd_rx) = mpsc::channel(CHANNEL);
     let (a_evt_tx, mut a_evt_rx) = mpsc::channel(CHANNEL);
     let (b_evt_tx, mut b_evt_rx) = mpsc::channel(CHANNEL);
     let a_task = tokio::spawn(async move {
@@ -413,6 +419,10 @@ async fn a_contact_with_a_dead_first_key_is_reached_by_the_second_and_gets_the_q
             ConversationEvent::Text(message) if expected_text => {
                 assert_eq!(message.id(), id);
                 assert_eq!(message.text().as_str(), "queued before the walk");
+                timeout(WAIT, b_cmd_tx.send(DriverCommand::Stored(message.id())))
+                    .await
+                    .expect("the command send is bounded")
+                    .expect("B's command channel is open");
             }
             other => panic!("unexpected B event: {other:?}"),
         }

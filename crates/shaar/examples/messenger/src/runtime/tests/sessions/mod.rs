@@ -1,5 +1,8 @@
 //! Sessions of owners on one scripted network, driven by bridge texts only. A raw peer is a
-//! scripted host whose side of a stream the case drives itself.
+//! scripted host whose side of a stream the case drives itself. `acks` covers what is told
+//! to a sender only once the text is saved.
+
+mod acks;
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering::SeqCst;
@@ -481,6 +484,32 @@ async fn a_stream_of_a_pending_or_blocked_contact_is_dropped() {
     net.force_allow(a.key, raw.key);
     let mut stream = raw.dial(a.key).await;
     ended(&mut stream).await;
+    raw.join().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_contact_whose_accept_is_not_saved_is_neither_dialed_nor_served() {
+    let net = ScriptNet::default();
+    let mut a = started(&net).await;
+    let raw = start(&net, 62, 1, &[a.key]).await;
+    let code = ShareCodeText::new(&raw.key.to_share_code()).expect("the code is valid");
+    a.app.ask(add(&code)).await;
+    a.app.journal.held.store(true, SeqCst);
+    a.app.ask(accept()).await;
+    a.app.ask(open()).await;
+    let dial = Call::Open {
+        host: a.key,
+        key: raw.key,
+    };
+    assert!(!net.calls().contains(&dial));
+    net.force_allow(a.key, raw.key);
+    let mut stream = raw.dial(a.key).await;
+    ended(&mut stream).await;
+    raw.release(a.key).await;
+
+    a.app.journal.release();
+    a.app.quiet().await;
+    assert!(net.calls().contains(&dial));
     raw.join().await;
 }
 

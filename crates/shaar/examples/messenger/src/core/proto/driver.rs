@@ -29,6 +29,8 @@ pub enum DriverCommand {
     /// Mark an incoming text as read and queue its Read acknowledgement.
     /// Send it again later when it is refused with `Backpressure`.
     MarkRead(MessageId),
+    /// The application has stored an incoming text: acknowledge it.
+    Stored(MessageId),
     /// Send Bye and finish the session with [`SessionEnd::Closed`].
     Bye,
     /// Leave the stream without Bye, modelling a lost connection.
@@ -107,9 +109,9 @@ impl std::error::Error for DriverError {
 /// The SDK's [`FrameReader`] and [`FrameWriter`] share one `select!`, so reading goes on
 /// while a write waits. Memory is bounded to one outgoing and one incoming frame.
 ///
-/// A frame is read only when the bounded `events` channel has a place for its event, so an
-/// acknowledged text has always reached the channel. While the application takes no events
-/// reading pauses; writes and commands go on. A refused command is reported as
+/// A frame is read only when the bounded `events` channel has a place for its event. A text
+/// is acknowledged only after [`DriverCommand::Stored`] names it. While the application takes
+/// no events reading pauses; writes and commands go on. A refused command is reported as
 /// [`ConversationEvent::NotQueued`]; the next command waits until that report is taken.
 ///
 /// After [`DriverCommand::Bye`] the peer's frames in flight are dropped, unacknowledged and
@@ -224,6 +226,7 @@ where
                         (id, conversation.enqueue_text(id, time, text))
                     }
                     Some(DriverCommand::MarkRead(id)) => (id, conversation.mark_read(id)),
+                    Some(DriverCommand::Stored(id)) => (id, conversation.confirm_stored(id)),
                     Some(DriverCommand::Bye) => {
                         if !leaving {
                             conversation.say_bye()?;
