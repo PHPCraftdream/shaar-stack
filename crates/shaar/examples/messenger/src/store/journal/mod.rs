@@ -18,6 +18,8 @@ pub use delta::{Changes, Mirror};
 
 use std::fmt;
 
+use zeroize::Zeroizing;
+
 use self::codec::{Block, Plain};
 
 /// Every plaintext is padded with spaces to a multiple of this.
@@ -85,7 +87,7 @@ impl Batch {
     }
 
     /// The padded plaintext.
-    pub fn finish(self) -> Vec<u8> {
+    pub fn finish(self) -> Zeroizing<Vec<u8>> {
         self.0.finish()
     }
 }

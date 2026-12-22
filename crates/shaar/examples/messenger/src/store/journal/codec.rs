@@ -5,11 +5,13 @@
 
 use std::borrow::Cow;
 use std::fmt;
+use std::io;
 use std::marker::PhantomData;
 
 use serde::de::{self, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use shaar::PeerKey;
+use zeroize::Zeroizing;
 
 use super::delta::Change;
 use super::{CodecError, FRAME_BYTES, MAX_FRAME_CHANGES, PAD_BYTES, PART_BYTES};
@@ -444,27 +446,66 @@ pub(super) fn decode(plain: &[u8]) -> Result<Plain<'_>, CodecError> {
     Ok(decoded)
 }
 
+/// A plaintext being written: wiped when it is dropped, and no copy stays behind when it
+/// grows.
+#[derive(Default)]
+pub(super) struct Wiped(Zeroizing<Vec<u8>>);
+
+impl Wiped {
+    pub(super) fn extend(&mut self, bytes: &[u8]) {
+        let needed = self.0.len() + bytes.len();
+        if needed > self.0.capacity() {
+            let mut larger = Zeroizing::new(Vec::with_capacity(needed.next_power_of_two()));
+            larger.extend_from_slice(&self.0);
+            self.0 = larger;
+        }
+        self.0.extend_from_slice(bytes);
+    }
+
+    pub(super) fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// Empties it for the next use; the room is wiped with the buffer.
+    pub(super) fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
+impl io::Write for Wiped {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.extend(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Appends the JSON of one change to `out`.
-pub(super) fn encode(op: &Op<'_>, out: &mut Vec<u8>) -> Result<(), CodecError> {
+pub(super) fn encode(op: &Op<'_>, out: &mut Wiped) -> Result<(), CodecError> {
     serde_json::to_writer(out, op).map_err(|_| CodecError::Malformed)
 }
 
 /// The plaintext of an `end`.
-pub(super) fn encode_end(counts: Counts) -> Result<Vec<u8>, CodecError> {
-    let mut text = br#"{"end":"#.to_vec();
+pub(super) fn encode_end(counts: Counts) -> Result<Zeroizing<Vec<u8>>, CodecError> {
+    let mut text = Wiped::default();
+    text.extend(br#"{"end":"#);
     serde_json::to_writer(&mut text, &counts).map_err(|_| CodecError::Malformed)?;
-    text.push(b'}');
+    text.extend(b"}");
     Ok(pad(text))
 }
 
-fn pad(mut text: Vec<u8>) -> Vec<u8> {
-    text.resize(text.len().next_multiple_of(PAD_BYTES), b' ');
-    text
+fn pad(mut text: Wiped) -> Zeroizing<Vec<u8>> {
+    let length = text.bytes().len();
+    text.extend(&[b' '; PAD_BYTES][..length.next_multiple_of(PAD_BYTES) - length]);
+    text.0
 }
 
 /// A `part` or a `batch` being filled with encoded changes.
 pub(super) struct Block {
-    text: Vec<u8>,
+    text: Wiped,
     changes: usize,
     limit: usize,
 }
@@ -474,16 +515,18 @@ impl Block {
     pub(super) const BATCH_OVERHEAD: usize = BATCH_HEAD.len() + TAIL.len();
 
     pub(super) fn batch() -> Self {
-        Self::new(BATCH_HEAD.as_bytes().to_vec(), FRAME_BYTES)
+        Self::new(BATCH_HEAD.as_bytes(), FRAME_BYTES)
     }
 
     pub(super) fn part(number: usize) -> Self {
         let head = format!(r#"{{"part":{{"n":{number},"ops":["#);
-        Self::new(head.into_bytes(), PART_BYTES)
+        Self::new(head.as_bytes(), PART_BYTES)
     }
 
     // Both limits are multiples of the padding, so padding never passes them.
-    fn new(text: Vec<u8>, limit: usize) -> Self {
+    fn new(head: &[u8], limit: usize) -> Self {
+        let mut text = Wiped::default();
+        text.extend(head);
         Self {
             text,
             changes: 0,
@@ -498,14 +541,14 @@ impl Block {
         }
         let comma = usize::from(self.changes > 0);
         if self.changes + count > MAX_FRAME_CHANGES
-            || self.text.len() + comma + changes.len() + TAIL.len() > self.limit
+            || self.text.bytes().len() + comma + changes.len() + TAIL.len() > self.limit
         {
             return false;
         }
         if comma > 0 {
-            self.text.push(b',');
+            self.text.extend(b",");
         }
-        self.text.extend_from_slice(changes);
+        self.text.extend(changes);
         self.changes += count;
         true
     }
@@ -514,8 +557,8 @@ impl Block {
         self.changes == 0
     }
 
-    pub(super) fn finish(mut self) -> Vec<u8> {
-        self.text.extend_from_slice(TAIL);
+    pub(super) fn finish(mut self) -> Zeroizing<Vec<u8>> {
+        self.text.extend(TAIL);
         pad(self.text)
     }
 }

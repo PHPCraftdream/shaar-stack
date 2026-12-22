@@ -3,13 +3,32 @@
 //! One slot takes the appends. A compaction writes the other one from its start with the
 //! next generation, syncs it, and only then empties the old one, so a slot that is not empty
 //! and holds a whole snapshot holds every durable record. Recovery takes the highest
-//! generation with an authentic `end`. It cuts a torn tail; other damage and a newer version
-//! touch nothing. The caller holds the lock of the state folder. Every call blocks.
+//! generation with an authentic `end`. It cuts a torn tail; other damage, a newer version and
+//! a slot of another vault touch nothing. The caller holds the lock of the state folder. Every
+//! call blocks.
+//!
+//! The writer syncs each appended frame before the next one, so at most one frame is ever
+//! unsynced, and what a stop leaves unfinished is one frame at the end. Hence a head that is
+//! not wholly written is a torn tail only within one maximum frame of the end, and only with
+//! no whole frame behind it: a frame behind it was written once this one was durable, and
+//! then the head is damage.
+//!
+//! After a failed sync, pages may read as written and not be on the disk, and a later sync
+//! passes over them. So recovery writes again, before its sync, what it cannot know to be
+//! durable. Where the other slot has content, which an interrupted compaction leaves, that is
+//! the whole chosen slot: it may be in memory only, and the other, which may be the one
+//! durable copy, is about to be emptied. Otherwise only the last appended frame can be such,
+//! since each was synced before the next: writing that one again costs at most one frame a
+//! start, where the whole slot would cost up to its length.
 
 use std::fmt;
 use std::io;
 
-use super::frame::{Chain, FRAME_HEAD, FRAMING, HEADER_LEN, Header, MAX_FRAME, Start, length};
+use zeroize::Zeroizing;
+
+use super::frame::{
+    Chain, FRAME_HEAD, FRAMING, HEADER_LEN, Header, MAX_FRAME, Start, WORDS, half_written, length,
+};
 use super::{CodecError, FRAME_BYTES, Mirror, PAD_BYTES, Replay};
 use crate::store::disk::{Dir, Disk, DiskFile, Name, Slot};
 use crate::store::seal::{self, Key, NoRandom, Random, TAG_LEN};
@@ -41,6 +60,8 @@ pub(in crate::store) enum LogError {
     Io(io::ErrorKind),
     NoRandom,
     Codec(CodecError),
+    /// An earlier write or sync of this slot failed.
+    Lost,
 }
 
 impl fmt::Display for LogError {
@@ -49,6 +70,7 @@ impl fmt::Display for LogError {
             Self::Io(_) => "the journal cannot be written",
             Self::NoRandom => "the system gives no random bytes",
             Self::Codec(_) => "the journal text is above a bound",
+            Self::Lost => "the journal was lost by an earlier failure",
         })
     }
 }
@@ -79,7 +101,7 @@ impl From<LogError> for OpenError {
         match error {
             LogError::Io(kind) => kind.into(),
             LogError::NoRandom => Self::NoRandom,
-            LogError::Codec(_) => Self::Io,
+            LogError::Codec(_) | LogError::Lost => Self::Io,
         }
     }
 }
@@ -92,6 +114,8 @@ pub(in crate::store) struct SlotLog<F> {
     chain: Chain,
     /// Where the next frame goes.
     end: u64,
+    /// A write or a sync failed: what the file holds is not known.
+    lost: bool,
 }
 
 impl<F: DiskFile> SlotLog<F> {
@@ -117,6 +141,7 @@ impl<F: DiskFile> SlotLog<F> {
             generation,
             chain: Chain::new(sealer.key.clone(), &header),
             end: HEADER_LEN as u64,
+            lost: false,
         })
     }
 
@@ -133,12 +158,15 @@ impl<F: DiskFile> SlotLog<F> {
         self.end
     }
 
-    /// Writes one plaintext as the next frame; [`SlotLog::sync`] makes it durable.
+    /// Writes one plaintext as the next frame. The caller syncs it before the next one.
     pub(in crate::store) fn append(
         &mut self,
         sealer: &Sealer,
         plain: &[u8],
     ) -> Result<(), LogError> {
+        if self.lost {
+            return Err(LogError::Lost);
+        }
         if plain.is_empty() || plain.len() > FRAME_BYTES || !plain.len().is_multiple_of(PAD_BYTES) {
             return Err(CodecError::Malformed.into());
         }
@@ -146,15 +174,29 @@ impl<F: DiskFile> SlotLog<F> {
         if end > MAX_SLOT {
             return Err(CodecError::TooLarge.into());
         }
+        let written = self.write(sealer, plain);
+        self.lost = written.is_err();
+        if !self.lost {
+            self.end = end;
+        }
+        written
+    }
+
+    fn write(&mut self, sealer: &Sealer, plain: &[u8]) -> Result<(), LogError> {
         let frame = self.chain.seal(sealer.random, plain)?;
         self.file.write_at(self.end, &frame)?;
         self.chain.advance(&frame);
-        self.end = end;
         Ok(())
     }
 
+    /// Makes the frames durable.
     pub(in crate::store) fn sync(&mut self) -> Result<(), LogError> {
-        Ok(self.file.sync()?)
+        if self.lost {
+            return Err(LogError::Lost);
+        }
+        let synced = self.file.sync();
+        self.lost = synced.is_err();
+        Ok(synced?)
     }
 }
 
@@ -200,6 +242,9 @@ pub(in crate::store) fn compact<D: Disk>(
     old: SlotLog<D::File>,
     mirror: &mut Mirror,
 ) -> Result<SlotLog<D::File>, LogError> {
+    if old.lost {
+        return Err(LogError::Lost);
+    }
     let generation = old.generation.checked_add(1).ok_or(CodecError::TooLarge)?;
     let mut new = SlotLog::start(disk, sealer, other(old.slot), generation)?;
     mirror.snapshot(|plain| new.append(sealer, &plain))?;
@@ -234,7 +279,8 @@ struct Scan {
     /// `None` without an authentic `end`.
     mirror: Option<Mirror>,
     chain: Chain,
-    /// Where the last good frame ends.
+    /// Where the last good frame starts and ends.
+    last: u64,
     end: u64,
     tail: Tail,
 }
@@ -261,11 +307,39 @@ fn read_exact<F: DiskFile>(file: &mut F, offset: u64, buf: &mut [u8]) -> io::Res
     Ok(())
 }
 
+/// Whether a frame that a writer can have made lies whole in `rest` behind the one that
+/// starts it, which is no shorter than the smallest frame.
+fn frame_follows(rest: &[u8]) -> bool {
+    rest.windows(WORDS)
+        .enumerate()
+        .skip(FRAMING + PAD_BYTES)
+        .any(|(at, head)| length(head).is_some_and(|len| FRAMING + len <= rest.len() - at))
+}
+
+/// Writes `from..to` again as it reads, so that the next sync sends it to the disk.
+fn rewrite<F: DiskFile>(file: &mut F, from: u64, to: u64, buf: &mut Vec<u8>) -> io::Result<()> {
+    let mut at = from;
+    while at < to {
+        let chunk = usize::try_from(to - at).map_or(MAX_FRAME, |left| left.min(MAX_FRAME));
+        buf.resize(chunk, 0);
+        read_exact(file, at, buf)?;
+        file.write_at(at, buf)?;
+        at += chunk as u64;
+    }
+    Ok(())
+}
+
 /// Reads the headers of both slots and returns those of this store, the highest generation
-/// first. A newer version or a file above the bound ends it.
-fn candidates<D: Disk>(disk: &D, sealer: &Sealer) -> Result<Vec<Candidate<D::File>>, OpenError> {
+/// first, and whether both files have content. A newer version, a file above the bound or
+/// frames of another vault end it.
+fn candidates<D: Disk>(
+    disk: &D,
+    sealer: &Sealer,
+) -> Result<(Vec<Candidate<D::File>>, bool), OpenError> {
     let mut found = Vec::with_capacity(2);
     let mut longest = 0;
+    let mut filled = 0;
+    let mut foreign = false;
     for slot in [Slot::A, Slot::B] {
         let mut file = match disk.open(Name::Slot(slot)) {
             Ok(file) => file,
@@ -274,6 +348,7 @@ fn candidates<D: Disk>(disk: &D, sealer: &Sealer) -> Result<Vec<Candidate<D::Fil
         };
         let size = file.size()?;
         longest = size.max(longest);
+        filled += u8::from(size > 0);
         let mut start = [0; HEADER_LEN];
         let have = usize::try_from(size).map_or(HEADER_LEN, |size| size.min(HEADER_LEN));
         read_exact(&mut file, 0, &mut start[..have])?;
@@ -285,15 +360,17 @@ fn candidates<D: Disk>(disk: &D, sealer: &Sealer) -> Result<Vec<Candidate<D::Fil
                 header,
             }),
             Start::Newer => return Err(OpenError::Newer),
-            Start::Header(_) | Start::Other => {}
+            // Another vault's journal is not to be emptied; a header alone holds nothing.
+            Start::Header(_) => foreign |= size > HEADER_LEN as u64,
+            Start::Other => {}
         }
     }
     // Only now: a newer version in either slot comes first.
-    if longest > MAX_SLOT {
+    if longest > MAX_SLOT || foreign {
         return Err(OpenError::Damaged);
     }
     found.sort_by_key(|candidate| std::cmp::Reverse(candidate.header.generation));
-    Ok(found)
+    Ok((found, filled == 2))
 }
 
 /// Opens the frames of a slot up to the first that does not open and says what that one is.
@@ -306,7 +383,8 @@ fn scan<F: DiskFile>(
     let size = candidate.size;
     let mut chain = Chain::new(sealer.key.clone(), &candidate.header);
     let mut replay = Replay::default();
-    let mut end = HEADER_LEN as u64;
+    let mut last = HEADER_LEN as u64;
+    let mut end = last;
     let tail = loop {
         let rest = size - end;
         if rest == 0 {
@@ -318,9 +396,18 @@ fn scan<F: DiskFile>(
         let mut head = [0; FRAME_HEAD];
         read_exact(&mut candidate.file, end, &mut head)?;
         let Some(len) = length(&head) else {
-            // Zeros are a length that was set and not filled.
-            let unfilled = head == [0; FRAME_HEAD] && rest <= MAX_FRAME as u64;
-            break if unfilled { Tail::Torn } else { Tail::Damaged };
+            let mut words = [0; WORDS];
+            words.copy_from_slice(&head[..WORDS]);
+            // See the module: a head not wholly written, at the end, with nothing behind it.
+            let torn = match usize::try_from(rest) {
+                Ok(rest) if rest <= MAX_FRAME && half_written(&words) => {
+                    body.resize(rest, 0);
+                    read_exact(&mut candidate.file, end, body)?;
+                    !frame_follows(body)
+                }
+                _ => false,
+            };
+            break if torn { Tail::Torn } else { Tail::Damaged };
         };
         let whole = (FRAMING + len) as u64;
         if whole > rest {
@@ -336,11 +423,13 @@ fn scan<F: DiskFile>(
             };
         };
         replay.read(plain).map_err(|_| OpenError::Damaged)?;
+        last = end;
         end += whole;
     };
     Ok(Scan {
         mirror: replay.finish(),
         chain,
+        last,
         end,
         tail,
     })
@@ -352,9 +441,11 @@ pub(in crate::store) fn recover<D: Disk>(
     disk: &D,
     sealer: &Sealer,
 ) -> Result<Recovered<D::File>, OpenError> {
-    let mut body = Vec::new();
+    // It holds opened texts: wiped at the end, and reserved whole so that it never moves.
+    let mut body = Zeroizing::new(Vec::with_capacity(MAX_FRAME));
+    let (found, both_filled) = candidates(disk, sealer)?;
     let mut chosen: Option<(Candidate<D::File>, Scan)> = None;
-    for mut candidate in candidates(disk, sealer)? {
+    for mut candidate in found {
         let generation = candidate.header.generation;
         if chosen
             .as_ref()
@@ -374,6 +465,7 @@ pub(in crate::store) fn recover<D: Disk>(
         Scan {
             mirror: Some(mirror),
             chain,
+            last,
             end,
             tail,
         },
@@ -387,6 +479,9 @@ pub(in crate::store) fn recover<D: Disk>(
     let slot = candidate.slot;
     let mut file = disk.open_write(Name::Slot(slot))?;
     file.set_len(end)?;
+    // See the module on failed syncs.
+    let from = if both_filled { 0 } else { last };
+    rewrite(&mut file, from, end, &mut body)?;
     // Durable before the other slot goes: a stopped process may have left this one in memory
     // only.
     file.sync()?;
@@ -398,6 +493,7 @@ pub(in crate::store) fn recover<D: Disk>(
         generation: candidate.header.generation,
         chain,
         end,
+        lost: false,
     };
     Ok(Recovered {
         mirror,

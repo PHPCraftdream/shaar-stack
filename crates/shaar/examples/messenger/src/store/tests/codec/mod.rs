@@ -79,7 +79,7 @@ impl Log {
         if !batch.is_empty() {
             let plain = batch.finish();
             assert!(plain.len() <= FRAME_BYTES && plain.len().is_multiple_of(PAD_BYTES));
-            self.texts.push(plain);
+            self.texts.push(plain.to_vec());
         }
     }
 
@@ -100,7 +100,7 @@ fn snapshot(mirror: &mut Mirror) -> Vec<Vec<u8>> {
     mirror
         .snapshot(|plain| {
             assert!(plain.len() <= PART_BYTES && plain.len().is_multiple_of(PAD_BYTES));
-            texts.push(plain);
+            texts.push(plain.to_vec());
             Ok::<(), CodecError>(())
         })
         .unwrap();

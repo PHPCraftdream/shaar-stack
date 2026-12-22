@@ -4,7 +4,9 @@
 use std::collections::BTreeMap;
 use std::mem;
 
-use super::codec::{self, Block, Counts, Op};
+use zeroize::Zeroizing;
+
+use super::codec::{self, Block, Counts, Op, Wiped};
 use super::{CodecError, FRAME_BYTES, MAX_FRAME_CHANGES, MAX_PARTS, MAX_REMOVED_KEYS};
 use crate::core::contacts::{
     ContactId, ContactSnapshot, ConversationId, KeyLabel, MAX_CONTACTS_PER_ADDRESS,
@@ -48,7 +50,7 @@ impl Change {
 /// The changes of one append, encoded. They go into one batch together.
 #[derive(Default)]
 pub struct Changes {
-    text: Vec<u8>,
+    text: Wiped,
     count: usize,
 }
 
@@ -59,7 +61,7 @@ impl Changes {
     }
 
     pub(super) fn text(&self) -> &[u8] {
-        &self.text
+        self.text.bytes()
     }
 
     pub(super) fn count(&self) -> usize {
@@ -68,11 +70,13 @@ impl Changes {
 
     fn add(&mut self, change: &Change) -> Result<(), CodecError> {
         if self.count > 0 {
-            self.text.push(b',');
+            self.text.extend(b",");
         }
         codec::encode(&Op::from(change), &mut self.text)?;
         self.count += 1;
-        if self.count > MAX_FRAME_CHANGES || self.text.len() > FRAME_BYTES - Block::BATCH_OVERHEAD {
+        if self.count > MAX_FRAME_CHANGES
+            || self.text.bytes().len() > FRAME_BYTES - Block::BATCH_OVERHEAD
+        {
             return Err(CodecError::TooLarge);
         }
         Ok(())
@@ -282,13 +286,13 @@ impl Mirror {
     /// Once all are taken, later texts belong after this snapshot.
     pub fn snapshot<E: From<CodecError>>(
         &mut self,
-        sink: impl FnMut(Vec<u8>) -> Result<(), E>,
+        sink: impl FnMut(Zeroizing<Vec<u8>>) -> Result<(), E>,
     ) -> Result<(), E> {
         let mut cutter = Cutter {
             sink,
             part: Block::part(0),
             parts: 0,
-            one: Vec::new(),
+            one: Wiped::default(),
         };
         if let Some(model) = &self.model {
             cutter.push(&Op::key_limit(model.version, model.key_limit))?;
@@ -357,18 +361,18 @@ struct Cutter<F> {
     /// Parts handed on.
     parts: usize,
     /// The buffer of one change, reused.
-    one: Vec<u8>,
+    one: Wiped,
 }
 
-impl<E: From<CodecError>, F: FnMut(Vec<u8>) -> Result<(), E>> Cutter<F> {
+impl<E: From<CodecError>, F: FnMut(Zeroizing<Vec<u8>>) -> Result<(), E>> Cutter<F> {
     fn push(&mut self, op: &Op<'_>) -> Result<(), E> {
         self.one.clear();
         codec::encode(op, &mut self.one)?;
-        if self.part.push(&self.one, 1) {
+        if self.part.push(self.one.bytes(), 1) {
             return Ok(());
         }
         self.flush()?;
-        if self.part.push(&self.one, 1) {
+        if self.part.push(self.one.bytes(), 1) {
             Ok(())
         } else {
             Err(CodecError::TooLarge.into())

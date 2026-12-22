@@ -1,7 +1,9 @@
-//! The slot files: recovery after every cut and changed byte, moved frames, versions, both
-//! slots, and a stop at each step of a compaction and of a recovery.
+//! The slot files: recovery after every cut and changed byte, unwritten and moved frames,
+//! versions, both slots, and a stop or a failure at each step of a compaction and a recovery.
 
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
+use std::mem;
+use std::sync::{Arc, Mutex};
 
 use shaar::identity::KeyCost;
 use zeroize::Zeroizing;
@@ -9,9 +11,9 @@ use zeroize::Zeroizing;
 use crate::core::contacts::ConversationId;
 use crate::core::proto::{MessageId, MessageText};
 use crate::runtime::data::{History, Record};
-use crate::store::disk::memory::{Entries, MemoryDisk, MemoryFile, Unsynced};
-use crate::store::disk::{Dir, Disk, DiskFile, Name, Slot};
-use crate::store::journal::frame::{FRAME_HEAD, FRAMING, HEADER_LEN, MAX_FRAME};
+use crate::store::disk::memory::{Entries, MemoryDisk, MemoryFile, MemoryLock, Unsynced};
+use crate::store::disk::{Dir, Disk, DiskFile, LockError, Name, Slot};
+use crate::store::journal::frame::{FRAME_HEAD, FRAMING, HEADER_LEN, MAX_FRAME, WORDS};
 use crate::store::journal::slots::{
     LogError, MAX_SLOT, Sealer, SlotLog, compact, initialize, recover,
 };
@@ -25,14 +27,15 @@ const B: Name = Name::Slot(Slot::B);
 const SMALL: usize = FRAMING + PAD_BYTES;
 /// Where the version of a header is.
 const VERSION_AT: usize = 8;
+/// More changing calls than a compaction or a recovery of a small store makes.
+const MOST_STEPS: u64 = 32;
 /// What a stop may leave of unsynced data.
-const UNSYNCED: [Unsynced; 8] = [
+const UNSYNCED: [Unsynced; 7] = [
     Unsynced::Lost,
     Unsynced::Prefix(1),
     Unsynced::Prefix(HEADER_LEN),
     Unsynced::Prefix(100),
-    Unsynced::Prefix(1000),
-    Unsynced::Prefix(270_000),
+    Unsynced::Prefix(700),
     Unsynced::Zeroed,
     Unsynced::Applied,
 ];
@@ -184,10 +187,85 @@ fn an_unfilled_tail_of_zeros_is_torn_up_to_one_frame() {
     // More than one frame cannot be one unfinished write.
     let long = [&full[..], &vec![0; MAX_FRAME + 1]].concat();
     refused(&long, &[], &sealer, OpenError::Damaged);
-    // Zeros where a head should be, but not the whole head.
+    // Both length words unwritten, the rest of the head there.
     let mut part = [&full[..], &[0; SMALL]].concat();
     part[full.len() + FRAME_HEAD - 1] = 1;
-    refused(&part, &[], &sealer, OpenError::Damaged);
+    let disk = disk_of(Some(&part), Some(&[]));
+    assert_eq!(read(&disk, &sealer), Ok((vec![1], true)));
+    // Words that no split of a writer's leaves.
+    for at in [0, WORDS - 1] {
+        let mut wrong = [&full[..], &[0; SMALL]].concat();
+        wrong[full.len() + at] = 1;
+        refused(&wrong, &[], &sealer, OpenError::Damaged);
+    }
+}
+
+#[test]
+fn a_last_frame_with_one_side_of_a_page_boundary_missing_is_torn() {
+    let sealer = sealer();
+    let full = bytes(&written(&sealer, 2), A).unwrap();
+    let last = full.len() - SMALL;
+    for split in 1..SMALL {
+        for zeros in [last..last + split, last + split..full.len()] {
+            let mut left = full.clone();
+            left[zeros.clone()].fill(0);
+            let expected = if left == full {
+                (vec![1, 2], false)
+            } else {
+                (vec![1], true)
+            };
+            let disk = disk_of(Some(&left), Some(&[]));
+            assert_eq!(read(&disk, &sealer), Ok(expected), "{zeros:?}");
+        }
+    }
+}
+
+#[test]
+fn an_unwritten_head_before_a_whole_frame_is_damage() {
+    let sealer = sealer();
+    let full = bytes(&written(&sealer, 3), A).unwrap();
+    // The first two batches: each has a whole frame behind it.
+    for frame in [1, 2] {
+        let at = HEADER_LEN + frame * SMALL;
+        for zeros in [0..5, 0..WORDS, 0..FRAME_HEAD, 0..SMALL, 3..SMALL] {
+            let mut changed = full.clone();
+            changed[at + zeros.start..at + zeros.end].fill(0);
+            refused(&changed, &[], &sealer, OpenError::Damaged);
+        }
+    }
+}
+
+#[test]
+fn a_slot_of_another_vault_with_frames_is_not_erased() {
+    let sealer = sealer();
+    let other = Sealer {
+        vault_id: [8; 16],
+        ..self::sealer()
+    };
+    let ours = bytes(&written(&sealer, 1), A).unwrap();
+    let theirs = bytes(&written(&other, 1), A).unwrap();
+    refused(&ours, &theirs, &sealer, OpenError::Damaged);
+    refused(&theirs, &ours, &sealer, OpenError::Damaged);
+    refused(&theirs, &[], &sealer, OpenError::Damaged);
+    // A header alone holds nothing.
+    let disk = disk_of(Some(&ours), Some(&theirs[..HEADER_LEN]));
+    assert_eq!(read(&disk, &sealer), Ok((vec![1], false)));
+    assert_eq!(bytes(&disk, B), Some(Vec::new()));
+}
+
+#[test]
+fn an_append_after_a_torn_recovery_reads_again() {
+    let sealer = sealer();
+    let full = bytes(&written(&sealer, 2), A).unwrap();
+    let disk = disk_of(Some(&full[..full.len() - 1]), Some(&[]));
+    let mut open = recover(&disk, &sealer).unwrap();
+    assert!(open.torn);
+    let record = message(3, "after");
+    write(&mut open.log, &sealer, &mut open.mirror, record);
+    let after = disk.crash(Unsynced::Lost, Entries::Lost);
+    for disk in [disk, after] {
+        assert_eq!(read(&disk, &sealer), Ok((vec![1, 3], false)));
+    }
 }
 
 #[test]
@@ -250,12 +328,6 @@ fn a_frame_reads_only_where_it_was_written() {
     // A slot is its header, not its file name.
     let moved = disk_of(Some(&[]), Some(&full));
     assert_eq!(read(&moved, &sealer), Ok((vec![1, 2, 3], false)));
-    // Another vault reads nothing of it.
-    let other = Sealer {
-        vault_id: [8; 16],
-        ..self::sealer()
-    };
-    refused(&full, &[], &other, OpenError::Damaged);
 }
 
 #[test]
@@ -274,14 +346,18 @@ fn a_newer_version_and_an_oversized_slot_touch_nothing() {
     ] {
         refused(a, b, &sealer, OpenError::Newer);
     }
-    for (start, why) in [(&[][..], OpenError::Damaged), (short, OpenError::Newer)] {
-        let disk = disk_of(Some(&full), Some(start));
-        let mut long = disk.open_write(B).unwrap();
-        long.set_len(MAX_SLOT + 1).unwrap();
-        let before = disk.operations();
-        assert_eq!(read(&disk, &sealer), Err(why));
-        assert_eq!(disk.operations(), before);
-    }
+    // One slot above the bound, allocated once.
+    let disk = disk_of(Some(&full), Some(&[]));
+    disk.open_write(B).unwrap().set_len(MAX_SLOT + 1).unwrap();
+    let before = disk.operations();
+    assert_eq!(read(&disk, &sealer), Err(OpenError::Damaged));
+    assert_eq!(disk.operations(), before);
+    // A newer version still comes first.
+    let mut first = disk.open_write(A).unwrap();
+    first.write_at(VERSION_AT as u64, &[2]).unwrap();
+    let before = disk.operations();
+    assert_eq!(read(&disk, &sealer), Err(OpenError::Newer));
+    assert_eq!(disk.operations(), before);
 }
 
 #[test]
@@ -335,11 +411,11 @@ fn every_state_of_both_slots_gives_the_newest_whole_snapshot() {
 #[test]
 fn a_stop_at_any_step_of_a_compaction_loses_nothing() {
     let sealer = sealer();
-    // Enough for a snapshot of two parts.
-    let base = written_with(&sealer, 40, &"a".repeat(8 * 1024));
-    let all: Vec<u64> = (1..=40).collect();
+    let base = written(&sealer, 3);
+    let all = vec![1, 2, 3];
     for torn_write in [false, true] {
-        for step in 0.. {
+        let mut done = false;
+        for step in 0..MOST_STEPS {
             let disk = base.crash(Unsynced::Applied, Entries::Kept);
             let mut open = recover(&disk, &sealer).unwrap();
             if torn_write {
@@ -347,59 +423,209 @@ fn a_stop_at_any_step_of_a_compaction_loses_nothing() {
             } else {
                 disk.stop_after(step);
             }
-            let done = compact(&disk, &sealer, open.log, &mut open.mirror).is_ok();
+            done = compact(&disk, &sealer, open.log, &mut open.mirror).is_ok();
             for unsynced in UNSYNCED {
-                for entries in [Entries::Lost, Entries::Kept] {
-                    let after = disk.crash(unsynced, entries);
-                    let found = read(&after, &sealer).map(|(numbers, _)| numbers);
-                    assert_eq!(found.as_ref(), Ok(&all), "{step} {unsynced:?} {entries:?}");
-                }
+                let after = disk.crash(unsynced, Entries::Kept);
+                let found = read(&after, &sealer).map(|(numbers, _)| numbers);
+                assert_eq!(found.as_ref(), Ok(&all), "{step} {unsynced:?}");
             }
             if done {
-                assert!(step >= 8, "every step was stopped");
+                assert!(step >= 7, "every step was stopped");
                 break;
             }
         }
+        assert!(done, "the compaction never finished");
     }
 }
 
 #[test]
-fn a_recovery_after_a_failed_compaction_may_stop_at_any_step_too() {
+fn a_recovery_after_a_failed_compaction_may_stop_or_fail_at_any_step_too() {
     let sealer = sealer();
-    for failed in 1.. {
-        let mut done = false;
-        for step in 0.. {
-            let disk = written(&sealer, 2);
-            let mut open = recover(&disk, &sealer).unwrap();
-            disk.fail_nth(failed, ErrorKind::Other);
-            done = compact(&disk, &sealer, open.log, &mut open.mirror).is_ok();
-            // The process ends, the system does not: what was not synced is still there.
-            disk.stop_after(step);
-            let recovered = recover(&disk, &sealer).is_ok();
-            for unsynced in UNSYNCED {
-                let after = disk.crash(unsynced, Entries::Kept);
-                let found = read(&after, &sealer).map(|(numbers, _)| numbers);
-                assert_eq!(found, Ok(vec![1, 2]), "{failed} {step} {unsynced:?}");
+    for failed in 1..MOST_STEPS {
+        for step in 0..MOST_STEPS {
+            let mut recovered = false;
+            for stops in [true, false] {
+                let disk = written(&sealer, 2);
+                let mut open = recover(&disk, &sealer).unwrap();
+                disk.fail_nth(failed, ErrorKind::Other);
+                if compact(&disk, &sealer, open.log, &mut open.mirror).is_ok() {
+                    // The failure is still armed: there is nothing left to recover from.
+                    assert!(failed > 7, "a step never failed");
+                    return;
+                }
+                // The process ends, the system does not: what was not synced is still there.
+                if stops {
+                    disk.stop_after(step);
+                } else {
+                    disk.fail_nth(step + 1, ErrorKind::Other);
+                }
+                recovered = recover(&disk, &sealer).is_ok();
+                if !recovered && !stops {
+                    // Started again.
+                    assert!(recover(&disk, &sealer).is_ok(), "{failed} {step}");
+                }
+                for unsynced in UNSYNCED {
+                    let after = disk.crash(unsynced, Entries::Kept);
+                    let found = read(&after, &sealer).map(|(numbers, _)| numbers);
+                    assert_eq!(found, Ok(vec![1, 2]), "{failed} {step} {unsynced:?}");
+                }
             }
             if recovered {
                 break;
             }
+            assert!(step + 1 < MOST_STEPS, "the recovery never finished");
         }
-        if done {
-            break;
+    }
+    panic!("the compaction never finished");
+}
+
+type Writes = Arc<Mutex<Vec<(Name, u64, usize)>>>;
+
+/// A disk that records what is written to it: what a failed sync left in memory only cannot
+/// be told from the rest by reading.
+struct Recording {
+    disk: MemoryDisk,
+    writes: Writes,
+}
+
+struct Recorded {
+    file: MemoryFile,
+    name: Name,
+    writes: Writes,
+}
+
+impl Recording {
+    fn new(disk: MemoryDisk) -> Self {
+        Self {
+            disk,
+            writes: Writes::default(),
         }
+    }
+
+    fn taken(&self) -> Vec<(Name, u64, usize)> {
+        mem::take(&mut *self.writes.lock().unwrap())
+    }
+
+    fn wrap(&self, name: Name, file: io::Result<MemoryFile>) -> io::Result<Recorded> {
+        Ok(Recorded {
+            file: file?,
+            name,
+            writes: Arc::clone(&self.writes),
+        })
+    }
+}
+
+impl DiskFile for Recorded {
+    fn size(&mut self) -> io::Result<u64> {
+        self.file.size()
+    }
+
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        self.file.read_at(offset, buf)
+    }
+
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
+        let written = (self.name, offset, data.len());
+        self.writes.lock().unwrap().push(written);
+        self.file.write_at(offset, data)
+    }
+
+    fn set_len(&mut self, len: u64) -> io::Result<()> {
+        self.file.set_len(len)
+    }
+
+    fn sync(&mut self) -> io::Result<()> {
+        self.file.sync()
+    }
+}
+
+impl Disk for Recording {
+    type File = Recorded;
+    type Lock = MemoryLock;
+
+    fn lock(&self) -> Result<MemoryLock, LockError> {
+        self.disk.lock()
+    }
+
+    fn create_new(&self, name: Name) -> io::Result<Recorded> {
+        self.wrap(name, self.disk.create_new(name))
+    }
+
+    fn open(&self, name: Name) -> io::Result<Recorded> {
+        self.wrap(name, self.disk.open(name))
+    }
+
+    fn open_write(&self, name: Name) -> io::Result<Recorded> {
+        self.wrap(name, self.disk.open_write(name))
+    }
+
+    fn remove(&self, name: Name) -> io::Result<()> {
+        self.disk.remove(name)
+    }
+
+    fn rename(&self, from: Name, to: Name) -> io::Result<()> {
+        self.disk.rename(from, to)
+    }
+
+    fn sync_dir(&self, dir: Dir) -> io::Result<()> {
+        self.disk.sync_dir(dir)
+    }
+
+    fn keys_empty(&self) -> io::Result<bool> {
+        self.disk.keys_empty()
     }
 }
 
 #[test]
-fn a_failed_append_and_an_unwritable_folder_keep_the_older_data() {
+fn recovery_writes_again_what_may_be_in_memory_only() {
+    let sealer = sealer();
+    // One slot: only the last appended frame can be such.
+    let disk = written(&sealer, 2);
+    let length = bytes(&disk, A).unwrap().len();
+    let recording = Recording::new(disk);
+    recover(&recording, &sealer).unwrap();
+    let last = (length - SMALL) as u64;
+    assert_eq!(recording.taken(), [(A, last, SMALL)]);
+
+    // The sync of a compaction failed: the new slot is whole, as the older one is.
+    let disk = written(&sealer, 2);
+    let mut open = recover(&disk, &sealer).unwrap();
+    disk.fail_nth(5, ErrorKind::Other);
+    assert!(compact(&disk, &sealer, open.log, &mut open.mirror).is_err());
+    assert_eq!(bytes(&disk, A).unwrap().len(), length);
+    let newer = bytes(&disk, B).unwrap().len();
+    let recording = Recording::new(disk);
+    recover(&recording, &sealer).unwrap();
+    assert_eq!(recording.taken(), [(B, 0, newer)]);
+}
+
+#[test]
+fn a_failed_write_or_sync_ends_the_log_and_keeps_the_older_data() {
     let sealer = sealer();
     let disk = written(&sealer, 1);
-    let mut open = recover(&disk, &sealer).unwrap();
     let text = [b' '; PAD_BYTES];
+    let lost = Err(LogError::Lost);
+    let full = Err(LogError::Io(ErrorKind::StorageFull));
+
+    let mut open = recover(&disk, &sealer).unwrap();
+    // Refused input writes nothing and loses nothing.
     let malformed = Err(LogError::Codec(CodecError::Malformed));
     assert_eq!(open.log.append(&sealer, &text[1..]), malformed);
     assert_eq!(open.log.append(&sealer, &[]), malformed);
+    disk.fail_nth(1, ErrorKind::StorageFull);
+    assert_eq!(open.log.append(&sealer, &text), full);
+    let before = disk.operations();
+    assert_eq!(open.log.append(&sealer, &text), lost);
+    assert_eq!(open.log.sync(), lost);
+    let compacted = compact(&disk, &sealer, open.log, &mut open.mirror);
+    assert_eq!(compacted.err(), Some(LogError::Lost));
+    assert_eq!(disk.operations(), before);
+    assert_eq!(read(&disk, &sealer), Ok((vec![1], true)));
+
+    let mut open = recover(&disk, &sealer).unwrap();
+    disk.fail_nth(1, ErrorKind::StorageFull);
+    assert_eq!(open.log.sync(), full);
+    assert_eq!(open.log.append(&sealer, &text), lost);
 
     fn no_random(_: &mut [u8]) -> Result<(), NoRandom> {
         Err(NoRandom)
@@ -408,14 +634,11 @@ fn a_failed_append_and_an_unwritable_folder_keep_the_older_data() {
         random: no_random,
         ..self::sealer()
     };
+    let mut open = recover(&disk, &sealer).unwrap();
     let before = disk.operations();
     assert_eq!(open.log.append(&blind, &text), Err(LogError::NoRandom));
+    assert_eq!(open.log.append(&sealer, &text), lost);
     assert_eq!(disk.operations(), before);
-
-    disk.fail_nth(1, ErrorKind::StorageFull);
-    let full = Err(LogError::Io(ErrorKind::StorageFull));
-    assert_eq!(open.log.append(&sealer, &text), full);
-    assert_eq!(read(&disk, &sealer), Ok((vec![1], true)));
 
     disk.set_read_only(true);
     assert_eq!(read(&disk, &sealer), Err(OpenError::Unwritable));

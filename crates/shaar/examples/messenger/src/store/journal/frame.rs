@@ -6,6 +6,10 @@
 //! frame is the header of its slot, its sequence number from zero, the tag of the frame
 //! before it (zeros for the first) and `len`, so a frame reads only where it was written.
 
+use std::mem;
+
+use zeroize::Zeroizing;
+
 use super::{FRAME_BYTES, PAD_BYTES};
 use crate::store::seal::{self, Key, NONCE_LEN, NoRandom, Random, TAG_LEN};
 
@@ -20,7 +24,9 @@ const GENERATION_AT: usize = FILE_AT + ID_LEN;
 /// Bytes of a slot header.
 pub(in crate::store) const HEADER_LEN: usize = GENERATION_AT + 8;
 
-const NONCE_AT: usize = 8;
+/// Bytes of the two length words that start a head.
+pub(in crate::store) const WORDS: usize = 8;
+const NONCE_AT: usize = WORDS;
 /// Bytes of a frame before its ciphertext.
 pub(in crate::store) const FRAME_HEAD: usize = NONCE_AT + NONCE_LEN;
 /// Bytes of a frame that are not its ciphertext.
@@ -84,20 +90,38 @@ impl Header {
     }
 }
 
-/// The length of the ciphertext that `head` announces; `None` when the two copies disagree
-/// or no writer writes such a length.
-pub(in crate::store) fn length(head: &[u8; FRAME_HEAD]) -> Option<usize> {
-    let word = |at: usize| {
-        let mut word = [0; 4];
-        word.copy_from_slice(&head[at..at + 4]);
-        u32::from_be_bytes(word)
-    };
-    let (len, complement) = (word(0), word(4));
+/// The length words of a frame of `len` bytes of ciphertext.
+fn words(len: u32) -> [u8; WORDS] {
+    let mut words = [0; WORDS];
+    words[..4].copy_from_slice(&len.to_be_bytes());
+    words[4..].copy_from_slice(&(!len).to_be_bytes());
+    words
+}
+
+/// The length of the ciphertext that the first [`WORDS`] of `head` announce; `None` when the
+/// two copies disagree or no writer writes such a length.
+pub(in crate::store) fn length(head: &[u8]) -> Option<usize> {
+    let word = |at: usize| Some(u32::from_be_bytes(head.get(at..at + 4)?.try_into().ok()?));
+    let (len, complement) = (word(0)?, word(4)?);
     if len != !complement {
         return None;
     }
     let len = usize::try_from(len).ok()?;
     (len > 0 && len <= FRAME_BYTES && len.is_multiple_of(PAD_BYTES)).then_some(len)
+}
+
+/// Whether the length words are what a write leaves of which one side of some byte is not on
+/// the disk and reads as zeros: both zero, or part of a writer's words. Every length is
+/// tried, which only a bad tail pays for.
+pub(in crate::store) fn half_written(head: &[u8; WORDS]) -> bool {
+    let zeros = |bytes: &[u8]| bytes.iter().all(|&byte| byte == 0);
+    (1..=FRAME_BYTES / PAD_BYTES).any(|units| {
+        let whole = words((units * PAD_BYTES) as u32);
+        (0..=WORDS).any(|split| {
+            let (first, last) = head.split_at(split);
+            (zeros(first) && *last == whole[split..]) || (*first == whole[..split] && zeros(last))
+        })
+    })
 }
 
 /// Where the next frame of one slot stands.
@@ -137,16 +161,16 @@ impl Chain {
     /// with [`Chain::advance`], once the frame is written.
     pub(in crate::store) fn seal(&self, random: Random, plain: &[u8]) -> Result<Vec<u8>, NoRandom> {
         let len = u32::try_from(plain.len()).expect("a frame is far below 4 GiB");
-        let mut frame = Vec::with_capacity(FRAMING + plain.len());
-        frame.extend_from_slice(&len.to_be_bytes());
-        frame.extend_from_slice(&(!len).to_be_bytes());
+        // Wiped unless it gets sealed; reserved whole, so that it never moves.
+        let mut frame = Zeroizing::new(Vec::with_capacity(FRAMING + plain.len()));
+        frame.extend_from_slice(&words(len));
         frame.resize(FRAME_HEAD, 0);
         frame.extend_from_slice(plain);
         let aad = self.aad(len);
         let (nonce, tag) = seal::seal(&self.key, random, &aad, &mut frame[FRAME_HEAD..])?;
         frame[NONCE_AT..FRAME_HEAD].copy_from_slice(&nonce);
         frame.extend_from_slice(&tag);
-        Ok(frame)
+        Ok(mem::take(&mut *frame))
     }
 
     /// Passes a frame that [`Chain::seal`] made.
