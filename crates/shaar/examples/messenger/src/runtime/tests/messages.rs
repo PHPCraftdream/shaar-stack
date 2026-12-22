@@ -178,6 +178,8 @@ async fn ready(history: Vec<Record>) -> App {
         .memory
         .append(vec![Record::Model(model().snapshot())]);
     journal.memory.append(history);
+    // What is loaded is durable; else it would count against the unsaved bound.
+    journal.release();
     let mut app = App::start(Arc::default(), journal);
     app.ask(Action::PageReady).await;
     app
