@@ -1,7 +1,8 @@
 //! The owner as the page sees it: the first load, the addresses and the failures of the
-//! stores. `bounds` covers the queues and the shutdown.
+//! stores. `bounds` covers the queues and the shutdown, `lifecycle` the hosts.
 
 mod bounds;
+mod lifecycle;
 
 use std::fmt::Write;
 use std::sync::Arc;
@@ -322,24 +323,6 @@ fn contact_id() -> ContactId {
 
 fn message_id() -> MessageId {
     MessageId::new(&"0".repeat(32)).expect("the id is valid")
-}
-
-#[tokio::test(start_paused = true)]
-async fn the_address_lifecycle_is_not_supported_yet() {
-    let address_id = page_id("1");
-    unsupported(vec![
-        Action::AddressStart {
-            address_id: address_id.clone(),
-        },
-        Action::AddressPause {
-            address_id: address_id.clone(),
-        },
-        Action::AddressResume {
-            address_id: address_id.clone(),
-        },
-        Action::AddressStop { address_id },
-    ])
-    .await;
 }
 
 #[tokio::test(start_paused = true)]

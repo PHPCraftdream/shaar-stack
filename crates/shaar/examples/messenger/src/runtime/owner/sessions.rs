@@ -8,6 +8,7 @@ use tokio::time::Instant;
 
 use super::{Env, Owner};
 use crate::core::contacts::ContactId;
+use crate::core::state::AddressId;
 use crate::runtime::link::Note;
 use crate::runtime::net::{Inbound, Net, Wire};
 
@@ -47,6 +48,12 @@ impl<E: Env> Owner<E> {
     /// A contact may have to be dialed: accepted, opened or with a new text.
     #[expect(dead_code, reason = "the contacts and messages leaves call it")]
     pub(super) fn wake_talk(&mut self, _contact: ContactId) {}
+
+    /// An address came up or resumed: its contacts may have to be dialed.
+    pub(super) fn wake_address(&mut self, _address: AddressId) {}
+
+    /// The host of an address is about to be asked to stop: its walks and sessions end.
+    pub(super) fn leave_address(&mut self, _address: AddressId) {}
 
     /// A contact was removed: what is kept for its conversation goes.
     pub(super) fn forget_talk(&mut self, _contact: ContactId) {}
