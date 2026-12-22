@@ -1,13 +1,18 @@
 //! A thin full-duplex async driver connecting one [`Conversation`] to one stream each way.
 
 use std::fmt;
+use std::time::Duration;
 
 use shaar::{FrameError as FramedError, FrameReader, FrameWriter};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, split};
 use tokio::sync::mpsc;
+use tokio::time::{Instant, sleep_until, timeout_at};
 
 use super::conversation::{Conversation, ConversationError, ConversationEvent};
 use super::wire::{Frame, MAX_FRAME_BYTES, MessageId, MessageText, ProtocolError, TimestampHint};
+
+/// Longest wait for a peer that no longer reads after [`DriverCommand::Bye`].
+pub const LEAVE_BOUND: Duration = Duration::from_secs(3);
 
 /// A command sent to a running driver on a bounded channel.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -22,6 +27,7 @@ pub enum DriverCommand {
         text: MessageText,
     },
     /// Mark an incoming text as read and queue its Read acknowledgement.
+    /// Send it again later when it is refused with `Backpressure`.
     MarkRead(MessageId),
     /// Send Bye and finish the session with [`SessionEnd::Closed`].
     Bye,
@@ -49,7 +55,8 @@ pub enum DriverError {
     Conversation(ConversationError),
     /// A frame could not be encoded or decoded.
     Protocol(ProtocolError),
-    /// The stream failed or a framed message exceeded the bound.
+    /// The stream failed, ended inside a frame or carried one above the bound. Except for
+    /// the last case the conversation may connect again.
     Framed(FramedError),
     /// The event receiver was dropped.
     EventsClosed,
@@ -100,16 +107,18 @@ impl std::error::Error for DriverError {
 /// The SDK's [`FrameReader`] and [`FrameWriter`] share one `select!`, so reading goes on
 /// while a write waits. Memory is bounded to one outgoing and one incoming frame.
 ///
-/// Events are delivered on the bounded `events` channel; when the application stops
-/// taking events the driver pauses its reads and writes (backpressure) until the channel
-/// has room. Refused commands are reported as [`ConversationEvent::NotQueued`] and the
-/// session continues. After [`DriverCommand::Bye`] frames of the peer still in flight are
-/// dropped unread and the session ends with [`SessionEnd::Closed`] once Bye is written,
-/// or earlier when the peer is gone. The conversation is disconnected on every other exit
-/// so the caller may reconnect it with a fresh stream.
+/// A frame is read only when the bounded `events` channel has a place for its event, so an
+/// acknowledged text has always reached the channel. While the application takes no events
+/// reading pauses; writes and commands go on. A refused command is reported as
+/// [`ConversationEvent::NotQueued`]; the next command waits until that report is taken.
+///
+/// After [`DriverCommand::Bye`] the peer's frames in flight are dropped, unacknowledged and
+/// so sent again in the next session, and the session ends with [`SessionEnd::Closed`] once
+/// Bye is written, the peer is gone or [`LEAVE_BOUND`] has passed. Every end leaves the
+/// conversation ready for [`Conversation::connect`], except a protocol violation.
 ///
 /// cancel-safe: NO: dropping the future may leave a partial frame on the stream; close
-/// the stream afterward.
+/// the stream and call [`Conversation::disconnect`] afterward.
 pub async fn drive<S>(
     conversation: &mut Conversation,
     stream: S,
@@ -123,11 +132,19 @@ where
     let (read, write) = split(stream);
     let mut reader = FrameReader::with_max(read, MAX_FRAME_BYTES);
     let mut writer = FrameWriter::with_max(write, MAX_FRAME_BYTES);
-    let end = exchange(conversation, &mut reader, &mut writer, commands, events).await;
-    // Keeps the state Closed after a Bye or a protocol violation.
+    let mut leave_by = None;
+    let end = exchange(
+        conversation,
+        &mut reader,
+        &mut writer,
+        commands,
+        events,
+        &mut leave_by,
+    )
+    .await;
     conversation.disconnect();
-    if matches!(end, Ok(SessionEnd::Closed)) {
-        let _ = writer.into_inner().shutdown().await;
+    if let Some(deadline) = leave_by {
+        let _ = timeout_at(deadline, writer.into_inner().shutdown()).await;
     }
     end
 }
@@ -138,6 +155,7 @@ async fn exchange<R, W>(
     writer: &mut FrameWriter<W>,
     commands: &mut mpsc::Receiver<DriverCommand>,
     events: &mpsc::Sender<ConversationEvent>,
+    leave_by: &mut Option<Instant>,
 ) -> Result<SessionEnd, DriverError>
 where
     R: AsyncRead + Unpin,
@@ -146,18 +164,26 @@ where
     let mut inbound = Vec::new();
     let mut outbound = Vec::new();
     let mut commands_open = true;
-    let mut leaving = false;
+    let mut place: Option<mpsc::Permit<'_, ConversationEvent>> = None;
+    let mut refusal: Option<ConversationEvent> = None;
     loop {
         if !writer.is_sending() {
             if let Some(frame) = conversation.next_outbound() {
                 frame.encode_into(&mut outbound)?;
                 writer.start_send(&outbound)?;
-            } else if leaving {
+            } else if leave_by.is_some() {
                 return Ok(SessionEnd::Closed);
             }
         }
+        if refusal.is_some()
+            && let Some(permit) = place.take()
+            && let Some(event) = refusal.take()
+        {
+            permit.send(event);
+        }
+        let leaving = leave_by.is_some();
         tokio::select! {
-            received = reader.recv_into(&mut inbound) => {
+            received = reader.recv_into(&mut inbound), if leaving || place.is_some() => {
                 if leaving {
                     if matches!(received, Ok(true)) {
                         continue;
@@ -184,13 +210,15 @@ where
                 };
                 if let Some(event) = conversation.receive(frame)? {
                     let peer_bye = matches!(event, ConversationEvent::PeerBye);
-                    deliver(events, event).await?;
+                    if let Some(permit) = place.take() {
+                        permit.send(event);
+                    }
                     if peer_bye {
                         return Ok(SessionEnd::PeerBye);
                     }
                 }
             }
-            command = commands.recv(), if commands_open => {
+            command = commands.recv(), if commands_open && refusal.is_none() => {
                 let (id, result) = match command {
                     Some(DriverCommand::Text { id, time, text }) => {
                         (id, conversation.enqueue_text(id, time, text))
@@ -199,7 +227,7 @@ where
                     Some(DriverCommand::Bye) => {
                         if !leaving {
                             conversation.say_bye()?;
-                            leaving = true;
+                            *leave_by = Some(Instant::now() + LEAVE_BOUND);
                         }
                         continue;
                     }
@@ -210,17 +238,18 @@ where
                     }
                 };
                 if let Err(error) = result {
-                    deliver(events, ConversationEvent::NotQueued { id, error }).await?;
+                    refusal = Some(ConversationEvent::NotQueued { id, error });
                 }
             }
             sent = writer.finish_send(), if writer.is_sending() => sent?,
+            permit = events.reserve(), if place.is_none() => match permit {
+                Ok(permit) => place = Some(permit),
+                Err(_) => return Err(DriverError::EventsClosed),
+            },
+            () = events.closed() => return Err(DriverError::EventsClosed),
+            () = sleep_until(leave_by.unwrap_or_else(Instant::now)), if leaving => {
+                return Ok(SessionEnd::Closed);
+            }
         }
     }
-}
-
-async fn deliver(
-    events: &mpsc::Sender<ConversationEvent>,
-    event: ConversationEvent,
-) -> Result<(), DriverError> {
-    events.send(event).await.map_err(|_| DriverError::EventsClosed)
 }

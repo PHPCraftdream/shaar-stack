@@ -218,8 +218,8 @@ fn is_bidi_control(character: char) -> bool {
 ///
 /// The signed message is the 32-byte claimed key followed by the 32-byte
 /// receiver key, so a card received from A for B cannot be forwarded to C.
-/// The card proves only that its holder signed that pair; it is a claim to
-/// show, never trust. Application policy decides whether to admit it.
+/// The card proves only that the owner of the claimed key signed that pair once, not
+/// who presents it: the conversation also compares the key with the authenticated peer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct IdentityCard {
     key: PeerKey,

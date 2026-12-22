@@ -34,7 +34,9 @@ pub enum ConversationState {
     AwaitingHello,
     /// Both sides have sent Hello on the current stream.
     Active,
-    /// A Bye ended the conversation, or a protocol violation closed it.
+    /// Our Bye is queued; the session ends once it is written.
+    Leaving,
+    /// The peer violated the protocol; [`Conversation::reopen`] allows another session.
     Closed,
 }
 
@@ -47,9 +49,10 @@ pub enum ConversationEvent {
     Text(TextMessage),
     /// The peer acknowledged delivery of one of our texts.
     Received(MessageId),
-    /// The peer acknowledged reading one of our texts.
+    /// The peer says it has read this text. The id may be unknown: match it with the
+    /// stored history.
     Read(MessageId),
-    /// The peer ended the conversation.
+    /// The peer ended the session; unacknowledged texts stay in the outbox.
     PeerBye,
     /// A driver command was refused; the connection and conversation continue.
     NotQueued {
@@ -63,13 +66,13 @@ pub enum ConversationEvent {
 /// Why the state machine refused an operation. Messages echo no input.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ConversationError {
-    /// The conversation ended.
+    /// A protocol violation closed the conversation.
     Closed,
     /// The operation needs an attached stream.
     NotConnected,
     /// A stream is already attached.
     AlreadyConnected,
-    /// The Hello card does not verify for this conversation's own key.
+    /// The Hello card is not one that the peer of this connection signed for us.
     CardNotForUs,
     /// The outbox or the pending control queue reached its bound.
     Backpressure,
@@ -88,7 +91,7 @@ impl fmt::Display for ConversationError {
             Self::NotConnected => formatter.write_str("no stream is attached to the conversation"),
             Self::AlreadyConnected => formatter.write_str("a stream is already attached"),
             Self::CardNotForUs => {
-                formatter.write_str("the identity card is not addressed to this conversation")
+                formatter.write_str("the identity card is not the peer's card for us")
             }
             Self::Backpressure => formatter.write_str("the conversation bound is full"),
             Self::DuplicateMessageId => {
@@ -119,6 +122,7 @@ struct SeenEntry {
 /// Pure conversation state: bounded outbox, resend flags, duplicate window and control queue.
 pub struct Conversation {
     local_key: PeerKey,
+    peer: PeerKey,
     local_hello: Hello,
     peer_hello: Option<Hello>,
     state: ConversationState,
@@ -130,11 +134,13 @@ pub struct Conversation {
 }
 
 impl Conversation {
-    /// Creates a conversation from the local identity, display name and the peer key.
+    /// Creates a conversation with `peer`: the key the transport has authenticated, never
+    /// one that a message names.
     pub fn new(identity: &Identity, display_name: DisplayName, peer: PeerKey) -> Self {
         let local_key = PeerKey::of(identity);
         Self {
             local_key,
+            peer,
             local_hello: Hello::new(display_name, IdentityCard::new(identity, peer)),
             peer_hello: None,
             state: ConversationState::Offline,
@@ -176,10 +182,7 @@ impl Conversation {
         if !self.control.is_empty() {
             return true;
         }
-        if matches!(
-            self.state,
-            ConversationState::Offline | ConversationState::Closed
-        ) {
+        if !self.attached() {
             return false;
         }
         self.outbox.iter().any(|entry| !entry.sent)
@@ -190,7 +193,9 @@ impl Conversation {
         match self.state {
             ConversationState::Offline => {}
             ConversationState::Closed => return Err(ConversationError::Closed),
-            ConversationState::AwaitingHello | ConversationState::Active => {
+            ConversationState::AwaitingHello
+            | ConversationState::Active
+            | ConversationState::Leaving => {
                 return Err(ConversationError::AlreadyConnected);
             }
         }
@@ -248,7 +253,8 @@ impl Conversation {
         Ok(())
     }
 
-    /// Marks a received text as read and queues one Read acknowledgement; repeat calls are no-ops.
+    /// Marks a received text as read and queues one Read acknowledgement; repeat calls are
+    /// no-ops. `Backpressure` is temporary: the mark is not taken, send it again later.
     pub fn mark_read(&mut self, id: MessageId) -> Result<(), ConversationError> {
         if self.state == ConversationState::Closed {
             return Err(ConversationError::Closed);
@@ -257,6 +263,11 @@ impl Conversation {
             return Err(ConversationError::UnknownMessage);
         };
         if self.seen[index].read {
+            return Ok(());
+        }
+        if !self.attached() {
+            // The next connect replays it.
+            self.seen[index].read = true;
             return Ok(());
         }
         if self.control.len() >= MARK_READ_LIMIT {
@@ -274,7 +285,9 @@ impl Conversation {
     ) -> Result<Option<ConversationEvent>, ConversationError> {
         match self.state {
             ConversationState::Closed => return Err(ConversationError::Closed),
-            ConversationState::Offline => return Err(ConversationError::NotConnected),
+            ConversationState::Offline | ConversationState::Leaving => {
+                return Err(ConversationError::NotConnected);
+            }
             ConversationState::AwaitingHello | ConversationState::Active => {}
         }
         match frame {
@@ -282,7 +295,7 @@ impl Conversation {
                 if self.state != ConversationState::AwaitingHello {
                     return Err(self.unexpected());
                 }
-                if !hello.card().verify(self.local_key) {
+                if hello.card().key() != self.peer || !hello.card().verify(self.local_key) {
                     self.state = ConversationState::Closed;
                     self.control.clear();
                     return Err(ConversationError::CardNotForUs);
@@ -292,7 +305,7 @@ impl Conversation {
                 Ok(Some(ConversationEvent::PeerHello(hello)))
             }
             Frame::Bye => {
-                self.state = ConversationState::Closed;
+                self.state = ConversationState::Offline;
                 self.control.clear();
                 Ok(Some(ConversationEvent::PeerBye))
             }
@@ -357,10 +370,7 @@ impl Conversation {
         if let Some(frame) = self.control.pop_front() {
             return Some(frame);
         }
-        if matches!(
-            self.state,
-            ConversationState::Offline | ConversationState::Closed
-        ) {
+        if !self.attached() {
             return None;
         }
         for entry in &mut self.outbox {
@@ -376,17 +386,36 @@ impl Conversation {
         None
     }
 
-    /// Ends the conversation locally: queues Bye and makes later input an error.
+    /// Ends the session: queues Bye as the last frame. The outbox and the duplicate window
+    /// stay for the next [`Conversation::connect`].
     pub fn say_bye(&mut self) -> Result<(), ConversationError> {
         match self.state {
             ConversationState::Closed => return Err(ConversationError::Closed),
-            ConversationState::Offline => return Err(ConversationError::NotConnected),
+            ConversationState::Offline | ConversationState::Leaving => {
+                return Err(ConversationError::NotConnected);
+            }
             ConversationState::AwaitingHello | ConversationState::Active => {}
         }
         self.control.clear();
         self.control.push_back(Frame::Bye);
-        self.state = ConversationState::Closed;
+        self.state = ConversationState::Leaving;
         Ok(())
+    }
+
+    /// Allows another session after a protocol violation; the outbox and the duplicate
+    /// window are kept. No effect in any other state.
+    pub fn reopen(&mut self) {
+        if self.state == ConversationState::Closed {
+            self.state = ConversationState::Offline;
+        }
+    }
+
+    /// Whether a stream is attached and texts may flow.
+    fn attached(&self) -> bool {
+        matches!(
+            self.state,
+            ConversationState::AwaitingHello | ConversationState::Active
+        )
     }
 
     pub(crate) fn abort(&mut self) {

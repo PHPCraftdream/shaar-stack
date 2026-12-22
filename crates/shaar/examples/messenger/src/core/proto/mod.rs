@@ -8,11 +8,13 @@
 
 mod conversation;
 mod driver;
+mod wire;
+
 pub use conversation::{
     Conversation, ConversationError, ConversationEvent, ConversationState, DEDUP_WINDOW,
     MAX_OUTBOX_BYTES, MAX_OUTBOX_MESSAGES, MAX_PENDING_CONTROL,
 };
-pub use driver::{DriverCommand, DriverError, SessionEnd, drive};
+pub use driver::{DriverCommand, DriverError, LEAVE_BOUND, SessionEnd, drive};
 pub(crate) use wire::check_text;
 pub use wire::{
     CARD_BYTES, Frame, Hello, IdentityCard, MAX_DISPLAY_NAME_BYTES, MAX_FRAME_BYTES,

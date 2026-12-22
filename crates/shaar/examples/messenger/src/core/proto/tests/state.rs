@@ -151,10 +151,11 @@ fn conversation_handshakes_orders_text_and_tracks_receipts() {
         a.receive(bye).expect("A accepts Bye"),
         Some(ConversationEvent::PeerBye)
     );
-    assert_eq!(a.state(), ConversationState::Closed);
-    assert_eq!(b.state(), ConversationState::Closed);
-    assert_eq!(a.receive(Frame::Bye), Err(ConversationError::Closed));
-    assert_eq!(a.say_bye(), Err(ConversationError::Closed));
+    let states = [a.state(), b.state()];
+    assert!(states.contains(&ConversationState::Leaving), "{states:?}");
+    assert!(states.contains(&ConversationState::Offline), "{states:?}");
+    assert_eq!(a.receive(Frame::Bye), Err(ConversationError::NotConnected));
+    assert_eq!(a.say_bye(), Err(ConversationError::NotConnected));
     assert_eq!(b.next_outbound(), None);
     assert_eq!(a.next_outbound(), None);
 }
@@ -311,6 +312,8 @@ fn protocol_violations_and_closed_states_are_typed() {
         conversation.enqueue_text(id(1), time(0), text("x")),
         Err(ConversationError::Closed)
     );
+    conversation.reopen();
+    conversation.connect().expect("a reopened conversation connects");
 
     let mut second = Conversation::new(&local, display("Ada"), peer_key);
     second.connect().expect("connect");
@@ -327,10 +330,14 @@ fn protocol_violations_and_closed_states_are_typed() {
     let mut third = Conversation::new(&local, display("Ada"), peer_key);
     third.connect().expect("connect");
     third.say_bye().expect("say bye");
-    assert_eq!(third.state(), ConversationState::Closed);
+    assert_eq!(third.state(), ConversationState::Leaving);
+    assert_eq!(third.connect(), Err(ConversationError::AlreadyConnected));
     assert_eq!(third.next_outbound(), Some(Frame::Bye));
     assert_eq!(third.next_outbound(), None);
-    assert_eq!(third.receive(Frame::Bye), Err(ConversationError::Closed));
+    assert_eq!(
+        third.receive(Frame::Bye),
+        Err(ConversationError::NotConnected)
+    );
 }
 
 #[test]
@@ -405,4 +412,78 @@ fn an_honest_peer_never_exhausts_the_control_queue() {
         queued += 1;
     }
     assert_eq!(queued, 1025);
+}
+
+/// The card is genuine and signed for us, but its owner is not the peer we talk to.
+#[test]
+fn a_genuine_card_of_someone_else_is_refused() {
+    let identity_a = identity(*b"pStR", 18);
+    let identity_p = identity(*b"pStS", 19);
+    let identity_b = identity(*b"pStT", 20);
+    let key_b = PeerKey::of(&identity_b);
+    let mut b = Conversation::new(&identity_b, display("Bob"), PeerKey::of(&identity_a));
+    b.connect().expect("B connects");
+    assert!(IdentityCard::new(&identity_p, key_b).verify(key_b));
+    assert_eq!(
+        b.receive(hello_frame(&identity_p, key_b)),
+        Err(ConversationError::CardNotForUs)
+    );
+    assert!(b.peer_hello().is_none());
+}
+
+#[test]
+fn a_bye_keeps_unsent_texts_and_the_duplicate_window_for_the_next_session() {
+    let local = identity(*b"pStU", 21);
+    let peer = identity(*b"pStV", 22);
+    let local_key = PeerKey::of(&local);
+    for bye_is_ours in [true, false] {
+        let mut conversation = Conversation::new(&local, display("Ada"), PeerKey::of(&peer));
+        conversation.connect().expect("first connect");
+        conversation
+            .receive(hello_frame(&peer, local_key))
+            .expect("first hello");
+        conversation
+            .receive(text_frame(id(1), "in"))
+            .expect("text is delivered");
+        conversation
+            .enqueue_text(id(2), time(1), text("out"))
+            .expect("text is queued");
+        while conversation.next_outbound().is_some() {}
+        if bye_is_ours {
+            conversation.say_bye().expect("say bye");
+            assert_eq!(conversation.next_outbound(), Some(Frame::Bye));
+        } else {
+            assert_eq!(
+                conversation.receive(Frame::Bye),
+                Ok(Some(ConversationEvent::PeerBye))
+            );
+        }
+        conversation.disconnect();
+        conversation.mark_read(id(1)).expect("read while offline");
+        assert_eq!(conversation.next_outbound(), None);
+
+        conversation.connect().expect("second connect");
+        conversation
+            .receive(hello_frame(&peer, local_key))
+            .expect("second hello");
+        assert_eq!(
+            conversation.receive(text_frame(id(1), "in")),
+            Ok(None),
+            "the resent text is a duplicate"
+        );
+        let mut sent = Vec::new();
+        while let Some(frame) = conversation.next_outbound() {
+            sent.push(frame);
+        }
+        assert!(matches!(sent.first(), Some(Frame::Hello(_))));
+        assert_eq!(
+            sent[1..],
+            [
+                Frame::Read(id(1)),
+                Frame::Received(id(1)),
+                Frame::Read(id(1)),
+                text_frame(id(2), "out"),
+            ]
+        );
+    }
 }

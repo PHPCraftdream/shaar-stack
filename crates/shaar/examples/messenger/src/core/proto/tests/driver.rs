@@ -1,13 +1,15 @@
 use std::time::Duration;
 
 use shaar::identity::Identity;
-use shaar::{FrameReader, FrameWriter, Framed, PeerKey};
+use shaar::{FrameError, FrameReader, FrameWriter, Framed, PeerKey};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 use crate::core::DisplayName;
 use crate::core::proto::{
-    Conversation, ConversationError, ConversationEvent, DriverCommand, Frame, MAX_FRAME_BYTES,
+    Conversation, ConversationError, ConversationEvent, ConversationState, DriverCommand,
+    DriverError, Frame, LEAVE_BOUND, MAX_FRAME_BYTES,
     Hello, IdentityCard, MessageId, MessageText, SessionEnd, TextMessage, TimestampHint, drive,
 };
 
@@ -77,7 +79,7 @@ async fn full_duplex_drivers_finish_a_full_outbox_over_a_tiny_duplex_buffer() {
 
         let (stream_a, stream_b) = tokio::io::duplex(1024);
         let (a_cmd_tx, mut a_cmd_rx) = mpsc::channel(CHANNEL);
-        let (b_cmd_tx, mut b_cmd_rx) = mpsc::channel(CHANNEL);
+        let (_b_cmd_tx, mut b_cmd_rx) = mpsc::channel(CHANNEL);
         let (a_evt_tx, mut a_evt_rx) = mpsc::channel(CHANNEL);
         let (b_evt_tx, mut b_evt_rx) = mpsc::channel(CHANNEL);
         let a_task = tokio::spawn(async move {
@@ -166,10 +168,6 @@ async fn full_duplex_drivers_finish_a_full_outbox_over_a_tiny_duplex_buffer() {
             .send(DriverCommand::Disconnect)
             .await
             .expect("A command channel stays open");
-        b_cmd_tx
-            .send(DriverCommand::Disconnect)
-            .await
-            .expect("B command channel stays open");
         let (a, result_a) = a_task.await.expect("A driver task does not panic");
         let (b, result_b) = b_task.await.expect("B driver task does not panic");
         assert!(
@@ -177,8 +175,8 @@ async fn full_duplex_drivers_finish_a_full_outbox_over_a_tiny_duplex_buffer() {
             "A ended with Disconnected: {result_a:?}"
         );
         assert!(
-            matches!(&result_b, Ok(SessionEnd::Disconnected)),
-            "B ended with Disconnected: {result_b:?}"
+            matches!(&result_b, Ok(SessionEnd::Eof)),
+            "B saw the end of A's stream: {result_b:?}"
         );
         assert_eq!(a.outbox_len(), 0);
         assert_eq!(b.outbox_len(), 0);
@@ -376,4 +374,140 @@ async fn bye_with_peer_frames_in_flight_ends_closed() {
     })
     .await
     .expect("the leaving session finishes inside the timeout");
+}
+
+/// The stream ends at every byte of the peer's Hello: inside the frame it is `Truncated`,
+/// and the conversation connects again with its outbox.
+#[tokio::test]
+async fn a_stream_cut_inside_a_frame_leaves_the_conversation_reconnectable() {
+    timeout(WAIT, async {
+        let id_a = identity(*b"pDrG", 7);
+        let id_b = identity(*b"pDrH", 8);
+        let mut a = Conversation::new(&id_a, display("Ada"), PeerKey::of(&id_b));
+        a.enqueue_text(id(0), time(), text("kept"))
+            .expect("one text fits");
+        let card = IdentityCard::new(&id_b, PeerKey::of(&id_a));
+        let hello = Frame::Hello(Hello::new(display("Bob"), card))
+            .encode()
+            .expect("hello encodes");
+        let length = u32::try_from(hello.len()).expect("length fits");
+        let mut wire = length.to_be_bytes().to_vec();
+        wire.extend_from_slice(&hello);
+        for cut in 0..wire.len() {
+            let (stream_a, mut stream_b) = tokio::io::duplex(1024);
+            stream_b
+                .write_all(&wire[..cut])
+                .await
+                .expect("the cut frame fits the buffer");
+            stream_b.shutdown().await.expect("the peer ends its side");
+            let (_cmd_tx, mut cmd_rx) = mpsc::channel(CHANNEL);
+            let (evt_tx, _evt_rx) = mpsc::channel(CHANNEL);
+            let result = drive(&mut a, stream_a, &mut cmd_rx, &evt_tx).await;
+            if cut == 0 {
+                assert!(matches!(&result, Ok(SessionEnd::Eof)), "{result:?}");
+            } else {
+                assert!(
+                    matches!(&result, Err(DriverError::Framed(FrameError::Truncated))),
+                    "cut {cut}: {result:?}"
+                );
+            }
+            assert_eq!(a.state(), ConversationState::Offline);
+            assert_eq!(a.outbox_len(), 1);
+        }
+    })
+    .await
+    .expect("every cut session ends");
+}
+
+/// The application takes no events: reading pauses, but Disconnect still works and no text
+/// is acknowledged that did not reach the channel.
+#[tokio::test]
+async fn a_full_event_channel_does_not_block_commands_or_lose_a_text() {
+    timeout(WAIT, async {
+        let id_a = identity(*b"pDrI", 9);
+        let id_b = identity(*b"pDrJ", 10);
+        let mut a = Conversation::new(&id_a, display("Ada"), PeerKey::of(&id_b));
+        let (stream_a, stream_b) = tokio::io::duplex(1024);
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(CHANNEL);
+        let (evt_tx, mut evt_rx) = mpsc::channel(2);
+        let task = tokio::spawn(async move {
+            let result = drive(&mut a, stream_a, &mut cmd_rx, &evt_tx).await;
+            (a, result)
+        });
+        let (read_b, write_b) = tokio::io::split(stream_b);
+        let mut writer = FrameWriter::with_max(write_b, MAX_FRAME_BYTES);
+        let card = IdentityCard::new(&id_b, PeerKey::of(&id_a));
+        let mut frames = vec![Frame::Hello(Hello::new(display("Bob"), card))];
+        for n in 0..3 {
+            frames.push(Frame::Text(TextMessage::new(id(n), time(), text("m"))));
+        }
+        for frame in &frames {
+            writer
+                .send(&frame.encode().expect("frame encodes"))
+                .await
+                .expect("the frames fit the buffer");
+        }
+        let mut reader = FrameReader::with_max(read_b, MAX_FRAME_BYTES);
+        let mut inbound = Vec::new();
+        for expected_ack in [false, true] {
+            assert!(reader.recv_into(&mut inbound).await.expect("whole frame"));
+            let frame = Frame::decode(&inbound).expect("frame decodes");
+            assert_eq!(frame == Some(Frame::Received(id(0))), expected_ack);
+        }
+
+        cmd_tx
+            .send(DriverCommand::Disconnect)
+            .await
+            .expect("command channel stays open");
+        let (_, result) = task.await.expect("driver task does not panic");
+        assert!(
+            matches!(&result, Ok(SessionEnd::Disconnected)),
+            "{result:?}"
+        );
+        assert!(
+            !reader.recv_into(&mut inbound).await.expect("clean end"),
+            "the texts without a place are not acknowledged"
+        );
+        assert!(matches!(
+            evt_rx.recv().await,
+            Some(ConversationEvent::PeerHello(_))
+        ));
+        assert!(matches!(
+            evt_rx.recv().await,
+            Some(ConversationEvent::Text(message)) if message.id() == id(0)
+        ));
+        assert!(evt_rx.recv().await.is_none());
+    })
+    .await
+    .expect("the session ends while events wait");
+}
+
+/// Real time: the peer never reads, so only the bound ends the session.
+#[tokio::test]
+async fn bye_to_a_stalled_peer_is_bounded() {
+    timeout(WAIT, async {
+        let id_a = identity(*b"pDrK", 11);
+        let id_b = identity(*b"pDrL", 12);
+        let mut a = Conversation::new(&id_a, display("Ada"), PeerKey::of(&id_b));
+        a.enqueue_text(id(0), time(), text(&long_text(b'A', 0)))
+            .expect("one text fits");
+        let (stream_a, _stalled) = tokio::io::duplex(1024);
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(CHANNEL);
+        let (evt_tx, _evt_rx) = mpsc::channel(CHANNEL);
+        let started = tokio::time::Instant::now();
+        let (result, ()) = tokio::join!(drive(&mut a, stream_a, &mut cmd_rx, &evt_tx), async {
+            // Lets the long text take the writer first.
+            tokio::task::yield_now().await;
+            cmd_tx
+                .send(DriverCommand::Bye)
+                .await
+                .expect("command channel stays open");
+        });
+        assert!(matches!(&result, Ok(SessionEnd::Closed)), "{result:?}");
+        assert!(started.elapsed() >= LEAVE_BOUND);
+        assert_eq!(a.state(), ConversationState::Offline);
+        assert_eq!(a.outbox_len(), 1, "the unacknowledged text is kept");
+    })
+    .await
+    .expect("the bound ends the session");
 }
