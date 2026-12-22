@@ -2,16 +2,18 @@
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use shaar::identity::Identity;
 use shaar::startup::facade::{Peer, PeerError, PeerTarget};
 use shaar::{
-    AccessError, AllowList, ControlError, Network, PeerKey, SdkError, Server, ServerControl,
-    ServiceStream, ServingState, SessionClose,
+    AccessError, AllowList, ControlError, JournalSeal, Network, PeerKey, RotatorError, SdkError,
+    Server, ServerControl, ServiceStream, ServingState, SessionClose,
 };
 use tokio::sync::watch;
 
+use super::rotation::{Listed, Rotations, Shelf};
 use super::{Host, Inbox, Net};
 use crate::core::proto::Dialer;
 
@@ -42,19 +44,32 @@ impl Directory {
 pub struct SdkNet {
     /// `None` is the composed public network.
     directory: Option<Directory>,
+    /// `None` keeps no rotations.
+    shelf: Option<Arc<Shelf>>,
 }
 
 impl SdkNet {
     /// The composed public network: a contact is dialed by its key alone.
     pub fn public() -> Self {
-        Self { directory: None }
+        Self {
+            directory: None,
+            shelf: None,
+        }
     }
 
     /// Direct sockets, listening on loopback, with the addresses of `directory`: for tests.
     pub fn direct(directory: Directory) -> Self {
         Self {
             directory: Some(directory),
+            shelf: None,
         }
+    }
+
+    /// Keeps the rotation journal in `file`, sealed by `seal`. [`Net::open_rotations`]
+    /// opens it, and every host started from then on restores what it records.
+    pub fn with_rotations(mut self, file: impl Into<PathBuf>, seal: impl JournalSeal) -> Self {
+        self.shelf = Some(Arc::new(Shelf::new(file.into(), seal)));
+        self
     }
 }
 
@@ -64,6 +79,10 @@ impl Net for SdkNet {
 
     fn key_capacity(&self) -> usize {
         AllowList::MAX_ENTRIES
+    }
+
+    async fn open_rotations(&self) -> Option<Result<Rotations, RotatorError>> {
+        self.shelf.as_ref()?.open().await
     }
 
     async fn start(
@@ -86,16 +105,30 @@ impl Net for SdkNet {
         if start_paused {
             builder = builder.start_paused();
         }
+        // Right before the start: the journal as it is now.
+        if let Some(shelf) = &self.shelf {
+            builder = shelf
+                .attach(builder)
+                .await
+                .map_err(|_| SdkError::Setup("the rotation journal did not attach"))?;
+        }
         let peer = Peer::start(builder.build()?).await?;
         if let Some(directory) = &self.directory
             && let Some(address) = peer.local_addr()
         {
             directory.insert(peer.address(), address);
         }
+        let control = peer.server_control();
+        let listed = self.shelf.as_ref().map(|shelf| {
+            shelf
+                .hosts
+                .list(peer.address(), control.clone(), !start_paused)
+        });
         Ok(SdkHost {
-            control: peer.server_control(),
+            control,
             peer,
             directory: self.directory.clone(),
+            listed,
         })
     }
 }
@@ -110,6 +143,16 @@ pub struct SdkHost {
     peer: Peer,
     control: ServerControl,
     directory: Option<Directory>,
+    /// Where the Rotator finds this host.
+    listed: Option<Listed>,
+}
+
+impl SdkHost {
+    fn set_open(&self, open: bool) {
+        if let Some(listed) = &self.listed {
+            listed.set_open(open);
+        }
+    }
 }
 
 impl Dialer for SdkHost {
@@ -158,14 +201,20 @@ impl Host for SdkHost {
     }
 
     fn request_stop(&self) {
+        if let Some(listed) = &self.listed {
+            listed.retire();
+        }
         self.control.request_stop();
     }
 
     async fn pause(&self) -> Result<(), ControlError> {
+        // First, so that no advance takes the host from here on.
+        self.set_open(false);
         self.control.pause().await
     }
 
     async fn resume(&self) -> Result<(), ControlError> {
+        self.set_open(true);
         self.control.resume().await
     }
 

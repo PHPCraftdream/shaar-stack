@@ -36,7 +36,7 @@ use super::data::{
     Clock, History, Journal, KeyStore, PicturePicker, Record, Revision, Saved, StoreError,
 };
 use super::link::Note;
-use super::net::{Inbound, Net};
+use super::net::{Inbound, Net, Rotations};
 use super::{INBOUND_QUEUE, MAX_GATED_EFFECTS, MAX_UNSAVED, NOTES_QUEUE, QrKeys};
 use crate::bridge::{Action, ErrorCode, decode_command};
 use crate::core::state::Model;
@@ -84,6 +84,8 @@ struct Owner<E: Env> {
     /// Effects in the order of their revisions.
     gate: VecDeque<(Revision, Effect<E>)>,
     lifecycle: Lifecycle<E::Net>,
+    /// `None` when the network keeps none or its journal did not open.
+    rotations: Option<Rotations>,
     contacts: ContactsState,
     share: ShareState<E::Picker>,
     messages: MessagesState<E::Clock>,
@@ -109,6 +111,10 @@ pub(super) async fn run<N: Net, K: KeyStore, J: Journal, P: PicturePicker, C: Cl
     };
     let seams = (net, keys, journal, picker, clock);
     let mut owner = Owner::new(seams, inbound_sender, note_sender, qr);
+    // Before the loaded model starts any host; with no saved state none is started.
+    if saved.is_ok() {
+        owner.open_rotations().await;
+    }
     owner.load(saved);
     loop {
         let saved = *durable.borrow();
@@ -200,6 +206,7 @@ impl<N: Net, K: KeyStore, J: Journal, P: PicturePicker, C: Clock> Owner<(N, K, J
             calls: JoinSet::new(),
             gate: VecDeque::new(),
             lifecycle: Lifecycle::new(net, inbound),
+            rotations: None,
             contacts,
             share: ShareState::new(picker),
             messages: MessagesState::new(clock),
@@ -224,6 +231,16 @@ impl<E: Env> Owner<E> {
         self.qr
             .send_modify(|qr| qr.extend(keys.map(|address| (address.id(), address.key()))));
         self.resume_addresses();
+    }
+
+    /// A journal that cannot be opened is reported once; the addresses then start without
+    /// it, and nothing takes it for an empty one.
+    async fn open_rotations(&mut self) {
+        match self.lifecycle.net.open_rotations().await {
+            None => {}
+            Some(Ok(rotations)) => self.rotations = Some(rotations),
+            Some(Err(_)) => self.output.error(ErrorCode::Internal),
+        }
     }
 
     fn command(&mut self, text: &str) {
@@ -404,6 +421,9 @@ impl<E: Env> Owner<E> {
     ) -> E::Journal {
         self.share.stop();
         self.sessions.stop();
+        if let Some(rotations) = &self.rotations {
+            rotations.stop();
+        }
         self.stop_addresses();
         let mut cut_at = Some(Instant::now() + GOODBYE_BOUND);
         loop {
@@ -418,6 +438,11 @@ impl<E: Env> Owner<E> {
             if self.calls.is_empty() && self.gate.is_empty() && self.revision == revision {
                 break;
             }
+        }
+        // Every call and host is gone. The rotation journal lets go of its files, and of
+        // the state folder, before the store's journal ends.
+        if let Some(rotations) = self.rotations.take() {
+            rotations.close().await;
         }
         self.journal
     }

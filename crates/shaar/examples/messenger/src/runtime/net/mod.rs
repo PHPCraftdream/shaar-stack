@@ -1,16 +1,19 @@
 //! The network seam between the owner and the SDK.
 //!
 //! A [`Net`] brings up one [`Host`] per running address. [`SdkNet`] is the real one; the
-//! runtime tests script the same traits.
+//! runtime tests script the same traits. A network may keep the key rotations too, through
+//! [`Rotations`].
 
+mod rotation;
 mod sdk;
 
+pub use rotation::{KeyGroup, Progress, Rotation, RotationId, Rotations, ViewChanges};
 pub use sdk::{Directory, SdkHost, SdkNet};
 
 use std::future::Future;
 
 use shaar::identity::Identity;
-use shaar::{AccessError, AllowList, ControlError, PeerKey, SdkError, ServingState};
+use shaar::{AccessError, AllowList, ControlError, PeerKey, RotatorError, SdkError, ServingState};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, watch};
 
@@ -63,6 +66,17 @@ pub trait Net: Send + Sync + 'static {
 
     /// Most keys one host admits at a time.
     fn key_capacity(&self) -> usize;
+
+    /// Opens the rotation journal of this network, once and before the first start: the
+    /// hosts started after it restore what it records. `None` when it keeps none; after an
+    /// error they start without it.
+    ///
+    /// cancel-safe: NO: the journal is not asked for again.
+    fn open_rotations(
+        &self,
+    ) -> impl Future<Output = Option<Result<Rotations, RotatorError>>> + Send {
+        std::future::ready(None)
+    }
 
     /// Brings one address up. It admits the keys of `allow` and hands their streams to
     /// `inbox`; a `start_paused` host admits nobody until [`Host::resume`].

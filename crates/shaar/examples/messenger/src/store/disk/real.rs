@@ -39,6 +39,13 @@ impl RealDisk {
         }
     }
 
+    /// The file of the rotation journal, which the SDK reads and replaces by itself, with
+    /// its `.new` and `.lock` beside it. The folder exists: a store is opened under its lock.
+    /// Canonical, as a long path on Windows needs.
+    pub(in crate::store) fn rotations_path(&self) -> io::Result<PathBuf> {
+        Ok(fs::canonicalize(here_if_empty(&self.root))?.join("rotations"))
+    }
+
     fn folder(&self, dir: Dir) -> PathBuf {
         match dir {
             Dir::Root => self.root.clone(),

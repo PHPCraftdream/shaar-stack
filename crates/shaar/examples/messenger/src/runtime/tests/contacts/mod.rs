@@ -1,8 +1,10 @@
 //! Contacts by bridge texts: what the list shows and which keys a host admits. `admission`
-//! covers when a host is told, `preview` the rotation preview, `share` codes and pictures.
+//! covers when a host is told, `preview` the rotation preview, `rotation` the rotation seam
+//! and the sealed journal behind it, `share` codes and pictures.
 
 mod admission;
 mod preview;
+mod rotation;
 mod share;
 
 use std::collections::BTreeMap;
