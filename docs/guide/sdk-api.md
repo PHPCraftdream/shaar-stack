@@ -18,8 +18,8 @@ No procedure for merging into an existing application is tested. If you keep you
 
 Some dependencies are patched copies that are built under `target/` from pinned archives. You need:
 
-- A Git clone of this repository (the script below reads `.git`).
-- Python 3.11 or newer (`tomllib`); CI uses 3.11. Use `python3` where `python` is another version.
+- A Git clone of this repository (the script below reads `.git`). On Windows set `git config --global core.longpaths true` before cloning: some tracked paths are long.
+- Python 3.11.4 or newer (`tomllib` and safe archive extraction); CI uses 3.11. Use `python3` where `python` is another version.
 - Rust 1.99.1, the toolchain CI uses; the repository has no `rust-toolchain` file, and other versions are not tested: `rustup toolchain install 1.99.1 --profile minimal --component rustfmt,clippy`.
 - A C compiler and linker for your target (some dependencies compile C code). The consumer recipe is tested on the GitHub Ubuntu and Windows runner images.
 - The 16 archives below, downloaded by you into one directory outside the checkout. The script downloads nothing. It finds each file by its pinned SHA-256, but the name must end in `.crate` or `.tar.gz`, so save the two GitHub archives under the names given.
@@ -405,11 +405,11 @@ Two programs: the Server publishes its address record under its key, and the Cli
 
 Three things differ from the Direct shape:
 
-- **`start()` and plain `connect()` succeed although the Server is unreachable or refuses the key.** `start()` returns once the Client's loopback listener is bound, and `connect()` opens only that local connection. `connect_with_path()` waits for the Server's acknowledgement: a refusal is `SdkError::Forward(ForwardError::AccessDenied)`. While there is no route it waits, so give it a timeout.
+- **`start()` and plain `connect()` succeed although the Server is unreachable or refuses the key.** `start()` returns once the Client's loopback listener is bound, and `connect()` opens only that local connection. `connect_with_path()` waits for the Server's acknowledgement: a refusal is `SdkError::Forward(ForwardError::AccessDenied)`. While there is no route it waits, but not for ever: once the attempt budget is spent and no path is left, the Client ends and the pending call answers `SdkError::Closed` (`shutdown` names `Exhausted`). Give it a timeout too.
 - **`publish_address` is `Off` by default.** The record then lacks the NAT-observed public address, so a Client on another network has no public address to dial directly. `Plain` adds it, readable by anyone who knows the Server's key; `Encrypted` seals the record with an [address key](#encrypted-address-publication-with-an-in-memory-key).
-- **The record is not published yet when `start()` returns.** On a serving Server `control().resume()` returns `Ok` once it is.
+- **The record is not published yet when `start()` returns.** On a serving Server `control().resume()` returns `Ok` once it is. The first publication may still lack the public address if the DHT has not voted it yet; it is added by the next one.
 
-CI does not compile these two programs, and no CI run executes them on the public network. They need the `tokio` features `macros`, `rt-multi-thread`, `time` and `io-util`, which the [consumer manifest](#appendix-detached-direct-consumer-checkout) enables; put them in `src/bin/server.rs` and `src/bin/client.rs`. Run the Client once without an argument to get its key, start the Server with that key, then run the Client with the Server's key.
+CI does not compile these two programs, and no CI run executes them on the public network. They need the `tokio` features `macros`, `rt-multi-thread`, `time` and `io-util`, which the [consumer manifest](#appendix-detached-direct-consumer-checkout) enables; put them in `src/bin/server.rs` and `src/bin/client.rs` and start each with `cargo run --bin server` or `cargo run --bin client`. Run the Client once without an argument to get its key, start the Server with that key, then run the Client with the Server's key.
 
 ```rust
 use std::error::Error;
