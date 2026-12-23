@@ -281,15 +281,16 @@ async fn silent_remote_get_expiry_wakes_the_actor_and_sends_the_next_round_in_th
     assert_eq!(get_target(&bootstrap_request), Some(walk_target));
     let departed = tokio::time::Instant::now();
     tokio::time::advance(Duration::from_millis(900)).await;
-    // The first round is silent, so the bootstrap is asked again before the referral.
-    let repeat = request_within(&bootstrap, 50).await;
-    assert_eq!(get_target(&repeat), Some(walk_target));
-    assert_ne!(repeat.transaction_id, bootstrap_request.transaction_id);
-    assert!(quiet(&referral));
+    let referral_request = request_within(&referral, 50).await;
+    assert_eq!(get_target(&referral_request), Some(walk_target));
+    assert_ne!(
+        referral_request.transaction_id,
+        bootstrap_request.transaction_id
+    );
     let elapsed = tokio::time::Instant::now() - departed;
     assert!(
         elapsed >= Duration::from_millis(900) && elapsed <= Duration::from_millis(950),
-        "the repeat leaves at the expiry tick, not at a later maintenance tick: {elapsed:?}"
+        "round 2 leaves at the expiry tick, not at a later maintenance tick: {elapsed:?}"
     );
     owner.close().await.expect("clean shutdown");
 }
@@ -325,14 +326,13 @@ async fn expiry_tick_schedules_the_jittered_round_and_wakes_again_at_its_deadlin
     let departed = tokio::time::Instant::now();
     tokio::time::advance(Duration::from_millis(900)).await;
     owner.handle().info().await.expect("tick barrier");
-    assert!(quiet(&bootstrap));
-    let repeat = request_within(&bootstrap, 150).await;
-    assert_eq!(get_target(&repeat), Some(walk_target));
     assert!(quiet(&referral));
+    let referral_request = request_within(&referral, 150).await;
+    assert_eq!(get_target(&referral_request), Some(walk_target));
     let elapsed = tokio::time::Instant::now() - departed;
     assert!(
         elapsed >= Duration::from_millis(1000) && elapsed <= Duration::from_millis(1050),
-        "the jittered repeat leaves at its own deadline: {elapsed:?}"
+        "the jittered round leaves at its own deadline: {elapsed:?}"
     );
     owner.close().await.expect("clean shutdown");
 }

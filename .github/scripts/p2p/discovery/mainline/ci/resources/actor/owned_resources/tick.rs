@@ -291,9 +291,8 @@ impl Actor {
                     // not at this park decision, so handling completion late cannot extend it.
                     let entry_window = query.owned_entry() + std::time::Duration::from_secs(10);
                     let park_deadline = original.min(entry_window);
-                    let rounds_left = !query.owned_silent_ended()
-                        && usize::from(self.socket.owned_get_rounds(operation))
-                            < usize::from(query.owned_effective_round_cap(&self.socket));
+                    let rounds_left = usize::from(self.socket.owned_get_rounds(operation))
+                        < usize::from(query.owned_effective_round_cap(&self.socket));
                     let deadline_future = self
                         .socket
                         .owned_deadline(operation)

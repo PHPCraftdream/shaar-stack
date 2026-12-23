@@ -2,19 +2,22 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #![forbid(unsafe_code)]
 
-//! Silent rounds of a record GET: a round with no reply is asked again, twice per walk.
+//! Silent rounds of a record GET: a round with no reply is asked again, twice per walk, inside the deadline.
 
 use std::net::SocketAddrV4;
 use std::time::Duration;
 
 use crate::actor::Actor;
-use crate::common::{Id, Message, MessageType, Node, ResponseSpecific};
+use crate::common::{
+    ErrorSpecific, Id, Message, MessageType, Node, PutImmutableRequestArguments,
+    PutRequestSpecific, ResponseSpecific,
+};
 use crate::resource::{FreshnessHint, RequestReply};
 
 use super::{
-    actor, admit_plain, answer, captured_peer, captured_peers, empty_get_response, get_target,
-    item, item_target, pin_round_jitter, quiet, record_get_response, referral_get_response,
-    referral_nodes_response, target, wait_completion, wait_request,
+    actor, admit_mode, admit_plain, answer, captured_peer, captured_peers, empty_get_response,
+    get_target, item, item_target, pin_round_jitter, quiet, record_get_response,
+    referral_get_response, referral_nodes_response, target, wait_completion, wait_request,
 };
 
 fn node(seed: u8, address: SocketAddrV4) -> Node {
@@ -107,9 +110,9 @@ async fn a_partly_answered_round_is_not_repeated() {
     assert!(quiet(&peers[0]) && quiet(&peers[1]));
 }
 
-/// A dead network: the first ask and two repeats, then the walk ends.
+/// A dead network: the first ask and two repeats, then nothing is left to ask.
 #[tokio::test]
-async fn the_third_silent_round_ends_the_walk_of_a_dead_network() {
+async fn a_dead_network_is_asked_three_times_and_the_walk_ends() {
     let (bootstrap, bootstrap_address) = captured_peer();
     let mut owner = actor(bootstrap_address);
     let walk = target(62);
@@ -128,7 +131,7 @@ async fn the_third_silent_round_ends_the_walk_of_a_dead_network() {
     assert!(wait_completion(charged).await.items().is_empty());
 }
 
-/// Both repeats are spent over two rounds; the next silent round is the third.
+/// Both repeats are spent over two rounds; the next silent round is an ordinary one.
 #[tokio::test]
 async fn the_repeat_budget_belongs_to_the_walk() {
     let (bootstrap, bootstrap_address) = captured_peer();
@@ -178,29 +181,108 @@ async fn a_silent_last_round_is_still_repeated() {
     assert_eq!(wait_completion(charged).await.items().len(), 1);
 }
 
+/// The flag comes from the actor tick that sees the PUT, not from the test.
 #[tokio::test]
 async fn a_publication_walk_repeats_no_silent_round() {
     let (bootstrap, bootstrap_address) = captured_peer();
     let mut owner = actor(bootstrap_address);
     let walk = target(64);
+    let request = PutRequestSpecific::PutImmutable(PutImmutableRequestArguments {
+        target: walk,
+        v: vec![1, 2, 3].into_boxed_slice(),
+    });
+    owner.owned_put(request, None).expect("owned PUT admitted");
+    owner.socket.flush_owned().await;
+    let lost = wait_request(&bootstrap).await;
+    assert_eq!(get_target(&lost), Some(walk));
+    drop_reply(&mut owner, &walk, &lost).await;
+    assert!(!owner.owned_walk_active(&walk));
+    assert!(quiet(&bootstrap));
+}
+
+#[tokio::test]
+async fn an_error_reply_counts_as_an_answer() {
+    let (bootstrap, bootstrap_address) = captured_peer();
+    let mut owner = actor(bootstrap_address);
+    let walk = target(65);
     let charged = admit_plain(&mut owner, walk);
-    owner
-        .core
-        .iterative_queries
-        .get_mut(&walk)
-        .expect("walk installed")
-        .set_owned_publication(true);
     owner.socket.flush_owned().await;
     let request = wait_request(&bootstrap).await;
-    drop_reply(&mut owner, &walk, &request).await;
+    let error = Message {
+        transaction_id: request.transaction_id,
+        version: None,
+        requester_ip: None,
+        read_only: false,
+        message_type: MessageType::Error(ErrorSpecific {
+            code: 201,
+            description: "fixture error".to_owned(),
+        }),
+    };
+    answer(&bootstrap, &mut owner, error).await;
+    step(&mut owner, &walk).await;
     assert_eq!(owner.owned_walk_operation(&walk), None);
     assert!(quiet(&bootstrap));
     assert!(wait_completion(charged).await.items().is_empty());
 }
 
-/// The extra round after a fresh item is not repeated: the record is already in hand.
+/// Six rounds do not fit three seconds, so no repeat is started.
+#[tokio::test]
+async fn a_repeat_that_leaves_no_time_is_not_started() {
+    let (bootstrap, bootstrap_address) = captured_peer();
+    let mut owner = actor(bootstrap_address);
+    let walk = target(66);
+    let charged = admit_mode(&mut owner, walk, Duration::from_secs(3), false);
+    owner.socket.flush_owned().await;
+    let lost = wait_request(&bootstrap).await;
+    drop_reply(&mut owner, &walk, &lost).await;
+    assert_eq!(owner.owned_walk_operation(&walk), None);
+    assert!(quiet(&bootstrap));
+    assert!(wait_completion(charged).await.items().is_empty());
+}
+
+#[tokio::test]
+async fn a_reseed_still_follows_the_repeats_on_a_silent_referral() {
+    let (bootstrap, bootstrap_address) = captured_peer();
+    let (silent, silent_address) = captured_peer();
+    let (holder, holder_address) = captured_peer();
+    let mut owner = actor(bootstrap_address);
+    let record = item(b"reseed after repeats");
+    let walk = item_target(&record);
+    let charged = admit_mode(&mut owner, walk, Duration::from_secs(30), true);
+    owner.socket.flush_owned().await;
+    let first = wait_request(&bootstrap).await;
+    let referral = referral_get_response(first.transaction_id, &node(0xA1, silent_address));
+    answer(&bootstrap, &mut owner, referral).await;
+    step(&mut owner, &walk).await;
+    for _ in 0..2 {
+        let lost = wait_request(&silent).await;
+        drop_reply(&mut owner, &walk, &lost).await;
+    }
+    let last = wait_request(&silent).await;
+    assert!(owner.core.routing_table.add(node(0x44, holder_address)));
+    drop_reply(&mut owner, &walk, &last).await;
+    let offered = wait_request(&holder).await;
+    assert_eq!(get_target(&offered), Some(walk));
+    let reply = record_get_response(offered.transaction_id, &record);
+    answer(&holder, &mut owner, reply).await;
+    step(&mut owner, &walk).await;
+    assert_eq!(wait_completion(charged).await.items().len(), 1);
+    assert!(quiet(&silent));
+}
+
+/// A walk that holds an item repeats nothing, with or without a freshness hint.
 #[tokio::test]
 async fn a_silent_round_after_a_fresh_item_is_not_repeated() {
+    let hint = FreshnessHint::new(|_: &crate::common::MutableItem| true);
+    silent_round_after_an_item(Some(hint)).await;
+}
+
+#[tokio::test]
+async fn a_silent_round_after_an_unhinted_item_is_not_repeated() {
+    silent_round_after_an_item(None).await;
+}
+
+async fn silent_round_after_an_item(hint: Option<FreshnessHint>) {
     let (bootstrap, bootstrap_address) = captured_peer();
     let (other, other_address) = captured_peer();
     let mut owner = actor(bootstrap_address);
@@ -213,7 +295,7 @@ async fn a_silent_round_after_a_fresh_item_is_not_repeated() {
         sender,
         tokio::time::Instant::now() + Duration::from_secs(30),
         budget.acquire().expect("request budget"),
-        Some(FreshnessHint::new(|_: &crate::common::MutableItem| true)),
+        hint,
     );
     let RequestReply::Ready(charged) = ready.try_recv().expect("admission reply") else {
         panic!("free-capacity admission answered ready");

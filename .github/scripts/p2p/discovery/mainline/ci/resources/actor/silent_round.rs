@@ -4,19 +4,25 @@
 
 //! Leaf LOOKUP-SILENT-ROUND: a round of a record GET in which no request was answered does
 //! not use up the round budget; the same nodes are asked again, at most
-//! `MAX_SILENT_REPEATS` times per walk, and the next silent round ends the walk. Publication
-//! walks, maintenance, and a walk that already holds a fresh item are not repeated. A walk
-//! sends at most (6 rounds + 2 repeats) x 16 = 128 GET requests.
+//! `MAX_SILENT_REPEATS` times per walk. After that a silent round is an ordinary round.
+//! Publication walks, maintenance and a walk that holds an item are not repeated, nor is a
+//! round whose repeat leaves no time for the remaining rounds before the deadline (the items
+//! of an expired operation are lost). A walk sends at most (6 rounds + 2 repeats) x 16 = 128
+//! GET requests.
 
 use std::net::SocketAddrV4;
+use std::time::Duration;
 
 use tracing::debug;
 
 use super::IterativeQuery;
 use crate::actor::socket::KrpcSocket;
 use crate::common::RequestTypeSpecific;
+use crate::resource::OperationId;
 
 const MAX_SILENT_REPEATS: u8 = 2;
+/// The longest jitter before a round.
+const MAX_ROUND_JITTER: Duration = Duration::from_millis(200);
 /// The in-flight cap of one operation, so no round asks more nodes.
 const MAX_ASKED: usize = 16;
 
@@ -27,7 +33,6 @@ pub(super) struct SilentRounds {
     /// Answer count of the operation when the current round started.
     mark: u8,
     repeats: u8,
-    ended: bool,
     /// Sticky: a PUT rode this walk.
     publication: bool,
 }
@@ -50,47 +55,51 @@ impl IterativeQuery {
         self.silent.publication |= publication;
     }
 
-    /// Whether a silent round after the last repeat has ended the walk.
-    pub(crate) fn owned_silent_ended(&self) -> bool {
-        self.silent.ended
-    }
-
-    /// Whether the current round has drawn no reply so far and this walk judges that.
-    pub(super) fn owned_round_silent(&self, socket: &KrpcSocket) -> bool {
+    /// Whether the current round drew no reply so far and is to be asked again.
+    pub(super) fn owned_repeat_due(&self, socket: &KrpcSocket, now: tokio::time::Instant) -> bool {
         let Some(operation) = self.operation else {
             return false;
         };
         let record_get = matches!(self.request.request_type, RequestTypeSpecific::GetValue(_))
             && self.request.requester_id != self.target();
-        let found = self.owned_fresh_hint.is_some() && self.first_fresh_round.is_some();
         record_get
-            && !found
+            && self.responses.is_empty()
             && !self.silent.publication
-            && !self.silent.ended
+            && self.silent.repeats < MAX_SILENT_REPEATS
             && !self.silent.asked.is_empty()
             && socket.owned_get_answers(operation) == self.silent.mark
+            && self.owned_repeat_fits(socket, operation, now)
+    }
+
+    /// The repeat and every round still left, each at its full jitter and request timeout,
+    /// end before the operation deadline.
+    fn owned_repeat_fits(
+        &self,
+        socket: &KrpcSocket,
+        operation: OperationId,
+        now: tokio::time::Instant,
+    ) -> bool {
+        let left = self
+            .owned_effective_round_cap(socket)
+            .saturating_sub(self.owned_rounds);
+        let round = socket.owned_request_timeout(&self.request) + MAX_ROUND_JITTER;
+        socket
+            .owned_deadline(operation)
+            .is_some_and(|deadline| now + round * (u32::from(left) + 1) <= deadline)
     }
 
     /// Called with no request in flight. Returns `true` when the silent round rule takes this
-    /// visit: it waits for the jitter, asks the same nodes again, or ends the walk.
+    /// visit: it waits for the jitter or asks the same nodes again.
     pub(super) fn visit_silent_round(
         &mut self,
         socket: &mut KrpcSocket,
         now: tokio::time::Instant,
     ) -> bool {
-        if self.silent.ended {
-            return true;
-        }
         let Some(operation) = self.operation else {
             return false;
         };
-        if !self.owned_round_silent(socket) {
+        if !self.owned_repeat_due(socket, now) {
             return false;
-        }
-        if self.silent.repeats >= MAX_SILENT_REPEATS {
-            self.silent.ended = true;
-            self.owned_next_round = None;
-            return true;
         }
         if self.owned_next_round.is_none() {
             let cap: u8 = if self.owned_rounds == 1 { 100 } else { 200 };
