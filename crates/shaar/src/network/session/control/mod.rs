@@ -12,13 +12,14 @@
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use iroh::endpoint::{Connection, ConnectionError, VarInt};
 use iroh::{Endpoint, EndpointAddr, TransportAddr};
 use tokio::io::AsyncRead;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::time::Instant;
 
 use super::{ACCESS_DENIED, ControlLease};
 use crate::identity::PeerKey;
@@ -45,20 +46,39 @@ pub(crate) type AnswerFuture<'a> = Pin<Box<dyn Future<Output = Answer> + Send + 
 /// Resolves when the asking connection is gone.
 pub(crate) type Gone<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 
-/// The one bound of a Server's "control refused" lines, shared by its endpoints and control
-/// tasks. The lock covers the count and at most the two lines it lets through, never an await.
-#[derive(Clone, Default)]
+/// The one bound of a Server's control refusal lines, shared by its endpoints and control
+/// tasks. The lock covers the count alone: the application's sink is called after it is
+/// released, so a slow sink stalls only the caller.
+#[derive(Clone)]
 struct Refusals(Arc<Mutex<RefusalLines>>);
 
+impl Default for Refusals {
+    fn default() -> Self {
+        let lines = RefusalLines::of("control refusal");
+        Self(Arc::new(Mutex::new(lines)))
+    }
+}
+
 impl Refusals {
+    fn lines(&self) -> MutexGuard<'_, RefusalLines> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn note(&self, line: &str) {
-        let mut lines = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        lines.refused(line);
+        let (due, print) = self.lines().admit(Instant::now());
+        if let Some(due) = due {
+            observe::emit_str(&due);
+        }
+        if print {
+            observe::emit_str(line);
+        }
     }
 
     fn flush(&self) {
-        let mut lines = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        lines.flush();
+        let due = self.lines().take_count();
+        if let Some(due) = due {
+            observe::emit_str(&due);
+        }
     }
 }
 
@@ -398,7 +418,7 @@ async fn serve_exchange(connection: &Connection, contact: &Contact) {
     match answer {
         Answer::Proof(_) => observe::emit_str("shaar: control proof issued"),
         Answer::Accepted => observe::emit_str("shaar: control accepted"),
-        Answer::Stale => observe::emit_str("shaar: control stale"),
+        Answer::Stale => contact.refusals.note("shaar: control stale"),
         Answer::Refused => contact.refusals.note("shaar: control acceptance refused"),
         Answer::NoRotation | Answer::WindowClosed => {}
     }

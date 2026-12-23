@@ -470,7 +470,8 @@ async fn shutdown_signal() -> std::io::Result<()> {
 }
 
 trait SessionSource: Send {
-    /// cancel-safe: NO — dropping an accept may reject the incoming attempt.
+    /// cancel-safe: YES — the accept loop drops this call whenever another arm wins and
+    /// calls it again, so a dropped call must lose no attempt.
     fn next_session(
         &mut self,
     ) -> impl std::future::Future<

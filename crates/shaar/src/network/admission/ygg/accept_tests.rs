@@ -559,6 +559,7 @@ async fn parked_lines_of_repeated_attempts_are_bounded_and_counted() {
     install_sink(Some(SinkHandle::new(move |line: &str| {
         captured.lock().expect("log lines").push(line.to_owned());
     })));
+    let began = std::time::Instant::now();
     tokio::time::timeout(Duration::from_secs(60), async {
         let mut fix = pair(0x21, 0x22, 1).await;
         let server_id = fix.server.id();
@@ -583,15 +584,20 @@ async fn parked_lines_of_repeated_attempts_are_bounded_and_counted() {
     install_sink(None);
 
     let logged = lines.lock().expect("log lines").clone();
-    let parked = logged
+    // Holds at any speed: at most 8 per window that could have opened, none lost.
+    let windows = began.elapsed().as_secs() / 10 + 1;
+    let printed = logged
         .iter()
         .filter(|line| *line == "shaar: ygg accept parked")
-        .count();
-    assert_eq!(parked, 8, "the bound of one window: {logged:?}");
+        .count() as u64;
+    let suppressed: u64 = logged
+        .iter()
+        .filter_map(|line| line.strip_prefix("shaar: ygg accept parked lines suppressed="))
+        .map(|count| count.parse::<u64>().expect("a count"))
+        .sum();
     assert!(
-        logged
-            .iter()
-            .any(|line| line == "shaar: ygg accept parked lines suppressed=2"),
-        "the rest are counted: {logged:?}"
+        (8..=8 * windows).contains(&printed),
+        "the bound: {logged:?}"
     );
+    assert_eq!(printed + suppressed, 10, "the rest are counted: {logged:?}");
 }

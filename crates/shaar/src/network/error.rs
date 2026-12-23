@@ -332,33 +332,52 @@ impl RefusalLines {
         self.summarize(&mut observe::emit_str);
     }
 
+    /// Counts one line without printing: the count that is due, and whether the line may be
+    /// printed. For a shared bound, which prints after releasing its lock.
+    pub(crate) fn admit(&mut self, now: Instant) -> (Option<String>, bool) {
+        let mut due = None;
+        if self
+            .window
+            .is_none_or(|start| now.duration_since(start) >= REFUSAL_WINDOW)
+        {
+            due = self.take_count();
+            self.window = Some(now);
+            self.printed = 0;
+        }
+        let print = self.printed < REFUSAL_LINES;
+        if print {
+            self.printed += 1;
+        } else {
+            self.suppressed = self.suppressed.saturating_add(1);
+        }
+        (due, print)
+    }
+
+    /// Takes the count of suppressed lines as its line, if any.
+    pub(crate) fn take_count(&mut self) -> Option<String> {
+        let count = std::mem::take(&mut self.suppressed);
+        let what = self.what.unwrap_or("refused-session");
+        (count > 0).then(|| format!("shaar: {what} lines suppressed={count}"))
+    }
+
     /// The lines counted and not yet reported.
     pub fn suppressed(&self) -> u64 {
         self.suppressed
     }
 
     fn note(&mut self, now: Instant, line: &str, out: &mut impl FnMut(&str)) {
-        if self
-            .window
-            .is_none_or(|start| now.duration_since(start) >= REFUSAL_WINDOW)
-        {
-            self.summarize(out);
-            self.window = Some(now);
-            self.printed = 0;
+        let (due, print) = self.admit(now);
+        if let Some(due) = due {
+            out(&due);
         }
-        if self.printed < REFUSAL_LINES {
-            self.printed += 1;
+        if print {
             out(line);
-        } else {
-            self.suppressed = self.suppressed.saturating_add(1);
         }
     }
 
     fn summarize(&mut self, out: &mut impl FnMut(&str)) {
-        let count = std::mem::take(&mut self.suppressed);
-        if count > 0 {
-            let what = self.what.unwrap_or("refused-session");
-            out(&format!("shaar: {what} lines suppressed={count}"));
+        if let Some(count) = self.take_count() {
+            out(&count);
         }
     }
 }

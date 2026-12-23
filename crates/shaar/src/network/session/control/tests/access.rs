@@ -246,6 +246,7 @@ async fn repeated_control_refusals_are_bounded_and_counted() {
     })));
 
     let server_key = key(1);
+    let began = std::time::Instant::now();
     timeout(WAIT, async {
         let gate = AdmissionGate::new();
         gate.close();
@@ -268,14 +269,20 @@ async fn repeated_control_refusals_are_bounded_and_counted() {
     install_sink(None);
 
     let logged = lines.lock().expect("log lines").clone();
-    let refused = logged
+    // Holds at any speed: at most 8 per window that could have opened, none lost.
+    let windows = began.elapsed().as_secs() / 10 + 1;
+    let printed = logged
         .iter()
         .filter(|line| *line == "shaar: control refused (gate)")
-        .count();
-    assert_eq!(refused, 8, "the bound of one window: {logged:?}");
-    assert_eq!(
-        logged.last().map(String::as_str),
-        Some("shaar: refused-session lines suppressed=2"),
-        "the rest are counted: {logged:?}"
+        .count() as u64;
+    let suppressed: u64 = logged
+        .iter()
+        .filter_map(|line| line.strip_prefix("shaar: control refusal lines suppressed="))
+        .map(|count| count.parse::<u64>().expect("a count"))
+        .sum();
+    assert!(
+        (8..=8 * windows).contains(&printed),
+        "the bound: {logged:?}"
     );
+    assert_eq!(printed + suppressed, 10, "the rest are counted: {logged:?}");
 }

@@ -248,7 +248,9 @@ shaar: rejected/failed session: <fixed NetworkError display text>
 shaar: refused-session lines suppressed=<N>
 shaar: ygg accept parked lines suppressed=<N>
 shaar: control refused (<gate|capacity|read bound|malformed>)
+shaar: control stale
 shaar: control acceptance refused
+shaar: control refusal lines suppressed=<N>
 shaar: router mapping outcome=granted protocol=<pcp|nat-pmp|upnp> lifetime_s=<N>
 shaar: router mapping outcome=unavailable reason=<refused:<CODE>|silent|unsupported|io|no-gateway>
 shaar: pkarr read relay=<I> result=<TOKEN> ms=<MS>
@@ -277,13 +279,14 @@ The refused-session lines of one SDK Server accept loop (`rejected/failed sessio
 share one bound: at most 8 in a window of 10 seconds, which opens at the first refusal after the previous
 window ended. The rest are only counted, and `shaar: refused-session lines suppressed=<N>` reports the count
 when the window ends or the Server closes. The accept loop of the command-line direct-only Server has the same
-bound for its `rejected/failed session` lines.
+bound for its `rejected/failed session` lines. One `ingress` line is outside the bound: the refusal of a
+resumed hit session is printed directly, at most once per session, after which that session's task ends.
 
 Two more groups of lines have a bound of the same size, each of its own. The count of such a group is
 reported with its next line after the window, or when its owner closes, not by a timer:
 
-- the `control refused` and `control acceptance refused` lines, one bound per Server; their count is
-  reported as `shaar: refused-session lines suppressed=<N>`;
+- the `control refused`, `control stale` and `control acceptance refused` lines, one bound per Server;
+  their count is reported as `shaar: control refusal lines suppressed=<N>`;
 - `shaar: ygg accept parked`, one bound per Yggdrasil endpoint; it is printed before the allowlist check,
   and its count is reported as `shaar: ygg accept parked lines suppressed=<N>`.
 
