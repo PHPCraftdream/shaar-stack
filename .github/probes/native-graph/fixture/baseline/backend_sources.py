@@ -60,6 +60,57 @@ KAD = {
     "new_recipe": "ea4673411bddbe12daa04976eab42929e1d03dd8ab59bfe1033c683257eaac20",
 }
 
+# The one reviewed registry move of the serde family (1.0.229 is yanked): name -> (control, candidate) checksum.
+SERDE_MOVE = {
+    "serde": (
+        "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba",
+        "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"),
+    "serde_core": (
+        "67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48",
+        "10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28"),
+    "serde_derive": (
+        "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348",
+        "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"),
+}
+_SERDE_VERSIONS = ("1.0.229", "1.0.230")
+_REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
+
+
+def serde_key(name, side):
+    """Stable identity of a moved package; side 0 is the control, 1 the candidate."""
+    return (name, _SERDE_VERSIONS[side], _REGISTRY + ":" + SERDE_MOVE[name][side])
+
+
+def serde_inputs(parsed, unitsets):
+    """Comparison copies that carry the candidate serde family under its control identity.
+
+    Package versions, feature keys and unit identities are renamed together; features
+    and edges stay visible to the strict comparison. A partial or foreign move fails."""
+    from features import AuditError
+    control, candidate = parsed["approved_route"], parsed["candidate"]
+    moved = {k for k in candidate[4] if k[0] in SERDE_MOVE and k[1] == _SERDE_VERSIONS[1]}
+    if not moved:
+        return parsed, unitsets
+    for features, side, label in ((candidate[4], 1, "candidate"), (control[4], 0, "control")):
+        if {k for k in features if k[0] in SERDE_MOVE} != {serde_key(n, side) for n in SERDE_MOVE}:
+            raise AuditError("unapproved serde " + label + " identity set")
+    remap = {serde_key(n, 1): serde_key(n, 0) for n in SERDE_MOVE}
+
+    def _key(key):
+        return remap.get(tuple(key), tuple(key))
+
+    fields = list(candidate)
+    fields[1] = {pid: dict(pkg, version=_SERDE_VERSIONS[0])
+                 if pkg.get("name") in SERDE_MOVE and pkg.get("version") == _SERDE_VERSIONS[1] else pkg
+                 for pid, pkg in candidate[1].items()}
+    fields[4] = {_key(k): v for k, v in candidate[4].items()}
+    units = [dict(unit, package=_key(unit["package"]),
+                  dependencies=[dict(dep, unit=dict(dep["unit"], package=_key(dep["unit"]["package"])))
+                                for dep in unit.get("dependencies", [])])
+             for unit in unitsets["candidate"]]
+    return dict(parsed, candidate=tuple(fields)), dict(unitsets, candidate=units)
+
+
 def version(name):
     return SOURCES[name].get("version", DEFAULT_VERSION)
 
@@ -140,6 +191,7 @@ def comparison_mapping(control, candidate, control_bindings, candidate_bindings)
 
 def comparison_inputs(parsed, unitsets):
     """Return comparison copies; never rewrite retained bindings or proof digests."""
+    parsed, unitsets = serde_inputs(parsed, unitsets)
     control, candidate = parsed["approved_route"], parsed["candidate"]
     mapping = comparison_mapping(control[4], candidate[4], control[6], candidate[6])
     if not mapping:

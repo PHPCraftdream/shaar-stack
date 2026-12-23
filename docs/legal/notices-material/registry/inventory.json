@@ -491,18 +491,18 @@
     "historical_pre_n1": true
   },
   "counts": {
-    "registry_identity_count": 549,
+    "registry_identity_count": 552,
     "root_registry": 530,
     "nested_registry": 215,
-    "exact_root_nested_intersection": 196,
-    "root_only": 334,
-    "nested_only": 19,
-    "exact_archive_matched_identities": 549,
+    "exact_root_nested_intersection": 193,
+    "root_only": 337,
+    "nested_only": 22,
+    "exact_archive_matched_identities": 552,
     "retired_identity_count": 11,
     "missing_archive_identities": 0,
     "current_registry_classification_counts": {
       "missing": 2,
-      "package-complete": 521,
+      "package-complete": 524,
       "preserved_complete_text": 15,
       "reference-only": 11
     },
@@ -516,7 +516,7 @@
     "current_pass_material_bytes": 4421514,
     "current_pass_complete_text_rows": 501,
     "current_pass_missing_evidence_rows": 2,
-    "registry_text_available_identities": 536
+    "registry_text_available_identities": 539
   },
   "extra_local_data_candidates": [
     {
@@ -39901,7 +39901,7 @@
       "name": "serde",
       "nested_lock": true,
       "proposed_url": "https://static.crates.io/crates/serde/serde-1.0.229.crate",
-      "root_lock": true,
+      "root_lock": false,
       "source": "registry+https://github.com/rust-lang/crates.io-index",
       "version": "1.0.229",
       "manifest_evidence": [
@@ -39949,6 +39949,117 @@
                   {
                     "archive_member": "serde-1.0.229/LICENSE-APACHE",
                     "material_path": "packages/s-z/registry-supplement/range-s-to-x/s/range-a-to-l/e/r/d/e/package/1.0.229/terms/LICENSE-APACHE",
+                    "role": "package_terms",
+                    "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
+                  }
+                ],
+                "unestablished_reason": null
+              }
+            ],
+            "satisfied_by_available_text": true
+          }
+        ],
+        "component_scoped_text": []
+      }
+    },
+    {
+      "archive_data": [
+        {
+          "url": "https://static.crates.io/crates/serde/serde-1.0.230.crate",
+          "path": null,
+          "bytes": 83171,
+          "sha256": "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9",
+          "acquisition": "serde 1.0.229 is yanked (2026-12-23: the locks move to 1.0.230, published 2026-12-08); one GET, checksum equals the Cargo.lock entry and the crates.io index"
+        }
+      ],
+      "checksum": "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9",
+      "classification": "package-complete",
+      "declared_license": "MIT OR Apache-2.0",
+      "materials": [
+        {
+          "archive_member": "serde-1.0.230/LICENSE-APACHE",
+          "member_bytes": 9723,
+          "member_sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a",
+          "byte_range": [
+            0,
+            9723
+          ],
+          "material_path": "packages/s-z/registry-supplement/range-s-to-x/s/range-a-to-l/e/r/d/e/package/1.0.230/terms/LICENSE-APACHE",
+          "material_bytes": 9723,
+          "material_sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a",
+          "slice_sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a",
+          "role": "package_terms",
+          "kind": "package_terms",
+          "source_relative_path": "LICENSE-APACHE"
+        },
+        {
+          "archive_member": "serde-1.0.230/LICENSE-MIT",
+          "member_bytes": 1023,
+          "member_sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+          "byte_range": [
+            0,
+            1023
+          ],
+          "material_path": "packages/s-z/registry-supplement/range-s-to-x/s/range-a-to-l/e/r/d/e/package/1.0.230/terms/LICENSE-MIT",
+          "material_bytes": 1023,
+          "material_sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+          "slice_sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+          "role": "package_terms",
+          "kind": "package_terms",
+          "source_relative_path": "LICENSE-MIT"
+        }
+      ],
+      "name": "serde",
+      "nested_lock": false,
+      "proposed_url": "https://static.crates.io/crates/serde/serde-1.0.230.crate",
+      "root_lock": true,
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "1.0.230",
+      "manifest_evidence": [
+        {
+          "archive_member": "serde-1.0.230/Cargo.toml",
+          "bytes": 1969,
+          "sha256": "e9bd81091f24a6854c6bc8660e4dd93c3162606334e70020898b2bca981744fe",
+          "license": "MIT OR Apache-2.0",
+          "license_file": null
+        }
+      ],
+      "archive_member_count": 33,
+      "decoded_tar_bytes": 586752,
+      "review_note": "Authentic package-scope text supplies at least one complete alternative per declared expression group. This is not legal clearance, distribution sufficiency, or an OR-choice conclusion.",
+      "terms_evidence": {
+        "scope_note": "Authentic text availability only; not a legal choice/election, clearance, or sufficiency determination.",
+        "declared_expression": "MIT OR Apache-2.0",
+        "groups": [
+          {
+            "expression_group": "MIT OR Apache-2.0",
+            "alternatives": [
+              {
+                "expression": "MIT",
+                "identifiers": [
+                  "MIT"
+                ],
+                "availability": "available",
+                "evidence": [
+                  {
+                    "archive_member": "serde-1.0.230/LICENSE-MIT",
+                    "material_path": "packages/s-z/registry-supplement/range-s-to-x/s/range-a-to-l/e/r/d/e/package/1.0.230/terms/LICENSE-MIT",
+                    "role": "package_terms",
+                    "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
+                  }
+                ],
+                "unestablished_reason": null
+              },
+              {
+                "expression": "Apache-2.0",
+                "identifiers": [
+                  "Apache-2.0"
+                ],
+                "availability": "available",
+                "evidence": [
+                  {
+                    "archive_member": "serde-1.0.230/LICENSE-APACHE",
+                    "material_path": "packages/s-z/registry-supplement/range-s-to-x/s/range-a-to-l/e/r/d/e/package/1.0.230/terms/LICENSE-APACHE",
                     "role": "package_terms",
                     "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
                   }
@@ -40127,7 +40238,7 @@
       "name": "serde_core",
       "nested_lock": true,
       "proposed_url": "https://static.crates.io/crates/serde_core/serde_core-1.0.229.crate",
-      "root_lock": true,
+      "root_lock": false,
       "source": "registry+https://github.com/rust-lang/crates.io-index",
       "version": "1.0.229",
       "manifest_evidence": [
@@ -40175,6 +40286,117 @@
                   {
                     "archive_member": "serde_core-1.0.229/LICENSE-APACHE",
                     "material_path": "packages/s-z/registry-supplement/range-s-to-x/s/range-a-to-l/e/r/d/e/underscore/c/o/r/e/package/1.0.229/terms/LICENSE-APACHE",
+                    "role": "package_terms",
+                    "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
+                  }
+                ],
+                "unestablished_reason": null
+              }
+            ],
+            "satisfied_by_available_text": true
+          }
+        ],
+        "component_scoped_text": []
+      }
+    },
+    {
+      "archive_data": [
+        {
+          "url": "https://static.crates.io/crates/serde_core/serde_core-1.0.230.crate",
+          "path": null,
+          "bytes": 62430,
+          "sha256": "10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28",
+          "acquisition": "serde 1.0.229 is yanked (2026-12-23: the locks move to 1.0.230, published 2026-12-08); one GET, checksum equals the Cargo.lock entry and the crates.io index"
+        }
+      ],
+      "checksum": "10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28",
+      "classification": "package-complete",
+      "declared_license": "MIT OR Apache-2.0",
+      "materials": [
+        {
+          "archive_member": "serde_core-1.0.230/LICENSE-APACHE",
+          "member_bytes": 9723,
+          "member_sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a",
+          "byte_range": [
+            0,
+            9723
+          ],
+          "material_path": "packages/s-z/registry-supplement/range-s-to-x/s/range-a-to-l/e/r/d/e/underscore/c/o/r/e/package/1.0.230/terms/LICENSE-APACHE",
+          "material_bytes": 9723,
+          "material_sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a",
+          "slice_sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a",
+          "role": "package_terms",
+          "kind": "package_terms",
+          "source_relative_path": "LICENSE-APACHE"
+        },
+        {
+          "archive_member": "serde_core-1.0.230/LICENSE-MIT",
+          "member_bytes": 1023,
+          "member_sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+          "byte_range": [
+            0,
+            1023
+          ],
+          "material_path": "packages/s-z/registry-supplement/range-s-to-x/s/range-a-to-l/e/r/d/e/underscore/c/o/r/e/package/1.0.230/terms/LICENSE-MIT",
+          "material_bytes": 1023,
+          "material_sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+          "slice_sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+          "role": "package_terms",
+          "kind": "package_terms",
+          "source_relative_path": "LICENSE-MIT"
+        }
+      ],
+      "name": "serde_core",
+      "nested_lock": false,
+      "proposed_url": "https://static.crates.io/crates/serde_core/serde_core-1.0.230.crate",
+      "root_lock": true,
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "1.0.230",
+      "manifest_evidence": [
+        {
+          "archive_member": "serde_core-1.0.230/Cargo.toml",
+          "bytes": 1950,
+          "sha256": "20b20dba96c5a7df893c0e0c7c636dafe8188dd762c08b4312044d83b98eee3a",
+          "license": "MIT OR Apache-2.0",
+          "license_file": null
+        }
+      ],
+      "archive_member_count": 27,
+      "decoded_tar_bytes": 412672,
+      "review_note": "Authentic package-scope text supplies at least one complete alternative per declared expression group. This is not legal clearance, distribution sufficiency, or an OR-choice conclusion.",
+      "terms_evidence": {
+        "scope_note": "Authentic text availability only; not a legal choice/election, clearance, or sufficiency determination.",
+        "declared_expression": "MIT OR Apache-2.0",
+        "groups": [
+          {
+            "expression_group": "MIT OR Apache-2.0",
+            "alternatives": [
+              {
+                "expression": "MIT",
+                "identifiers": [
+                  "MIT"
+                ],
+                "availability": "available",
+                "evidence": [
+                  {
+                    "archive_member": "serde_core-1.0.230/LICENSE-MIT",
+                    "material_path": "packages/s-z/registry-supplement/range-s-to-x/s/range-a-to-l/e/r/d/e/underscore/c/o/r/e/package/1.0.230/terms/LICENSE-MIT",
+                    "role": "package_terms",
+                    "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
+                  }
+                ],
+                "unestablished_reason": null
+              },
+              {
+                "expression": "Apache-2.0",
+                "identifiers": [
+                  "Apache-2.0"
+                ],
+                "availability": "available",
+                "evidence": [
+                  {
+                    "archive_member": "serde_core-1.0.230/LICENSE-APACHE",
+                    "material_path": "packages/s-z/registry-supplement/range-s-to-x/s/range-a-to-l/e/r/d/e/underscore/c/o/r/e/package/1.0.230/terms/LICENSE-APACHE",
                     "role": "package_terms",
                     "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
                   }
@@ -40240,7 +40462,7 @@
       "name": "serde_derive",
       "nested_lock": true,
       "proposed_url": "https://static.crates.io/crates/serde_derive/serde_derive-1.0.229.crate",
-      "root_lock": true,
+      "root_lock": false,
       "source": "registry+https://github.com/rust-lang/crates.io-index",
       "version": "1.0.229",
       "manifest_evidence": [
@@ -40288,6 +40510,117 @@
                   {
                     "archive_member": "serde_derive-1.0.229/LICENSE-APACHE",
                     "material_path": "packages/s-z/registry-supplement/range-s-to-x/s/range-a-to-l/e/r/d/e/underscore/d/e/r/i/v/e/package/1.0.229/terms/LICENSE-APACHE",
+                    "role": "package_terms",
+                    "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
+                  }
+                ],
+                "unestablished_reason": null
+              }
+            ],
+            "satisfied_by_available_text": true
+          }
+        ],
+        "component_scoped_text": []
+      }
+    },
+    {
+      "archive_data": [
+        {
+          "url": "https://static.crates.io/crates/serde_derive/serde_derive-1.0.230.crate",
+          "path": null,
+          "bytes": 59724,
+          "sha256": "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e",
+          "acquisition": "serde 1.0.229 is yanked (2026-12-23: the locks move to 1.0.230, published 2026-12-08); one GET, checksum equals the Cargo.lock entry and the crates.io index"
+        }
+      ],
+      "checksum": "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e",
+      "classification": "package-complete",
+      "declared_license": "MIT OR Apache-2.0",
+      "materials": [
+        {
+          "archive_member": "serde_derive-1.0.230/LICENSE-APACHE",
+          "member_bytes": 9723,
+          "member_sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a",
+          "byte_range": [
+            0,
+            9723
+          ],
+          "material_path": "packages/s-z/registry-supplement/range-s-to-x/s/range-a-to-l/e/r/d/e/underscore/d/e/r/i/v/e/package/1.0.230/terms/LICENSE-APACHE",
+          "material_bytes": 9723,
+          "material_sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a",
+          "slice_sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a",
+          "role": "package_terms",
+          "kind": "package_terms",
+          "source_relative_path": "LICENSE-APACHE"
+        },
+        {
+          "archive_member": "serde_derive-1.0.230/LICENSE-MIT",
+          "member_bytes": 1023,
+          "member_sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+          "byte_range": [
+            0,
+            1023
+          ],
+          "material_path": "packages/s-z/registry-supplement/range-s-to-x/s/range-a-to-l/e/r/d/e/underscore/d/e/r/i/v/e/package/1.0.230/terms/LICENSE-MIT",
+          "material_bytes": 1023,
+          "material_sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+          "slice_sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+          "role": "package_terms",
+          "kind": "package_terms",
+          "source_relative_path": "LICENSE-MIT"
+        }
+      ],
+      "name": "serde_derive",
+      "nested_lock": false,
+      "proposed_url": "https://static.crates.io/crates/serde_derive/serde_derive-1.0.230.crate",
+      "root_lock": true,
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "1.0.230",
+      "manifest_evidence": [
+        {
+          "archive_member": "serde_derive-1.0.230/Cargo.toml",
+          "bytes": 2094,
+          "sha256": "32c9c216ca8c09939914a32e058fef2e127e43999be768e0e71132da024ca621",
+          "license": "MIT OR Apache-2.0",
+          "license_file": null
+        }
+      ],
+      "archive_member_count": 36,
+      "decoded_tar_bytes": 359936,
+      "review_note": "Authentic package-scope text supplies at least one complete alternative per declared expression group. This is not legal clearance, distribution sufficiency, or an OR-choice conclusion.",
+      "terms_evidence": {
+        "scope_note": "Authentic text availability only; not a legal choice/election, clearance, or sufficiency determination.",
+        "declared_expression": "MIT OR Apache-2.0",
+        "groups": [
+          {
+            "expression_group": "MIT OR Apache-2.0",
+            "alternatives": [
+              {
+                "expression": "MIT",
+                "identifiers": [
+                  "MIT"
+                ],
+                "availability": "available",
+                "evidence": [
+                  {
+                    "archive_member": "serde_derive-1.0.230/LICENSE-MIT",
+                    "material_path": "packages/s-z/registry-supplement/range-s-to-x/s/range-a-to-l/e/r/d/e/underscore/d/e/r/i/v/e/package/1.0.230/terms/LICENSE-MIT",
+                    "role": "package_terms",
+                    "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
+                  }
+                ],
+                "unestablished_reason": null
+              },
+              {
+                "expression": "Apache-2.0",
+                "identifiers": [
+                  "Apache-2.0"
+                ],
+                "availability": "available",
+                "evidence": [
+                  {
+                    "archive_member": "serde_derive-1.0.230/LICENSE-APACHE",
+                    "material_path": "packages/s-z/registry-supplement/range-s-to-x/s/range-a-to-l/e/r/d/e/underscore/d/e/r/i/v/e/package/1.0.230/terms/LICENSE-APACHE",
                     "role": "package_terms",
                     "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
                   }

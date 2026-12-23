@@ -110,7 +110,7 @@ REVIEWED_TRANSITIVES = {
 }
 REQUIRED_NORMAL = {"iroh-mainline-address-lookup": "0.6.1", "n0-mainline": "0.7.0",
                    "serde_bencode": "0.2.4", "iroh-dns": "1.3.0", "tokio": "1.54.1",
-                   "serde": "1.0.229", "noq-udp": "1.3.0", "iroh": "1.3.0",
+                   "serde": "1.0.230", "noq-udp": "1.3.0", "iroh": "1.3.0",
                    "iroh-base": "1.3.0", "noq": "1.3.0", "noq-proto": "1.3.0", "n0-future": "0.3.2",
                    "multibase": "0.9.3", "rustls": "0.23.46", "aws-lc-rs": "1.18.2",
                    "aws-lc-sys": "0.46.0"}
