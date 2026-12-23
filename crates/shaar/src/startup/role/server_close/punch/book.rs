@@ -1,11 +1,13 @@
 //! The birthday trials of one composition's pairs (leaf PDN-4): one dial-side trial at a
 //! time, one trial per pair per [`MIN_INTERVAL`] whichever side offered it, and the
 //! tie-break by key when both offer at once. It lives with the desk, so it outlasts the
-//! lanes. A live entry is never dropped: a full book refuses new Offers.
+//! lanes. A live entry is never dropped: a full book refuses new Offers. An own Offer that is
+//! answered supersedes the half this device runs for the peer's Offer.
 
+use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio::time::Instant;
 
 use crate::network::signaling::spray::MIN_INTERVAL;
@@ -31,6 +33,8 @@ struct Pair {
     silent: u8,
     /// No own Offer goes out before this.
     hold: Option<Instant>,
+    /// Ends the responder's half that runs for the booking `Answered`.
+    half: Option<oneshot::Sender<()>>,
 }
 
 impl Pair {
@@ -78,6 +82,7 @@ fn entry(pairs: &mut Vec<Pair>, peer: [u8; 32], now: Instant) -> Option<&mut Pai
         trial: None,
         silent: 0,
         hold: None,
+        half: None,
     });
     pairs.last_mut()
 }
@@ -140,6 +145,30 @@ impl TrialBook {
         None
     }
 
+    /// Resolves once an own Offer to `peer` is answered, also when that happened since the
+    /// responder's half was booked; never otherwise. cancel-safe: YES — it only waits.
+    pub(in crate::startup::role) fn superseded(
+        &self,
+        peer: [u8; 32],
+    ) -> impl Future<Output = ()> + Send + use<> {
+        let (half, ended) = oneshot::channel();
+        if let Some(pair) = self.pairs().iter_mut().find(|pair| pair.peer == peer) {
+            match pair.trial(Instant::now()) {
+                Some(Began::Offered) => {
+                    let _ = half.send(());
+                }
+                Some(Began::Answered) => pair.half = Some(half),
+                None => {}
+            }
+        }
+        async move {
+            // A sender dropped unsent supersedes nothing.
+            if ended.await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+
     #[cfg(test)]
     pub(in crate::startup::role) fn is_free(&self) -> bool {
         self.slot.available_permits() == 1
@@ -155,14 +184,17 @@ pub(in crate::startup) struct Offer {
 
 impl Offer {
     /// Books the pair's trial; the returned slot is held for as long as the trial runs.
-    /// `None` when the pair has had its trial while this Offer was out: none may start.
+    ///
+    /// A half booked meanwhile for the peer's own Offer is ended: a peer answers an Offer only
+    /// while it has none of its own out and none of its own was answered, so an honest one did
+    /// not use that half's Answer and nobody runs against it.
     pub(in crate::startup::role) fn answered(mut self) -> Option<OwnedSemaphorePermit> {
         let now = Instant::now();
         {
             let mut pairs = self.book.pairs();
             let pair = entry(&mut pairs, self.peer, now)?;
-            if pair.trial(now).is_some() {
-                return None;
+            if let Some(half) = pair.half.take() {
+                let _ = half.send(());
             }
             pair.trial = Some((now, Began::Offered));
             pair.silent = 0;

@@ -285,6 +285,13 @@ impl<G: Ground> Ground for Gated<G> {
         self.inner.contest(peer, book)
     }
 
+    fn superseded(
+        &self,
+        peer: [u8; 32],
+    ) -> Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>> {
+        self.inner.superseded(peer)
+    }
+
     fn public_ip(&self) -> Option<std::net::Ipv4Addr> {
         self.inner.public_ip()
     }

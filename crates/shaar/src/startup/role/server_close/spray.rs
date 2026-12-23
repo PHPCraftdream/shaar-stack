@@ -65,6 +65,11 @@ pub(super) trait Ground: Send + 'static {
         None
     }
 
+    /// Resolves once an own Offer to `peer` takes over from the trial this device answered.
+    fn superseded(&self, _peer: [u8; 32]) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
+        Box::pin(std::future::pending())
+    }
+
     /// The hard side of an agreement with `peer`, to its end; a hit is dialed back to the peer.
     fn run_hard(
         &self,
@@ -128,6 +133,13 @@ impl Ground for Real {
         pairs.may_answer(*own, peer, book, Instant::now())
     }
 
+    fn superseded(&self, peer: [u8; 32]) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
+        match &self.pairs {
+            Some((pairs, _)) => Box::pin(pairs.superseded(peer)),
+            None => Box::pin(std::future::pending()),
+        }
+    }
+
     fn public_ip(&self) -> Option<Ipv4Addr> {
         match self.resources.punch_address()? {
             IpAddr::V4(ip) => Some(ip),
@@ -155,6 +167,18 @@ impl Ground for Real {
                     .await;
             }
         })
+    }
+}
+
+/// `run`, dropped as soon as `ended` resolves.
+async fn unless(
+    ended: Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
+    run: Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
+) {
+    tokio::select! {
+        biased;
+        () = ended => {}
+        () = run => {}
     }
 }
 
@@ -344,8 +368,11 @@ impl<G: Ground> Spray<G> {
             // line routes to this role even after a cancel; the responder owns the
             // JoinSet (abort on close) — application spawns are never joined here.
             let context = SinkContext::capture();
-            self.trials
-                .spawn(context.wrap_gated(self.ground.run(agreement, port), WorkLane::Worker));
+            let run = unless(
+                self.ground.superseded(peer),
+                self.ground.run(agreement, port),
+            );
+            self.trials.spawn(context.wrap_gated(run, WorkLane::Worker));
         }
         true
     }
@@ -416,8 +443,11 @@ impl<G: Ground> Spray<G> {
             // SDK-owned trial task, same context capture and ownership boundary as
             // the easy side above.
             let context = SinkContext::capture();
-            self.trials
-                .spawn(context.wrap_gated(self.ground.run_hard(agreement, peer), WorkLane::Worker));
+            let run = unless(
+                self.ground.superseded(peer),
+                self.ground.run_hard(agreement, peer),
+            );
+            self.trials.spawn(context.wrap_gated(run, WorkLane::Worker));
         }
         true
     }

@@ -123,6 +123,10 @@ pub(in crate::startup::role) const RETRY_GAP: Duration = Duration::from_secs(15)
 /// Offers in a row that nobody answered, after which the pause of ten minutes holds as before.
 pub(in crate::startup::role) const MAX_SILENT: u8 = 4;
 
+/// The line of an answered Offer whose trial does not start: the lane has ended, or the Server
+/// paused or stopped admitting the key during the exchange.
+const NOT_STARTED: &str = "shaar: spray offer outcome=not-started";
+
 /// What holds an Offer back.
 enum Bounds {
     /// The Client's one dialer: the cooldown per peer, and the Offers in a row that nobody
@@ -419,25 +423,33 @@ impl<G: Ground> SprayDial<G> {
             *silent = 0;
             *retry_at = None;
         }
+        // A lane's slot first: the trial is built only if it starts.
+        let held = match &self.bounds {
+            Bounds::Own { .. } => None,
+            Bounds::Lane(lane) => {
+                let slot = offer.and_then(|offer| offer.answered());
+                let Some(slot) = slot.filter(|_| lane.serves(peer)) else {
+                    crate::network::observe::emit(NOT_STARTED.to_owned());
+                    return false;
+                };
+                Some((lane, slot))
+            }
+        };
         // The captured sink context routes the hit-delivery line to this role.
         let context = SinkContext::capture();
         let run = match port {
             Some(port) => self.ground.run_easy(agreement, port),
             None => self.ground.run(agreement),
         };
-        match &self.bounds {
+        match held {
             // SDK-owned detached trial task: the dial never joins it and the client's
             // joined close aborts the composition that ends it.
-            Bounds::Own { .. } => {
+            None => {
                 tokio::spawn(context.wrap_gated(run, WorkLane::Worker));
             }
             // The lane's task: it holds the slot and ends with the lane, the pause or
             // the removal of the key.
-            Bounds::Lane(lane) => {
-                // The pair may have had its trial while this Offer was out.
-                let Some(slot) = offer.and_then(|offer| offer.answered()) else {
-                    return false;
-                };
+            Some((lane, slot)) => {
                 let revoked = lane.revoked(peer);
                 let trial = async move {
                     let _slot = slot;
@@ -447,8 +459,11 @@ impl<G: Ground> SprayDial<G> {
                         () = run => {}
                     }
                 };
-                lane.trials
-                    .spawn(context.wrap_gated(trial, WorkLane::Worker));
+                let trial = context.wrap_gated(trial, WorkLane::Worker);
+                if !lane.trials.spawn(trial) {
+                    crate::network::observe::emit(NOT_STARTED.to_owned());
+                    return false;
+                }
             }
         }
         true

@@ -1298,6 +1298,7 @@ taken by the lane's next attempt, so an open reports `StreamPath::Native`.
 - The probes go to the address that the destination's Answer names. Its range is checked, its ownership
   cannot be: a hostile contact can aim one capped trial (at most 4096 sockets or 256 probes, 1 MiB,
   20 s) at a third party's public address, at most once in 10 minutes per contact, one at a time.
+  A contact that also offers a trial of its own can add the first seconds (at most 3) of a second one.
 - One Offer or trial of its own runs per `Peer` at a time, all contacts together. A contact that
   finds the slot taken offers at a later attempt.
 - A contact gets at most one trial in 10 minutes, whichever side offered it; `forget`, a rebuilt lane
@@ -1307,6 +1308,8 @@ taken by the lane's next attempt, so an open reports `StreamPath::Native`.
 - When both sides offer at once, the Offer of the lower public key stands. Only that side's lane opens
   streams on the session; the other side serves them as inbound streams, and its own lane keeps the
   path it has and offers no trial to this contact for 10 minutes.
+- If the Answer to the lower key's Offer is lost, the higher key's Offer can still be answered: the
+  higher side then ends the trial it had begun for the other Offer and runs its own.
 - `pause`, a stop, `forget`, and removing or refusing the destination's key end a running trial of the
   lane, and none starts while the Server is paused or does not admit the key. A trial that this Server
   runs in answer to another device's Offer is not ended by `pause`.

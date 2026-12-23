@@ -93,10 +93,15 @@ impl LaneOffers {
 
     /// An Offer to `peer`, only while the Server serves and admits that key.
     pub(in crate::startup::role) fn begin(&self, peer: [u8; 32]) -> Result<Offer, &'static str> {
-        if !self.gate.is_open() || !self.members.contains_bytes(&peer) {
+        if !self.serves(peer) {
             return Err("key");
         }
         self.book.offer(peer, tokio::time::Instant::now())
+    }
+
+    /// Whether the Server serves and admits `peer` now.
+    pub(in crate::startup::role) fn serves(&self, peer: [u8; 32]) -> bool {
+        self.gate.is_open() && self.members.contains_bytes(&peer)
     }
 
     /// Resolves once the Server pauses or no longer admits `peer`.
@@ -154,13 +159,17 @@ impl LaneTrials {
         self.inner().sender.clone()
     }
 
-    /// Runs one trial; after [`Self::abort`] it is dropped unrun.
-    pub(in crate::startup::role) fn spawn(&self, trial: impl Future<Output = ()> + Send + 'static) {
+    /// Runs one trial; `false` after [`Self::abort`], which drops it unrun.
+    pub(in crate::startup::role) fn spawn(
+        &self,
+        trial: impl Future<Output = ()> + Send + 'static,
+    ) -> bool {
         let mut inner = self.inner();
         while inner.tasks.try_join_next().is_some() {}
         if !inner.ended {
             inner.tasks.spawn(trial);
         }
+        !inner.ended
     }
 
     /// The session of a hit that is still open.

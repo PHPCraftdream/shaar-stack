@@ -25,6 +25,8 @@ use crate::network::{
 use crate::startup::role::client::route_link::{LaneOffers, LaneTrials};
 use crate::startup::role::client::spray::{Ground, SprayDial};
 
+mod glare;
+
 /// The external endpoint of a model spray socket.
 const ENDPOINT: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 40_000);
 /// The public address of a model hard side.
@@ -106,6 +108,13 @@ impl Answering for Scripted {
 
     fn public_ip(&self) -> Option<Ipv4Addr> {
         Some(PUBLIC_IP)
+    }
+
+    fn superseded(&self, peer: [u8; 32]) -> Run {
+        match &self.pairs {
+            Some((pairs, _)) => Box::pin(pairs.superseded(peer)),
+            None => Box::pin(std::future::pending()),
+        }
     }
 
     fn contest(&self, peer: [u8; 32], book: bool) -> Option<&'static str> {
@@ -312,185 +321,6 @@ fn delivering(
 fn handover(own: &Identity, peer: PublicKey) -> Handover {
     let limits = Limits::new(2).expect("limits");
     Handover::new(own, &[peer], limits, AdmissionSlots::of(2))
-}
-
-async fn offers_at_once(lower_role: Role, loser_reads_first: bool) {
-    let (one, two) = (identity(0xd1), identity(0xd2));
-    let (low, high) = if public(&one).as_bytes() < public(&two).as_bytes() {
-        (one, two)
-    } else {
-        (two, one)
-    };
-    let (low_key, high_key) = (public(&low), public(&high));
-    let (low_bytes, high_bytes) = (*low_key.as_bytes(), *high_key.as_bytes());
-    let higher_role = match lower_role {
-        Role::Hard => Role::Easy,
-        Role::Easy => Role::Hard,
-    };
-    let (low_socket, low_address) = loopback().await;
-    let (high_socket, high_address) = loopback().await;
-    let trials = LaneTrials::new();
-    let low_sink = HitSink::over(handover(&low, high_key), trials.sender());
-    let (high_sink, mut served) = HitSink::channel(handover(&high, low_key));
-
-    let low_lane = Scripted::new(
-        lower_role,
-        delivering(low_sink, low_socket, high_address, Some(high_key)),
-    );
-    let high_lane = Scripted::new(higher_role, instant_trial());
-    let (low_book, high_book) = (TrialBook::default(), TrialBook::default());
-    let gate = AdmissionGate::new();
-    let offers = LaneOffers::new(
-        low_book.clone(),
-        members(&[high_bytes]),
-        gate.clone(),
-        trials,
-    );
-    let mut low_dial = SprayDial::for_lane(low_lane.clone(), offers);
-    let offers = LaneOffers::new(
-        high_book.clone(),
-        members(&[low_bytes]),
-        gate,
-        LaneTrials::new(),
-    );
-    let mut high_dial = SprayDial::for_lane(high_lane.clone(), offers);
-    let mut low_answers = Scripted::new(lower_role, instant_trial());
-    low_answers.pairs = Some((low_book, low_bytes));
-    let mut high_answers = Scripted::new(
-        higher_role,
-        delivering(high_sink, high_socket, low_address, None),
-    );
-    high_answers.pairs = Some((high_book, high_bytes));
-    let mut low_responder = Spray::new(low_answers.clone());
-    let mut high_responder = Spray::new(high_answers.clone());
-
-    let (low_out, mut low_offers) = mpsc::unbounded_channel();
-    let (high_out, mut high_offers) = mpsc::unbounded_channel();
-    let (to_low, from_high) = mpsc::unbounded_channel();
-    let (to_high, from_low) = mpsc::unbounded_channel();
-    let mut low_link = Link {
-        out: low_out,
-        inbound: from_high,
-    };
-    let mut high_link = Link {
-        out: high_out,
-        inbound: from_low,
-    };
-    let mut reply_to_low = Link {
-        out: to_low,
-        inbound: mpsc::unbounded_channel().1,
-    };
-    let mut reply_to_high = Link {
-        out: to_high,
-        inbound: mpsc::unbounded_channel().1,
-    };
-    // Both Offers are out before either responder reads one.
-    let exchange = async {
-        let of_low = low_offers.recv().await.expect("the lower side offers");
-        let of_high = high_offers.recv().await.expect("the higher side offers");
-        if loser_reads_first {
-            low_responder
-                .handle(&of_high, high_bytes, &mut reply_to_high)
-                .await;
-        }
-        high_responder
-            .handle(&of_low, low_bytes, &mut reply_to_low)
-            .await;
-        if !loser_reads_first {
-            low_responder
-                .handle(&of_high, high_bytes, &mut reply_to_high)
-                .await;
-        }
-    };
-    let (low_began, high_began, ()) = tokio::join!(
-        attempt(&mut low_dial, &mut low_link, high_bytes, 1),
-        attempt(&mut high_dial, &mut high_link, low_bytes, 1),
-        exchange,
-    );
-    assert!(low_began, "the lower key keeps its Offer");
-    assert!(!high_began, "the higher key yields");
-
-    timeout(WAIT, low_dial.ready())
-        .await
-        .expect("the session reaches the offering lane");
-    let session = low_dial.take_session().expect("an open session");
-    let other = timeout(WAIT, served.recv())
-        .await
-        .expect("the yielding side gets the session")
-        .expect("a session");
-    timeout(WAIT, session.echo_bi_for_tests(&other, b"one trial"))
-        .await
-        .expect("the yielding side serves a stream of it");
-
-    let starts = [&low_lane, &low_answers, &high_lane, &high_answers].map(Scripted::starts);
-    assert_eq!(starts, [1, 0, 0, 1], "the two halves of one trial");
-    // The yielding side had its trial with this contact.
-    let mut model = Model::new(true);
-    assert!(!attempt(&mut high_dial, &mut model, low_bytes, 2).await);
-    assert_eq!(model.offers(), 0);
-}
-
-#[tokio::test]
-async fn two_peers_that_offer_at_once_run_one_trial_that_reaches_the_offering_lane() {
-    offers_at_once(Role::Hard, true).await;
-    offers_at_once(Role::Easy, false).await;
-}
-
-/// The contact sends its own Offer to our responder, and then answers ours.
-struct OfferingAnswerer {
-    responder: Spray<Scripted>,
-    contact: [u8; 32],
-    model: Model,
-    replies: Link,
-}
-
-impl PunchLink for OfferingAnswerer {
-    async fn send(&self, _: &PunchMessage, _: Duration) -> Result<(), SendError> {
-        Err(SendError::Closed)
-    }
-
-    async fn send_raw(&self, bytes: &[u8], budget: Duration) -> Result<(), SendError> {
-        self.model.send_raw(bytes, budget).await
-    }
-
-    async fn recv_raw(&mut self) -> Option<Vec<u8>> {
-        let offer = client_offer(1);
-        self.responder
-            .handle(&offer, self.contact, &mut self.replies)
-            .await;
-        self.model.recv_raw().await
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_contact_that_offers_and_answers_gets_one_trial() {
-    // The contact's key is the lower one, so its Offer is answered beside our own.
-    let (own, contact) = ([0xff; 32], *public(&identity(1)).as_bytes());
-    let book = TrialBook::default();
-    let allowed = members(&[contact]);
-    let gate = AdmissionGate::new();
-    let started = Arc::new(AtomicUsize::new(0));
-    let counted = Arc::clone(&started);
-    let script: Script = Arc::new(move || {
-        counted.fetch_add(1, Ordering::SeqCst);
-        Box::pin(async {})
-    });
-    let mut dial = lane(&book, &allowed, &gate, LaneTrials::new(), script);
-    let mut answers = Scripted::new(Role::Easy, instant_trial());
-    answers.pairs = Some((book.clone(), own));
-    let mut link = OfferingAnswerer {
-        responder: Spray::new(answers.clone()),
-        contact,
-        model: Model::new(true),
-        replies: Link {
-            out: mpsc::unbounded_channel().0,
-            inbound: mpsc::unbounded_channel().1,
-        },
-    };
-    assert!(!attempt(&mut dial, &mut link, contact, 1).await);
-    until(|| book.is_free()).await;
-    assert_eq!(answers.starts(), 1, "the responder's half runs");
-    assert_eq!(started.load(Ordering::SeqCst), 0, "no second trial");
 }
 
 #[tokio::test(start_paused = true)]
