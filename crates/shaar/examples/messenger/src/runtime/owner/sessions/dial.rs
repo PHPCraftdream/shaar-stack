@@ -328,6 +328,7 @@ impl<E: Env> Owner<E> {
             Some(Ok(Connected {
                 key,
                 stream,
+                path,
                 failed,
             })) => {
                 let found = self.model.contact(contact);
@@ -342,6 +343,7 @@ impl<E: Env> Owner<E> {
                         stream,
                         peer: key,
                         dialed: true,
+                        path,
                     };
                     if live {
                         self.offer(contact, address, wired);

@@ -198,7 +198,7 @@ test('a contact with unread messages is marked, in words for a screen reader', (
   assert.ok(!byClass(root, 'unread-badge'));
 });
 
-test('a contact shows how it is reached, and nothing when no path is watched', (context) => {
+test('a contact shows how its dialed session runs, and nothing without one', (context) => {
   context.after(() => strings.setLanguage('en'));
   state.setSelectedAddress('reached');
   state.applyEvent({ type: 'addresses', addresses: [{ id: 'reached', name: 'reached', state: 'serving' }] });
@@ -208,7 +208,7 @@ test('a contact shows how it is reached, and nothing when no path is watched', (
   assert.ok(!byClass(root, 'contact-path'));
   for (const language of ['en', 'ru', 'he']) {
     strings.setLanguage(language);
-    for (const path of ['direct', 'standby', 'no_route']) {
+    for (const path of ['direct', 'standby']) {
       reached(path);
       const said = byClass(root, 'contact-path').textContent;
       assert.equal(said, t('contacts.path.' + path));

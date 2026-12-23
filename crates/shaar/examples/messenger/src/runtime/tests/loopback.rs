@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use super::{App, TestJournal, TestKeys, within};
 use crate::bridge::{
-    Action, AddressId, AddressState, ContactId, ConversationPage, DisplayName, Event, EventBody,
-    MessageDirection, MessageId, MessageState, MessageText, ShareCodeText, decode_event,
+    Action, AddressId, AddressState, ContactId, ContactPath, ConversationPage, DisplayName, Event,
+    EventBody, MessageDirection, MessageId, MessageState, MessageText, ShareCodeText, decode_event,
 };
 use crate::core::proto;
 use crate::runtime::Runtime;
@@ -122,6 +122,23 @@ async fn serving(directory: &Directory) -> (App, ShareCodeText) {
     (app, view.code)
 }
 
+/// The mark of the one contact, as a reloaded page gets it.
+async fn mark(app: &mut App) -> Option<ContactPath> {
+    let request = app.send(Action::PageReady);
+    within(async {
+        let mut answered = false;
+        loop {
+            let text = app.handle.recv().await.expect("the runtime is up");
+            let event = decode_event(&text).expect("a bridge event");
+            answered |= event.request_id.as_ref() == Some(&request);
+            if answered && let EventBody::Contacts(view) = event.body {
+                return view.contacts[0].path;
+            }
+        }
+    })
+    .await
+}
+
 /// Whether a page holds the message of `number` in this direction and state.
 fn holds(
     page: &ConversationPage,
@@ -182,20 +199,25 @@ async fn exchange(order: Order) {
         .await;
         assert_eq!(added.request_id, Some(request));
     }
-    match order {
+    // The marks of `a` and `b` where the order settles who dials: the later one does.
+    let direct = Some(ContactPath::Direct);
+    let marked = match order {
         Order::FirstThenSecond => {
             a.ask(accept()).await;
             b.ask(accept()).await;
+            Some((None, direct))
         }
         Order::SecondThenFirst => {
             b.ask(accept()).await;
             a.ask(accept()).await;
+            Some((direct, None))
         }
         Order::Together => {
             a.send(accept());
             b.send(accept());
+            None
         }
-    }
+    };
     // Both watch their conversations before anything is sent.
     newest(&mut a).await;
     newest(&mut b).await;
@@ -210,6 +232,9 @@ async fn exchange(order: Order) {
         assert_eq!(page.messages.len(), 2, "each text once");
         assert!(holds(&page, ours, Outgoing, MessageState::Delivered));
         assert!(holds(&page, theirs, Incoming, MessageState::Delivered));
+    }
+    if let Some(marked) = marked {
+        assert_eq!((mark(&mut a).await, mark(&mut b).await), marked);
     }
     within(a.handle.shutdown()).await;
     within(b.handle.shutdown()).await;

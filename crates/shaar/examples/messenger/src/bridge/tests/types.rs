@@ -603,7 +603,6 @@ fn a_contact_path_is_one_of_the_closed_codes_or_absent() {
         ("", None),
         (r#","path":"direct""#, Some(ContactPath::Direct)),
         (r#","path":"standby""#, Some(ContactPath::Standby)),
-        (r#","path":"no_route""#, Some(ContactPath::NoRoute)),
     ] {
         let text = contacts(field);
         let event = decode_event(&text).unwrap();
@@ -615,6 +614,7 @@ fn a_contact_path_is_one_of_the_closed_codes_or_absent() {
     for (field, code) in [
         (r#","path":1"#, ErrorCode::WrongType),
         (r#","path":"native""#, ErrorCode::InvalidField),
+        (r#","path":"no_route""#, ErrorCode::InvalidField),
         (r#","path":"""#, ErrorCode::InvalidField),
     ] {
         assert_eq!(decode_event(&contacts(field)).unwrap_err(), code, "{field}");

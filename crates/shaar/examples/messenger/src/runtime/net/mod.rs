@@ -16,7 +16,7 @@ use std::future::Future;
 use shaar::identity::Identity;
 use shaar::{
     AccessError, AllowList, ControlError, PeerKey, RotatorError, SdkError, ServingState,
-    StreamPath, VerifiedRotation,
+    VerifiedRotation,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, watch};
@@ -114,14 +114,6 @@ pub trait Host: Dialer + Send + Sync + 'static {
 
     /// A watch of the serving state; it changes also when the host ends on its own.
     fn status(&self) -> watch::Receiver<ServingState>;
-
-    /// Watches which path a new stream dialed to `key` would take, none while the lane holds
-    /// no route. `None` when the network watches nothing for `key`; the watch closes when
-    /// the lane goes.
-    fn watch_path(&self, key: PeerKey) -> Option<watch::Receiver<Option<StreamPath>>> {
-        let _ = key;
-        None
-    }
 
     /// Asks for the stop, synchronously and idempotently: admitted streams close and no
     /// further open starts. Dialed streams end at [`Host::join`] at the latest.

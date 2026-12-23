@@ -354,7 +354,7 @@ fn parse_unread(value: Option<WireValue>) -> Result<u64, ErrorCode> {
         .ok_or(ErrorCode::InvalidField)
 }
 
-/// An absent path is a contact that nothing watches.
+/// An absent path is a contact without a session that this side dialed.
 fn parse_path(value: Option<WireValue>) -> Result<Option<ContactPath>, ErrorCode> {
     value
         .map(|value| ContactPath::from_code(&string_item(value)?).ok_or(ErrorCode::InvalidField))

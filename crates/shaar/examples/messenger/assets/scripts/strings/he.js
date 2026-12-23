@@ -82,7 +82,6 @@ export const he = {
   'contacts.fingerprint_label': 'טביעת אצבע',
   'contacts.path.direct': 'מחובר ישירות',
   'contacts.path.standby': 'מחובר דרך נתיב גיבוי',
-  'contacts.path.no_route': 'אין נתיב',
   'contacts.open_conversation': 'פתיחת שיחה',
   'contacts.unread': 'הודעות שלא נקראו: {count}',
   'contacts.unread_over': 'הודעות שלא נקראו: יותר מ-{limit}',

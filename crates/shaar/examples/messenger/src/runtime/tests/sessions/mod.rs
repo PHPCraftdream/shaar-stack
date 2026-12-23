@@ -2,7 +2,7 @@
 //! scripted host whose side of a stream the case drives itself. `acks` covers what is told
 //! to a sender only once the text is saved, `follow` and `follow_asked` how a contact goes
 //! over to a changed key, `network` two owners that find each other by key alone, `path` the
-//! mark of how a dialed contact is reached.
+//! mark of how a dialed session runs.
 
 mod acks;
 mod follow;

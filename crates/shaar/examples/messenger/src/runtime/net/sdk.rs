@@ -185,6 +185,10 @@ impl Dialer for SdkHost {
     type Stream = ServiceStream;
 
     async fn open(&self, key: PeerKey) -> Result<ServiceStream, SdkError> {
+        Ok(self.open_on(key).await?.0)
+    }
+
+    async fn open_on(&self, key: PeerKey) -> Result<(ServiceStream, Option<StreamPath>), SdkError> {
         // A Peer would still dial after its Server was asked to stop.
         if matches!(
             self.control.state(),
@@ -196,7 +200,8 @@ impl Dialer for SdkHost {
             None => self.peer.open(key).await?,
             Some(_) => self.peer.connect(self.destination(key)?).await?,
         };
-        Ok(opened.into_stream())
+        let path = opened.path();
+        Ok((opened.into_stream(), Some(path)))
     }
 
     async fn release(&self, key: PeerKey) -> Result<(), SdkError> {
@@ -219,10 +224,6 @@ impl Host for SdkHost {
 
     fn status(&self) -> watch::Receiver<ServingState> {
         self.control.status()
-    }
-
-    fn watch_path(&self, key: PeerKey) -> Option<watch::Receiver<Option<StreamPath>>> {
-        self.peer.watch_path(key)
     }
 
     fn request_stop(&self) {

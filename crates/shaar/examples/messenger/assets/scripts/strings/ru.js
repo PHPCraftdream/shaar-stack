@@ -82,7 +82,6 @@ export const ru = {
   'contacts.fingerprint_label': 'Отпечаток',
   'contacts.path.direct': 'Связь напрямую',
   'contacts.path.standby': 'Связь по резервному пути',
-  'contacts.path.no_route': 'Нет маршрута',
   'contacts.open_conversation': 'Открыть беседу',
   'contacts.unread': 'Непрочитанные сообщения: {count}',
   'contacts.unread_over': 'Непрочитанные сообщения: больше {limit}',

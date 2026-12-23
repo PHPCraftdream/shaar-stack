@@ -82,7 +82,6 @@ export const en = {
   'contacts.fingerprint_label': 'Fingerprint',
   'contacts.path.direct': 'Connected directly',
   'contacts.path.standby': 'Connected over standby',
-  'contacts.path.no_route': 'No route',
   'contacts.open_conversation': 'Open conversation',
   'contacts.unread': 'Unread messages: {count}',
   'contacts.unread_over': 'Unread messages: more than {limit}',

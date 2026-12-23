@@ -14,7 +14,7 @@ use crate::bridge::events::{Event, EventBody, event_from_wire, validate_event};
 /// rotations snapshots have a bound of their own, [`MAX_CONTACTS_MESSAGE_BYTES`].
 pub const MAX_MESSAGE_BYTES: usize = 65_536;
 /// Maximum encoded size of the contacts snapshot: 384 KiB. All 256 contacts of an address
-/// with the longest fields, every character escaped, take 339 384 bytes.
+/// with the longest fields, every character escaped, take 339 128 bytes.
 pub const MAX_CONTACTS_MESSAGE_BYTES: usize = 393_216;
 /// Maximum JSON container nesting: eight levels, the root object included.
 pub const MAX_DEPTH: usize = 8;

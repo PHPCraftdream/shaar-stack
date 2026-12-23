@@ -1,11 +1,13 @@
-//! The mark of how a dialed contact is reached: it follows the watched path of the side that
-//! dialed, and goes with the watch or the session.
+//! The mark of how a dialed contact is reached: the path of the stream its session runs on,
+//! on the side that dialed it and only while it lives.
 
-use shaar::StreamPath;
+use shaar::network::NetworkError;
+use shaar::{SdkError, StreamPath};
 
 use super::{Side, accept, add, address, contact, started};
 use crate::bridge::{Action, ContactPath, Event, EventBody};
-use crate::runtime::tests::scripted::ScriptNet;
+use crate::core::proto::RETRY_FIRST;
+use crate::runtime::tests::scripted::{Dial, ScriptNet};
 
 /// The mark of contact 1 in each contact list among `events`.
 fn marks(events: &[Event]) -> Vec<Option<ContactPath>> {
@@ -21,8 +23,9 @@ fn marks(events: &[Event]) -> Vec<Option<ContactPath>> {
         .collect()
 }
 
-/// `a` admits and `b` dials, each with a watched direct path; only `b` may show one.
-async fn dialed() -> (ScriptNet, Side, Side) {
+/// `b` dials `a` on a stream of `path`, which `mark` shows; `a` admits and shows none,
+/// whatever its own dials would be named.
+async fn dialed(path: StreamPath, mark: ContactPath) -> (ScriptNet, Side, Side) {
     let net = ScriptNet::default();
     let mut a = started(&net).await;
     let mut b = started(&net).await;
@@ -30,47 +33,56 @@ async fn dialed() -> (ScriptNet, Side, Side) {
     b.app.ask(add(&a.code)).await;
     // This dial is refused, so the later side dials in.
     a.app.ask(accept()).await;
-    net.set_path(a.key, b.key, Some(StreamPath::Native));
-    net.set_path(b.key, a.key, Some(StreamPath::Native));
+    net.set_path(a.key, b.key, path);
+    net.set_path(b.key, a.key, path);
     let (_, events) = b.app.ask(accept()).await;
-    assert_eq!(marks(&events).last(), Some(&Some(ContactPath::Direct)));
+    assert_eq!(marks(&events).last(), Some(&Some(mark)), "{events:?}");
     let admitted = a.app.quiet().await;
     assert!(marks(&admitted).iter().all(Option::is_none), "{admitted:?}");
     (net, a, b)
 }
 
 #[tokio::test(start_paused = true)]
-async fn the_mark_follows_the_watched_path_of_the_dialing_side() {
-    let (net, mut a, mut b) = dialed().await;
+async fn the_mark_is_the_path_of_the_dialed_stream() {
     for (path, mark) in [
-        (Some(StreamPath::YggdrasilStandby), ContactPath::Standby),
-        (None, ContactPath::NoRoute),
-        (Some(StreamPath::Native), ContactPath::Direct),
-        (Some(StreamPath::GenericBackup), ContactPath::Standby),
+        (StreamPath::Native, ContactPath::Direct),
+        (StreamPath::YggdrasilStandby, ContactPath::Standby),
+        (StreamPath::GenericBackup, ContactPath::Standby),
     ] {
-        net.set_path(b.key, a.key, path);
-        assert_eq!(marks(&b.app.quiet().await), [Some(mark)], "{path:?}");
+        let (net, a, mut b) = dialed(path, mark).await;
+        // What a new stream would take says nothing about the one that runs.
+        net.set_path(b.key, a.key, StreamPath::Native);
+        let (_, events) = b.app.ask(Action::PageReady).await;
+        assert_eq!(marks(&events), [Some(mark)], "{path:?}");
     }
-    net.set_path(b.key, a.key, Some(StreamPath::GenericBackup));
-    assert_eq!(b.app.quiet().await, [], "the same path is not told again");
-    net.set_path(a.key, b.key, None);
-    assert_eq!(
-        a.app.quiet().await,
-        [],
-        "the admitting side watches nothing"
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_session_brings_its_own_mark() {
+    let (net, mut a, mut b) = dialed(StreamPath::YggdrasilStandby, ContactPath::Standby).await;
+    // Only the dial of `b` gets through again.
+    net.script_dial(
+        b.key,
+        Dial::Fail(|| SdkError::Network(NetworkError::AccessDenied)),
     );
+    net.set_path(b.key, a.key, StreamPath::Native);
+    net.sever();
+    a.app.quiet().await;
+    let lost = b.app.quiet().await;
+    assert_eq!(marks(&lost).last(), Some(&None), "{lost:?}");
 
-    // A reload shows the mark as it is now.
-    let (_, events) = b.app.ask(Action::PageReady).await;
-    assert_eq!(marks(&events), [Some(ContactPath::Standby)]);
-
-    net.close_path(b.key, a.key);
-    assert_eq!(marks(&b.app.quiet().await), [None]);
+    tokio::time::sleep(RETRY_FIRST).await;
+    let again = b.app.quiet().await;
+    assert_eq!(
+        marks(&again).last(),
+        Some(&Some(ContactPath::Direct)),
+        "{again:?}"
+    );
 }
 
 #[tokio::test(start_paused = true)]
 async fn the_mark_goes_with_the_session() {
-    let (_net, mut a, mut b) = dialed().await;
+    let (_net, mut a, mut b) = dialed(StreamPath::Native, ContactPath::Direct).await;
     a.app
         .ask(Action::AddressStop {
             address_id: address(),

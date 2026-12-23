@@ -18,7 +18,6 @@ const UNREAD_SHOWN_MAX = 99;
 const PATH_KEYS = {
   direct: 'contacts.path.direct',
   standby: 'contacts.path.standby',
-  no_route: 'contacts.path.no_route',
 };
 
 export function createContactsScreen() {
@@ -96,7 +95,7 @@ export function createContactsScreen() {
     ]);
   }
 
-  /* How a contact dialed now is reached; absent when nothing watches it. */
+  /* How the session this side dialed runs; absent without one. */
   function pathMark(path) {
     const key = PATH_KEYS[path];
     if (!key) return null;

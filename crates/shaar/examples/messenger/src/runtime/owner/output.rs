@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write;
 
-use shaar::{PeerKey, ServingState};
+use shaar::{PeerKey, ServingState, StreamPath};
 
 use crate::bridge::{
     self, AddressState, AddressView, AddressesView, ContactFollowedView, ContactMovedView,
@@ -83,7 +83,7 @@ pub(super) struct Output {
     pub(super) rotations: bool,
     /// The key changes as last read.
     view: Vec<Rotation>,
-    /// The watched paths of the contacts dialed now. They outlive a reload of the page.
+    /// The paths of the live sessions that this side dialed. They outlive a reload of the page.
     paths: BTreeMap<ContactId, ContactPath>,
 }
 
@@ -162,13 +162,15 @@ impl Output {
         }
     }
 
-    /// The watched path of a contact of `address`; `None` when nothing watches it.
+    /// The path of the stream that the session of a contact of `address` runs on; `None`
+    /// without a session, or when its open named no path.
     pub(super) fn set_path(
         &mut self,
         address: AddressId,
         contact: ContactId,
-        path: Option<ContactPath>,
+        path: Option<StreamPath>,
     ) {
+        let path = path.and_then(shown_path);
         let before = match path {
             Some(path) => self.paths.insert(contact, path),
             None => self.paths.remove(&contact),
@@ -181,7 +183,7 @@ impl Output {
     /// A contact moved: the page is told, and its conversation goes by the new address.
     pub(super) fn contact_moved(&mut self, from: AddressId, to: AddressId, contact: ContactId) {
         let (old, new) = ((from, contact), (to, contact));
-        // The watch was of the session on the old address.
+        // The mark was of the session on the old address.
         self.paths.remove(&contact);
         if self.watched.remove(&old) {
             self.watched.insert(new);
@@ -332,6 +334,15 @@ impl Output {
             return newest_page(model, history, chat).map(Event::push);
         }
         self.errors.pop_front().map(Event::push_error)
+    }
+}
+
+/// The mark of a path; nothing for one that this version does not know.
+fn shown_path(path: StreamPath) -> Option<ContactPath> {
+    match path {
+        StreamPath::Native => Some(ContactPath::Direct),
+        StreamPath::YggdrasilStandby | StreamPath::GenericBackup => Some(ContactPath::Standby),
+        _ => None,
     }
 }
 

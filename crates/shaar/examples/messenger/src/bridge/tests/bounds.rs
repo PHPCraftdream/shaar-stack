@@ -51,7 +51,7 @@ fn a_full_contacts_snapshot_fits_its_own_bound() {
             fingerprint: Fingerprint::new(&"<".repeat(128)).unwrap(),
             state: ContactState::Redirecting,
             unread: u64::MAX,
-            path: Some(ContactPath::NoRoute),
+            path: Some(ContactPath::Standby),
         })
         .collect();
     let event = Event::answer(
@@ -62,7 +62,7 @@ fn a_full_contacts_snapshot_fits_its_own_bound() {
         }),
     );
     let encoded = encode_event(&event).unwrap();
-    assert_eq!(encoded.len(), 339_384);
+    assert_eq!(encoded.len(), 339_128);
     assert!(encoded.len() <= MAX_CONTACTS_MESSAGE_BYTES);
     assert_eq!(decode_event(&encoded).unwrap(), event);
 
