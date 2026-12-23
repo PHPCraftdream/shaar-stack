@@ -247,6 +247,13 @@ impl PunchLink for DialLink {
             Self::Scripted(link) => link.inbox.recv().await,
         }
     }
+
+    fn exchange_budget(&self) -> Duration {
+        match self {
+            Self::Own(link) => link.exchange_budget(),
+            _ => punch::EXCHANGE_BUDGET,
+        }
+    }
 }
 
 /// One punch attempt over `link` (leaf L4): the exchange, then the probes and the dial of

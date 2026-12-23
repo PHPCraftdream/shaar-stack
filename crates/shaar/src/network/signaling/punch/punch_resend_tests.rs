@@ -16,7 +16,7 @@ use tokio::time::Instant;
 
 use super::{
     EXCHANGE_BUDGET, Kind, NetworkError, OFFER_RESEND, PROBE_WINDOW, PunchLink, PunchMessage,
-    SendError, client_attempt, decode, encode,
+    SendError, UNHEARD_BUDGET, client_attempt, decode, encode,
 };
 
 const BOUND: Duration = EXCHANGE_BUDGET.saturating_add(PROBE_WINDOW);
@@ -225,4 +225,68 @@ async fn all_copies_refused_end_at_the_window_without_delivery() {
     assert!(result.is_none());
     assert_eq!(started.elapsed(), EXCHANGE_BUDGET, "exact virtual time");
     assert!(peer_link.rx.try_recv().is_err(), "no copy was delivered");
+}
+
+/// A path that has delivered nothing yet: its exchange may take the whole attempt.
+struct ColdLink(FakeLink);
+
+impl PunchLink for ColdLink {
+    async fn send(&self, message: &PunchMessage, budget: Duration) -> Result<(), SendError> {
+        self.0.send(message, budget).await
+    }
+
+    async fn recv_raw(&mut self) -> Option<Vec<u8>> {
+        self.0.recv_raw().await
+    }
+
+    fn exchange_budget(&self) -> Duration {
+        UNHEARD_BUDGET
+    }
+}
+
+/// The path carries the first copy only after the ordinary window has passed.
+#[tokio::test(start_paused = true)]
+async fn a_link_that_asks_for_longer_takes_a_late_answer() {
+    let (client_link, mut peer_link) = link_pair();
+    let mut client_link = ColdLink(client_link);
+    let answered: SocketAddr = "10.0.0.2:1".parse().unwrap();
+    let started = Instant::now();
+    let server = tokio::spawn(async move {
+        let offer = loop {
+            let raw = peer_link.recv_raw().await.expect("an offer copy");
+            if started.elapsed() >= Duration::from_millis(2600) {
+                break decode(&raw).expect("valid offer");
+            }
+        };
+        let answer = PunchMessage {
+            kind: Kind::Answer,
+            epoch: offer.epoch,
+            candidates: vec![answered],
+        };
+        peer_link
+            .send(&answer, EXCHANGE_BUDGET)
+            .await
+            .expect("answer sent");
+    });
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let result = client_attempt(
+        &mut client_link,
+        recording(Arc::clone(&calls)),
+        vec![],
+        8,
+        started + Duration::from_secs(5),
+        "client",
+    )
+    .await;
+    server.await.expect("server task");
+    assert!(
+        result.is_none(),
+        "the recording seam never completes a session"
+    );
+    assert_eq!(*calls.lock().expect("calls lock"), vec![answered]);
+    assert!(
+        started.elapsed() > EXCHANGE_BUDGET,
+        "{:?}",
+        started.elapsed()
+    );
 }

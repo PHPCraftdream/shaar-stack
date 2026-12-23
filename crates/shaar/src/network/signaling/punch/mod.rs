@@ -43,6 +43,9 @@ pub(crate) const MAX_MESSAGE_BYTES: usize = 96;
 pub(crate) const OPEN_BUDGET: Duration = Duration::from_secs(1);
 /// Budget for one offer/answer exchange.
 pub(crate) const EXCHANGE_BUDGET: Duration = Duration::from_millis(1500);
+/// Budget of an exchange over a path that has delivered nothing of the peer yet: longer than
+/// any attempt, so the deadline of the attempt ends it.
+pub(crate) const UNHEARD_BUDGET: Duration = Duration::from_secs(10);
 /// Interval between copies of the same Offer inside one exchange window: the
 /// first datagram to a cold Yggdrasil path (or to a peer that has not yet
 /// registered its control capability) can be lost.
@@ -288,6 +291,10 @@ pub(crate) trait PunchLink {
     /// Receives one raw datagram; `None` when the link is closed. Must be
     /// cancel-safe: callers bound it with timeouts and call it again.
     fn recv_raw(&mut self) -> impl Future<Output = Option<Vec<u8>>> + Send;
+    /// How long one exchange waits for its Answer, inside the deadline of the attempt.
+    fn exchange_budget(&self) -> Duration {
+        EXCHANGE_BUDGET
+    }
     /// Sends already encoded control bytes: the exchange of the birthday trial (leaf BDAY-1b)
     /// rides the same link. The default refuses for good, so a link that cannot carry them stays
     /// as it is.
@@ -339,6 +346,8 @@ impl ChannelSender {
 pub(crate) struct PunchChannel {
     sender: ChannelSender,
     receiver: shaar_ygg::PeerDatagrams,
+    /// Whether a datagram of the peer has arrived.
+    heard: bool,
 }
 
 impl PunchChannel {
@@ -354,6 +363,7 @@ impl PunchChannel {
                 log: SignalLog::new(Via::Ygg),
             },
             receiver: datagrams,
+            heard: false,
         })
     }
 
@@ -377,7 +387,18 @@ impl PunchLink for PunchChannel {
     async fn recv_raw(&mut self) -> Option<Vec<u8>> {
         let raw = self.receiver.recv().await.ok()?;
         self.sender.log.received(&raw);
+        self.heard = true;
         Some(raw)
+    }
+
+    /// A cold Yggdrasil path delivers first after several seconds: until the peer was heard,
+    /// the Offer is repeated to the end of the attempt, so that a late Answer is still taken.
+    fn exchange_budget(&self) -> Duration {
+        if self.heard {
+            EXCHANGE_BUDGET
+        } else {
+            UNHEARD_BUDGET
+        }
     }
 }
 
@@ -488,9 +509,10 @@ where
         epoch,
         candidates,
     };
-    let exchange_end = deadline.min(started + EXCHANGE_BUDGET);
+    let budget = channel.exchange_budget();
+    let exchange_end = deadline.min(started + budget);
     // Why the window ends without an Answer: the attempt deadline cut it short, or the full budget ran out.
-    let window_end = if deadline <= started + EXCHANGE_BUDGET {
+    let window_end = if deadline <= started + budget {
         EndReason::Deadline
     } else {
         EndReason::NoAnswer
