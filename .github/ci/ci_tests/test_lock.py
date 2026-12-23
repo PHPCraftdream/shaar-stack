@@ -202,8 +202,11 @@ class ConsumerInventoryTests(unittest.TestCase):
         source = read(".github/actions/prepare-sources/sdk-consumer/support/dht.rs")
         code = "\n".join(line for line in source.splitlines() if not line.lstrip().startswith("//"))
         self.assertIn("NetworkInterface]::GetAllNetworkInterfaces()", code)
-        for cmdlet in ("Get-Net", "Get-CimInstance", "Get-WmiObject"):
-            self.assertNotIn(cmdlet, code)
+        # PowerShell ignores case and has short aliases for the WMI cmdlets.
+        lowered = code.lower()
+        for cmdlet in ("get-net", "get-ciminstance", "get-wmiobject", "gcim", "gwmi",
+                       "wmisearcher"):
+            self.assertNotIn(cmdlet, lowered)
 
 
 class OwnedDnsLockPinTests(unittest.TestCase):
