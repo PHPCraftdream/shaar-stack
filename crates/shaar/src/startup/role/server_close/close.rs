@@ -10,7 +10,7 @@ use super::punch::DeskHandle;
 use super::{AttachGate, attach_bound, reap_session};
 use crate::network::signaling::RelayOperations;
 use crate::network::{
-    Activation, ForwardError, ServeReport, Session, SignaledEndpoint, YggEndpoint,
+    Activation, ForwardError, RefusalLines, ServeReport, Session, SignaledEndpoint, YggEndpoint,
 };
 use crate::path::{AdapterRegistry, AdapterRegistryBuilder, PathKind};
 use crate::startup::StartupError;
@@ -164,6 +164,8 @@ pub(in crate::startup::role) struct ServerParts {
     /// close drain over it is kept, so the close totals stay as bounded.
     pub(in crate::startup::role) overlay_children:
         crate::startup::role::server::overlay::HandshakeSet,
+    /// The bound of the accept loop's refused-session lines; kept across a cancelled `run`.
+    pub(in crate::startup::role) refusals: RefusalLines,
     /// The attach-count gate every attached role holds (MES-1a).
     pub(in crate::startup::role) attach: AttachGate,
     /// The stream-budget registration of this Server key, when a program budget is on. The two
@@ -233,6 +235,7 @@ impl ServerParts {
             acceptors: crate::startup::role::server::overlay::AcceptorTasks::new(),
             acceptors_down: false,
             overlay_children: crate::startup::role::server::overlay::HandshakeSet::new(),
+            refusals: RefusalLines::default(),
             attach: AttachGate::new(),
             #[cfg(test)]
             force_next_hit_path_loss: false,

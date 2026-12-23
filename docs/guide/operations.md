@@ -245,6 +245,7 @@ shaar: ygg accept parked
 shaar: ygg accept completed
 shaar: rejected/failed session
 shaar: rejected/failed session: <fixed NetworkError display text>
+shaar: refused-session lines suppressed=<N>
 shaar: router mapping outcome=granted protocol=<pcp|nat-pmp|upnp> lifetime_s=<N>
 shaar: router mapping outcome=unavailable reason=<refused:<CODE>|silent|unsupported|io|no-gateway>
 shaar: pkarr read relay=<I> result=<TOKEN> ms=<MS>
@@ -268,6 +269,11 @@ Ingress rejections are reported by lines such as
 `shaar: ingress rejected a session outside the allowlist` and
 `shaar: ingress rejected a session over the live-session limit of its key`. The Ygg core `phase=` lines go to
 stderr directly.
+
+The refused-session lines of one SDK Server accept loop (`rejected/failed session` and `ingress rejected`)
+share one bound: at most 8 in a window of 10 seconds, which opens at the first refusal after the previous
+window ended. The rest are only counted, and `shaar: refused-session lines suppressed=<N>` reports the count
+when the window ends or the Server closes. The command-line direct-only Server is not bounded this way.
 
 - A punch attempt names why it ended. The Client counts the candidate list it offered; in a server burst the count is the eligible candidate list received from the peer. A side can offer a usable bound address without a reflexive vote, so a count does not prove a public observation.
 - `punch ports` lists candidate ports offered by this side (`own`) and offered or answered by the peer (`peer`), comma separated and at most four per side, `-` for none; it never prints an address. These are offered candidate values, not observed source ports, and do not establish NAT source-port rewriting. The Client prints it when the Answer arrives, the Server when it answers an Offer. Mainline's port comparison refers to the DHT UDP socket, not the QUIC socket.

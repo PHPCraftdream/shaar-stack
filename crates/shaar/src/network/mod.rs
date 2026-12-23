@@ -112,6 +112,7 @@ pub(crate) use admission::hit::handover::{
     Direction as HitDirection, Handover, HitDenial, HitSink, RESUME_WINDOW, ResumeReport,
     keep_resume, may_resume, resume_window,
 };
+pub(crate) use error::RefusalLines;
 pub use error::{FailureKind, NetworkError};
 pub(crate) use forwarding::LocalForward;
 pub(crate) use forwarding::StreamGate;

@@ -6,12 +6,13 @@ use super::dispatch;
 use super::server_close;
 use super::*;
 use crate::network::{
-    Accepted, ControlConnection, ControlContext, ControlSlots, Limits, NetworkError, observe,
+    Accepted, ControlConnection, ControlContext, ControlSlots, Limits, NetworkError, RefusalLines,
+    observe,
 };
 use crate::path::{AdapterError, PathKind};
 use crate::startup::StartupError;
 use crate::startup::facade::{SdkError, attach_config_budget, attach_sdk_config_budget};
-use crate::startup::role::server::dispatch::{Dispatcher, admit_or_reject};
+use crate::startup::role::server::dispatch::{Dispatcher, admit_bounded};
 #[cfg(test)]
 use crate::startup::role::{RoleEvent, emit};
 
@@ -83,6 +84,7 @@ pub(super) async fn drive_loop(
         // `_native_slots` pool above;
         // computed once above; every adapter acceptance and carrier handshake
         // shares this exact pool and slot bound.
+        let refusals_due = parts.refusals.deadline();
         tokio::select! {
             // Default (unbiased) select order: tokio picks a uniformly random
             // ready arm each poll, so no arm — including the acceptor channel
@@ -90,6 +92,7 @@ pub(super) async fn drive_loop(
             // acceptor channel is level-triggered (a message waits in the
             // bounded channel), so a lost race only delays it by one poll.
             () = &mut *shutdown => break,
+            () = RefusalLines::wait(refusals_due) => parts.refusals.flush(),
             // Bounded gate: sessions are reaped before admitting more.
             result = parts.sessions.join_next(), if live_sessions >= limits.sessions => {
                 match result {
@@ -127,7 +130,9 @@ pub(super) async fn drive_loop(
                     .await
             }, if parts.acceptor_rx.is_some() && !parts.acceptors_down => match offered {
                 Some(super::overlay::AcceptorMessage::Session(id, Ok(session))) => {
-                    if let Some(admitted) = admit_or_reject(dispatcher, *session) {
+                    if let Some(admitted) =
+                        admit_bounded(dispatcher, *session, &mut parts.refusals)
+                    {
                         #[cfg(test)]
                         emit(
                             parts.events.as_ref(),
@@ -152,10 +157,10 @@ pub(super) async fn drive_loop(
                         parts.events.as_ref(),
                         RoleEvent::AdmissionCapacity(PathKind::Backup(_id)),
                     );
-                    observe::emit_str("shaar: rejected/failed session");
+                    parts.refusals.refused("shaar: rejected/failed session");
                 }
                 Some(super::overlay::AcceptorMessage::Session(_id, Err(_))) => {
-                    observe::emit_str("shaar: rejected/failed session");
+                    parts.refusals.refused("shaar: rejected/failed session");
                 }
                 // No carrier handshake, no authenticated Session, no recorded
                 // provenance: the bearer was dropped before any handler or
@@ -186,7 +191,7 @@ pub(super) async fn drive_loop(
                         events.capture_native(&session);
                     }
                     if let Some(admitted) =
-                        admit_or_reject(dispatcher, session)
+                        admit_bounded(dispatcher, session, &mut parts.refusals)
                     {
                         #[cfg(test)]
                         emit(
@@ -217,7 +222,7 @@ pub(super) async fn drive_loop(
                         parts.events.as_ref(),
                         RoleEvent::AdmissionDenied(PathKind::Native),
                     );
-                    observe::emit_str("shaar: rejected/failed session");
+                    parts.refusals.refused("shaar: rejected/failed session");
                 }
                 Err(NetworkError::Capacity) => {
                     #[cfg(test)]
@@ -225,10 +230,10 @@ pub(super) async fn drive_loop(
                         parts.events.as_ref(),
                         RoleEvent::AdmissionCapacity(PathKind::Native),
                     );
-                    observe::emit_str("shaar: rejected/failed session");
+                    parts.refusals.refused("shaar: rejected/failed session");
                 }
                 // Single rejected/failed admission attempt; the loop serves on.
-                Err(error) => observe::emit(error.rejected_line()),
+                Err(error) => parts.refusals.refused(&error.rejected_line()),
             },
             accepted = async {
                 ygg_endpoint
@@ -240,7 +245,7 @@ pub(super) async fn drive_loop(
                 Ok(Accepted::Data(session)) => {
                     observe::emit(observe::server_route(observe::RoutePath::YggStandby));
                     if let Some(admitted) =
-                        admit_or_reject(dispatcher, session)
+                        admit_bounded(dispatcher, session, &mut parts.refusals)
                     {
                         #[cfg(test)]
                         emit(
@@ -265,9 +270,9 @@ pub(super) async fn drive_loop(
                         parts.events.as_ref(),
                         RoleEvent::AdmissionCapacity(PathKind::Yggdrasil),
                     );
-                    observe::emit_str("shaar: rejected/failed session");
+                    parts.refusals.refused("shaar: rejected/failed session");
                 }
-                Err(error) => observe::emit(error.rejected_line()),
+                Err(error) => parts.refusals.refused(&error.rejected_line()),
             },
             // A session that a birthday-trial hit made (leaf BDAY-2c-2): direct, so Native, and
             // counted by the same session cap as any other.
@@ -286,7 +291,7 @@ pub(super) async fn drive_loop(
                 Some(session) => {
                     observe::emit(observe::server_route(observe::RoutePath::Native));
                     if let Some(admitted) =
-                        admit_or_reject(dispatcher, session)
+                        admit_bounded(dispatcher, session, &mut parts.refusals)
                     {
                         // Exactly one admitted event after ingress, as on the
                         // native and Yggdrasil arms: the hit session counts

@@ -32,12 +32,12 @@ use crate::network::observe::{LogSink, SinkContext, SinkHandle};
 use crate::network::ports::mapping::RouterMapping;
 use crate::network::{
     Accepted, Allowlist, ControlContext, ControlSlots, Endpoint, ForwardError, Limits,
-    NetworkError, RotationAnswers, ServeReport, ServiceStream, spawn_control,
+    NetworkError, RefusalLines, RotationAnswers, ServeReport, ServiceStream, spawn_control,
 };
 use crate::startup::resources::SharedResources;
 use crate::startup::role::server::dispatch::attached::AttachedStack;
 use crate::startup::role::server::dispatch::{
-    AdmissionGate, AdmittedSession, Dispatcher, ServicePlan, admit_or_reject,
+    AdmissionGate, AdmittedSession, Dispatcher, ServicePlan, admit_bounded,
 };
 use crate::startup::{RoleOptions, ServerRole, StartupError, StreamHandler};
 use std::num::NonZeroU32;
@@ -515,15 +515,18 @@ async fn accept_loop(
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let mut sessions: JoinSet<SessionResult> = JoinSet::new();
     let mut controls: JoinSet<()> = JoinSet::new();
+    let mut refusals = RefusalLines::default();
     let outcome = 'serve: loop {
         while let Some(joined) = sessions.try_join_next() {
             if let Err(error) = reaped(joined) {
                 break 'serve Err(error);
             }
         }
+        let due = refusals.deadline();
         tokio::select! {
             biased;
             () = shutdown.as_mut() => break Ok(()),
+            () = RefusalLines::wait(due) => refusals.flush(),
             joined = sessions.join_next(), if sessions.len() >= MAX_SESSIONS => {
                 if let Some(Err(error)) = joined.map(reaped) {
                     break Err(error);
@@ -535,7 +538,7 @@ async fn accept_loop(
                 Ok(Accepted::Data(session)) => {
                     // The shared ingress of both Server shapes drops a refusal itself.
                     if let Some(admitted) =
-                        admit_or_reject(dispatcher, session)
+                        admit_bounded(dispatcher, session, &mut refusals)
                     {
                         spawn_admitted(&mut sessions, admitted, dispatcher, &stop_rx)
                     }
@@ -544,9 +547,10 @@ async fn accept_loop(
                     spawn_control(&mut controls, control, stop_rx.clone())
                 }
                 Err(NetworkError::Closed) => break Err(SdkError::Network(NetworkError::Closed)),
-                // A rejected or failed admission never ends the Server; it is named, as the
-                // composed Server names it.
-                Err(error) => crate::network::observe::emit(error.rejected_line()),
+                // A rejected or failed admission never ends the Server. This direct shape names
+                // every reason; the composed one (`role/server/serve.rs`) does not for a native
+                // AccessDenied or Capacity, a Yggdrasil Capacity or any overlay failure.
+                Err(error) => refusals.refused(&error.rejected_line()),
             },
             _ = controls.join_next(), if !controls.is_empty() => {},
         }

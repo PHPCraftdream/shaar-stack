@@ -1,4 +1,8 @@
-use std::{error::Error, fmt, io};
+use std::{error::Error, fmt, io, time::Duration};
+
+use tokio::time::Instant;
+
+use super::observe;
 
 /// Sha'ar-owned, backend-independent classification of a transport failure.
 /// It is mapped at the boundary from the underlying transport reports; no
@@ -276,6 +280,77 @@ impl NetworkError {
     }
 }
 
+/// Most refused-session lines one accept loop prints per [`REFUSAL_WINDOW`].
+const REFUSAL_LINES: u32 = 8;
+/// The window of that bound; it opens at the first refusal after the previous one ended.
+const REFUSAL_WINDOW: Duration = Duration::from_secs(10);
+
+/// The bounded printer of one accept loop's refused-session lines: a remote peer cannot
+/// flood the operator output. Suppressed lines are counted and the count is printed when
+/// the window ends or, at the latest, on drop.
+#[derive(Debug, Default)]
+pub(crate) struct RefusalLines {
+    window: Option<Instant>,
+    printed: u32,
+    suppressed: u64,
+}
+
+impl RefusalLines {
+    /// Prints `line`, or counts it when the window is full.
+    pub(crate) fn refused(&mut self, line: &str) {
+        self.note(Instant::now(), line, &mut observe::emit_str);
+    }
+
+    /// When the count of suppressed lines is due; `None` while nothing is suppressed.
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        let start = self.window.filter(|_| self.suppressed > 0)?;
+        Some(start + REFUSAL_WINDOW)
+    }
+
+    /// Waits for [`Self::deadline`]; pends forever without one. cancel-safe: YES.
+    pub(crate) async fn wait(deadline: Option<Instant>) {
+        match deadline {
+            Some(deadline) => tokio::time::sleep_until(deadline).await,
+            None => std::future::pending().await,
+        }
+    }
+
+    /// Prints the count of suppressed lines, if any.
+    pub(crate) fn flush(&mut self) {
+        self.summarize(&mut observe::emit_str);
+    }
+
+    fn note(&mut self, now: Instant, line: &str, out: &mut impl FnMut(&str)) {
+        if self
+            .window
+            .is_none_or(|start| now.duration_since(start) >= REFUSAL_WINDOW)
+        {
+            self.summarize(out);
+            self.window = Some(now);
+            self.printed = 0;
+        }
+        if self.printed < REFUSAL_LINES {
+            self.printed += 1;
+            out(line);
+        } else {
+            self.suppressed = self.suppressed.saturating_add(1);
+        }
+    }
+
+    fn summarize(&mut self, out: &mut impl FnMut(&str)) {
+        let count = std::mem::take(&mut self.suppressed);
+        if count > 0 {
+            out(&format!("shaar: refused-session lines suppressed={count}"));
+        }
+    }
+}
+
+impl Drop for RefusalLines {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
 impl Error for NetworkError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         // Every variant renders fixed text only; no underlying transport
@@ -288,7 +363,46 @@ impl Error for NetworkError {
 mod tests {
     use std::error::Error as _;
 
-    use super::{FailureKind, NetworkError, connect_kind, connecting_kind, connection_kind};
+    use super::{
+        FailureKind, NetworkError, REFUSAL_LINES, REFUSAL_WINDOW, RefusalLines, connect_kind,
+        connecting_kind, connection_kind,
+    };
+    use std::time::Duration;
+    use tokio::time::Instant;
+
+    #[test]
+    fn refused_session_lines_are_bounded_per_window_and_the_rest_counted() {
+        let mut lines = RefusalLines::default();
+        let mut out = Vec::new();
+        let start = Instant::now();
+        let tick = Duration::from_millis(1);
+        lines.note(start, "first", &mut |line| out.push(line.to_owned()));
+        assert_eq!(out, ["first"], "the first refusal is printed at once");
+        assert_eq!(lines.deadline(), None);
+        for _ in 0..1000 {
+            lines.note(start + tick, "more", &mut |line| out.push(line.to_owned()));
+        }
+        assert_eq!(out.len(), REFUSAL_LINES as usize);
+        assert_eq!(lines.deadline(), Some(start + REFUSAL_WINDOW));
+
+        // The next window reports the count first, then prints at once.
+        out.clear();
+        let next = start + REFUSAL_WINDOW;
+        lines.note(next, "next", &mut |line| out.push(line.to_owned()));
+        let count = 1001 - u64::from(REFUSAL_LINES);
+        let summary = format!("shaar: refused-session lines suppressed={count}");
+        assert_eq!(out, [summary.as_str(), "next"]);
+
+        // A flood that stops is still reported, once.
+        for _ in 0..REFUSAL_LINES {
+            lines.note(next + tick, "more", &mut |line| out.push(line.to_owned()));
+        }
+        out.clear();
+        lines.summarize(&mut |line| out.push(line.to_owned()));
+        lines.summarize(&mut |line| out.push(line.to_owned()));
+        assert_eq!(out, ["shaar: refused-session lines suppressed=1"]);
+        assert_eq!(lines.deadline(), None);
+    }
 
     #[test]
     fn the_rejected_line_names_the_fixed_reason_of_each_kind() {
