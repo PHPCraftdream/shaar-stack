@@ -671,12 +671,13 @@ test('every refusal of the keys has its text in every language', (context) => {
 
 test('an unfinished key change is told before an export', (context) => {
   const contacts = [{ contact_id: '1', name: 'Ada', progress: 'offered' }];
+  // The dialog helper starts from no rotations, so the change is told after it.
+  const { host, box } = keysDialog(context);
   state.applyEvent({
     type: 'rotations',
     items: [{ rotation_id: '0a', address_id: '1', groups: [{ address_id: '2', contacts }] }],
   });
   context.after(() => state.applyEvent({ type: 'rotations', items: [] }));
-  const { host, box } = keysDialog(context);
   box('keys-export').click();
   assert.ok(host.textContent.includes(t('keys.note.unfinished')));
 });
