@@ -24,7 +24,9 @@ Labels: **Verified** = exercised by tests that ran in GitHub CI; **Source** = re
 - A damaged journal or vault is refused and left as it is; the screen then offers the same start over. One instance uses the folder at a time.
 - Each wrong password, also at a change, delays the answer longer, up to 30 seconds. The password crosses the web view, whose copies of it cannot be wiped.
 
-Present limits: the window does not export or import the secret keys of the addresses; a share code is imported from a PNG picture through the Windows open-file dialog, or pasted as text; a contact is reached by its key over a direct path only.
+"Keys backup" in the open window writes the secret keys of the addresses with their contacts into one file under a password of its own, and imports such a file without changing what is there. Message history is not in it, and imported addresses arrive stopped.
+
+Present limits: a share code is imported from a PNG picture through the Windows open-file dialog, or pasted as text; a contact is reached by its key over a direct path only.
 
 ## Choose a shape
 

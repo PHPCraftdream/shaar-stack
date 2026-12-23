@@ -87,7 +87,7 @@ class WindowSmokeTests(unittest.TestCase):
     ENTRY = MESSENGER + "window-tests/run.mjs"
 
     def test_what_the_window_is_built_from_selects_the_smoke_test(self):
-        for name in ("src/main.rs", "src/window/shell.rs", "assets/scripts/unlock.js", "Cargo.toml"):
+        for name in ("src/main.rs", "src/window/shell.rs", "assets/scripts/vault/unlock.js", "Cargo.toml"):
             with self.subTest(name=name):
                 result = POLICY.select([MESSENGER + name])
                 self.assertIs(result["selection"]["window"], True)

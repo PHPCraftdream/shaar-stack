@@ -19,7 +19,7 @@ pub use shell::run;
 
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -80,6 +80,20 @@ impl PicturePicker for DialogPicker {
             .unwrap_or_else(|error| picked(Err(error)))
     }
 
+    async fn pick_keys(&self) -> Option<Box<dyn Read + Send>> {
+        let owner = self.owner;
+        on_dialog_thread(move || picked(shaar_platform::filedialog::open_keys(owner)))
+            .await
+            .unwrap_or_else(|error| picked(Err(error)))
+    }
+
+    async fn save_keys(&self, file: Vec<u8>) -> Result<(), SaveError> {
+        let owner = self.owner;
+        on_dialog_thread(move || replaced(shaar_platform::filedialog::save_keys(owner), &file))
+            .await
+            .unwrap_or_else(|error| replaced(Err(error), &[]))
+    }
+
     async fn save(&self, picture: Vec<u8>) -> Result<(), SaveError> {
         let owner = self.owner;
         on_dialog_thread(move || written(shaar_platform::filedialog::save_picture(owner), &picture))
@@ -108,9 +122,22 @@ async fn on_dialog_thread<T: Send + 'static>(
 /// Writes `picture` to the file of a save dialog's answer; a cancel writes nothing. The
 /// dialog has already asked about an existing file.
 pub fn written(choice: io::Result<Option<PathBuf>>, picture: &[u8]) -> Result<(), SaveError> {
+    saved(choice, picture, write_file)
+}
+
+/// As [`written`] for the keys file, but an existing file is replaced whole or kept.
+pub fn replaced(choice: io::Result<Option<PathBuf>>, file: &[u8]) -> Result<(), SaveError> {
+    saved(choice, file, replace_file)
+}
+
+fn saved(
+    choice: io::Result<Option<PathBuf>>,
+    bytes: &[u8],
+    write: fn(&Path, &[u8]) -> io::Result<()>,
+) -> Result<(), SaveError> {
     let wrote = match choice {
         Ok(None) => return Err(SaveError::Cancelled),
-        Ok(Some(path)) => write_file(&path, picture),
+        Ok(Some(path)) => write(&path, bytes),
         Err(error) if error.kind() == io::ErrorKind::Unsupported => {
             return Err(SaveError::Unavailable);
         }
@@ -119,7 +146,7 @@ pub fn written(choice: io::Result<Option<PathBuf>>, picture: &[u8]) -> Result<()
     wrote.map_err(|error| {
         // The kind only: a path is the user's.
         eprintln!(
-            "shaar-messenger: the picture could not be saved: {}",
+            "shaar-messenger: the file could not be saved: {}",
             error.kind()
         );
         SaveError::Failed
@@ -135,6 +162,33 @@ fn write_file(path: &Path, picture: &[u8]) -> io::Result<()> {
     std::fs::write(path, picture)
 }
 
+/// Writes a sibling temporary file and renames it over `path`; no device or pipe is taken.
+fn replace_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    #[cfg(windows)]
+    if names_a_device(path)? {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let mut name = path
+        .file_name()
+        .ok_or(io::ErrorKind::InvalidInput)?
+        .to_os_string();
+    name.push(format!(".tmp-{}", std::process::id()));
+    let temporary = path.with_file_name(name);
+    let mut file = File::options()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)?;
+    let wrote = file.write_all(bytes).and_then(|()| file.sync_all());
+    // Closed before the rename, which Windows refuses for an open file.
+    drop(file);
+    let done = wrote.and_then(|()| std::fs::rename(&temporary, path));
+    if done.is_err() {
+        // The first failure is the one reported.
+        let _ = std::fs::remove_file(&temporary);
+    }
+    done
+}
+
 /// What a dialog's answer hands to the runtime: nothing for a cancel, else the chosen file.
 /// A failure is a reader that fails, so that it is not reported as a cancel. The runtime
 /// bounds how much of the file it reads.
@@ -144,7 +198,7 @@ pub fn picked(choice: io::Result<Option<PathBuf>>) -> Option<Box<dyn Read + Send
         Err(error) => {
             // The kind only: a path is the user's.
             eprintln!(
-                "shaar-messenger: the picture could not be opened: {}",
+                "shaar-messenger: the file could not be opened: {}",
                 error.kind()
             );
             Some(Box::new(Unreadable))
@@ -201,7 +255,7 @@ mod save_tests {
     use std::io;
     use std::path::PathBuf;
 
-    use super::written;
+    use super::{replaced, written};
     use crate::runtime::data::SaveError;
 
     #[test]
@@ -231,6 +285,24 @@ mod save_tests {
             assert_eq!(written(Ok(Some(path)), b"new"), Err(SaveError::Failed));
         }
         assert_eq!(entries(), 1);
+
+        assert_eq!(replaced(Ok(None), b"keys"), Err(SaveError::Cancelled));
+        let keys = folder.join("all.shaarkeys");
+        for sealed in [&b"a longer first one"[..], b"second"] {
+            assert_eq!(replaced(Ok(Some(keys.clone())), sealed), Ok(()));
+            assert_eq!(fs::read(&keys).expect("written"), sealed);
+        }
+        let taken = folder.join("taken");
+        fs::create_dir(&taken).expect("a folder in the way");
+        let mut unwritable = vec![taken, folder.join("missing").join("all.shaarkeys")];
+        if cfg!(windows) {
+            unwritable.push(PathBuf::from("NUL"));
+        }
+        for path in unwritable {
+            assert_eq!(replaced(Ok(Some(path)), b"new"), Err(SaveError::Failed));
+        }
+        // The two files and the folder: no temporary file is left.
+        assert_eq!(entries(), 3);
         fs::remove_dir_all(&folder).expect("removed");
     }
 }

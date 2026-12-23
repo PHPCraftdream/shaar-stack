@@ -151,7 +151,7 @@ The identity is the key in `shaar.key`: whoever holds it is that Client or Serve
 
 A key file copied by hand is refused when others can read it (see [Keys](#keys)); the import commands create their files with the required permissions. Do not run one Server identity on two devices at the same time: both publish the address record under the same key.
 
-The reference messenger has no command for this: see its limits in the [guide index](README.md).
+The reference messenger moves its keys with "Keys backup" in its window: export every own key and contact into one password-encrypted file, then import it on the new device, where the addresses arrive stopped (see the [guide index](README.md)).
 
 ## Startup
 

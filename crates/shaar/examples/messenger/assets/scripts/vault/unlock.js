@@ -1,12 +1,13 @@
-// The password screens: the gate and the change of the password. They talk to the core outside
-// the typed bridge: `vault:<verb>`, then a newline and the argument. A password goes only into
-// that message and is kept nowhere.
-import { t } from './strings/index.js';
-import { button, clear, el, loadingPanel, uniqueId, warningPanel } from './dom.js';
+// The password screens: the gate, the change of the password and the keys backup. They talk
+// to the core outside the typed bridge: `vault:<verb>`, then a newline and the argument. A
+// password goes only into that message and is kept nowhere.
+import { t } from '../strings/index.js';
+import { clear, el, loadingPanel, warningPanel } from '../dom.js';
+import { action, onEnter, passwordBox } from './fields.js';
+import { createKeysBackup } from './keys.js';
 
 // Typed as it is in every language; the core checks it too.
 export const RESET_WORD = 'START OVER';
-const MAX_PASSWORD = 256;
 
 const PROBLEM_KEYS = {
   'wrong': 'vault.error.wrong',
@@ -30,37 +31,6 @@ const CHANGE_KEYS = {
   'unsynced': 'vault.change.unsynced',
   'failed': 'vault.change.failed',
 };
-
-function passwordBox(name, label, type) {
-  const id = uniqueId('vault');
-  const input = el('input', {
-    id,
-    class: 'text-input',
-    type,
-    dir: 'auto',
-    autocomplete: 'off',
-    spellcheck: 'false',
-    maxlength: MAX_PASSWORD,
-    'data-focus': 'vault:' + name,
-  });
-  const field = el('div', { class: 'field' }, [
-    el('label', { class: 'field-label', for: id, text: label }),
-    input,
-  ]);
-  return { input, field };
-}
-
-function action(name, label, variant, onClick) {
-  return button(label, { variant, focus: 'vault:' + name, onClick });
-}
-
-function onEnter(input, run) {
-  input.addEventListener('keydown', (event) => {
-    if (event.key !== 'Enter' || event.isComposing) return;
-    event.preventDefault();
-    run();
-  });
-}
 
 /* The change of the password of the open store, in a dialog of its own below `host`. It stays
    until the core has answered: a change cannot be called back. */
@@ -194,6 +164,7 @@ function createPasswordChange(host) {
    the language and empties the boxes. `changePassword` asks for a new one below `host`. */
 export function createGate(root, onOpen, host) {
   const change = createPasswordChange(host);
+  const keys = createKeysBackup(host);
   // 'create', 'create_open', 'unlock', 'reset', 'stopped' or null before the first answer.
   let view = null;
   let problem = '';
@@ -355,6 +326,10 @@ export function createGate(root, onOpen, host) {
       change.receive(reply.error, reply.request);
       return;
     }
+    if (reply.screen === 'keys') {
+      keys.receive(reply);
+      return;
+    }
     if (open) return;
     waiting = false;
     if (reply.screen === 'open') {
@@ -372,5 +347,5 @@ export function createGate(root, onOpen, host) {
 
   window.shaarVault = Object.freeze({ receive });
   send('status');
-  return { redraw: () => draw(false), changePassword: change.open };
+  return { redraw: () => draw(false), changePassword: change.open, keysBackup: keys.open };
 }
