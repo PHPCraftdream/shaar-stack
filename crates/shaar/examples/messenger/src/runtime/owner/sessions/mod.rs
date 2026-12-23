@@ -28,6 +28,7 @@ pub(super) use self::limits::GOODBYE_BOUND;
 use self::limits::SESSION_COMMANDS;
 pub(super) use self::state::SessionsState;
 use self::state::{Dial, Session, Wired};
+use super::output::session_mark;
 use super::{Env, Owner};
 use crate::bridge::ErrorCode;
 use crate::core::DisplayName;
@@ -373,7 +374,8 @@ impl<E: Env> Owner<E> {
             backlog,
         });
         *self.sessions.running.entry(address).or_default() += 1;
-        self.output.set_path(address, contact, wired.path);
+        let mark = session_mark(wired.path);
+        self.output.set_path(address, contact, Some(mark));
         let id = SessionId { contact, epoch };
         let notes = self.sessions.notes.clone();
         let hold = self.sessions.hold_signal();

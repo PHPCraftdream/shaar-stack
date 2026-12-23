@@ -12,7 +12,7 @@ use tokio::sync::{Semaphore, mpsc, watch};
 
 use super::super::super::{key, within};
 use super::super::rotation::{Folder, app_of, gone, net_over, raw_peer};
-use super::super::{accept, add, named, page_address};
+use super::super::{add, named, page_address};
 use super::{accept_move, all_serving, moved, offered, rotation_start, until};
 use crate::bridge::{Action, EventBody, Grouping};
 use crate::core::proto::Dialer;
@@ -194,7 +194,6 @@ async fn a_walk_superseded_during_its_release_does_not_pause_the_next_dial() {
     until(&mut app, |body| all_serving(body, 1)).await;
     let peer = raw_peer(case, 11, source).await;
     app.send(add(1, contact, "Bob"));
-    app.send(accept(1, 1));
     assert_eq!(within(opened.recv()).await, Some(source));
     within(held.recv()).await.expect("the release has begun");
 

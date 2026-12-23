@@ -305,7 +305,7 @@ async fn walk(paused: bool) {
         let key = peer(slot as u8);
         let (action, failure) = match (choice, held[slot]) {
             (0, None) => {
-                held[slot] = Some((next, ContactState::Pending));
+                held[slot] = Some((next, ContactState::Active));
                 next += 1;
                 (add(1, key, "Bob"), None)
             }
@@ -364,7 +364,7 @@ async fn the_same_holds_on_a_paused_host() {
 async fn a_taken_key_an_own_key_and_a_bad_code_are_refused() {
     let (mut app, own) = app_with(ScriptNet::default(), 2).await;
     let (request, events) = app.ask(add(1, peer(1), "Ann")).await;
-    let ann = view(1, "Ann", peer(1), ContactState::Pending);
+    let ann = view(1, "Ann", peer(1), ContactState::Active);
     assert_eq!(events, [listed(request, 1, vec![ann.clone()])]);
     let bad = Action::ContactAdd {
         address_id: page_address(1),
@@ -394,11 +394,11 @@ async fn a_taken_key_an_own_key_and_a_bad_code_are_refused() {
     assert_eq!(app.journal.revision(), revision, "nothing changed");
     // The same key is a separate contact of another address.
     let (request, events) = app.ask(add(2, peer(1), "Ann")).await;
-    let other = view(2, "Ann", peer(1), ContactState::Pending);
+    let other = view(2, "Ann", peer(1), ContactState::Active);
     assert_eq!(events, [listed(request, 2, vec![other])]);
 
     let (request, events) = app.ask(rename(1, 1, "Anna")).await;
-    let anna = view(1, "Anna", peer(1), ContactState::Pending);
+    let anna = view(1, "Anna", peer(1), ContactState::Active);
     assert_eq!(events, [listed(request, 1, vec![anna.clone()])]);
     let revision = app.journal.revision();
     let (request, events) = app.ask(rename(1, 1, "Anna")).await;
@@ -478,14 +478,14 @@ async fn contacts_and_histories_are_reloaded_and_ids_go_on() {
     // The freed key is free again, under new ids.
     let blocked = view(4, "Bob", peer(1), ContactState::Blocked);
     let (request, events) = app.ask(add(1, peer(2), "Ben")).await;
-    let ben = view(8, "Ben", peer(2), ContactState::Pending);
+    let ben = view(8, "Ben", peer(2), ContactState::Active);
     assert_eq!(
         events,
         [listed(request, 1, vec![blocked.clone(), ben.clone()])]
     );
     app.ask(remove(1, 8)).await;
     let (request, events) = app.ask(add(1, peer(3), "Cat")).await;
-    let cat = view(9, "Cat", peer(3), ContactState::Pending);
+    let cat = view(9, "Cat", peer(3), ContactState::Active);
     assert_eq!(
         events,
         [listed(request, 1, vec![blocked.clone(), cat.clone()])]
@@ -499,7 +499,7 @@ async fn contacts_and_histories_are_reloaded_and_ids_go_on() {
         Event::push(contacts_body(1, vec![blocked.clone(), cat.clone()]))
     );
     let (request, events) = app.ask(add(1, peer(4), "Dan")).await;
-    let dan = view(10, "Dan", peer(4), ContactState::Pending);
+    let dan = view(10, "Dan", peer(4), ContactState::Active);
     assert_eq!(events, [listed(request, 1, vec![blocked, cat, dan])]);
     let model = journal.saved().await.model.expect("a model is saved");
     assert_eq!(model.contacts[2].conversation, ConversationId::new(10));

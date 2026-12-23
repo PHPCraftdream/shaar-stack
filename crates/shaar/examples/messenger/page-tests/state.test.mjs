@@ -2,9 +2,14 @@
 // case, not the whole file.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { advance, answer, lastSent, outcome, sentCount, settled, withoutCore } from './standin.mjs';
+import {
+  advance, answer, body, lastSent, outcome, sentCount, settled, withoutCore,
+} from './standin.mjs';
 import * as bridge from '../assets/scripts/bridge.js';
 import * as state from '../assets/scripts/state.js';
+import * as strings from '../assets/scripts/strings/index.js';
+import { createContactsScreen } from '../assets/scripts/screens/contacts.js';
+import { createConversationScreen } from '../assets/scripts/screens/conversation.js';
 
 const message = (id, status = 'queued') => ({ id, state: status, direction: 'outgoing', text: id });
 
@@ -156,4 +161,94 @@ test('an error without an id does not touch a pending request', async (t) => {
   assert.deepEqual(pushed, ['internal']);
   await answer(asked, { type: 'addresses', addresses: [] });
   assert.equal(listing.state, 'resolved');
+});
+
+const { t } = strings;
+
+function mount(context, factory) {
+  const screen = factory();
+  body.appendChild(screen.element);
+  const stop = state.subscribe((value) => screen.update(value));
+  context.after(() => {
+    stop();
+    if (screen.dispose) screen.dispose();
+    body.removeChild(screen.element);
+  });
+  screen.update(state.getState());
+  return screen.element;
+}
+
+/* An address in `addressState` with contact "c" as `more` shapes it. */
+function chat(address, addressState, more) {
+  state.applyEvent({ type: 'addresses', addresses: [{ id: address, name: address, state: addressState }] });
+  const contact = Object.assign({ id: 'c', name: 'c', state: 'active', fingerprint: 'c' }, more);
+  state.applyEvent({ type: 'contacts', address_id: address, contacts: [contact] });
+}
+
+const startButton = (root) => root.find((node) => node.getAttribute('data-focus') === 'conv:start');
+const linkText = (root) => root.find((node) => node.classList.contains('conversation-link')).textContent;
+const says = (...keys) => keys.map((key) => t(key)).join('');
+
+test('a conversation says why nothing is sent and offers to start a stopped address', async (context) => {
+  chat('why', 'stopped');
+  state.openConversation('why', 'c');
+  const root = mount(context, createConversationScreen);
+  assert.ok(linkText(root).startsWith(t('chat.not_started')));
+  const before = sentCount('address_start');
+  startButton(root).click();
+  startButton(root).click();
+  assert.equal(sentCount('address_start'), before + 1);
+  await answer(lastSent('address_start'), { type: 'error', code: 'start_failed' });
+  assert.ok(linkText(root).includes(t('error.start_failed')));
+  startButton(root).click();
+  await answer(lastSent('address_start'), {
+    type: 'addresses',
+    addresses: [{ id: 'why', name: 'why', state: 'serving' }],
+  });
+  assert.equal(linkText(root), says('chat.not_connected', 'chat.both_add'));
+  assert.ok(!startButton(root));
+
+  chat('why', 'starting');
+  assert.equal(linkText(root), t('chat.starting'));
+  chat('why', 'paused');
+  assert.equal(linkText(root), says('chat.not_connected', 'chat.paused_closed'));
+  assert.ok(!startButton(root));
+  chat('why', 'serving', { state: 'pending' });
+  assert.equal(linkText(root), t('chat.not_accepted'));
+  chat('why', 'serving', { state: 'blocked' });
+  assert.equal(linkText(root), t('chat.blocked'));
+});
+
+test('a connected chat shows its path, and that the address may be paused', (context) => {
+  context.after(() => strings.setLanguage('en'));
+  chat('live', 'serving', { path: 'open' });
+  state.openConversation('live', 'c');
+  const root = mount(context, createConversationScreen);
+  for (const language of ['en', 'ru', 'he']) {
+    strings.setLanguage(language);
+    state.setUiLanguage(language);
+    for (const path of ['direct', 'standby', 'open']) {
+      chat('live', 'serving', { path });
+      assert.equal(linkText(root), says('chat.path.' + path, 'chat.may_pause'));
+      assert.ok(!linkText(root).includes('chat.'), language + ' lacks a text');
+    }
+  }
+  chat('live', 'paused', { path: 'direct' });
+  assert.equal(linkText(root), says('chat.path.direct', 'chat.paused_open'));
+  chat('live', 'serving');
+  assert.ok(!linkText(root).includes(t('chat.may_pause')));
+});
+
+test('an accepted contact without a session is reminded to add this side', (context) => {
+  state.setSelectedAddress('remind');
+  chat('remind', 'serving');
+  const root = mount(context, createContactsScreen);
+  const reminder = () => root.find((node) => node.classList.contains('contact-reminder'));
+  assert.equal(reminder().textContent, t('chat.both_add'));
+  chat('remind', 'serving', { path: 'open' });
+  assert.ok(!reminder());
+  assert.ok(root.textContent.includes(t('chat.path.open')));
+  chat('remind', 'serving', { state: 'pending' });
+  assert.ok(!reminder());
+  assert.ok(root.find((node) => node.getAttribute('data-focus') === 'contact:c:accept'));
 });

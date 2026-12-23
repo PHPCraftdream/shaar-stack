@@ -20,10 +20,12 @@ use crate::runtime::{MAX_GATED_EFFECTS, MAX_UNSAVED};
 
 #[tokio::test]
 async fn a_host_gets_what_changed_while_the_address_was_down_or_starting() {
-    let mut stage = Stage::new(|_| {}).await;
-    for index in 1..=4 {
-        stage.send(add(1, peer(index), "Bob"));
-    }
+    let mut stage = Stage::new(|model| {
+        for index in 1..=4 {
+            put(model, u64::from(index), peer(index), TrustState::Pending);
+        }
+    })
+    .await;
     // Stopped: the commands change the list only.
     for contact in 1..=3 {
         stage.send(accept(1, contact));
@@ -43,10 +45,9 @@ async fn a_host_gets_what_changed_while_the_address_was_down_or_starting() {
 
 #[tokio::test]
 async fn an_admission_and_the_answer_to_a_block_wait_for_the_journal() {
-    let mut stage = Stage::new(|_| {}).await;
+    let mut stage = Stage::new(|model| put(model, 1, peer(1), TrustState::Pending)).await;
     let host = stage.started(&[], false).await;
     stage.bench.host(HOME, host);
-    stage.send(add(1, peer(1), "Bob"));
     stage.journal.held.store(true, SeqCst);
     let (request, events) = stage.send(accept(1, 1));
     let active = view(1, "Bob", peer(1), ContactState::Active);
@@ -74,6 +75,21 @@ async fn an_admission_and_the_answer_to_a_block_wait_for_the_journal() {
         ]
     );
     assert!(stage.allowed().is_empty());
+}
+
+#[tokio::test]
+async fn an_added_contact_is_active_at_once_and_admitted_once_saved() {
+    let mut stage = Stage::new(|_| {}).await;
+    let host = stage.started(&[], false).await;
+    stage.bench.host(HOME, host);
+    stage.journal.held.store(true, SeqCst);
+    let (request, events) = stage.send(add(1, peer(1), "Bob"));
+    let active = view(1, "Bob", peer(1), ContactState::Active);
+    assert_eq!(events, [listed(request, 1, vec![active])]);
+    assert!(stage.allowed().is_empty());
+    stage.journal.release();
+    stage.bench.settle();
+    assert_eq!(stage.allowed(), [peer(1)]);
 }
 
 #[tokio::test]
@@ -118,10 +134,10 @@ async fn a_journal_far_behind_takes_nothing_new_and_refuses_no_block_or_removal(
     // Answered at once, with the error that says it is not saved.
     let name = format!("n{MAX_UNSAVED}");
     let blocked = view(1, &name, peer(1), ContactState::Blocked);
-    let pending = view(2, "Eve", peer(2), ContactState::Pending);
+    let second = view(2, "Eve", peer(2), ContactState::Active);
     let not_saved = Event::push_error(ErrorCode::Internal);
     let (request, events) = app.ask(block(1, 1)).await;
-    let both = listed(request, 1, vec![blocked.clone(), pending]);
+    let both = listed(request, 1, vec![blocked.clone(), second]);
     assert_eq!(events, [both, not_saved.clone()]);
     let (request, events) = app.ask(remove(1, 2)).await;
     assert_eq!(events, [listed(request, 1, vec![blocked]), not_saved]);
@@ -332,13 +348,10 @@ async fn an_accept_and_a_block_reach_their_own_address_only() {
         (allowed(0), allowed(1))
     };
     // The same key as a contact of each address.
-    app.ask(add(1, peer(1), "Bob")).await;
-    app.ask(add(2, peer(1), "Bob")).await;
     let one = vec![peer(1)];
-
-    app.ask(accept(1, 1)).await;
+    app.ask(add(1, peer(1), "Bob")).await;
     assert_eq!(admitted(), (one.clone(), Vec::new()));
-    app.ask(accept(2, 2)).await;
+    app.ask(add(2, peer(1), "Bob")).await;
     assert_eq!(admitted(), (one.clone(), one.clone()));
     app.ask(block(1, 1)).await;
     assert_eq!(admitted(), (Vec::new(), one.clone()));
