@@ -271,17 +271,27 @@ async fn coordinator_forwards_and_reconnects_after_session_loss() {
         let _ = first_done_rx.await;
         let _ = close_first.send(());
         let _ = first_finished_rx.await;
-        let mut next_app = tcp_connect(local).await;
-        next_app
-            .write_all(b"new stream after session loss")
-            .await
-            .unwrap();
-        next_app.shutdown().await.unwrap();
-        let mut next_response = Vec::new();
-        next_app.read_to_end(&mut next_response).await.unwrap();
+        // The Client learns of the loss when the close reaches it. A stream opened before
+        // that is lost and never replayed, so the application asks again.
+        let next_response = loop {
+            let mut next_app = tcp_connect(local).await;
+            let mut response = Vec::new();
+            let served = async {
+                next_app.write_all(b"new stream after session loss").await?;
+                next_app.shutdown().await?;
+                next_app.read_to_end(&mut response).await
+            }
+            .await;
+            if served.is_ok() && !response.is_empty() {
+                break response;
+            }
+            assert!(
+                response.is_empty(),
+                "a lost stream answers nothing: {served:?}"
+            );
+        };
         assert_eq!(next_response, b"new stream after session loss");
         drop(first_app);
-        drop(next_app);
         let _ = shutdown.send(());
         coordinator.await.unwrap().unwrap();
         target_task.await.unwrap();
