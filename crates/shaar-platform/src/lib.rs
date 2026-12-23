@@ -11,7 +11,10 @@
 #![doc = ""]
 #![doc = "On targets without a supported platform module this crate compiles as an"]
 #![doc = "(almost) empty library; callers are expected to cfg-gate on the target"]
-#![doc = "platform. No stubs are provided."]
+#![doc = "platform. No stubs are provided, except that [`filedialog`] answers"]
+#![doc = "\"not available\" where there is no dialog."]
+
+pub mod filedialog;
 
 #[cfg(windows)]
 pub mod winfile;

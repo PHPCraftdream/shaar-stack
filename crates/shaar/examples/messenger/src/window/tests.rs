@@ -1,5 +1,6 @@
 use std::fs;
-use std::path::Path;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -9,7 +10,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use super::assets::{CONTENT_SECURITY_POLICY, HEADERS, respond};
 use super::guard::{START_URL, accepts_message, is_page};
 use super::pump::{Ended, RuntimeThread, SHUTDOWN_BOUND, pump};
-use super::{NoPicker, SystemClock, web_profile};
+use super::{NoPicker, SystemClock, picked, web_profile};
 use crate::bridge::MAX_MESSAGE_BYTES;
 use crate::runtime::data::{
     Journal, MemoryJournal, MemoryKeys, Record, Revision, Saved, StoreError,
@@ -287,4 +288,29 @@ fn dropping_the_runtime_thread_stops_it_and_waits() {
     .expect("thread");
     drop(thread);
     assert!(ended.load(Ordering::Acquire));
+}
+
+#[test]
+fn a_dialog_answer_is_nothing_the_file_or_a_reader_that_fails() {
+    let read = |choice| {
+        let mut bytes = Vec::new();
+        picked(choice).map(|mut file| file.read_to_end(&mut bytes).map(|_| bytes))
+    };
+    assert!(read(Ok(None)).is_none());
+
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+    let bytes = read(Ok(Some(manifest.clone())))
+        .expect("a choice")
+        .expect("read");
+    assert_eq!(bytes, fs::read(&manifest).expect("manifest"));
+
+    let folder = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let failures = [
+        Ok(Some(folder.join("no-such-picture.png"))),
+        Ok(Some(folder)),
+        Err(io::ErrorKind::InvalidData.into()),
+    ];
+    for choice in failures {
+        assert!(read(choice).expect("not a cancel").is_err());
+    }
 }

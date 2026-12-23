@@ -6,6 +6,7 @@ use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tao::platform::run_return::EventLoopExtRunReturn;
+use tao::platform::windows::WindowExtWindows;
 use tao::window::WindowBuilder;
 use tokio::sync::{mpsc, oneshot};
 use wry::http::header::{CONTENT_TYPE, HeaderName, HeaderValue};
@@ -15,7 +16,7 @@ use wry::{NewWindowResponse, WebContext, WebView, WebViewBuilder, WebViewBuilder
 use super::assets::{self, Reply};
 use super::guard::{self, SCHEME, START_URL};
 use super::pump::{RuntimeThread, pump, shut_down};
-use super::{NoPicker, SystemClock, web_profile};
+use super::{DialogPicker, SystemClock, web_profile};
 use crate::runtime::data::{MemoryJournal, MemoryKeys};
 use crate::runtime::net::SdkNet;
 use crate::runtime::{CommandSender, Pictures, Runtime};
@@ -56,7 +57,10 @@ pub fn run() -> Result<(), &'static str> {
     let (ready, started) = std::sync::mpsc::sync_channel(1);
     let proxy = events.create_proxy();
     // Declared before the web view: the view goes first, then the runtime is waited for.
-    let runtime = RuntimeThread::spawn(move |stop| serve(proxy, ready, delivered, stop))
+    let picker = DialogPicker {
+        owner: window.hwnd(),
+    };
+    let runtime = RuntimeThread::spawn(move |stop| serve(picker, proxy, ready, delivered, stop))
         .map_err(|_| "the runtime thread could not be started")?;
     let (commands, pictures) = started.recv().map_err(|_| "the runtime did not start")?;
 
@@ -111,6 +115,7 @@ pub fn run() -> Result<(), &'static str> {
 
 /// The body of the runtime thread.
 fn serve(
+    picker: DialogPicker,
     proxy: EventLoopProxy<Signal>,
     ready: std::sync::mpsc::SyncSender<(CommandSender, Pictures)>,
     delivered: mpsc::Receiver<()>,
@@ -128,7 +133,7 @@ fn serve(
             SdkNet::public(),
             MemoryKeys::default(),
             MemoryJournal::default(),
-            NoPicker,
+            picker,
             SystemClock,
         );
         if ready

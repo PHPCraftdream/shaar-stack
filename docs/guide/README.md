@@ -16,7 +16,7 @@ Labels: **Verified** = exercised by tests that ran in GitHub CI; **Source** = re
 
 **Unverified**: the window is written and has not been built or run. It exists only for Windows and needs the Microsoft Edge WebView2 runtime; on other systems the binary says so and exits.
 
-`cargo run -p shaar-messenger` opens it. The page is embedded in the binary and served by a custom protocol under a strict content policy. Present limits: the messenger keeps nothing on disk, so addresses, keys, contacts and messages are lost when the window closes (the web view alone keeps its profile folder in `%LOCALAPPDATA%\shaar\messenger-web`); no key rotation in the window; there is no file dialog, so a share code cannot be imported from a picture (paste the text); a contact is reached by its key over a direct path only.
+`cargo run -p shaar-messenger` opens it. The page is embedded in the binary and served by a custom protocol under a strict content policy. Present limits: the messenger keeps nothing on disk, so addresses, keys, contacts and messages are lost when the window closes (the web view alone keeps its profile folder in `%LOCALAPPDATA%\shaar\messenger-web`); no key rotation in the window; a share code is imported from a PNG picture through the Windows open-file dialog, or pasted as text (the picture of a code cannot be saved to a file from the window); a contact is reached by its key over a direct path only.
 
 ## Choose a shape
 
