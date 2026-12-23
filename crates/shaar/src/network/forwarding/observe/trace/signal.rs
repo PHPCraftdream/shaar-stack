@@ -338,9 +338,10 @@ mod tests {
             1 + 27,
             "a late answer of the previous round is logged"
         );
-        // The same number after a long time is a new run of the peer, with its own lines.
+        // A held number after a long time is a new run of the peer, with all its lines: the
+        // old round had one copy of its Offer spent.
         tokio::time::advance(ROUND_TTL).await;
-        all(1);
+        all(4);
         assert_eq!(count(), 1 + 39);
         install_sink(None);
     }

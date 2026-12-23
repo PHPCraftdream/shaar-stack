@@ -634,6 +634,11 @@ pub(in crate::runtime) mod probe {
             self.owner.advance_rotation(id);
         }
 
+        /// Whether an advance of the rotation runs, or waits to be applied.
+        pub(in crate::runtime) fn advancing(&self, id: RotationId) -> bool {
+            self.owner.changes.advancing(id)
+        }
+
         /// Applies the result of every call, and of the calls that those start.
         pub(in crate::runtime) async fn finish(&mut self) {
             while let Some(done) = self.owner.calls.join_next().await {

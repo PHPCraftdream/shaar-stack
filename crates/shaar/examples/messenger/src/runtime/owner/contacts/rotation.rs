@@ -72,6 +72,14 @@ impl KeyChanges {
         self.journal.is_some()
     }
 
+    /// Whether an advance of `id` was started and its end is not applied yet.
+    #[cfg(test)]
+    pub(super) fn advancing(&self, id: RotationId) -> bool {
+        self.advances
+            .get(&id)
+            .is_some_and(|advance| advance.running)
+    }
+
     /// The journal as it was last read.
     pub(super) fn facts(&self) -> &[RotationFacts] {
         &self.facts
