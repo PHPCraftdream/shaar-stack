@@ -16,8 +16,10 @@ junction/symlink to the primary `target/`; if missing it is created here, if it
 is anything else the script refuses. The primary checkout is found by reading
 `.git` (gitdir -> commondir); no git command is run.
 
-A recipe whose destination already exists is left untouched (the recipe scripts
-refuse to overwrite a prepared tree) and reported as prepared.
+A prepared tree records the digests of the repository files its recipe read
+(recipe_inputs.py). An existing tree with the current inputs is left untouched and
+reported as prepared. A tree with other inputs, without a record or incomplete
+fails the run; no tree is ever deleted or overwritten here.
 """
 from __future__ import annotations
 
@@ -27,6 +29,10 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import recipe_inputs  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[3]
 SUFFIXES = (".crate", ".tar.gz", ".tgz")
@@ -135,13 +141,20 @@ def command(recipe, a):
     raise ValueError(recipe)
 
 
-# First destination of every recipe (existence means already prepared).
+# Trees every recipe creates.
 DESTINATIONS = {
-    "native-graph": "target/native-graph", "ygg": "target/ygg",
-    "backend": "target/backend", "simple-dns": "target/p2p/simple-dns",
-    "relay": "target/p2p/relay", "dns": "target/p2p/dns",
-    "resolver": "target/p2p/resolver", "kad": "target/p2p/kad",
+    "native-graph": ("target/native-graph",), "ygg": ("target/ygg",),
+    "backend": ("target/backend",), "simple-dns": ("target/p2p/simple-dns",),
+    "relay": ("target/p2p/relay", "target/p2p/swarm"), "dns": ("target/p2p/dns",),
+    "resolver": ("target/p2p/resolver",), "kad": ("target/p2p/kad",),
 }
+
+
+def recorded(recipe, argv):
+    """Wrap `command` output so that a successful recipe records its inputs."""
+    records = [word for tree in DESTINATIONS[recipe] for word in ("--record", tree)]
+    tracer = str(Path(recipe_inputs.__file__))
+    return [*argv[:2], tracer, str(ROOT), *records, *argv[2:]]
 
 
 def primary_checkout(root: Path) -> Path:
@@ -217,17 +230,24 @@ def main() -> int:
     os.chdir(ROOT)
     digests = scan(directory, args.recursive)
     failed = False
-    for recipe in DESTINATIONS:
+    for recipe, trees in DESTINATIONS.items():
+        stale = recipe_inputs.stale_reason(ROOT, trees)
+        if stale:
+            failed = True
+            print(f"{recipe}: stale tree {', '.join(trees)}: {stale}. "
+                  "Remove or move it yourself, then run this script again.")
+            continue
         paths, problems = locate(recipe, digests, directory)
         if problems:
             failed = True
             for problem in problems:
                 print(f"{recipe}: {problem}")
             continue
-        if (ROOT / DESTINATIONS[recipe]).exists():
+        if stale == "":
             print(f"{recipe}: prepared (already present, left untouched)")
             continue
-        result = subprocess.run(command(recipe, paths), cwd=ROOT, capture_output=True, text=True)
+        result = subprocess.run(recorded(recipe, command(recipe, paths)), cwd=ROOT,
+                                capture_output=True, text=True)
         if result.returncode:
             failed = True
             print(f"{recipe}: failed exit={result.returncode}")
