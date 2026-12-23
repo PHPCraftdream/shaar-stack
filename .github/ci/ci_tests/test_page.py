@@ -1,4 +1,4 @@
-"""Selection and wiring of the node tests of the messenger page."""
+"""Selection and wiring of the node tests of the messenger: its page and its Windows window."""
 
 import importlib.util
 import json
@@ -23,7 +23,7 @@ class PageSelectionTests(unittest.TestCase):
                 result = POLICY.select([MESSENGER + name])
                 self.assertIs(result["selection"]["page"], True)
                 self.assertEqual(result["targets"], [POLICY.target("shaar-messenger")])
-                self.assertEqual(result["suites"], ["apps", "page"])
+                self.assertEqual(result["suites"], ["apps", "page", "window"])
 
     def test_a_page_test_selects_the_node_tests_alone(self):
         for name in ("page-tests/state.test.mjs", "page-tests/standin.mjs", "page-tests/run.mjs"):
@@ -81,6 +81,51 @@ class PageWorkflowTests(unittest.TestCase):
         for path in assets.rglob("*"):
             if path.is_file():
                 self.assertIsNone(re.search(r"page-tests|\.mjs", path.read_text(encoding="utf-8")), path.name)
+
+
+class WindowSmokeTests(unittest.TestCase):
+    ENTRY = MESSENGER + "window-tests/run.mjs"
+
+    def test_what_the_window_is_built_from_selects_the_smoke_test(self):
+        for name in ("src/main.rs", "src/window/shell.rs", "assets/scripts/unlock.js", "Cargo.toml"):
+            with self.subTest(name=name):
+                result = POLICY.select([MESSENGER + name])
+                self.assertIs(result["selection"]["window"], True)
+                self.assertIn("window", result["suites"])
+
+    def test_a_smoke_test_file_selects_the_smoke_test_alone_and_prepares_its_build(self):
+        for name in ("window-tests/run.mjs", "window-tests/devtools.mjs"):
+            with self.subTest(name=name):
+                result = POLICY.select([MESSENGER + name])
+                selection = result["selection"]
+                self.assertEqual(result["suites"], ["window"])
+                self.assertEqual(result["targets"], [])
+                self.assertEqual([key for key, value in selection.items() if value], ["window", "prepare"])
+
+    def test_other_paths_do_not_carry_the_window_key(self):
+        for name in (MESSENGER + "page-tests/run.mjs", MESSENGER + "window-tests/README.md",
+                     "crates/shaar/src/path/mod.rs", ".github/ci/policy.py"):
+            with self.subTest(name=name):
+                self.assertNotIn("window", POLICY.select([name])["selection"])
+
+    def test_the_full_scope_runs_the_smoke_test_and_the_plan_transports_the_key(self):
+        result = POLICY.select([], full=True)
+        self.assertIs(result["selection"]["window"], True)
+        result.update(scope="full", event="push", base=None, head="a" * 40, checkout="a" * 40,
+                      trigger="commit-marker")
+        self.assertTrue(json.loads(PLAN.serialize_outputs(result, "a" * 40)[1])["window"])
+
+    def test_one_windows_step_builds_the_binary_and_runs_the_entry(self):
+        text = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        checks = text.split("\n  checks:\n", 1)[1]
+        step = checks.split("      - name: Window smoke test (Windows only)\n", 1)[1].split("\n      - ", 1)[0]
+        self.assertIn("if: matrix.os == 'windows-latest' && fromJSON(needs.plan.outputs.selection).window && ", step)
+        self.assertIn("timeout-minutes: 10\n", step)
+        self.assertIn("run: cargo build --locked -p shaar-messenger && node " + self.ENTRY, step)
+        self.assertEqual(text.count(self.ENTRY), 1)
+        prepare, = [part for part in checks.split("      - ") if "./.github/actions/prepare-sources" in part]
+        self.assertIn("selection).window", prepare)
+        self.assertTrue((ROOT / self.ENTRY).is_file())
 
 
 if __name__ == "__main__":

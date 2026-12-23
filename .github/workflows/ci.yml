@@ -169,7 +169,7 @@ jobs:
         run: python -I .github/ci/run.py self-test
       - uses: ./.github/actions/prepare-sources
         id: prepare_sources
-        if: fromJSON(needs.plan.outputs.selection).prepare && (fromJSON(needs.plan.outputs.selection).product || fromJSON(needs.plan.outputs.selection).dns || fromJSON(needs.plan.outputs.selection).discovery || fromJSON(needs.plan.outputs.selection).carrier || fromJSON(needs.plan.outputs.selection).carrier_frames || fromJSON(needs.plan.outputs.selection).relay || fromJSON(needs.plan.outputs.selection).resolver || fromJSON(needs.plan.outputs.selection).kad || fromJSON(needs.plan.outputs.selection).backend || fromJSON(needs.plan.outputs.selection).sdk || fromJSON(needs.plan.outputs.selection).apps || fromJSON(needs.plan.outputs.selection).license || fromJSON(needs.plan.outputs.selection).native_graph || fromJSON(needs.plan.outputs.selection).ygg) && !cancelled() && steps.python.outcome == 'success' && steps.toolchain.outcome != 'failure'
+        if: fromJSON(needs.plan.outputs.selection).prepare && (fromJSON(needs.plan.outputs.selection).product || fromJSON(needs.plan.outputs.selection).dns || fromJSON(needs.plan.outputs.selection).discovery || fromJSON(needs.plan.outputs.selection).carrier || fromJSON(needs.plan.outputs.selection).carrier_frames || fromJSON(needs.plan.outputs.selection).relay || fromJSON(needs.plan.outputs.selection).resolver || fromJSON(needs.plan.outputs.selection).kad || fromJSON(needs.plan.outputs.selection).backend || fromJSON(needs.plan.outputs.selection).sdk || fromJSON(needs.plan.outputs.selection).apps || fromJSON(needs.plan.outputs.selection).license || fromJSON(needs.plan.outputs.selection).native_graph || fromJSON(needs.plan.outputs.selection).ygg || fromJSON(needs.plan.outputs.selection).window) && !cancelled() && steps.python.outcome == 'success' && steps.toolchain.outcome != 'failure'
         with:
           selection: ${{ needs.plan.outputs.selection }}
       - name: Verify detached SDK consumer
@@ -613,6 +613,10 @@ jobs:
       - name: Page logic tests
         if: fromJSON(needs.plan.outputs.selection).page && !cancelled() && steps.checkout.outcome == 'success'
         run: node crates/shaar/examples/messenger/page-tests/run.mjs
+      - name: Window smoke test (Windows only)
+        if: matrix.os == 'windows-latest' && fromJSON(needs.plan.outputs.selection).window && !cancelled() && steps.python.outcome == 'success' && steps.toolchain.outcome != 'failure' && steps.prepare_sources.outcome != 'failure'
+        timeout-minutes: 20
+        run: cargo build --locked -p shaar-messenger && node crates/shaar/examples/messenger/window-tests/run.mjs
       # SEC-KEY-02: passes only on the exact success line, so zero tests or a missing setup fail.
       - name: SEC-KEY-02 unprivileged reader probe (Ubuntu only)
         shell: bash
