@@ -2,7 +2,8 @@
 //! Leaf 53.2 quiescence tests: repeated create/listen/close must cancel and
 //! join every library-spawned task and release the core and its port.
 //!
-//! Observation contract (docs/plans/v1-focus.md, leaf 53.2): `close()` finishes
+//! Observation contract (leaf 53.2 in
+//! docs/plans/history/v1-focus-implemented-sections.md): `close()` finishes
 //! under a timeout, the runtime's alive-task count returns to zero (the test
 //! body runs under `block_on`, so it is not a counted task), a retained
 //! `Weak<Core>` stops upgrading after the caller drops its `Arc`, and the same

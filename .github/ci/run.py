@@ -274,10 +274,8 @@ fn unselected_failure() { panic!("UNSELECTED_CASE_RAN"); }
 
 
 def lint_arguments(spec):
-    # Workspace members lint every target, so test code meets the same gate as
-    # the all-target clippy of process feedback; nested manifests keep the target.
-    if NESTED.get(spec["package"]):
-        return [*package_arguments(spec), *cargo_target(spec), *feature_arguments(spec)]
+    # Every package lints every target, so test code meets the same gate as
+    # the all-target clippy of process feedback.
     return [*package_arguments(spec), *feature_arguments(spec), "--all-targets"]
 
 

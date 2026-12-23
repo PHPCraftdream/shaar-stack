@@ -33,7 +33,7 @@ class RunnerTests(unittest.TestCase):
             with patch.object(RUN, "ROOT", Path(directory)), patch.object(RUN, "capture", side_effect=record):
                 RUN.lint([nested])
         self.assertEqual(seen, [["cargo", "clippy", "--locked", "--manifest-path",
-                                 "crates/shaar-ygg-core/Cargo.toml", "--lib", "--", "-D", "warnings"]])
+                                 "crates/shaar-ygg-core/Cargo.toml", "--all-targets", "--", "-D", "warnings"]])
 
     def test_member_lint_covers_all_targets_once_per_package(self):
         with tempfile.TemporaryDirectory() as directory:
