@@ -20,7 +20,7 @@ use crate::runtime::net::{Directory, Inbox, Net, SdkNet};
 
 use MessageDirection::{Incoming, Outgoing};
 
-/// Who accepts first.
+/// Who adds the other first.
 #[derive(Clone, Copy)]
 enum Order {
     FirstThenSecond,
@@ -40,10 +40,11 @@ fn message(number: u8) -> MessageId {
     proto::MessageId::from_bytes([number; 16]).into()
 }
 
-fn accept() -> Action {
-    Action::ContactAccept {
+fn addition(code: ShareCodeText) -> Action {
+    Action::ContactAdd {
         address_id: address(),
-        contact_id: contact(),
+        code,
+        name: DisplayName::new("Peer").expect("the name is valid"),
     }
 }
 
@@ -191,35 +192,24 @@ async fn exchange(order: Order) {
     let directory = Directory::default();
     let (mut a, code_a) = serving(&directory).await;
     let (mut b, code_b) = serving(&directory).await;
-    for (app, code) in [(&mut a, code_b), (&mut b, code_a)] {
-        let request = app.send(Action::ContactAdd {
-            address_id: address(),
-            code,
-            name: DisplayName::new("Peer").expect("the name is valid"),
-        });
-        let added = until(
-            app,
-            |body| matches!(body, EventBody::Contacts(view) if !view.contacts.is_empty()),
-        )
-        .await;
-        assert_eq!(added.request_id, Some(request));
-    }
-    // The marks of `a` and `b` where the order settles who dials: the later one does.
+    // The marks of `a` and `b` where the order settles who dials: the later one does, and
+    // the other is not told the path.
     let direct = Some(ContactPath::Direct);
+    let open = Some(ContactPath::Open);
     let marked = match order {
         Order::FirstThenSecond => {
-            a.ask(accept()).await;
-            b.ask(accept()).await;
-            Some((None, direct))
+            a.ask(addition(code_b)).await;
+            b.ask(addition(code_a)).await;
+            Some((open, direct))
         }
         Order::SecondThenFirst => {
-            b.ask(accept()).await;
-            a.ask(accept()).await;
-            Some((direct, None))
+            b.ask(addition(code_a)).await;
+            a.ask(addition(code_b)).await;
+            Some((direct, open))
         }
         Order::Together => {
-            a.send(accept());
-            b.send(accept());
+            a.send(addition(code_b));
+            b.send(addition(code_a));
             None
         }
     };
@@ -246,17 +236,17 @@ async fn exchange(order: Order) {
 }
 
 #[tokio::test]
-async fn two_runtimes_exchange_texts_when_the_first_accepts_first() {
+async fn two_runtimes_exchange_texts_when_the_first_adds_first() {
     exchange(Order::FirstThenSecond).await;
 }
 
 #[tokio::test]
-async fn two_runtimes_exchange_texts_when_the_second_accepts_first() {
+async fn two_runtimes_exchange_texts_when_the_second_adds_first() {
     exchange(Order::SecondThenFirst).await;
 }
 
 #[tokio::test]
-async fn two_runtimes_exchange_texts_when_both_accept_together() {
+async fn two_runtimes_exchange_texts_when_both_add_together() {
     exchange(Order::Together).await;
 }
 

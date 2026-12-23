@@ -2,7 +2,7 @@
 //! nothing changes.
 
 use super::super::scripted::ScriptNet;
-use super::{accept, add, app_with, page_address, page_contact, peer, preview_of, refused};
+use super::{add, app_with, block, page_address, page_contact, peer, preview_of, refused};
 use crate::bridge::{
     Action, ErrorCode, Event, EventBody, Grouping, RequestId, RotationGroupView,
     RotationPreviewView, RotationTargetCode, RotationWarning,
@@ -46,9 +46,8 @@ async fn a_preview_follows_the_grouping_and_changes_nothing() {
     for index in 1..=4 {
         app.ask(add(1, peer(index), "Bob")).await;
     }
-    for contact in 1..=3 {
-        app.ask(accept(1, contact)).await;
-    }
+    // The fourth takes part in no change.
+    app.ask(block(1, 4)).await;
     let revision = app.journal.revision();
     let (_, before) = app.ask(Action::PageReady).await;
 

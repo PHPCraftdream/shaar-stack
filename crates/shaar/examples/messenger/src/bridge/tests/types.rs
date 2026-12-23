@@ -615,6 +615,7 @@ fn a_contact_path_is_one_of_the_closed_codes_or_absent() {
         ("", None),
         (r#","path":"direct""#, Some(ContactPath::Direct)),
         (r#","path":"standby""#, Some(ContactPath::Standby)),
+        (r#","path":"open""#, Some(ContactPath::Open)),
     ] {
         let text = contacts(field);
         let event = decode_event(&text).unwrap();

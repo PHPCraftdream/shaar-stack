@@ -4,7 +4,7 @@
 use shaar::network::NetworkError;
 use shaar::{SdkError, StreamPath};
 
-use super::{Side, accept, add, address, contact, started};
+use super::{Side, add, address, contact, started};
 use crate::bridge::{Action, ContactPath, Event, EventBody};
 use crate::core::proto::RETRY_FIRST;
 use crate::runtime::tests::scripted::{Dial, ScriptNet};
@@ -23,22 +23,24 @@ fn marks(events: &[Event]) -> Vec<Option<ContactPath>> {
         .collect()
 }
 
-/// `b` dials `a` on a stream of `path`, which `mark` shows; `a` admits and shows none,
-/// whatever its own dials would be named.
+/// `b` dials `a` on a stream of `path`, which `mark` shows; `a` admits and shows an open
+/// session, whatever its own dials would be named.
 async fn dialed(path: StreamPath, mark: ContactPath) -> (ScriptNet, Side, Side) {
     let net = ScriptNet::default();
     let mut a = started(&net).await;
     let mut b = started(&net).await;
-    a.app.ask(add(&b.code)).await;
-    b.app.ask(add(&a.code)).await;
-    // This dial is refused, so the later side dials in.
-    a.app.ask(accept()).await;
     net.set_path(a.key, b.key, path);
     net.set_path(b.key, a.key, path);
-    let (_, events) = b.app.ask(accept()).await;
+    // This dial is refused, so the later side dials in.
+    a.app.ask(add(&b.code)).await;
+    let (_, events) = b.app.ask(add(&a.code)).await;
     assert_eq!(marks(&events).last(), Some(&Some(mark)), "{events:?}");
     let admitted = a.app.quiet().await;
-    assert!(marks(&admitted).iter().all(Option::is_none), "{admitted:?}");
+    assert_eq!(
+        marks(&admitted).last(),
+        Some(&Some(ContactPath::Open)),
+        "{admitted:?}"
+    );
     (net, a, b)
 }
 

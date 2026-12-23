@@ -17,6 +17,11 @@ import {
 const MESSAGE_MAX_BYTES = 8192;
 /* The least height of the newest message's end that counts as visible. */
 const SEEN_MIN_PX = 16;
+const LINK_KEYS = {
+  direct: 'chat.path.direct',
+  standby: 'chat.path.standby',
+  open: 'chat.path.open',
+};
 
 /* 16 random bytes as hexadecimal digits: the id under which the core knows the message. */
 function newMessageId() {
@@ -38,6 +43,10 @@ export function createConversationScreen() {
   let scroller = null;
   let statePanel = null;
   let olderBar = null;
+  let linkPanel = null;
+  let linkShown = '';
+  let starting = false;
+  let startError = null;
   let list = null;
   let titleNode = null;
   let textarea = null;
@@ -92,12 +101,78 @@ export function createConversationScreen() {
     return total;
   }
 
-  function contactNameOf(state, addressId) {
+  function contactOf(state, addressId) {
     const entry = state.contacts ? state.contacts[addressId] : null;
     const items = entry && Array.isArray(entry.items) ? entry.items : [];
     const contactId = state.routeParams ? state.routeParams.contactId : null;
-    const found = items.find((contact) => contact.id === contactId);
+    return items.find((contact) => contact.id === contactId) || null;
+  }
+
+  function contactNameOf(state, addressId) {
+    const found = contactOf(state, addressId);
     return found && found.name ? found.name : t('conversation.contact_unknown');
+  }
+
+  function startAddress(addressId) {
+    if (starting) return;
+    const talkAtStart = talk;
+    const done = (error) => {
+      if (talk !== talkAtStart) return;
+      starting = false;
+      startError = error;
+      updateLink(getState());
+    };
+    starting = true;
+    startError = null;
+    updateLink(getState());
+    command({ cmd: 'address_start', address_id: addressId })
+      .then(() => done(null))
+      .catch((error) => done({ addressId, code: error && error.code ? error.code : 'internal' }));
+  }
+
+  /* What the chat runs over, or why nothing is sent; empty while that is not known. */
+  function linkLines(contact, address) {
+    if (!contact || !address) return [];
+    if (contact.state === 'pending') return ['chat.not_accepted'];
+    if (contact.state === 'blocked') return ['chat.blocked'];
+    if (LINK_KEYS[contact.path]) {
+      return [LINK_KEYS[contact.path], address.state === 'serving' ? 'chat.may_pause' : null,
+        address.state === 'paused' ? 'chat.paused_open' : null].filter(Boolean);
+    }
+    if (address.state === 'stopped' || address.state === 'stopping') return ['chat.not_started'];
+    if (address.state === 'starting') return ['chat.starting'];
+    if (address.state === 'paused') return ['chat.not_connected', 'chat.paused_closed'];
+    return ['chat.not_connected', 'chat.both_add'];
+  }
+
+  function updateLink(state) {
+    if (!linkPanel) return;
+    const params = state.routeParams || {};
+    const addressId = params.addressId;
+    const items = state.addresses && Array.isArray(state.addresses.items) ? state.addresses.items : [];
+    const address = items.find((item) => item.id === addressId) || null;
+    const lines = linkLines(contactOf(state, addressId), address);
+    const offered = lines[0] === 'chat.not_started' && address.state === 'stopped';
+    const failed = offered && startError && startError.addressId === addressId ? startError.code : null;
+    // Rebuilt only on a change, so that a screen reader is not told the same again.
+    const next = [state.language, lines.join(), offered, offered && starting, failed].join('|');
+    if (next === linkShown) return;
+    linkShown = next;
+    paint(root, () => {
+      clear(linkPanel);
+      linkPanel.hidden = lines.length === 0;
+      for (const key of lines) linkPanel.appendChild(el('p', { class: 'hint-text', text: t(key) }));
+      if (offered) {
+        linkPanel.appendChild(button(t('addresses.action.start'), {
+          variant: 'primary',
+          icon: 'play',
+          focus: 'conv:start',
+          busy: starting,
+          onClick: () => startAddress(addressId),
+        }));
+      }
+      if (failed) linkPanel.appendChild(errorPanel(failed, () => startAddress(addressId)));
+    });
   }
 
   function onDraftInput(event) {
@@ -291,6 +366,9 @@ export function createConversationScreen() {
     scroller.appendChild(statePanel);
     scroller.appendChild(list);
     root.appendChild(scroller);
+    linkPanel = el('div', { class: 'conversation-link', role: 'status', hidden: true });
+    linkShown = '';
+    root.appendChild(linkPanel);
     statusNode = el('div', { class: 'composer-status' });
     root.appendChild(statusNode);
     const textareaId = uniqueId('composer');
@@ -371,6 +449,7 @@ export function createConversationScreen() {
         }
       }
     });
+    updateLink(state);
     if (messages !== lastMessages) {
       lastMessages = messages;
       updateMessages(messages);
@@ -403,6 +482,8 @@ export function createConversationScreen() {
           sending = false;
           attempt = null;
           sendError = null;
+          starting = false;
+          startError = null;
         }
         load = true;
       }

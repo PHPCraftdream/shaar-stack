@@ -19,6 +19,7 @@ const UNREAD_SHOWN_MAX = 99;
 const PATH_KEYS = {
   direct: 'contacts.path.direct',
   standby: 'contacts.path.standby',
+  open: 'chat.path.open',
 };
 
 export function createContactsScreen() {
@@ -107,7 +108,7 @@ export function createContactsScreen() {
     ]);
   }
 
-  /* How the session this side dialed runs; absent without one. */
+  /* How the live session runs; absent without one. */
   function pathMark(path) {
     const key = PATH_KEYS[path];
     if (!key) return null;
@@ -133,6 +134,10 @@ export function createContactsScreen() {
     ]));
     const reached = pathMark(contact.path);
     if (reached) card.appendChild(reached);
+    // Nothing connects until the other person has added this side too.
+    else if (contact.state === 'active') {
+      card.appendChild(el('p', { class: 'hint-text contact-reminder', text: t('chat.both_add') }));
+    }
     card.appendChild(el('div', { class: 'contact-fingerprint' }, [
       el('span', { class: 'field-label', text: t('contacts.fingerprint_label') }),
       monoText('p', contact.fingerprint || '', 'fingerprint'),
