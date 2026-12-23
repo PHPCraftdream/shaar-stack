@@ -466,7 +466,9 @@ What it does with `publish_address`:
 
 - `Off` (the default): the record is unchanged. It carries **neither the mapped external port nor
   any external address**, so a client that only resolves the key learns nothing from the mapping.
-  The forward helps only a peer that reaches the router's external address and port some other way.
+  An admitted peer still learns the public address in the signaling exchange, with the local port:
+  a router that granted that same port and whose external address is the observed one is reached
+  there. Otherwise the forward helps only a peer that learns the address and port some other way.
 - `Plain` or `Encrypted`: the public entry of the record (the DHT-voted public IP with the local
   port) takes the granted external port when the two differ. When the second-NAT mapping succeeds
   with a public address, the outer router's granted address and port are published in place of
