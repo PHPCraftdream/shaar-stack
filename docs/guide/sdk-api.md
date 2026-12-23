@@ -19,7 +19,7 @@ Some dependencies are patched copies that are built under `target/` from pinned 
 
 - A Git clone of this repository (the script below reads `.git`). On Windows set `git config --global core.longpaths true` before cloning: some tracked paths are long.
 - Python 3.11.4 or newer (`tomllib` and safe archive extraction); CI uses 3.11. Use `python3` where `python` is another version.
-- Rust 1.99.1, the toolchain CI uses; the repository has no `rust-toolchain` file, and other versions are not tested: `rustup toolchain install 1.99.1 --profile minimal --component rustfmt,clippy`.
+- Rust 1.99.1, the toolchain CI uses; the repository has no `rust-toolchain` file, and other versions are not tested: `rustup toolchain install 1.99.1 --profile minimal --component rustfmt,clippy`. Installing does not select it: run `rustup override set 1.99.1` in the directory of the workspace you build (for the new consumer, after the recipe has created it), or name it in each command, as in `cargo +1.99.1 build`.
 - A C compiler and linker for your target (some dependencies compile C code). The consumer recipe is tested on the GitHub Ubuntu and Windows runner images.
 - The 16 archives below, downloaded by you into one directory outside the checkout. The script downloads nothing. It finds each file by its pinned SHA-256, but the name must end in `.crate` or `.tar.gz`, so save the two GitHub archives under the names given.
 
@@ -63,6 +63,12 @@ For an application with its own `Cargo.lock` and dependencies. The script only r
    ```
 
    Put the `shaar` line under `[dependencies]` of the crate that uses the SDK, and the `[patch.crates-io]` entries into the workspace root manifest. If another crate than the root uses the SDK, add `--member path/to/its/Cargo.toml` so that the path is relative to it. If the application already has a `[patch.crates-io]` table, merge the entries into it; if it patches one of the same crates itself, the two cannot both apply.
+
+   `fragment` does not print a `tokio` line. The examples of this guide need these features in the crate that uses the SDK (keep the ones you already have; `signal` is for the Server program that stops on Ctrl-C):
+
+   ```toml
+   tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread", "time", "io-util", "signal"] }
+   ```
 2. Move the shared crates to the tested versions:
 
    ```sh
@@ -100,7 +106,35 @@ async fn new_program(dir: PathBuf) -> Result<String, Failure> {
 }
 ```
 
-`Identity::load_or_create` creates the key file on the first start; later starts use `Identity::load`, which never creates one. The key files of the example are **not** encrypted: `shaar::identity::provision::encrypt_key` encrypts one and `Identity::load_with_password` opens it.
+`Identity::load_or_create` creates the key file on the first start; later starts use `Identity::load`, which never creates one. The key files of the example are **not** encrypted: `shaar::identity::provision::encrypt_key` encrypts one and `Identity::load_with_password` opens it. `load` and `load_or_create` on an encrypted file fail with `IdentityError::PasswordRequired` and leave it as it is.
+
+To create or open an encrypted identity key, so that the plain seed is never written to disk (an excerpt, not part of the example). `password` must not be empty: with an empty one the first start takes the password from `SHAAR_KEY_PASSWORD`, the standard input or the terminal instead.
+
+```rust
+use std::error::Error;
+use std::io::ErrorKind;
+use std::path::Path;
+
+use shaar::identity::provision::{PasswordSources, import_key_encrypted};
+use shaar::identity::{Identity, IdentityError};
+
+async fn open_encrypted(path: &Path, password: &str) -> Result<Identity, Box<dyn Error>> {
+    match Identity::is_encrypted(path).await {
+        Ok(true) => {}
+        Ok(false) => return Err("the key file is not encrypted".into()),
+        // The first start: the new key reaches the file only sealed.
+        Err(IdentityError::Io(error)) if error.kind() == ErrorKind::NotFound => {
+            let text = Identity::generate().export_text()?;
+            let sources = PasswordSources::new(Some(password.to_owned()), None);
+            import_key_encrypted(path, &text, sources).await?;
+        }
+        Err(error) => return Err(error.into()),
+    }
+    Ok(Identity::load_with_password(path, password).await?)
+}
+```
+
+The rotation keys `<label>.key` of [step 5](#5-rotate-chosen-contacts) need the same: the example makes them with `load_or_create`, so they are plain. Use this function where `request.expected` is `None`, and `Identity::load_with_password` where it is `Some`, which must never make a key.
 
 ### 2. Share codes and contacts
 
@@ -421,7 +455,9 @@ refused(&bob, directory.target(old)?).await?;
 
 The example shows the Direct shape; the composed shape below has not been run with it.
 
-- Build each Server with `.network(Network::Public)` or `Network::Custom(..)`, without `bind`. It publishes its record under its own key, and a contact dials `PeerTarget::by_key(key)` with no address table (see [Messenger](#messenger-peer)).
+- Build each Server with `.network(Network::Public)` or `Network::Custom(..)`, without `bind`. It publishes its record under its own key, and a contact dials `PeerTarget::by_key(key)` with no address table (see [Messenger](#messenger-peer), which has the whole program shape).
+- Set `.publish_address(..)`: it is `Off` by default, and the record then lacks the NAT-observed public address that a contact on another network dials.
+- `Peer::start` returns before the record is published. `peer.server_control().resume().await?` returns once it is, so call it before you tell a contact to dial.
 - A first dial by key takes a record lookup (at most 30 s) and then waits at most 20 s for a route; set your own timeout for one total bound.
 - Only 16 contacts of an address have a [fallback place](#fallback-places) (hole punching, Yggdrasil standby, relay carrier). Name them with `fallback_priority`, also on every Server built for a new key; the others connect only where the Server is directly reachable.
 - The publish gate of `Rotator::advance` waits until the record of the new key is published, at most 60 s.
@@ -438,7 +474,7 @@ Three things differ from the Direct shape:
 - **`publish_address` is `Off` by default.** The record then lacks the NAT-observed public address, so a Client on another network has no public address to dial directly. `Plain` adds it, readable by anyone who knows the Server's key; `Encrypted` seals the record with an [address key](#encrypted-address-publication-with-an-in-memory-key).
 - **The record is not published yet when `start()` returns.** On a serving Server `control().resume()` returns `Ok` once it is. The first publication may still lack the public address if the DHT has not voted it yet; it is added by the next one.
 
-CI does not compile these two programs, and no CI run executes them on the public network. They need the `tokio` features `macros`, `rt-multi-thread`, `time` and `io-util`, which the [consumer manifest](#appendix-detached-direct-consumer-checkout) enables; put them in `src/bin/server.rs` and `src/bin/client.rs` and start each with `cargo run --bin server` or `cargo run --bin client`. Run the Client once without an argument to get its key, start the Server with that key, then run the Client with the Server's key.
+CI does not compile these two programs, and no CI run executes them on the public network. They need the `tokio` features `macros`, `rt-multi-thread`, `time` and `io-util`, which the [consumer manifest](#appendix-detached-direct-consumer-checkout) enables; the Server program also needs `signal`, which that manifest does not enable, so add it to the `tokio` line. Put the programs in `src/bin/server.rs` and `src/bin/client.rs` and start each with `cargo run --bin server` or `cargo run --bin client`. Run the Client once without an argument to get its key, start the Server with that key, then run the Client with the Server's key.
 
 ```rust
 use std::error::Error;
@@ -470,6 +506,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mut server = server.start().await?;
     server.control().resume().await?; // waits for the record
     println!("published");
+    tokio::signal::ctrl_c().await?; // the `tokio` feature `signal`
+    server.request_stop();
     server.wait().await?;
     Ok(())
 }
@@ -1577,15 +1615,27 @@ it through `Peer::start`, and dial destinations by key alone:
 
 ```rust
 // Excerpt: real signatures; not a compiled example.
+// `bob` and `carol` are the `PeerKey`s of the contacts.
 let server = Server::builder(identity)
-    .allow(AllowList::new([peer_key])?)
+    .allow(AllowList::new([bob, carol])?)
     .network(Network::Public)
+    .publish_address(PublishAddress::Plain) // `Off` by default
     .handler(|peer: PeerKey, stream: ServiceStream| async move { /* serve */ })
     .build()?;
 let mut peer = Peer::start(server).await?;
-let opened = peer.connect(PeerTarget::by_key(peer_key)).await?; // an `OpenedStream`
-let mut stream = opened.into_stream(); // AsyncRead + AsyncWrite
+peer.server_control().resume().await?; // waits for the record
+for contact in [bob, carol] {
+    let limit = Duration::from_secs(60);
+    let opened = tokio::time::timeout(limit, peer.connect(PeerTarget::by_key(contact))).await??;
+    let stream = opened.into_stream(); // AsyncRead + AsyncWrite
+    // use the stream
+}
+tokio::signal::ctrl_c().await?; // the `tokio` feature `signal`
+peer.request_stop();
+peer.wait().await?;
 ```
+
+To share a `Peer` between tasks, put it in an `Arc` (`connect` takes `&self`, `request_stop` and `wait` take `&mut self`): take `peer.server_control()` first, and to stop call `request_stop()` on it, join your tasks, then get the `Peer` back with `Arc::into_inner` and call `wait()`.
 
 Network defaults: bootstrap entries of `network.mainline.bootstrap` may be `host:port`; the composed
 roles resolve host names concurrently at start (at most four at once); the encrypted stage has a

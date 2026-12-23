@@ -14,7 +14,7 @@ Labels: **Verified** = exercised by tests that ran in GitHub CI; **Source** = re
 
 ## The messenger example window
 
-**Unverified**: the window compiles and its parts that need no window are tested in CI (run 51264324376); the window itself has never been opened. It exists only for Windows and needs the Microsoft Edge WebView2 runtime; on other systems the binary says so and exits.
+The window compiles and its parts that need no window are tested in CI (run 51264324376). CI also has a Windows [smoke test](../../crates/shaar/examples/messenger/window-tests/run.mjs), run when a change selects it: it starts the debug window with a fresh state folder, starts without a password, creates one address and waits for its QR picture, checks that the application process owns no TCP or UDP endpoint, closes the window and checks a zero exit code, no reported error or panic, and a non-empty state folder (that step passed in run 51353652204). **Unverified**: everything else in the window. It exists only for Windows and needs the Microsoft Edge WebView2 runtime; on other systems the binary says so and exits.
 
 `cargo run -p shaar-messenger` opens it. The page is embedded in the binary and served by a custom protocol under a strict content policy. Addresses, keys, contacts and message history are kept encrypted in `%LOCALAPPDATA%\shaar\messenger-state` (the web view keeps its profile folder in `%LOCALAPPDATA%\shaar\messenger-web`).
 

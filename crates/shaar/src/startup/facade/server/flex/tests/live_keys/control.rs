@@ -37,6 +37,9 @@ async fn control_request(
     client: &Endpoint,
     request: &Request,
 ) -> Result<Answer, NetworkError> {
+    // A Server holds the slot of an answered connection until it sees it closed, and
+    // closes a contact that comes back sooner for capacity. Wait for the slot here.
+    wait_controls(server.control().cell.allowlist(), 0).await;
     timeout(
         WAIT,
         raw_exchange(
