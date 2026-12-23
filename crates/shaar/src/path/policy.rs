@@ -5,6 +5,7 @@
 //! State is a fixed-size struct. Ordinary retries are bounded by `max_attempts`;
 //! standby maintenance probes wait for the capped cooldown after each failure, and
 //! the ordinary budget refills only after the native path stayed up for `stable_hold`.
+//! The first native link carries payload at once; after a loss a return waits that hold too.
 //! Identical evidence changes nothing, so it can never restart a switching cycle.
 
 use super::model::{
@@ -41,6 +42,8 @@ pub(crate) struct PathPolicy {
     clock: Millis,
     closed: bool,
     native: Link,
+    /// A native link was lost before, so a return from a backup waits `stable_hold`.
+    native_lost: bool,
     /// Enabled backups, in rank order; `None` beyond the registry size.
     backups: [Option<BackupSlot>; MAX_BACKUPS],
     active: Option<PathKind>,
@@ -86,6 +89,7 @@ impl PathPolicy {
             clock: now,
             closed: false,
             native: down,
+            native_lost: false,
             backups,
             active: None,
             attempts_used: 0,
@@ -238,6 +242,7 @@ impl PathPolicy {
             self.in_flight = None;
             self.next_attempt_at = None;
         } else {
+            self.native_lost = true;
             self.schedule_retry(now);
         }
     }
@@ -340,7 +345,7 @@ impl PathPolicy {
     }
 
     /// Choose the payload path with hysteresis: fail over only after the grace,
-    /// return to native only after the hold, and never switch without evidence.
+    /// return to a once lost native only after the hold, and never switch without evidence.
     /// Native always ranks first; among backups the registry rank decides, so a
     /// lower-ranked backup cannot displace a usable higher-ranked one.
     fn select_payload(&mut self, now: Millis) -> Option<Decision> {
@@ -376,7 +381,8 @@ impl PathPolicy {
                 }
             }
             Some(PathKind::Backup(active)) => {
-                let held = now >= self.native.since.saturating_add(self.config.stable_hold);
+                let held = !self.native_lost
+                    || now >= self.native.since.saturating_add(self.config.stable_hold);
                 let simultaneous =
                     self.native.up && best.is_some_and(|slot| slot.link.since == self.native.since);
                 if self.native.up && (held || simultaneous) {
@@ -527,9 +533,22 @@ mod boundary_tests {
         assert!(!policy.attempt_is_in_flight());
         assert_eq!(policy.step(u64::MAX, Event::Tick), Decision::Closed);
 
+        // Only a return after a loss waits the hold.
         let mut held = spent_standby();
         assert_eq!(
-            held.step(u64::MAX - 1, Event::NativeUp { generation: 1 }),
+            held.step(2, Event::NativeUp { generation: 1 }),
+            Decision::Use(PathKind::Native)
+        );
+        assert_eq!(
+            held.step(3, Event::NativeDown { generation: 1 }),
+            Decision::Wait
+        );
+        assert_eq!(
+            held.step(2_003, Event::Tick),
+            Decision::Use(PathKind::Yggdrasil)
+        );
+        assert_eq!(
+            held.step(u64::MAX - 1, Event::NativeUp { generation: 2 }),
             Decision::Wait
         );
         assert_eq!(held.step(u64::MAX, Event::Tick), Decision::Closed);

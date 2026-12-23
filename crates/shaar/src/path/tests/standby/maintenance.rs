@@ -168,16 +168,29 @@ fn backward_observation_time_is_clamped_before_updating_link_evidence() {
         policy.step(10, Event::YggdrasilReady { generation: 1 }),
         Decision::Use(PathKind::Yggdrasil)
     );
+    // A lost link first, so that the next one is held.
     assert_eq!(
-        policy.step(15, Event::NativeUp { generation: 1 }),
+        policy.step(10, Event::NativeUp { generation: 1 }),
+        Decision::Use(PathKind::Native)
+    );
+    assert_eq!(
+        policy.step(10, Event::NativeDown { generation: 1 }),
         Decision::Wait
     );
-    assert_eq!(policy.next_wakeup(), Some(65));
     assert_eq!(
-        policy.step(5, Event::NativeUp { generation: 2 }),
+        policy.step(30, Event::Tick),
+        Decision::Use(PathKind::Yggdrasil)
+    );
+    assert_eq!(
+        policy.step(35, Event::NativeUp { generation: 2 }),
         Decision::Wait
     );
-    assert_eq!(policy.next_wakeup(), Some(65));
+    assert_eq!(policy.next_wakeup(), Some(85));
+    assert_eq!(
+        policy.step(5, Event::NativeUp { generation: 3 }),
+        Decision::Wait
+    );
+    assert_eq!(policy.next_wakeup(), Some(85));
 }
 
 #[test]
@@ -261,17 +274,19 @@ async fn unstable_success_keeps_ygg_and_budget_until_stable_hold_refills() {
         config(),
     );
     assert_eq!(rig.owner.follow().await, Ok(PathKind::Yggdrasil));
-    assert!(cancelled_after(40, rig.owner.follow()).await);
-    assert_eq!(ms(rig.start), 40);
+    // The first native link is used at once, but refills nothing before its hold.
+    assert_eq!(rig.owner.follow().await, Ok(PathKind::Native));
+    assert_eq!(ms(rig.start), 35);
     assert!(rig.owner.native_exhausted());
     assert_eq!(rig.owner.attempts_used(), 3);
-    assert_eq!(kind(rig.owner.route()), Some(PathKind::Yggdrasil));
-    assert!(cancelled_after(20, rig.owner.follow()).await);
+    // Lost at 40: new streams return to Ygg one loss grace later.
+    assert_eq!(rig.owner.follow().await, Ok(PathKind::Yggdrasil));
     assert_eq!(ms(rig.start), 60);
+    assert!(cancelled_after(10, rig.owner.follow()).await);
     assert_eq!(rig.native_dials().last(), Some(&(60, 90)));
     assert!(rig.owner.native_exhausted());
     assert_eq!(kind(rig.owner.route()), Some(PathKind::Yggdrasil));
-    assert!(cancelled_after(69, rig.owner.follow()).await);
+    assert!(cancelled_after(59, rig.owner.follow()).await);
     assert_eq!(ms(rig.start), 129);
     assert!(rig.owner.native_exhausted());
     assert_eq!(rig.owner.attempts_used(), 3);
@@ -300,7 +315,7 @@ async fn stable_recovery_refills_a_later_down_episode_ordinary_budget() {
     );
     assert_eq!(rig.owner.follow().await, Ok(PathKind::Yggdrasil));
     assert_eq!(rig.owner.follow().await, Ok(PathKind::Native));
-    assert_eq!(ms(rig.start), 85);
+    assert_eq!(ms(rig.start), 35);
     assert_eq!(rig.native_dials().len(), 4);
     assert_eq!(rig.owner.follow().await, Ok(PathKind::Yggdrasil));
     assert_eq!(ms(rig.start), 130);

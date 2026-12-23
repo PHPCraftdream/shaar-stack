@@ -51,9 +51,9 @@ async fn a_returned_native_path_releases_the_fallback_and_a_new_loss_dials_it_ag
     );
     assert_eq!(rig.owner.follow().await, Ok(PathKind::Yggdrasil));
     let lease = ygg_lease(rig.owner.route());
-    // Native is up at 5; payload returns to it one hold later.
+    // Native is up at 5; as the first link it carries payload at once.
     assert_eq!(rig.owner.follow().await, Ok(PathKind::Native));
-    assert_eq!(ms(rig.start), 55);
+    assert_eq!(ms(rig.start), 5);
     assert!(cancelled_after(40, rig.owner.follow()).await);
     assert_eq!(log(&rig.fallback).links_dropped, 0, "the lease holds it");
     assert_eq!(Arc::strong_count(&lease), 1, "the owner let go");

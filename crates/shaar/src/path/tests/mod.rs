@@ -214,6 +214,24 @@ mod backup_rank_tests {
         }
     }
 
+    /// A first native link comes and goes before any backup exists. At 2000 the grace is
+    /// over, no path is left and attempt 2 (600 to 3600) is in flight.
+    fn lose_first_link(policy: &mut PathPolicy) {
+        assert_eq!(
+            policy.step(0, Event::NativeUp { generation: 1 }),
+            Decision::Use(PathKind::Native)
+        );
+        assert_eq!(
+            policy.step(0, Event::NativeDown { generation: 1 }),
+            Decision::Wait
+        );
+        assert!(matches!(
+            policy.step(600, Event::Tick),
+            Decision::AttemptNative { attempt: 2, .. }
+        ));
+        assert_eq!(policy.step(2_000, Event::Tick), Decision::NoPath);
+    }
+
     /// Turns red if a stale or repeated backup generation can undo newer facts.
     #[test]
     fn stale_backup_generations_cannot_undo_newer_facts() {
@@ -240,7 +258,7 @@ mod backup_rank_tests {
     /// Turns red if readiness order or a backup could outrank a native path that
     /// became available at the same moment.
     #[test]
-    fn simultaneous_readiness_ranks_native_first_and_hold_applies() {
+    fn simultaneous_readiness_ranks_native_first() {
         let ygg = BackupId::YGGDRASIL;
 
         // Backup evidence first, then native, both at t=0: with identical
@@ -253,7 +271,7 @@ mod backup_rank_tests {
         assert_eq!(
             policy.step(0, Event::NativeUp { generation: 1 }),
             Decision::Use(PathKind::Native),
-            "equal timestamps: native wins at once regardless of arrival order"
+            "the first native link wins at once"
         );
         assert_eq!(policy.active(), Some(PathKind::Native));
 
@@ -267,11 +285,9 @@ mod backup_rank_tests {
         assert_eq!(policy.active(), Some(PathKind::Native));
     }
 
-    /// Turns red if the documented stable hold is broken for a native path that
-    /// recovers after an already-usable backup: the backup's `since` is strictly
-    /// earlier than the native recovery, so the hold applies in full.
+    /// Turns red if the first native link waits for a ready backup's sake.
     #[test]
-    fn native_recovering_after_an_earlier_backup_waits_out_the_stable_hold() {
+    fn the_first_native_link_takes_over_from_a_ready_backup_at_once() {
         let ygg = BackupId::YGGDRASIL;
         let mut policy = multi_backup(Mode::Standby);
         assert_eq!(
@@ -280,15 +296,47 @@ mod backup_rank_tests {
         );
         assert_eq!(
             policy.step(100, Event::NativeUp { generation: 1 }),
-            Decision::Wait,
-            "the backup has been usable strictly longer: the stable hold applies"
-        );
-        assert_eq!(policy.step(5_099, Event::Tick), Decision::Wait);
-        assert_eq!(
-            policy.step(5_100, Event::Tick),
             Decision::Use(PathKind::Native)
         );
         assert_eq!(policy.active(), Some(PathKind::Native));
+    }
+
+    /// Turns red if a native path that was lost returns before the full stable hold.
+    #[test]
+    fn native_returning_after_a_loss_waits_out_the_stable_hold() {
+        let ygg = BackupId::YGGDRASIL;
+        let mut policy = multi_backup(Mode::Standby);
+        assert_eq!(
+            policy.step(0, ready(ygg, 1)),
+            Decision::Use(PathKind::Backup(ygg))
+        );
+        assert_eq!(
+            policy.step(100, Event::NativeUp { generation: 1 }),
+            Decision::Use(PathKind::Native)
+        );
+        // The link dies early: new streams leave it after the loss grace.
+        assert_eq!(
+            policy.step(200, Event::NativeDown { generation: 1 }),
+            Decision::Wait
+        );
+        assert!(matches!(
+            policy.step(700, Event::Tick),
+            Decision::AttemptNative { attempt: 2, .. }
+        ));
+        assert_eq!(policy.step(2_199, Event::Tick), Decision::Wait);
+        assert_eq!(
+            policy.step(2_200, Event::Tick),
+            Decision::Use(PathKind::Backup(ygg))
+        );
+        assert_eq!(
+            policy.step(2_300, Event::NativeUp { generation: 2 }),
+            Decision::Wait
+        );
+        assert_eq!(policy.step(7_299, Event::Tick), Decision::Wait);
+        assert_eq!(
+            policy.step(7_300, Event::Tick),
+            Decision::Use(PathKind::Native)
+        );
     }
 
     /// Turns red if a lower-ranked backup can displace a usable Yggdrasil path.
@@ -447,23 +495,24 @@ mod backup_rank_tests {
         let ygg = BackupId::YGGDRASIL;
         let relay = BackupId::RELAY;
         let mut policy = multi_backup(Mode::Standby);
+        lose_first_link(&mut policy);
         assert_eq!(
-            policy.step(0, ready(relay, 1)),
+            policy.step(2_000, ready(relay, 1)),
             Decision::Use(PathKind::Backup(relay))
         );
         assert_eq!(
-            policy.step(100, Event::NativeUp { generation: 1 }),
+            policy.step(2_100, Event::NativeUp { generation: 2 }),
             Decision::Wait
         );
         assert_eq!(policy.active(), Some(PathKind::Backup(relay)));
         assert_eq!(
-            policy.step(150, ready(ygg, 1)),
+            policy.step(2_150, ready(ygg, 1)),
             Decision::Use(PathKind::Yggdrasil)
         );
         assert_eq!(policy.active(), Some(PathKind::Yggdrasil));
-        assert_eq!(policy.step(5_099, Event::Tick), Decision::Wait);
+        assert_eq!(policy.step(7_099, Event::Tick), Decision::Wait);
         assert_eq!(
-            policy.step(5_100, Event::Tick),
+            policy.step(7_100, Event::Tick),
             Decision::Use(PathKind::Native)
         );
         assert_eq!(policy.active(), Some(PathKind::Native));
@@ -475,26 +524,27 @@ mod backup_rank_tests {
         let relay = BackupId::RELAY;
         for ygg_first in [true, false] {
             let mut policy = multi_backup(Mode::Standby);
+            lose_first_link(&mut policy);
             assert_eq!(
-                policy.step(0, ready(relay, 1)),
+                policy.step(2_000, ready(relay, 1)),
                 Decision::Use(PathKind::Backup(relay))
             );
             if ygg_first {
                 assert_eq!(
-                    policy.step(100, ready(ygg, 1)),
+                    policy.step(2_100, ready(ygg, 1)),
                     Decision::Use(PathKind::Yggdrasil)
                 );
                 assert_eq!(
-                    policy.step(100, Event::NativeUp { generation: 1 }),
+                    policy.step(2_100, Event::NativeUp { generation: 2 }),
                     Decision::Use(PathKind::Native)
                 );
             } else {
                 assert_eq!(
-                    policy.step(100, Event::NativeUp { generation: 1 }),
+                    policy.step(2_100, Event::NativeUp { generation: 2 }),
                     Decision::Wait
                 );
                 assert_eq!(
-                    policy.step(100, ready(ygg, 1)),
+                    policy.step(2_100, ready(ygg, 1)),
                     Decision::Use(PathKind::Native)
                 );
             }
@@ -507,46 +557,22 @@ mod backup_rank_tests {
         let ygg = BackupId::YGGDRASIL;
         let relay = BackupId::RELAY;
         let mut policy = multi_backup(Mode::Standby);
+        lose_first_link(&mut policy);
         assert_eq!(
-            policy.step(0, ready(relay, 1)),
+            policy.step(2_000, ready(relay, 1)),
             Decision::Use(PathKind::Backup(relay))
         );
         assert_eq!(
-            policy.step(100, ready(ygg, 1)),
+            policy.step(2_100, ready(ygg, 1)),
             Decision::Use(PathKind::Backup(ygg))
         );
         assert_eq!(
-            policy.step(200, Event::NativeUp { generation: 1 }),
+            policy.step(2_200, Event::NativeUp { generation: 2 }),
             Decision::Wait
         );
-        assert_eq!(policy.step(5_199, Event::Tick), Decision::Wait);
+        assert_eq!(policy.step(7_199, Event::Tick), Decision::Wait);
         assert_eq!(
-            policy.step(5_200, Event::Tick),
-            Decision::Use(PathKind::Native)
-        );
-        assert_eq!(policy.active(), Some(PathKind::Native));
-    }
-
-    #[test]
-    fn higher_ranked_backup_takes_relay_while_native_down_then_native_holds() {
-        let ygg = BackupId::YGGDRASIL;
-        let relay = BackupId::RELAY;
-        let mut policy = multi_backup(Mode::Standby);
-        assert_eq!(
-            policy.step(0, ready(relay, 1)),
-            Decision::Use(PathKind::Backup(relay))
-        );
-        assert_eq!(
-            policy.step(100, ready(ygg, 1)),
-            Decision::Use(PathKind::Backup(ygg))
-        );
-        assert_eq!(
-            policy.step(200, Event::NativeUp { generation: 1 }),
-            Decision::Wait
-        );
-        assert_eq!(policy.step(5_199, Event::Tick), Decision::Wait);
-        assert_eq!(
-            policy.step(5_200, Event::Tick),
+            policy.step(7_200, Event::Tick),
             Decision::Use(PathKind::Native)
         );
         assert_eq!(policy.active(), Some(PathKind::Native));

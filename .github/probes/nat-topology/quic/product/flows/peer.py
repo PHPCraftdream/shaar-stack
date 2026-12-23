@@ -38,7 +38,7 @@ NATIVE_ROUTE = contract.ROUTE_LINE.encode("ascii")
 BURST = b"shaar: server punch candidates="
 # Product counters that stay zero while UDP is blocked.
 CROSSED = ("peer_sent", "peer_recv", "native_out")
-# Both punch lines under the block; the native route after the lift; more than the 5 s stable hold of the path policy.
+# Both punch lines under the block; the native route after the lift; a settle before the second dial.
 ATTEMPT_SECONDS, NATIVE_SECONDS, HOLD_SECONDS = 20, 45, 7
 
 

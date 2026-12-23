@@ -238,8 +238,8 @@ pub struct PolicyConfig {
     pub backoff_cap: Millis,
     /// Ordinary attempts before the finite burst budget is spent.
     pub max_attempts: u32,
-    /// How long the native path must stay up before payload returns to it and
-    /// the attempt budget is refilled.
+    /// How long the native path must stay up before the attempt budget is refilled
+    /// and, once a native link was lost, before payload returns to it.
     pub stable_hold: Millis,
 }
 

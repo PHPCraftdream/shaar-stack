@@ -54,7 +54,7 @@ const RESTORE_TRANSIT: u8 = 0x68;
 const STANDBY_BUDGET: Duration = Duration::from_secs(60);
 
 /// The default-policy bound includes six 3 s attempts, their 0.5+1+2+4+4 s
-/// backoffs, one 4 s cooldown, one 3 s renewed dial, and the 5 s stable hold.
+/// backoffs, one 4 s cooldown and one 3 s renewed dial.
 fn task32_policy_bound() -> Duration {
     let policy = PolicyConfig::default();
     let attempts = policy
@@ -70,8 +70,7 @@ fn task32_policy_bound() -> Duration {
         attempts
             .saturating_add(backoffs)
             .saturating_add(policy.backoff_cap)
-            .saturating_add(policy.attempt_timeout)
-            .saturating_add(policy.stable_hold),
+            .saturating_add(policy.attempt_timeout),
     )
 }
 
@@ -560,18 +559,18 @@ async fn idle_policy_progress_restores_native_without_disturbing_active_streams(
         } = accepted else { unreachable!("accepted predicate selected an owner success"); };
         assert!(accepted_ms >= exhaustion_ms, "native success is after ordinary exhaustion");
 
-        eprintln!("Task32 phase: genuine renewed native dial accepted at {accepted_ms} ms; stable hold");
+        eprintln!("Task32 phase: genuine renewed native dial accepted at {accepted_ms} ms; route selection");
         let native_route_pred = |event: &RoleEvent| matches!(event, RoleEvent::NativeRouteActive(_));
         let native_route = tokio::time::timeout_at(outer_deadline, async {
             tokio::select! {
-                result = &mut server => panic!("Task32 server ended during stable hold: {result:?}"),
-                result = &mut client => panic!("Task32 client ended during stable hold: {result:?}"),
-                _ = &mut record => panic!("signed record responder ended during stable hold"),
+                result = &mut server => panic!("Task32 server ended during route selection: {result:?}"),
+                result = &mut client => panic!("Task32 client ended during route selection: {result:?}"),
+                _ = &mut record => panic!("signed record responder ended during route selection"),
                 event = client_log.wait(&native_route_pred) => event,
             }
         })
         .await
-        .expect("native route selection follows stable hold within derived bound");
+        .expect("native route selection within derived bound");
         let RoleEvent::NativeRouteActive(route_at) = native_route else {
             unreachable!("native route predicate selected native route event");
         };
@@ -594,10 +593,10 @@ async fn idle_policy_progress_restores_native_without_disturbing_active_streams(
         assert!(stable_accepted_at >= accepted_at);
         let held_ms = u64::try_from(route_at.saturating_duration_since(stable_accepted_at).as_millis())
             .unwrap_or(u64::MAX);
+        // No native link was lost before this one, so no hold applies.
         assert!(
-            held_ms >= policy.stable_hold.saturating_sub(1),
-            "native active after {held_ms} ms; stable_hold={} ms",
-            policy.stable_hold
+            held_ms < policy.stable_hold,
+            "first native link active only after {held_ms} ms"
         );
         assert!(route_at > exhaustion_at, "native selection follows real exhaustion");
 
