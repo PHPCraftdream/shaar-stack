@@ -45,7 +45,7 @@ const RESTORE_TRANSIT: u8 = 0x68;
 
 /// Whole-body bound for this case. Policy math: the client burns TWO native
 /// attempts against the silent bootstrap (`max_attempts: 2`), each eating the
-/// full 5s per-resolve Mainline budget (`dialers::RESOLVE_BUDGET`) inside the
+/// full 5s per-resolve Mainline budget (`dialers::resolve::RESOLVE_BUDGET`) inside the
 /// 15s `attempt_timeout`, plus the 20ms backoff between them, before the
 /// standby Ygg dial — so ~10s of resolve timeouts alone, then the fallback
 /// dial, the payload round trip and two joined shutdowns. The shared 30s

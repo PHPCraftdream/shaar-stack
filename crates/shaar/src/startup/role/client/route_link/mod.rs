@@ -1,5 +1,5 @@
 //! The type-erased route handle and standby owner seam of the retained client role, the
-//! native socket seam, the punch phase and the fallback dialers (moved out of `dialers.rs`,
+//! native socket seam, the punch phase and the fallback dialers (moved out of the `dialers` module,
 //! which holds the native dial sequence). What a lane knows and asks of its lookups is in
 //! `lane`.
 
