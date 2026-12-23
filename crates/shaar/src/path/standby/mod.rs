@@ -166,7 +166,8 @@ where
 
     /// In `Mode::Standby` the fallback is not dialed with the first native attempt: its dial
     /// starts when an attempt has failed or the native link was lost, and the owner releases
-    /// it once the native path carries payload again. Consumers' leases are not revoked.
+    /// it once the native path carries payload and has stayed up for `stable_hold`.
+    /// Consumers' leases are not revoked.
     pub(crate) fn on_demand(mut self) -> Self {
         self.on_demand = true;
         self

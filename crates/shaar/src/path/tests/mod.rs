@@ -339,6 +339,49 @@ mod backup_rank_tests {
         );
     }
 
+    /// Turns red if a refilled budget makes the policy forget the earlier losses.
+    #[test]
+    fn a_loss_after_a_refill_still_holds_the_return() {
+        let ygg = BackupId::YGGDRASIL;
+        let mut policy = multi_backup(Mode::Standby);
+        assert_eq!(
+            policy.step(0, ready(ygg, 1)),
+            Decision::Use(PathKind::Backup(ygg))
+        );
+        assert_eq!(
+            policy.step(100, Event::NativeUp { generation: 1 }),
+            Decision::Use(PathKind::Native)
+        );
+        assert_eq!(
+            policy.step(200, Event::NativeDown { generation: 1 }),
+            Decision::Wait
+        );
+        // Back inside the grace: native never stopped being the active path.
+        assert_eq!(
+            policy.step(300, Event::NativeUp { generation: 2 }),
+            Decision::Wait
+        );
+        assert_eq!(policy.step(5_300, Event::Tick), Decision::Wait);
+        assert_eq!(policy.attempts_used(), 0, "the budget refilled");
+        assert!(matches!(
+            policy.step(6_000, Event::NativeDown { generation: 2 }),
+            Decision::AttemptNative { attempt: 2, .. }
+        ));
+        assert_eq!(
+            policy.step(8_000, Event::Tick),
+            Decision::Use(PathKind::Backup(ygg))
+        );
+        assert_eq!(
+            policy.step(8_100, Event::NativeUp { generation: 3 }),
+            Decision::Wait
+        );
+        assert_eq!(policy.step(13_099, Event::Tick), Decision::Wait);
+        assert_eq!(
+            policy.step(13_100, Event::Tick),
+            Decision::Use(PathKind::Native)
+        );
+    }
+
     /// Turns red if a lower-ranked backup can displace a usable Yggdrasil path.
     #[test]
     fn a_lower_ranked_backup_cannot_displace_a_usable_yggdrasil_path() {

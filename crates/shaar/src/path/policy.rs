@@ -5,7 +5,8 @@
 //! State is a fixed-size struct. Ordinary retries are bounded by `max_attempts`;
 //! standby maintenance probes wait for the capped cooldown after each failure, and
 //! the ordinary budget refills only after the native path stayed up for `stable_hold`.
-//! The first native link carries payload at once; after a loss a return waits that hold too.
+//! Once a native link was lost, taking payload back from a usable backup waits that hold too.
+//! Native still takes it at once within the loss grace, with no active path or a dead backup.
 //! Identical evidence changes nothing, so it can never restart a switching cycle.
 
 use super::model::{
@@ -42,7 +43,7 @@ pub(crate) struct PathPolicy {
     clock: Millis,
     closed: bool,
     native: Link,
-    /// A native link was lost before, so a return from a backup waits `stable_hold`.
+    /// A native link was lost before: taking over from a usable backup waits `stable_hold`.
     native_lost: bool,
     /// Enabled backups, in rank order; `None` beyond the registry size.
     backups: [Option<BackupSlot>; MAX_BACKUPS],
@@ -151,6 +152,12 @@ impl PathPolicy {
             Event::Tick => {}
         }
         self.decide(now)
+    }
+
+    /// Whether the native link has stayed up for `stable_hold`, as of the last step.
+    pub(crate) fn native_stable(&self) -> bool {
+        let held_from = self.native.since.saturating_add(self.config.stable_hold);
+        self.native.up && self.clock >= held_from
     }
 
     /// The earliest time at which stepping with `Tick` would change something.
@@ -345,7 +352,8 @@ impl PathPolicy {
     }
 
     /// Choose the payload path with hysteresis: fail over only after the grace,
-    /// return to a once lost native only after the hold, and never switch without evidence.
+    /// leave a usable backup for a once lost native only after the hold, and never switch
+    /// without evidence.
     /// Native always ranks first; among backups the registry rank decides, so a
     /// lower-ranked backup cannot displace a usable higher-ranked one.
     fn select_payload(&mut self, now: Millis) -> Option<Decision> {
