@@ -215,9 +215,12 @@ impl<G: Ground> SprayDial<G> {
         Self::bounded(ground, bounds)
     }
 
-    /// The trial of an attached lane.
+    /// The trial of an attached lane, for a new dialer of its claim.
     pub(in crate::startup::role) fn for_lane(ground: G, offers: LaneOffers) -> Self {
-        Self::bounded(ground, Bounds::Lane(offers))
+        let mut dial = Self::bounded(ground, Bounds::Lane(offers));
+        // What a trial reported to an earlier dialer of the claim is not this one's.
+        dial.forget_denials();
+        dial
     }
 
     fn bounded(ground: G, bounds: Bounds) -> Self {
@@ -272,6 +275,14 @@ impl<G: Ground> SprayDial<G> {
             Bounds::Own { .. } => self.denial.clone(),
             Bounds::Lane(lane) => lane.trials.denial(),
         }
+    }
+
+    /// Drops the denials that nobody read, with the ended sessions that wait; an open one is
+    /// kept for the next dial. For a new dialer and for the end of a held link: what was
+    /// reported before says nothing about the next dial.
+    pub(in crate::startup::role) fn forget_denials(&mut self) {
+        self.held = self.take_session();
+        self.denial().take();
     }
 
     /// The session of a hit that is still open, taken from the mailbox (leaf BDAY-2c-3). A session

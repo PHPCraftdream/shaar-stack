@@ -440,6 +440,7 @@ async fn a_resume_of_a_key_that_is_not_allowed_is_refused_with_access_denied() {
             Err(token) => assert_eq!(token, "access-denied"),
         }
     })
+    .await
     .expect("access denied deadline");
 }
 

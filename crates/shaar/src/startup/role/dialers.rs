@@ -626,6 +626,8 @@ impl<P: NativePort> Dialer for NativeDialer<P> {
     /// backoff. cancel-safe: yes — the session and the lane's mark change only as this resolves.
     async fn ready(&mut self) {
         woken(self.spray.as_mut(), self.lane.as_mut()).await;
+        // A denial is read as it wakes the owner: no link of this dialer is held now.
+        self.denied();
     }
 
     /// Observes payload-path loss even while signaling keeps the connection alive.
@@ -636,6 +638,9 @@ impl<P: NativePort> Dialer for NativeDialer<P> {
         // no longer name it (leaf RESUME-2).
         let kept = link.hit_resume();
         link.native_lost().await;
+        if let Some(spray) = &mut self.spray {
+            spray.forget_denials();
+        }
         if link.is_denied() {
             self.denial.note(NetworkError::AccessDenied);
         }
