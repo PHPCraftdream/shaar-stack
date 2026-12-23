@@ -18,11 +18,15 @@ use crate::startup::resources::SharedResourcesStart;
 use crate::startup::role::dialers::NativeDialer;
 
 use super::DialLink;
+use crate::network::signaling::punch::{PunchLink, UNHEARD_BUDGET};
 use crate::startup::role::{RoleEvent, RoleEventLog};
 
 impl NativeDialer {
     fn with_test_punch_channel(mut self, channel: PunchChannel) -> Self {
         self.punch = Some(DialLink::Own(channel));
+        // The dialer's link passes on what the channel asks for before its first datagram.
+        let asked = self.punch.as_ref().map(PunchLink::exchange_budget);
+        assert_eq!(asked, Some(UNHEARD_BUDGET));
         self
     }
 }
