@@ -5,7 +5,7 @@
 //! contacts of the address for the page.
 
 use super::{chat_of, named};
-use crate::bridge::{self, ErrorCode, MessageDirection};
+use crate::bridge::{self, MessageDirection};
 use crate::core::contacts::{ContactId, TrustState};
 use crate::core::proto::{ConversationError, DEDUP_WINDOW, MessageId, TextMessage};
 use crate::runtime::data::{Clock, DeliveryState, Record};
