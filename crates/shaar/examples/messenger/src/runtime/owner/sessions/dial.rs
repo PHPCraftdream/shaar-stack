@@ -18,7 +18,7 @@
 //! when it notices; waiting texts are retried; opening the conversation or sending dials;
 //! and so does an address that comes up.
 //!
-//! A quiet session stays: the SDK's transport pings each path every 2 seconds and gives a
+//! A quiet session stays: the SDK's transport pings each path every 1.5 seconds and gives a
 //! connection up only after 5 seconds without an answer. So a session ends when its peer or
 //! the path is gone, not for being idle, and quiet contacts are not dialed again and again.
 //!

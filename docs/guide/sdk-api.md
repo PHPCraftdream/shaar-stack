@@ -1811,7 +1811,7 @@ The bounds an embedding program can meet, in this one table. "Setting" names wha
 | Live sessions of one Client endpoint | 1 | — | a composed Client's native and standby sessions are on two endpoints |
 | Streams per session, and handler calls of a session at once | 16 | — | refused, no queue |
 | QUIC windows | receive 256 KiB per stream and 1 MiB per connection; send 1 MiB | — | backpressure |
-| Native idle timeout; keepalive; handshake; stream setup | 5 s; 2 s; 10 s; 10 s | — | the session or the open fails |
+| Native idle timeout; keepalive; handshake; stream setup | 5 s; 1.5 s; 10 s; 10 s | — | the session or the open fails |
 | Control connections | 4 per Server, 1 per contact | — | closed for capacity; a Client asks up to 4 times |
 | Queued opens of one `Peer` lane | 8 | — | the open waits |
 | Held sessions of one by-key lane | 2, the standby included | — | the oldest is given up and its streams are cut |

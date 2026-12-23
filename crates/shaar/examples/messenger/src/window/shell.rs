@@ -53,7 +53,10 @@ impl Drop for EndNotice {
 const TEST_ARGUMENTS: &str = "SHAAR_WINDOW_TEST_ARGUMENTS";
 /// What the library passes when the application names no argument of its own.
 #[cfg(debug_assertions)]
-const BROWSER_DEFAULTS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection";
+const BROWSER_DEFAULTS: &str = concat!(
+    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection",
+    " --autoplay-policy=no-user-gesture-required",
+);
 
 /// Opens the window and returns once it is closed and the runtime is shut down.
 pub fn run() -> Result<(), &'static str> {
