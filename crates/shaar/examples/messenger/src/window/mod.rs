@@ -106,11 +106,35 @@ pub fn picked(choice: io::Result<Option<PathBuf>>) -> Option<Box<dyn Read + Send
 
 /// Opens a file of a disk; the dialog also takes the name of a device or a pipe.
 fn regular_file(path: &Path) -> io::Result<File> {
+    // Before the open: a device or a pipe may pass as a file once it is open.
+    #[cfg(windows)]
+    if names_a_device(path)? {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
     let file = File::open(path)?;
     if !file.metadata()?.is_file() {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     Ok(file)
+}
+
+/// Whether `path` names a device or a pipe, also by a reserved name such as `NUL`.
+#[cfg(windows)]
+fn names_a_device(path: &Path) -> io::Result<bool> {
+    use std::path::{Component, Prefix};
+
+    // The full path of a reserved name starts with `\\.\`.
+    let full = std::path::absolute(path)?;
+    let Some(Component::Prefix(prefix)) = full.components().next() else {
+        return Ok(false);
+    };
+    Ok(match prefix.kind() {
+        Prefix::DeviceNS(_) | Prefix::Verbatim(_) => true,
+        Prefix::UNC(_, share) | Prefix::VerbatimUNC(_, share) => {
+            share.eq_ignore_ascii_case("pipe") || share.eq_ignore_ascii_case("mailslot")
+        }
+        _ => false,
+    })
 }
 
 struct Unreadable;

@@ -314,3 +314,30 @@ fn a_dialog_answer_is_nothing_the_file_or_a_reader_that_fails() {
         assert!(read(choice).expect("not a cancel").is_err());
     }
 }
+
+#[cfg(windows)]
+#[test]
+fn a_device_or_a_pipe_is_refused_before_it_is_opened() {
+    let devices = [
+        r"\\.\NUL",
+        "NUL",
+        "//./COM1",
+        r"\\.\pipe\shaar",
+        r"\\?\pipe\shaar",
+        r"\\localhost\pipe\shaar",
+    ];
+    for name in devices {
+        assert!(
+            super::names_a_device(Path::new(name)).expect(name),
+            "{name}"
+        );
+        let mut file = picked(Ok(Some(PathBuf::from(name)))).expect("not a cancel");
+        assert!(file.read(&mut [0]).is_err(), "{name}");
+    }
+    for name in [r"C:\a.png", r"\\?\C:\a.png", r"\\host\share\a.png", "a.png"] {
+        assert!(
+            !super::names_a_device(Path::new(name)).expect(name),
+            "{name}"
+        );
+    }
+}

@@ -71,3 +71,50 @@ pub(super) fn open_picture(owner: isize) -> io::Result<Option<PathBuf>> {
     // SAFETY: takes nothing; read on the same thread right after the failed call.
     no_file(unsafe { CommDlgExtendedError() })
 }
+
+#[cfg(test)]
+mod tests {
+    use std::ptr;
+    use std::thread;
+
+    use windows_sys::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+
+    use super::Apartment;
+
+    /// Joins the multithreaded apartment; zero means the thread held no apartment before.
+    fn join_multithreaded() -> i32 {
+        // SAFETY: the reserved pointer is null and the flag is a documented one; each caller
+        // undoes a success on the same thread.
+        unsafe { CoInitializeEx(ptr::null(), COINIT_MULTITHREADED as u32) }
+    }
+
+    fn leave() {
+        // SAFETY: called once after a successful `join_multithreaded` on this thread.
+        unsafe { CoUninitialize() }
+    }
+
+    #[test]
+    fn nested_entries_are_all_undone_by_their_drops() {
+        let case = thread::spawn(|| {
+            let outer = Apartment::enter().expect("first entry");
+            let inner = Apartment::enter().expect("nested entry");
+            drop(inner);
+            assert!(join_multithreaded() < 0, "the outer entry is still held");
+            drop(outer);
+            assert_eq!(join_multithreaded(), 0, "no entry is left");
+            leave();
+        });
+        case.join().expect("case");
+    }
+
+    #[test]
+    fn a_multithreaded_thread_is_refused_and_left_as_it_was() {
+        let case = thread::spawn(|| {
+            assert_eq!(join_multithreaded(), 0);
+            assert!(Apartment::enter().is_err());
+            leave();
+            drop(Apartment::enter().expect("free again"));
+        });
+        case.join().expect("case");
+    }
+}

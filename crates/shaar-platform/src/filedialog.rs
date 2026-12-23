@@ -6,7 +6,7 @@
 use std::io;
 use std::path::PathBuf;
 
-#[cfg(all(windows, feature = "file-dialog"))]
+#[cfg(all(windows, any(test, feature = "file-dialog")))]
 #[allow(unsafe_code)]
 mod windows_ffi;
 
@@ -19,11 +19,11 @@ mod windows_ffi;
 /// [`io::ErrorKind::Unsupported`] where there is no dialog, [`io::ErrorKind::InvalidData`] for
 /// a path longer than any Windows path, [`io::ErrorKind::Other`] when the system refuses.
 pub fn open_picture(owner: isize) -> io::Result<Option<PathBuf>> {
-    #[cfg(all(windows, feature = "file-dialog"))]
+    #[cfg(all(windows, any(test, feature = "file-dialog")))]
     {
         windows_ffi::open_picture(owner)
     }
-    #[cfg(not(all(windows, feature = "file-dialog")))]
+    #[cfg(not(all(windows, any(test, feature = "file-dialog"))))]
     {
         let _ = owner;
         Err(io::Error::new(
