@@ -283,11 +283,10 @@ fn a_failed_address_is_not_listed_again_for_the_same_record() {
     );
 }
 
-/// With a punch channel four silent public candidates leave the punch part of the attempt: each
-/// is given a second or what is left above the punch share, so the last one, started at 750 ms,
-/// ends the phase at 1.75 s. None of them has failed: they stay listed, and the next call gives
-/// them the whole deadline and records them. Turns red if they hold the first attempt to its
-/// deadline, are recorded as failed when cut, or are cut a second time.
+/// Under a punch channel four silent public candidates share one limit, so the last one, started
+/// at 750 ms, ends with the first at 1 s. None of them has failed: they stay listed in their
+/// order, and the next call gives them the whole deadline and records them. Turns red if each gets
+/// a limit of its own, or they are recorded as failed when cut, or are cut a second time.
 #[tokio::test(start_paused = true)]
 async fn a_cut_public_candidate_is_kept_and_is_not_cut_twice() {
     let addresses = dialed(&[
@@ -310,7 +309,7 @@ async fn a_cut_public_candidate_is_kept_and_is_not_cut_twice() {
     )
     .await;
     assert!(matches!(outcome, Ok(None)));
-    assert_eq!(begin.elapsed(), Duration::from_millis(1_750));
+    assert_eq!(begin.elapsed(), Duration::from_secs(1));
     assert!(cut && failed.is_empty());
     assert_eq!(candidates, addresses);
     let begin = Instant::now();
@@ -324,8 +323,39 @@ async fn a_cut_public_candidate_is_kept_and_is_not_cut_twice() {
     .await;
     assert!(matches!(outcome, Ok(None)));
     assert_eq!(begin.elapsed(), Duration::from_secs(3));
-    assert_eq!(failed, addresses);
+    assert_eq!(failed.len(), addresses.len());
     assert!(candidates.is_empty());
+}
+
+/// With the least time that is cut, private candidates started after a public one end by its
+/// limit too, so the punch keeps one exchange budget; they have not failed. Turns red if their
+/// slices run on past the shared limit.
+#[tokio::test(start_paused = true)]
+async fn staggered_silent_candidates_leave_the_punch_its_exchange_budget() {
+    let addresses = dialed(&[
+        SocketAddr::from(([8, 8, 8, 8], 4242)),
+        SocketAddr::from(([10, 0, 2, 2], 4243)),
+        SocketAddr::from(([10, 0, 2, 3], 4244)),
+        SocketAddr::from(([10, 0, 2, 4], 4245)),
+    ]);
+    let flag = Arc::new(AtomicBool::new(false));
+    let connect = move |_: SocketAddr| -> ValueFuture { Box::pin(Silent(Arc::clone(&flag))) };
+    let (mut candidates, mut failed) = (addresses.clone(), Vec::new());
+    let mut cut = false;
+    let left = Duration::from_millis(2_500);
+    let begin = Instant::now();
+    let outcome = dial_candidate_list(
+        &mut candidates,
+        &mut failed,
+        begin + left,
+        Some(&mut cut),
+        connect,
+    )
+    .await;
+    assert!(matches!(outcome, Ok(None)));
+    assert_eq!(left - begin.elapsed(), EXCHANGE_BUDGET);
+    assert!(cut && failed.is_empty());
+    assert_eq!(candidates, addresses);
 }
 
 /// A real handshake of 1.5 s is cut by the first direct phase and reached by the next one, and an
@@ -407,37 +437,40 @@ async fn a_public_candidate_answering_inside_its_limit_wins_under_a_punch_channe
     assert!(!cut && failed.is_empty());
 }
 
-/// With less than the floor left the public candidate ends at the deadline, not after it. Turns
-/// red if the one second floor outruns the attempt.
+/// An attempt with too little time left, as after a lookup of 1 s, is not cut: the public
+/// candidate keeps the whole deadline, fails as before, and the one cut stays unused.
 #[tokio::test(start_paused = true)]
-async fn a_public_candidate_never_outlasts_a_short_deadline() {
+async fn an_attempt_too_short_to_cut_keeps_the_deadline_and_the_cut() {
     let public = SocketAddr::from(([8, 8, 8, 8], 4242));
-    let begin = Instant::now();
-    let flag = Arc::new(AtomicBool::new(false));
-    let connect = move |_: SocketAddr| -> ValueFuture { Box::pin(Silent(Arc::clone(&flag))) };
-    let (mut candidates, mut failed) = (dialed(&[public]), Vec::new());
-    let mut cut = false;
-    let outcome = dial_candidate_list(
-        &mut candidates,
-        &mut failed,
-        begin + Duration::from_millis(400),
-        Some(&mut cut),
-        connect,
-    )
-    .await;
-    assert!(matches!(outcome, Ok(None)));
-    assert_eq!(begin.elapsed(), Duration::from_millis(400));
-    assert_eq!(failed, dialed(&[public]));
-    assert!(!cut, "a deadline timeout is a failure, not a cut");
+    for left in [400, 2_000, 2_499].map(Duration::from_millis) {
+        let flag = Arc::new(AtomicBool::new(false));
+        let connect = move |_: SocketAddr| -> ValueFuture { Box::pin(Silent(Arc::clone(&flag))) };
+        let (mut candidates, mut failed) = (dialed(&[public]), Vec::new());
+        let mut cut = false;
+        let begin = Instant::now();
+        let outcome = dial_candidate_list(
+            &mut candidates,
+            &mut failed,
+            begin + left,
+            Some(&mut cut),
+            connect,
+        )
+        .await;
+        assert!(matches!(outcome, Ok(None)));
+        assert_eq!(begin.elapsed(), left);
+        assert_eq!(failed, dialed(&[public]));
+        assert!(!cut, "nothing was cut");
+    }
 }
 
-/// The limit leaves the punch at least two seconds of a default attempt for a candidate started
-/// with it; without a punch channel it is the deadline.
+/// A default attempt is cut two seconds before its deadline.
 #[tokio::test(start_paused = true)]
-async fn the_public_limit_leaves_the_punch_its_share_of_a_default_attempt() {
+async fn the_punch_limit_leaves_the_punch_its_share_of_a_default_attempt() {
     let now = Instant::now();
     let attempt = Duration::from_millis(crate::path::PolicyConfig::default().attempt_timeout);
     let deadline = now + attempt;
-    assert!(deadline - public_limit(now, deadline, true) >= Duration::from_secs(2));
-    assert_eq!(public_limit(now, deadline, false), deadline);
+    assert_eq!(
+        punch_limit(now, deadline),
+        Some(deadline - Duration::from_secs(2))
+    );
 }

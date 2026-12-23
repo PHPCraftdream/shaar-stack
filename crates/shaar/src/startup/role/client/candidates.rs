@@ -7,11 +7,13 @@
 //! one the whole attempt deadline, so a record of N silent candidates costs one attempt and not N
 //! of them (runs 36 to 55 of item 62 spent 7 to 14 s on that before the first punch round).
 //!
-//! With a punch channel a public candidate is cut earlier ([`public_limit`]), so that the punch
-//! runs in the same attempt, at the price of one more direct attempt for a silent address. This
-//! happens once per link episode. A cut address has not failed: it
-//! stays in the list, and from then until the link is lost public candidates keep the whole
-//! deadline again. The rule covers a composed Client, a lane and a configured server address hint.
+//! With a punch channel the public candidates are cut earlier, so that the punch runs in the same
+//! attempt, at the price of one more direct attempt for a silent address. This is decided once, at
+//! the start of the direct phase ([`punch_limit`]): only an attempt with enough time left for both
+//! is cut, and all its public candidates share one limit. A private or local candidate beside them
+//! ends by that limit too. This happens once per link episode. A cut address has not failed: it
+//! stays in the list, and from then until the link is lost candidates keep their usual time again.
+//! The rule covers a composed Client, a lane and a configured server address hint.
 //!
 //! Trade-off: a real public handshake slower than the limit does not finish in that attempt and
 //! needs the next one, unless the punch opens a path first.
@@ -23,10 +25,11 @@ use futures::stream::{FuturesUnordered, StreamExt};
 use tokio::time::{Instant, sleep_until, timeout_at};
 
 use crate::network::NetworkError;
+use crate::network::signaling::punch::EXCHANGE_BUDGET;
 use crate::path::DialError;
 
 /// Fixed connect slice for one private/local-scope candidate (R1): a silent candidate must not
-/// consume the whole attempt deadline. Public-scope candidates are bounded by [`public_limit`].
+/// consume the whole attempt deadline. Public-scope candidates keep the full remaining deadline, except under [`punch_limit`].
 pub(in crate::startup::role) const LOCAL_CANDIDATE_SLICE: Duration = Duration::from_secs(1);
 
 /// How long a silent candidate is given before the next one starts beside it.
@@ -35,19 +38,19 @@ pub(in crate::startup::role) const CANDIDATE_STAGGER: Duration = Duration::from_
 /// What a silent public candidate leaves of an attempt to the punch.
 const PUNCH_SHARE: Duration = Duration::from_secs(2);
 
-/// The least a public candidate is given, as far as the deadline allows.
+/// The least a public candidate is given when it is cut.
 const PUBLIC_CANDIDATE_FLOOR: Duration = Duration::from_secs(1);
 
-/// The instant by which a public candidate started at `now` must have answered. When `limited`:
-/// [`PUNCH_SHARE`] before the deadline, but [`PUBLIC_CANDIDATE_FLOOR`] after `now` at the
-/// earliest, and never past the deadline.
-fn public_limit(now: Instant, deadline: Instant, limited: bool) -> Instant {
-    if !limited {
-        return deadline;
-    }
-    let left = deadline.saturating_duration_since(now);
-    let share = left.saturating_sub(PUNCH_SHARE).max(PUBLIC_CANDIDATE_FLOOR);
-    deadline.min(now + share)
+/// The least time an attempt needs to be cut: the floor, and one punch exchange after it.
+const LEAST_TO_CUT: Duration = PUBLIC_CANDIDATE_FLOOR.saturating_add(EXCHANGE_BUDGET);
+
+/// The one limit of the public candidates of a direct phase that starts at `start` under a punch
+/// channel: [`PUNCH_SHARE`] before the deadline, but [`PUBLIC_CANDIDATE_FLOOR`] after `start` at
+/// the earliest. `None`, for no cut, with less than [`LEAST_TO_CUT`] left.
+fn punch_limit(start: Instant, deadline: Instant) -> Option<Instant> {
+    let left = deadline.saturating_duration_since(start);
+    (left >= LEAST_TO_CUT)
+        .then(|| start + left.saturating_sub(PUNCH_SHARE).max(PUBLIC_CANDIDATE_FLOOR))
 }
 
 /// A denied or mismatched key is infrastructure-level rejection: retrying
@@ -119,8 +122,8 @@ pub(in crate::startup::role) fn without_failed(
 /// list is kept). Every candidate that timed out or was refused is moved to `failed`, except a
 /// cut one, which stays in the list.
 ///
-/// `punch_cut` is `None` without a punch channel. With one it says whether a public candidate was
-/// already cut in this link episode, and is set when this call cuts one.
+/// `punch_cut` is `None` without a punch channel. With one it says whether a candidate was already
+/// cut in this link episode, and is set when this call cuts one.
 /// cancel-safe: NO — handshakes may complete after cancellation; the abandoned links close on
 /// drop and the candidate list stays consistent.
 pub(in crate::startup::role) async fn dial_candidate_list<T, C, Fut>(
@@ -137,8 +140,12 @@ where
     public_first_order(candidates);
     let mut list = std::mem::take(candidates);
     let mut next = 0;
-    // Read once: every candidate of this call gets the same rule.
-    let limited = punch_cut.as_deref() == Some(&false);
+    // Decided once: every candidate of this call is under the same rule.
+    let has_public = list.iter().any(|address| !candidate_is_local(*address));
+    let may_cut = has_public && punch_cut.as_deref() == Some(&false);
+    let shared = may_cut
+        .then(|| punch_limit(Instant::now(), deadline))
+        .flatten();
     let mut cut = Vec::new();
     let mut stagger_at: Option<Instant> = None;
     let mut pending = FuturesUnordered::new();
@@ -148,14 +155,13 @@ where
         if can_start && (pending.is_empty() || stagger_due) {
             let address = list[next];
             next += 1;
-            let now = Instant::now();
-            let local = candidate_is_local(address);
-            let limit = if local {
-                deadline.min(now + LOCAL_CANDIDATE_SLICE)
+            let own = if candidate_is_local(address) {
+                deadline.min(Instant::now() + LOCAL_CANDIDATE_SLICE)
             } else {
-                public_limit(now, deadline, limited)
+                deadline
             };
-            let cuts = !local && limit < deadline;
+            let limit = shared.map_or(own, |shared| own.min(shared));
+            let cuts = limit < own;
             let attempt = connect(address);
             pending.push(async move { (address, cuts, timeout_at(limit, attempt).await) });
             stagger_at = Some(Instant::now() + CANDIDATE_STAGGER);
@@ -193,10 +199,14 @@ where
             Ok(Err(_)) | Err(_) => failed.push(address),
         }
     }
-    let rest = list.split_off(next);
-    let unstarted = !rest.is_empty();
-    cut.extend(rest);
-    *candidates = cut;
+    let unstarted = next < list.len();
+    // The cut and the unstarted ones stay, in their order.
+    let mut index = 0;
+    list.retain(|address| {
+        index += 1;
+        index > next || cut.contains(address)
+    });
+    *candidates = list;
     if unstarted {
         return Err(DialError);
     }

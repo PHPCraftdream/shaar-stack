@@ -1224,10 +1224,14 @@ answers none of its offers. While the lane lives, the destination takes one of t
 this Server, and with all of them in use it takes that of the last place holder, which gets it back
 when the lane ends. Without a standby (below) a key without a record is still `NotFound`: no lane is
 built without a lookup answer.
-With a punch channel (a lane, or a composed Client) a public address, a configured server address
-hint of public scope included, is given until 2 s before the end of the attempt, at least 1 s and
-never past the end, so the punch runs in the same attempt. This happens once until a link is lost:
-a cut address has not failed, and the next attempt that dials it gives it the whole deadline. A
+With a punch channel (a lane, or a composed Client) a direct phase that starts with at least 2.5 s
+of the attempt left gives all public addresses, a configured server address hint of public scope
+included, one limit: 2 s before the end of the attempt, but at least 1 s. A private or local address
+beside them ends by it too, so the punch runs in the same attempt with at least 1.5 s. A phase with
+less left, as after a lookup of 1 s, is not cut. This happens once until a link is lost: a cut
+address has not failed, and the next attempt that dials it gives it its usual time. With a pinned
+relay, an address cut in the first attempt is not dialed with its full time while a relay-negotiated
+link lives. A
 punching lane also leaves the public addresses that just failed out of its next attempt and punches
 in it; the attempt after that dials them again, as does the first one after a lost path.
 
