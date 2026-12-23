@@ -69,7 +69,7 @@ class PageWorkflowTests(unittest.TestCase):
         text = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         checks = text.split("\n  checks:\n", 1)[1]
         step = ("      - name: Page logic tests\n"
-                "        if: fromJSON(needs.plan.outputs.selection).page\n"
+                "        if: fromJSON(needs.plan.outputs.selection).page && !cancelled() && steps.checkout.outcome == 'success'\n"
                 "        run: node " + ENTRY + "\n")
         self.assertIn(step, checks)
         self.assertEqual(text.count(ENTRY), 1)

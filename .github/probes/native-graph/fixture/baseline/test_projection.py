@@ -280,5 +280,9 @@ class FeatureGatedProjectionTests(unittest.TestCase):
                                   "not uniquely identified"),
         }
         for label, (mutate, message) in cases.items():
-            with self.subTest(label), self.assertRaisesRegex(ValueError, message):
+            with self.subTest(label), self.assertRaisesRegex(ValueError, message) as raised:
                 self.audit(mutate)
+            if label in ("not optional", "active in consumer", "consumer edge", "added edge"):
+                self.assertIn("('loader', '1.0.0', ", str(raised.exception))
+                self.assertIn("-> [('loader'" if label == "added edge" else "-> ('helper', '1.0.0', ",
+                              str(raised.exception))

@@ -2,6 +2,7 @@
 
 import importlib.util
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import textwrap
@@ -18,9 +19,54 @@ PROCESS_CALL = "python -I .github/ci/run.py process-feedback"
 
 def step(name):
     return WORKFLOW.split("      - name: " + name + "\n", 1)[1].split("\n      - ", 1)[0]
+# Setup steps keep the default condition: nothing that verifies runs before them.
+SETUP = ("actions/checkout@", "actions/setup-python@", "rustup toolchain install", "actions/upload-artifact@")
+WITHOUT_SOURCES = ("Verify supplied timestamp encoder", "Verify mainline lifecycle archive",
+                   "Verify selected-test runner", "actions/prepare-sources", "Verify ingress ownership",
+                   "Record toolchain versions", "Structural limits", "Structural guard tests", "Page logic tests")
+
+
+def check_step_conditions(workflow):
+    """A verification step waits for its prerequisites only, never for another verdict."""
+    steps = re.split(r"(?m)^(?=      - )", workflow.split("\n  checks:\n", 1)[1])[1:]
+    known = set()
+    for body in steps:
+        title = body.split("\n", 1)[0].strip()
+        conditions = re.findall(r"(?m)^        if: (.+)$", body)
+        for used in re.findall(r"steps\.(\w+)\.", "".join(conditions)):
+            if used not in known:
+                raise AssertionError(f"{title}: no earlier step has the id {used}")
+        known.update(re.findall(r"(?m)^        id: (\w+)$", body))
+        if any(marker in body for marker in SETUP):
+            continue
+        condition = conditions[0] if len(conditions) == 1 else ""
+        required = ["!cancelled()"]
+        if "Page logic tests" in title:
+            required.append("steps.checkout.outcome == 'success'")
+        else:
+            required += ["steps.python.outcome == 'success'", "steps.toolchain.outcome != 'failure'"]
+        if not any(marker in title for marker in WITHOUT_SOURCES):
+            required.append("steps.prepare_sources.outcome != 'failure'")
+        if (any(term not in condition for term in required) or "continue-on-error:" in body
+                or re.search(r"\b(always|success|failure)\(\)", condition)):
+            raise AssertionError(f"{title}: the step must run whatever other verification steps did")
 
 
 class FullScopeTests(unittest.TestCase):
+
+    def test_a_red_step_does_not_hide_the_verdicts_of_later_steps(self):
+        check_step_conditions(WORKFLOW)
+        added = "      - name: Added proof\n        run: cargo test\n"
+        gate = " && !cancelled() && steps.python.outcome == 'success'"
+        for changed in (WORKFLOW + added,
+                        WORKFLOW.replace(gate, "", 1),
+                        WORKFLOW.replace(gate, gate + " && always()", 1),
+                        WORKFLOW.replace(" && steps.prepare_sources.outcome != 'failure'", "", 1),
+                        WORKFLOW.replace("steps.toolchain.outcome", "steps.toolchian.outcome", 1),
+                        WORKFLOW.replace("        id: resolver_product\n", "", 1)):
+            self.assertNotEqual(changed, WORKFLOW)
+            with self.assertRaises(AssertionError):
+                check_step_conditions(changed)
 
     def test_full_scope_selects_no_targets_so_the_full_step_owns_the_process_cases(self):
         result = POLICY.select([], full=True)
@@ -28,7 +74,7 @@ class FullScopeTests(unittest.TestCase):
         self.assertFalse(result["selection"]["product"])
         self.assertTrue(result["selection"]["ci_policy"])
         full = step("cargo test")
-        self.assertTrue(full.startswith("        if: fromJSON(needs.plan.outputs.selection).full\n"))
+        self.assertTrue(full.startswith("        if: fromJSON(needs.plan.outputs.selection).full && !cancelled() "))
         self.assertEqual(full.count(PROCESS_CALL), 1)
         self.assertEqual(WORKFLOW.count("process-feedback"), 1)
 
