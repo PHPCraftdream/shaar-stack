@@ -1224,10 +1224,12 @@ answers none of its offers. While the lane lives, the destination takes one of t
 this Server, and with all of them in use it takes that of the last place holder, which gets it back
 when the lane ends. Without a standby (below) a key without a record is still `NotFound`: no lane is
 built without a lookup answer.
-A punching lane gives a public address until 2 s before the end of the attempt, at least 1 s and
-never past the end, so the punch runs in the same attempt; a slower real handshake is cut there. It
-also leaves the public addresses that just failed out of its next attempt; the attempt after that
-dials them again, as does the first one after a lost path.
+With a punch channel (a lane, or a composed Client) a public address, a configured server address
+hint of public scope included, is given until 2 s before the end of the attempt, at least 1 s and
+never past the end, so the punch runs in the same attempt. This happens once until a link is lost:
+a cut address has not failed, and the next attempt that dials it gives it the whole deadline. A
+punching lane also leaves the public addresses that just failed out of its next attempt and punches
+in it; the attempt after that dials them again, as does the first one after a lost path.
 
 Where the Server runs Yggdrasil in `standby`, this leg also has the Yggdrasil standby. The lane asks for the payload binding of the destination for as long as it lives, also
 without a [fallback place](#fallback-places), and dials the destination over it only while the native

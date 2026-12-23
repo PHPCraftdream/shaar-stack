@@ -91,6 +91,8 @@ pub(crate) struct NativeDialer<P: NativePort = Arc<SignaledEndpoint>> {
     /// Direct candidates that timed out or were refused for the current record (leaf BDAY-6):
     /// a fresh record does not list them again until the native link is lost.
     failed: Vec<SocketAddr>,
+    /// A public candidate was already cut for the punch since the last lost link.
+    punch_cut: bool,
     refresh_after_loss: bool,
     /// What the lost hit session left for a resume, with the time of the loss (leaf RESUME-1).
     resume: Option<(crate::network::HitResume, std::time::Instant)>,
@@ -224,6 +226,7 @@ impl<P: NativePort> NativeDialer<P> {
             resources,
             candidates: Vec::new(),
             failed: Vec::new(),
+            punch_cut: false,
             refresh_after_loss: false,
             resume: None,
             pending_resolve: None,
@@ -461,7 +464,6 @@ impl<P: NativePort> Dialer for NativeDialer<P> {
             .filter(|a| candidate_is_local(**a))
             .count();
         let direct_started = std::time::Instant::now();
-        let punching = self.punch.is_some() || self.carrier_punch.is_some();
         #[cfg(test)]
         if let Some(events) = &self.events {
             events.record(super::RoleEvent::BirthdayDirect);
@@ -473,7 +475,7 @@ impl<P: NativePort> Dialer for NativeDialer<P> {
             &mut self.candidates,
             &mut self.failed,
             deadline,
-            punching,
+            (self.punch.is_some() || self.carrier_punch.is_some()).then_some(&mut self.punch_cut),
             move |address| {
                 #[cfg(test)]
                 if let Some(events) = &events {
@@ -667,6 +669,7 @@ impl<P: NativePort> Dialer for NativeDialer<P> {
         // A still-valid record can name the socket of the lost process.
         self.candidates.clear();
         self.failed.clear();
+        self.punch_cut = false;
         self.refresh_after_loss = true;
     }
 

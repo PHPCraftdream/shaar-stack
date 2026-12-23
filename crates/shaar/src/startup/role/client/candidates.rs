@@ -3,15 +3,18 @@
 //! Candidates are ordered public-first and started one after another with a short stagger, as in
 //! RFC 8305 section 5: the next one starts when the previous has finished without a session, or
 //! when [`CANDIDATE_STAGGER`] has passed and it is still silent. The first session wins and the
-//! rest are dropped. A silent private or local candidate keeps a fixed slice. A silent public one
-//! keeps the whole attempt deadline without a punch channel; with one it is cut earlier
-//! ([`public_limit`]), so that the punch runs in the same attempt. So a record of N silent
-//! candidates costs at most one attempt and not N of them (runs 36 to 55 of item 62 spent 7 to
-//! 14 s on that before the first punch round).
+//! rest are dropped. A silent private or local candidate keeps a fixed slice and a silent public
+//! one the whole attempt deadline, so a record of N silent candidates costs one attempt and not N
+//! of them (runs 36 to 55 of item 62 spent 7 to 14 s on that before the first punch round).
 //!
-//! Trade-off: a real public handshake slower than that limit is cut, and only the punch then
-//! reaches that address. A configured server address hint is a candidate like any other and gets
-//! the limit of its scope.
+//! With a punch channel a public candidate is cut earlier ([`public_limit`]), so that the punch
+//! runs in the same attempt, at the price of one more direct attempt for a silent address. This
+//! happens once per link episode. A cut address has not failed: it
+//! stays in the list, and from then until the link is lost public candidates keep the whole
+//! deadline again. The rule covers a composed Client, a lane and a configured server address hint.
+//!
+//! Trade-off: a real public handshake slower than the limit does not finish in that attempt and
+//! needs the next one, unless the punch opens a path first.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
@@ -35,11 +38,11 @@ const PUNCH_SHARE: Duration = Duration::from_secs(2);
 /// The least a public candidate is given, as far as the deadline allows.
 const PUBLIC_CANDIDATE_FLOOR: Duration = Duration::from_secs(1);
 
-/// The instant by which a public candidate started at `now` must have answered. With a punch
-/// channel: [`PUNCH_SHARE`] before the deadline, but [`PUBLIC_CANDIDATE_FLOOR`] after `now` at
-/// the earliest, and never past the deadline.
-fn public_limit(now: Instant, deadline: Instant, punching: bool) -> Instant {
-    if !punching {
+/// The instant by which a public candidate started at `now` must have answered. When `limited`:
+/// [`PUNCH_SHARE`] before the deadline, but [`PUBLIC_CANDIDATE_FLOOR`] after `now` at the
+/// earliest, and never past the deadline.
+fn public_limit(now: Instant, deadline: Instant, limited: bool) -> Instant {
+    if !limited {
         return deadline;
     }
     let left = deadline.saturating_duration_since(now);
@@ -113,14 +116,18 @@ pub(in crate::startup::role) fn without_failed(
 /// every candidate was tried and failed, so the caller reaches the punch and relay phases. `Err`
 /// still ends the attempt when the deadline was spent with candidates not started yet (they stay
 /// in the list for the next attempt) or when the peer was denied (`fatal_peer_error`; the whole
-/// list is kept). Every candidate that timed out or was refused is moved to `failed`.
+/// list is kept). Every candidate that timed out or was refused is moved to `failed`, except a
+/// cut one, which stays in the list.
+///
+/// `punch_cut` is `None` without a punch channel. With one it says whether a public candidate was
+/// already cut in this link episode, and is set when this call cuts one.
 /// cancel-safe: NO — handshakes may complete after cancellation; the abandoned links close on
 /// drop and the candidate list stays consistent.
 pub(in crate::startup::role) async fn dial_candidate_list<T, C, Fut>(
     candidates: &mut Vec<SocketAddr>,
     failed: &mut Vec<SocketAddr>,
     deadline: Instant,
-    punching: bool,
+    mut punch_cut: Option<&mut bool>,
     mut connect: C,
 ) -> Result<Option<T>, DialError>
 where
@@ -130,6 +137,9 @@ where
     public_first_order(candidates);
     let mut list = std::mem::take(candidates);
     let mut next = 0;
+    // Read once: every candidate of this call gets the same rule.
+    let limited = punch_cut.as_deref() == Some(&false);
+    let mut cut = Vec::new();
     let mut stagger_at: Option<Instant> = None;
     let mut pending = FuturesUnordered::new();
     loop {
@@ -139,13 +149,15 @@ where
             let address = list[next];
             next += 1;
             let now = Instant::now();
-            let limit = if candidate_is_local(address) {
+            let local = candidate_is_local(address);
+            let limit = if local {
                 deadline.min(now + LOCAL_CANDIDATE_SLICE)
             } else {
-                public_limit(now, deadline, punching)
+                public_limit(now, deadline, limited)
             };
+            let cuts = !local && limit < deadline;
             let attempt = connect(address);
-            pending.push(async move { (address, timeout_at(limit, attempt).await) });
+            pending.push(async move { (address, cuts, timeout_at(limit, attempt).await) });
             stagger_at = Some(Instant::now() + CANDIDATE_STAGGER);
             continue;
         }
@@ -160,7 +172,7 @@ where
             },
             None => pending.next().await,
         };
-        let Some((address, outcome)) = done else {
+        let Some((address, cuts, outcome)) = done else {
             break;
         };
         match outcome {
@@ -170,16 +182,25 @@ where
                 *candidates = list;
                 return Err(DialError);
             }
+            // Cut for the punch: not a failure, it gets the whole deadline later.
+            Err(_) if cuts => {
+                cut.push(address);
+                if let Some(flag) = punch_cut.as_deref_mut() {
+                    *flag = true;
+                }
+            }
             // A timeout or a refusal: this candidate is done, the others go on.
             Ok(Err(_)) | Err(_) => failed.push(address),
         }
     }
     let rest = list.split_off(next);
-    if rest.is_empty() {
-        return Ok(None);
+    let unstarted = !rest.is_empty();
+    cut.extend(rest);
+    *candidates = cut;
+    if unstarted {
+        return Err(DialError);
     }
-    *candidates = rest;
-    Err(DialError)
+    Ok(None)
 }
 
 #[cfg(test)]

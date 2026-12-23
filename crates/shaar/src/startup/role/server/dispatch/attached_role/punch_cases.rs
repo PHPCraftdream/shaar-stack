@@ -455,13 +455,16 @@ async fn a_lane_whose_public_address_stays_silent_still_punches() {
     transit_closed(transit).await;
 }
 
+/// With a punch link the first attempt cuts the silent public address and punches, the next
+/// gives it the whole deadline, and the third leaves it out and punches. A dialer that did not
+/// pass the link on to the direct phase would punch once, and dial [1, 1, 2].
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_address_sits_out_one_attempt_and_only_under_a_punch_link() {
     let key_b = key_of(0xa9);
     let (mut role_a, config_a, transit_a, _bootstrap_a) =
         start_live_role(0xa5, 0xa6, allow_of(0xaf), None).await;
     let stack = role_a.attached_stack().expect("the attach stack");
-    for (punching, expected) in [(true, [1, 1, 2]), (false, [1, 2, 3])] {
+    for (punching, expected) in [(true, [1, 2, 2]), (false, [1, 2, 3])] {
         // No owner serves this desk: every Offer is refused and no Answer comes.
         let desk = DeskHandle::default();
         let claim = desk.claim(key_b);
@@ -479,7 +482,7 @@ async fn a_failed_address_sits_out_one_attempt_and_only_under_a_punch_link() {
         );
         let mut seen = [0; 3];
         for count in &mut seen {
-            let deadline = Instant::now() + Duration::from_secs(1);
+            let deadline = Instant::now() + Duration::from_secs(3);
             let attempt = timeout(WAIT, dialer.dial(deadline))
                 .await
                 .expect("the attempt ends");
@@ -487,9 +490,9 @@ async fn a_failed_address_sits_out_one_attempt_and_only_under_a_punch_link() {
             *count = dialed.load(Ordering::SeqCst);
         }
         assert_eq!(seen, expected, "punching: {punching}");
-        // Only the attempt that had time to punch took an epoch.
+        // Only the attempts that had time to punch took an epoch.
         let next = claim.link().next_epoch();
-        assert_eq!(next, if punching { 2 } else { 1 }, "punching: {punching}");
+        assert_eq!(next, if punching { 3 } else { 1 }, "punching: {punching}");
     }
     drop(stack);
     timeout(CLOSE_BUDGET, role_a.shutdown())

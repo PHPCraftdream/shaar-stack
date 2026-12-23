@@ -124,7 +124,7 @@ async fn silent_first_candidate_yields_to_the_second_inside_one_attempt() {
         &mut candidates,
         &mut failed,
         started + Duration::from_secs(10),
-        false,
+        None,
         connect_seam(Arc::clone(&calls), dialed(&[first])),
     )
     .await
@@ -158,7 +158,7 @@ async fn timed_out_candidates_are_dropped_and_not_retried_in_the_same_dial() {
         &mut candidates,
         &mut failed,
         started + Duration::from_secs(30),
-        false,
+        None,
         connect_seam(Arc::clone(&calls), dialed(&addresses)),
     )
     .await
@@ -194,7 +194,7 @@ async fn all_silent_candidates_end_bounded_inside_the_attempt_budget() {
         &mut candidates,
         &mut failed,
         started + Duration::from_secs(3),
-        false,
+        None,
         connect_seam(Arc::clone(&calls), dialed(&[first, second])),
     )
     .await
@@ -211,8 +211,8 @@ async fn all_silent_candidates_end_bounded_inside_the_attempt_budget() {
 }
 
 /// (d) Under a punch channel a silent public-scope candidate is cut two seconds
-/// before a three second deadline, dropped and recorded, so that the punch runs
-/// in the same attempt; without one it keeps the full deadline.
+/// before a three second deadline and not recorded as failed, so that the punch
+/// runs in the same attempt; without one it keeps the full deadline and fails.
 #[tokio::test(start_paused = true)]
 async fn silent_public_first_candidate_leaves_the_punch_its_share_of_the_attempt() {
     let public = SocketAddr::from(([8, 8, 8, 8], 4242));
@@ -220,12 +220,13 @@ async fn silent_public_first_candidate_leaves_the_punch_its_share_of_the_attempt
         let calls = Arc::new(Mutex::new(Vec::new()));
         let mut failed = Vec::new();
         let mut candidates = dialed(&[public]);
+        let mut cut = false;
         let started = Instant::now();
         let outcome = dial_candidate_list(
             &mut candidates,
             &mut failed,
             started + Duration::from_secs(3),
-            punching,
+            punching.then_some(&mut cut),
             connect_seam(Arc::clone(&calls), dialed(&[public])),
         )
         .await;
@@ -234,7 +235,7 @@ async fn silent_public_first_candidate_leaves_the_punch_its_share_of_the_attempt
             "no fatal error, list exhausted"
         );
         assert_eq!(log(&calls), dialed(&[public]));
-        assert_eq!(failed, dialed(&[public]));
+        assert_eq!(failed.is_empty(), punching, "a cut is not a failure");
         assert_eq!(
             started.elapsed(),
             Duration::from_secs(seconds),
@@ -258,7 +259,7 @@ async fn answering_public_candidate_is_dropped_at_once_before_the_local_slice() 
         &mut candidates,
         &mut failed,
         started + Duration::from_secs(30),
-        false,
+        None,
         connect_seam(Arc::clone(&calls), dialed(&[local])),
     )
     .await
@@ -287,7 +288,7 @@ async fn silent_private_only_record_reaches_the_relay_phase() {
         &mut candidates,
         &mut failed,
         started + Duration::from_secs(3),
-        false,
+        None,
         connect_seam(Arc::clone(&calls), dialed(&[private])),
     )
     .await
@@ -326,7 +327,7 @@ async fn denied_key_refusal_still_ends_the_attempt_immediately() {
         &mut candidates,
         &mut failed,
         started + Duration::from_secs(30),
-        false,
+        None,
         &mut connect,
     )
     .await;
@@ -363,7 +364,7 @@ async fn no_configured_relay_ends_the_attempt_typed_after_the_direct_phase() {
         &mut candidates,
         &mut failed,
         started + Duration::from_secs(3),
-        false,
+        None,
         connect_seam(Arc::clone(&calls), dialed(&[private])),
     )
     .await
