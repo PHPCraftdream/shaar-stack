@@ -65,12 +65,9 @@ def _patch_table(document: dict, label: str) -> dict:
     return table
 
 
-def render_manifest(product_manifest: Path, consumer_manifest: Path) -> str:
-    """Render the consumer manifest with every patch entry rebased and write it."""
-    product_manifest = Path(product_manifest)
-    consumer_manifest = Path(consumer_manifest)
+def rebased_patches(product_manifest: Path, consumer_root: Path) -> list[tuple[str, str]]:
+    """Every patch entry of the product, its path expressed relative to ``consumer_root``."""
     product_root = product_manifest.resolve().parent
-    consumer_root = consumer_manifest.resolve().parent
     label = product_manifest.as_posix()
     try:
         with product_manifest.open("rb") as handle:
@@ -96,6 +93,20 @@ def render_manifest(product_manifest: Path, consumer_manifest: Path) -> str:
                 f"{PREPARE_HINT}"
             )
         rebased.append((crate, _rebase(target, consumer_root)))
+    return rebased
+
+
+def patch_lines(rebased: list[tuple[str, str]]) -> list[str]:
+    return [f"{crate} = {{ path = {_toml_string(path)} }}" for crate, path in rebased]
+
+
+def render_manifest(product_manifest: Path, consumer_manifest: Path) -> str:
+    """Render the consumer manifest with every patch entry rebased and write it."""
+    product_manifest = Path(product_manifest)
+    consumer_manifest = Path(consumer_manifest)
+    product_root = product_manifest.resolve().parent
+    consumer_root = consumer_manifest.resolve().parent
+    rebased = rebased_patches(product_manifest, consumer_root)
     shaar_path = _rebase((product_root / SHAAR_PATH_IN_ROOT).resolve(), consumer_root)
     features = ", ".join(_toml_string(name) for name in TOKIO_FEATURES)
     lines = [
@@ -114,7 +125,7 @@ def render_manifest(product_manifest: Path, consumer_manifest: Path) -> str:
         "",
         f"[{PATCH_SECTION}.{PATCH_SOURCE}]",
     ]
-    lines.extend(f"{crate} = {{ path = {_toml_string(path)} }}" for crate, path in rebased)
+    lines.extend(patch_lines(rebased))
     text = "\n".join(lines) + "\n"
     consumer_root.mkdir(parents=True, exist_ok=True)
     try:
