@@ -6,13 +6,13 @@ use crate::bridge::ErrorCode;
 use crate::bridge::codec::{Fields, WireValue, string_item};
 use crate::bridge::view::{
     AddressId, AddressState, AddressView, AddressesView, ContactFollowedView, ContactId,
-    ContactMovedView, ContactState, ContactView, ContactsView, ConversationPage, Fingerprint,
-    FollowResult, MAX_ADDRESSES, MAX_CONTACTS, MAX_PAGE_MESSAGES, MAX_ROTATION_CONTACTS,
-    MAX_ROTATION_GROUPS, MAX_ROTATION_WARNINGS, MAX_ROTATIONS, MessageDirection, MessageId,
-    MessageState, MessageStateView, MessageText, MessageView, RequestId, RotationGroupStateView,
-    RotationGroupView, RotationId, RotationMemberView, RotationPreviewView, RotationProgress,
-    RotationStateView, RotationTargetCode, RotationWarning, RotationsView, ShareCodeText,
-    ShareCodeView, ShareImportedView, parse_display_name,
+    ContactMovedView, ContactPath, ContactState, ContactView, ContactsView, ConversationPage,
+    Fingerprint, FollowResult, MAX_ADDRESSES, MAX_CONTACTS, MAX_PAGE_MESSAGES,
+    MAX_ROTATION_CONTACTS, MAX_ROTATION_GROUPS, MAX_ROTATION_WARNINGS, MAX_ROTATIONS,
+    MessageDirection, MessageId, MessageState, MessageStateView, MessageText, MessageView,
+    RequestId, RotationGroupStateView, RotationGroupView, RotationId, RotationMemberView,
+    RotationPreviewView, RotationProgress, RotationStateView, RotationTargetCode, RotationWarning,
+    RotationsView, ShareCodeText, ShareCodeView, ShareImportedView, parse_display_name,
 };
 
 /// One message from the core to the page.
@@ -322,19 +322,21 @@ fn parse_contacts(items: Vec<WireValue>) -> Result<Vec<ContactView>, ErrorCode> 
     let mut contacts = Vec::with_capacity(items.len());
     for item in items {
         let mut fields = Fields::new(item)?;
-        fields.deny_unknown(&["id", "name", "fingerprint", "state", "unread"])?;
+        fields.deny_unknown(&["id", "name", "fingerprint", "state", "unread", "path"])?;
         let id = ContactId::from_string(fields.take_string("id")?)?;
         let name = parse_display_name(&fields.take_string("name")?)?;
         let fingerprint = Fingerprint::from_string(fields.take_string("fingerprint")?)?;
         let state = ContactState::from_code(&fields.take_string("state")?)
             .ok_or(ErrorCode::InvalidField)?;
         let unread = parse_unread(fields.take("unread"))?;
+        let path = parse_path(fields.take("path"))?;
         contacts.push(ContactView {
             id,
             name,
             fingerprint,
             state,
             unread,
+            path,
         });
     }
     Ok(contacts)
@@ -350,6 +352,13 @@ fn parse_unread(value: Option<WireValue>) -> Result<u64, ErrorCode> {
         .ok()
         .filter(|&number| number > 0 && number.to_string() == text)
         .ok_or(ErrorCode::InvalidField)
+}
+
+/// An absent path is a contact that nothing watches.
+fn parse_path(value: Option<WireValue>) -> Result<Option<ContactPath>, ErrorCode> {
+    value
+        .map(|value| ContactPath::from_code(&string_item(value)?).ok_or(ErrorCode::InvalidField))
+        .transpose()
 }
 
 fn parse_messages(items: Vec<WireValue>) -> Result<Vec<MessageView>, ErrorCode> {

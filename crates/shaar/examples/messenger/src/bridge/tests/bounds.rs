@@ -1,10 +1,10 @@
 //! Refusals of untrusted page input and the size, depth and count limits.
 
 use crate::bridge::{
-    Action, AddressId, AddressState, AddressView, AddressesView, Command, ContactId, ContactState,
-    ContactView, ContactsView, ConversationPage, DisplayName, ErrorCode, Event, EventBody,
-    Fingerprint, Grouping, MAX_ADDRESSES, MAX_CONTACTS, MAX_CONTACTS_MESSAGE_BYTES, MAX_DEPTH,
-    MAX_MESSAGE_BYTES, MAX_PAGE_MESSAGES, MAX_ROTATION_CONTACTS, MAX_ROTATION_GROUPS,
+    Action, AddressId, AddressState, AddressView, AddressesView, Command, ContactId, ContactPath,
+    ContactState, ContactView, ContactsView, ConversationPage, DisplayName, ErrorCode, Event,
+    EventBody, Fingerprint, Grouping, MAX_ADDRESSES, MAX_CONTACTS, MAX_CONTACTS_MESSAGE_BYTES,
+    MAX_DEPTH, MAX_MESSAGE_BYTES, MAX_PAGE_MESSAGES, MAX_ROTATION_CONTACTS, MAX_ROTATION_GROUPS,
     MAX_ROTATION_WARNINGS, MessageDirection, MessageId, MessageState, MessageText, MessageView,
     RequestId, RotationPreviewView, decode_command, decode_event, encode_command, encode_event,
 };
@@ -51,6 +51,7 @@ fn a_full_contacts_snapshot_fits_its_own_bound() {
             fingerprint: Fingerprint::new(&"<".repeat(128)).unwrap(),
             state: ContactState::Redirecting,
             unread: u64::MAX,
+            path: Some(ContactPath::NoRoute),
         })
         .collect();
     let event = Event::answer(
@@ -61,7 +62,7 @@ fn a_full_contacts_snapshot_fits_its_own_bound() {
         }),
     );
     let encoded = encode_event(&event).unwrap();
-    assert_eq!(encoded.len(), 334_776);
+    assert_eq!(encoded.len(), 339_384);
     assert!(encoded.len() <= MAX_CONTACTS_MESSAGE_BYTES);
     assert_eq!(decode_event(&encoded).unwrap(), event);
 

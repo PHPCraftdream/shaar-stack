@@ -10,7 +10,7 @@ use shaar::startup::facade::{Peer, PeerError, PeerTarget};
 use shaar::{
     AccessError, AllowList, ControlError, JournalSeal, Network, PeerKey, RotationFailure,
     RotationNotice, RotatorError, SdkError, Server, ServerControl, ServiceStream, ServingState,
-    SessionClose, VerifiedRotation,
+    SessionClose, StreamPath, VerifiedRotation,
 };
 use tokio::sync::watch;
 
@@ -219,6 +219,10 @@ impl Host for SdkHost {
 
     fn status(&self) -> watch::Receiver<ServingState> {
         self.control.status()
+    }
+
+    fn watch_path(&self, key: PeerKey) -> Option<watch::Receiver<Option<StreamPath>>> {
+        self.peer.watch_path(key)
     }
 
     fn request_stop(&self) {

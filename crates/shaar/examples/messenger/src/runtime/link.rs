@@ -3,9 +3,11 @@
 //! never awaits one. Its last note carries the conversation back, so every event of a
 //! session precedes its end.
 
+use shaar::StreamPath;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use super::net::Wire;
+use crate::bridge::ContactPath;
 use crate::core::contacts::ContactId;
 use crate::core::proto::{
     Conversation, ConversationEvent, ConversationState, DriverCommand, DriverError, drive,
@@ -25,6 +27,8 @@ pub(super) struct SessionId {
 /// What a session tells the owner.
 pub(super) enum Note {
     Event(SessionId, ConversationEvent),
+    /// The watched path of a dialed session; `None` when nothing watches it any more.
+    Path(SessionId, Option<ContactPath>),
     /// The stream is gone; the conversation is offline and ready for the next one. `true`
     /// when the peer broke the protocol.
     Ended(SessionId, Box<Conversation>, bool),
@@ -95,6 +99,40 @@ pub(super) async fn run<S: Wire>(
         }
     }
     tell(&notes, Note::Ended(id, conversation, broke)).await;
+}
+
+/// Tells the owner the watched path of a dialed session, now and at every change, until the
+/// watch closes. It never returns: it runs beside the session, which ends it.
+///
+/// cancel-safe: YES: a note is sent whole or not at all.
+pub(super) async fn follow_path(
+    id: SessionId,
+    paths: Option<watch::Receiver<Option<StreamPath>>>,
+    notes: mpsc::Sender<Note>,
+) {
+    if let Some(mut paths) = paths {
+        loop {
+            let path = *paths.borrow_and_update();
+            tell(&notes, Note::Path(id, shown(path))).await;
+            if paths.changed().await.is_err() {
+                break;
+            }
+        }
+        tell(&notes, Note::Path(id, None)).await;
+    }
+    std::future::pending().await
+}
+
+/// What the page shows for a watched path; nothing for a path this version does not know.
+fn shown(path: Option<StreamPath>) -> Option<ContactPath> {
+    match path {
+        None => Some(ContactPath::NoRoute),
+        Some(StreamPath::Native) => Some(ContactPath::Direct),
+        Some(StreamPath::YggdrasilStandby | StreamPath::GenericBackup) => {
+            Some(ContactPath::Standby)
+        }
+        Some(_) => None,
+    }
 }
 
 async fn tell(notes: &mpsc::Sender<Note>, note: Note) {

@@ -1,12 +1,14 @@
 //! Sessions of owners on one scripted network, driven by bridge texts only. A raw peer is a
 //! scripted host whose side of a stream the case drives itself. `acks` covers what is told
 //! to a sender only once the text is saved, `follow` and `follow_asked` how a contact goes
-//! over to a changed key, `network` two owners that find each other by key alone.
+//! over to a changed key, `network` two owners that find each other by key alone, `path` the
+//! mark of how a dialed contact is reached.
 
 mod acks;
 mod follow;
 mod follow_asked;
 mod network;
+mod path;
 mod policy;
 
 use std::sync::Arc;

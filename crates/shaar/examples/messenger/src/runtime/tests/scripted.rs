@@ -8,7 +8,9 @@ use shaar::identity::Identity;
 use shaar::network::NetworkError;
 use shaar::startup::StartupError;
 use shaar::startup::facade::{MAX_PEERS, PeerError};
-use shaar::{AccessError, AddressError, AllowList, ControlError, PeerKey, SdkError, ServingState};
+use shaar::{
+    AccessError, AddressError, AllowList, ControlError, PeerKey, SdkError, ServingState, StreamPath,
+};
 use tokio::io::{DuplexStream, copy_bidirectional, duplex};
 use tokio::sync::{mpsc, watch};
 use tokio::task::AbortHandle;
@@ -66,6 +68,8 @@ struct Script {
     /// What the last start of each host named for the places.
     places: HashMap<PeerKey, Vec<PeerKey>>,
     calls: Vec<Call>,
+    /// The watched paths, by the dialing host and the dialed key.
+    paths: HashMap<(PeerKey, PeerKey), watch::Sender<Option<StreamPath>>>,
 }
 
 fn is_ending(state: ServingState) -> bool {
@@ -180,6 +184,19 @@ impl ScriptNet {
     /// Fails the next start of `host`.
     pub(super) fn fail_start(&self, host: PeerKey, error: fn() -> SdkError) {
         self.lock().failed_starts.insert(host, error);
+    }
+
+    /// Sets the path of what `host` dials to `key`. A session that starts later watches it.
+    pub(super) fn set_path(&self, host: PeerKey, key: PeerKey, path: Option<StreamPath>) {
+        let mut script = self.lock();
+        let told = script.paths.entry((host, key));
+        told.or_insert_with(|| watch::channel(path).0)
+            .send_replace(path);
+    }
+
+    /// Closes the watch, as the SDK does when the lane goes.
+    pub(super) fn close_path(&self, host: PeerKey, key: PeerKey) {
+        self.lock().paths.remove(&(host, key));
     }
 
     /// Publishes `state` as the status of `host`, as if its Server had changed on its own.
@@ -344,6 +361,14 @@ impl Host for ScriptHost {
         entry.allow.remove(&key);
         script.cut(|link| link.from == key && link.to == host);
         Ok(())
+    }
+
+    fn watch_path(&self, key: PeerKey) -> Option<watch::Receiver<Option<StreamPath>>> {
+        let script = self.net.lock();
+        script
+            .paths
+            .get(&(self.key, key))
+            .map(watch::Sender::subscribe)
     }
 
     fn status(&self) -> watch::Receiver<ServingState> {

@@ -190,6 +190,7 @@ async fn a_saved_state_is_loaded_and_listed_on_every_page_load() {
         fingerprint: Fingerprint::new(&groups).expect("the fingerprint is valid"),
         state: ContactState::Pending,
         unread: 0,
+        path: None,
     };
     let both = vec![stopped("3", "Home"), stopped("5", "Work")];
     for _ in 0..2 {

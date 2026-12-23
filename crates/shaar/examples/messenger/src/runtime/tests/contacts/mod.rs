@@ -109,6 +109,7 @@ fn view(id: u64, name: &str, key: PeerKey, state: ContactState) -> ContactView {
         fingerprint: fingerprint_of(key),
         state,
         unread: 0,
+        path: None,
     }
 }
 

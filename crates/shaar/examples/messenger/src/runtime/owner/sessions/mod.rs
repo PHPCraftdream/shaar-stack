@@ -29,7 +29,7 @@ use self::limits::SESSION_COMMANDS;
 pub(super) use self::state::SessionsState;
 use self::state::{Dial, Session, Wired};
 use super::{Env, Owner};
-use crate::bridge::ErrorCode;
+use crate::bridge::{ContactPath, ErrorCode};
 use crate::core::DisplayName;
 use crate::core::contacts::{Contact, ContactId, ContactKeys, TrustState};
 use crate::core::proto::{
@@ -38,7 +38,7 @@ use crate::core::proto::{
 use crate::core::state::AddressId;
 use crate::runtime::data::Entry;
 use crate::runtime::link::{self, Note, SessionId};
-use crate::runtime::net::{Inbound, Net};
+use crate::runtime::net::{Host, Inbound, Net};
 
 /// The name sent to every contact; never the label of an address, which is the user's note.
 const OWN_NAME: &str = "Shaar";
@@ -81,9 +81,26 @@ impl<E: Env> Owner<E> {
     pub(super) fn on_note(&mut self, note: Note) {
         match note {
             Note::Event(id, event) => self.on_event(id, event),
+            Note::Path(id, path) => self.session_path(id, path),
             Note::Ended(id, conversation, broke) => {
                 self.session_ended(id, Some(conversation), broke);
             }
+        }
+    }
+
+    /// Marks the contact with the path watched for its session, while it is on that address.
+    fn session_path(&mut self, id: SessionId, path: Option<ContactPath>) {
+        let Some(talk) = self.sessions.talks.get(&id.contact) else {
+            return;
+        };
+        let session = talk
+            .session
+            .as_ref()
+            .filter(|found| found.epoch == id.epoch);
+        if let Some(session) = session
+            && session.address == talk.address
+        {
+            self.output.set_path(talk.address, id.contact, path);
         }
     }
 
@@ -374,6 +391,10 @@ impl<E: Env> Owner<E> {
         let id = SessionId { contact, epoch };
         let notes = self.sessions.notes.clone();
         let hold = self.sessions.hold_signal();
+        // Only the dialing side has a lane to watch.
+        let host = self.lifecycle.hosts.get(&address).filter(|_| wired.dialed);
+        let paths = host.and_then(|host| host.watch_path(wired.peer));
+        let followed = link::follow_path(id, paths, notes.clone());
         let task = link::run(
             id,
             conversation,
@@ -385,7 +406,11 @@ impl<E: Env> Owner<E> {
         );
         self.spawn_or(
             async move {
-                task.await;
+                tokio::select! {
+                    biased;
+                    () = task => {}
+                    () = followed => {}
+                }
                 false
             },
             || true,
@@ -488,6 +513,8 @@ impl<E: Env> Owner<E> {
             return;
         };
         talk.conversation = conversation;
+        // The mark is of the session that ended.
+        self.output.set_path(talk.address, contact, None);
         if !broke {
             talk.breaks = 0;
         }

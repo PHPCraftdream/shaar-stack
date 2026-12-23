@@ -198,6 +198,27 @@ test('a contact with unread messages is marked, in words for a screen reader', (
   assert.ok(!byClass(root, 'unread-badge'));
 });
 
+test('a contact shows how it is reached, and nothing when no path is watched', (context) => {
+  context.after(() => strings.setLanguage('en'));
+  state.setSelectedAddress('reached');
+  state.applyEvent({ type: 'addresses', addresses: [{ id: 'reached', name: 'reached', state: 'serving' }] });
+  const reached = (path) => state.applyEvent(contacts('reached', [Object.assign(contact('a'), { path })]));
+  reached(undefined);
+  const { root } = mount(context, createContactsScreen);
+  assert.ok(!byClass(root, 'contact-path'));
+  for (const language of ['en', 'ru', 'he']) {
+    strings.setLanguage(language);
+    for (const path of ['direct', 'standby', 'no_route']) {
+      reached(path);
+      const said = byClass(root, 'contact-path').textContent;
+      assert.equal(said, t('contacts.path.' + path));
+      assert.ok(!said.startsWith('contacts.'), language + ' lacks the text');
+    }
+  }
+  reached(undefined);
+  assert.ok(!byClass(root, 'contact-path'));
+});
+
 function rotationScreen(context, address) {
   state.setRotation(Object.assign({}, rotation(), { addressId: null }));
   state.setSelectedAddress(address);

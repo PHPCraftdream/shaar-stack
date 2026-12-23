@@ -11,7 +11,7 @@ use shaar::{PeerKey, ServingState};
 
 use crate::bridge::{
     self, AddressState, AddressView, AddressesView, ContactFollowedView, ContactMovedView,
-    ContactState, ContactView, ContactsView, ErrorCode, Event, EventBody, Fingerprint,
+    ContactPath, ContactState, ContactView, ContactsView, ErrorCode, Event, EventBody, Fingerprint,
     FollowResult, MAX_CONTACTS, MessageStateView, RequestId, RotationGroupStateView,
     RotationMemberView, RotationProgress, RotationStateView, RotationsView, encode_event,
 };
@@ -83,6 +83,8 @@ pub(super) struct Output {
     pub(super) rotations: bool,
     /// The key changes as last read.
     view: Vec<Rotation>,
+    /// The watched paths of the contacts dialed now. They outlive a reload of the page.
+    paths: BTreeMap<ContactId, ContactPath>,
 }
 
 impl Output {
@@ -160,9 +162,27 @@ impl Output {
         }
     }
 
+    /// The watched path of a contact of `address`; `None` when nothing watches it.
+    pub(super) fn set_path(
+        &mut self,
+        address: AddressId,
+        contact: ContactId,
+        path: Option<ContactPath>,
+    ) {
+        let before = match path {
+            Some(path) => self.paths.insert(contact, path),
+            None => self.paths.remove(&contact),
+        };
+        if before != path {
+            self.contacts.insert(address);
+        }
+    }
+
     /// A contact moved: the page is told, and its conversation goes by the new address.
     pub(super) fn contact_moved(&mut self, from: AddressId, to: AddressId, contact: ContactId) {
         let (old, new) = ((from, contact), (to, contact));
+        // The watch was of the session on the old address.
+        self.paths.remove(&contact);
         if self.watched.remove(&old) {
             self.watched.insert(new);
         }
@@ -268,7 +288,7 @@ impl Output {
                     self.rotations = false;
                     rotations_body(model, &self.view)
                 }
-                Reply::Contacts(address) => contacts_body(model, history, address),
+                Reply::Contacts(address) => contacts_body(model, history, &self.paths, address),
                 Reply::Body(body) => body,
                 Reply::Conversation(chat) => {
                     self.pages.remove(&chat);
@@ -296,7 +316,7 @@ impl Output {
         if let Some(address) = self.contacts.pop_first() {
             return model
                 .address(address)
-                .map(|_| Event::push(contacts_body(model, history, address)));
+                .map(|_| Event::push(contacts_body(model, history, &self.paths, address)));
         }
         // After the lists, which name the contact.
         if let Some(notice) = self.followed.pop_front() {
@@ -350,7 +370,12 @@ fn address_state(serving: ServingState) -> AddressState {
     }
 }
 
-fn contacts_body(model: &Model, history: &History, address: AddressId) -> EventBody {
+fn contacts_body(
+    model: &Model,
+    history: &History,
+    paths: &BTreeMap<ContactId, ContactPath>,
+    address: AddressId,
+) -> EventBody {
     let contacts = model
         .contacts_of(address)
         .filter_map(|contact| {
@@ -360,6 +385,7 @@ fn contacts_body(model: &Model, history: &History, address: AddressId) -> EventB
                 fingerprint: fingerprint(contact.keys().current())?,
                 state: contact_state(contact),
                 unread: history.unread(contact.conversation()) as u64,
+                path: paths.get(&contact.id()).copied(),
             })
         })
         .collect();

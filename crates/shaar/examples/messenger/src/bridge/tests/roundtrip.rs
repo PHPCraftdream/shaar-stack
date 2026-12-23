@@ -357,6 +357,7 @@ fn round_trips_every_event_byte_exact() {
                         fingerprint: Fingerprint::new("AB CD EF").unwrap(),
                         state: ContactState::Active,
                         unread: 0,
+                        path: None,
                     }],
                 }),
             ),

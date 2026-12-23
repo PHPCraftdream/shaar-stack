@@ -2,12 +2,13 @@
 
 use crate::bridge::{
     Action, AddressId, AddressState, AddressView, AddressesView, Command, ContactFollowedView,
-    ContactId, ContactMovedView, ContactState, ContactView, ContactsView, ConversationPage,
-    DisplayName, ErrorCode, Event, EventBody, Fingerprint, FollowResult, Grouping,
-    MessageDirection, MessageId, MessageState, MessageStateView, MessageText, MessageView,
-    RequestId, RotationGroupStateView, RotationGroupView, RotationId, RotationMemberView,
-    RotationPreviewView, RotationProgress, RotationStateView, RotationTargetCode, RotationWarning,
-    RotationsView, ShareCodeText, ShareCodeView, ShareImportedView, encode_command, encode_event,
+    ContactId, ContactMovedView, ContactPath, ContactState, ContactView, ContactsView,
+    ConversationPage, DisplayName, ErrorCode, Event, EventBody, Fingerprint, FollowResult,
+    Grouping, MessageDirection, MessageId, MessageState, MessageStateView, MessageText,
+    MessageView, RequestId, RotationGroupStateView, RotationGroupView, RotationId,
+    RotationMemberView, RotationPreviewView, RotationProgress, RotationStateView,
+    RotationTargetCode, RotationWarning, RotationsView, ShareCodeText, ShareCodeView,
+    ShareImportedView, decode_event, encode_command, encode_event,
 };
 
 const SECRET_TYPES: &[&str] = &[
@@ -59,6 +60,7 @@ const ALLOWED_FIELDS: &[&str] = &[
     "to_address_id",
     "contact_ids",
     "result",
+    "path",
 ];
 
 fn check_keys(value: &serde_json::Value) {
@@ -483,6 +485,7 @@ fn public_types_have_no_secret_fields_by_construction() {
         fingerprint: fingerprint.clone(),
         state: ContactState::Active,
         unread: 0,
+        path: Some(ContactPath::Direct),
     };
     let contacts = ContactsView {
         address_id: address_id.clone(),
@@ -586,5 +589,34 @@ fn public_types_have_no_secret_fields_by_construction() {
         let encoded = encode_event(event).unwrap();
         let value: serde_json::Value = serde_json::from_str(&encoded).unwrap();
         check_keys(&value);
+    }
+}
+
+#[test]
+fn a_contact_path_is_one_of_the_closed_codes_or_absent() {
+    let contacts = |path: &str| {
+        format!(
+            r#"{{"type":"contacts","address_id":"a1","contacts":[{{"id":"c1","name":"N","fingerprint":"F","state":"active"{path}}}]}}"#
+        )
+    };
+    for (field, expected) in [
+        ("", None),
+        (r#","path":"direct""#, Some(ContactPath::Direct)),
+        (r#","path":"standby""#, Some(ContactPath::Standby)),
+        (r#","path":"no_route""#, Some(ContactPath::NoRoute)),
+    ] {
+        let text = contacts(field);
+        let event = decode_event(&text).unwrap();
+        assert!(
+            matches!(&event.body, EventBody::Contacts(view) if view.contacts[0].path == expected)
+        );
+        assert_eq!(encode_event(&event).unwrap(), text);
+    }
+    for (field, code) in [
+        (r#","path":1"#, ErrorCode::WrongType),
+        (r#","path":"native""#, ErrorCode::InvalidField),
+        (r#","path":"""#, ErrorCode::InvalidField),
+    ] {
+        assert_eq!(decode_event(&contacts(field)).unwrap_err(), code, "{field}");
     }
 }

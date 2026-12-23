@@ -15,6 +15,11 @@ import {
 } from '../dom.js';
 
 const UNREAD_SHOWN_MAX = 99;
+const PATH_KEYS = {
+  direct: 'contacts.path.direct',
+  standby: 'contacts.path.standby',
+  no_route: 'contacts.path.no_route',
+};
 
 export function createContactsScreen() {
   const root = el('section', { class: 'screen screen-contacts' });
@@ -91,6 +96,13 @@ export function createContactsScreen() {
     ]);
   }
 
+  /* How a contact dialed now is reached; absent when nothing watches it. */
+  function pathMark(path) {
+    const key = PATH_KEYS[path];
+    if (!key) return null;
+    return el('p', { class: 'field-label contact-path', dataset: { path }, text: t(key) });
+  }
+
   function renderCard(addressId, contact) {
     const key = addressId + ':' + contact.id;
     const entry = pending.get(key) || null;
@@ -108,6 +120,8 @@ export function createContactsScreen() {
         text: t(CONTACT_STATE_KEYS[contact.state] || 'common.unknown'),
       }),
     ]));
+    const reached = pathMark(contact.path);
+    if (reached) card.appendChild(reached);
     card.appendChild(el('div', { class: 'contact-fingerprint' }, [
       el('span', { class: 'field-label', text: t('contacts.fingerprint_label') }),
       monoText('p', contact.fingerprint || '', 'fingerprint'),
