@@ -95,6 +95,7 @@ pub fn run() -> Result<(), &'static str> {
         .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
         .with_devtools(cfg!(debug_assertions))
         .with_browser_accelerator_keys(false)
+        .with_default_context_menus(false)
         // No cache or page storage of the web view is kept.
         .with_incognito(true)
         .with_url(START_URL)
@@ -225,14 +226,16 @@ fn receive(
             let _ = proxy.send_event(Signal::Vault(VaultReply::OPENED.script()));
         }
         (Route::Change, _) => {
-            if ask.try_send(text).is_err() {
+            if let Err(error) = ask.try_send(text) {
                 eprintln!("shaar-messenger: a change of the password was dropped");
-                let refused = VaultReply {
-                    screen: VaultScreen::Changed,
-                    problem: Some(VaultProblem::Failed),
-                };
-                // Refused only when the loop is gone.
-                let _ = proxy.send_event(Signal::Vault(refused.script()));
+                if let Some(request) = unlock::change_id(&error.into_inner()) {
+                    let refused = VaultReply {
+                        screen: VaultScreen::Changed(request),
+                        problem: Some(VaultProblem::Failed),
+                    };
+                    // Refused only when the loop is gone.
+                    let _ = proxy.send_event(Signal::Vault(refused.script()));
+                }
             }
         }
         (Route::Ignored, _) => {}

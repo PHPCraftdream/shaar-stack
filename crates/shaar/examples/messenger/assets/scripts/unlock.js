@@ -66,25 +66,37 @@ function onEnter(input, run) {
    until the core has answered: a change cannot be called back. */
 function createPasswordChange(host) {
   let dialog = null;
+  // The password boxes of the form that is shown.
+  let boxes = [];
+  // The number of the change that is waited for. It is random: a reloaded page must not take
+  // the answer to a request of the page before it for its own.
+  let request = 0;
   let waiting = false;
   let done = false;
   let problem = '';
 
+  function emptyBoxes() {
+    for (const input of boxes) input.value = '';
+    boxes = [];
+  }
+
   function close() {
     if (!dialog || waiting) return;
+    emptyBoxes();
     dialog.close();
     host.removeChild(dialog);
     dialog = null;
   }
 
-  function send(message) {
+  function send(passwords) {
     const ipc = window.ipc;
     if (!ipc || typeof ipc.postMessage !== 'function') {
       problem = 'bridge_unavailable';
     } else {
       waiting = true;
       problem = '';
-      ipc.postMessage(message);
+      request = window.crypto.getRandomValues(new Uint32Array(1))[0];
+      ipc.postMessage('vault:change\n' + request + '\n' + passwords);
     }
     draw();
   }
@@ -93,14 +105,13 @@ function createPasswordChange(host) {
     const current = passwordBox('current', t('vault.change.current'), 'password');
     const first = passwordBox('new', t('vault.change.new'), 'password');
     const second = passwordBox('repeat', t('vault.repeat'), 'password');
+    boxes = [current.input, first.input, second.input];
     const submit = () => {
       const old = current.input.value;
       const next = first.input.value;
       const repeated = second.input.value;
-      current.input.value = '';
-      first.input.value = '';
-      second.input.value = '';
-      if (next && next === repeated) send('vault:change\n' + old + '\n' + next);
+      emptyBoxes();
+      if (next && next === repeated) send(old + '\n' + next);
       else {
         problem = next ? 'mismatch' : 'empty';
         draw();
@@ -165,8 +176,8 @@ function createPasswordChange(host) {
     dialog.showModal();
   }
 
-  function receive(code) {
-    if (!dialog || !waiting) return;
+  function receive(code, answered) {
+    if (!dialog || !waiting || answered !== request) return;
     waiting = false;
     problem = typeof code === 'string' ? code : 'failed';
     // Unconfirmed by the disk is still a change that was made.
@@ -341,7 +352,7 @@ export function createGate(root, onOpen, host) {
   function receive(reply) {
     if (!reply || typeof reply !== 'object') return;
     if (reply.screen === 'changed') {
-      change.receive(reply.error);
+      change.receive(reply.error, reply.request);
       return;
     }
     if (open) return;

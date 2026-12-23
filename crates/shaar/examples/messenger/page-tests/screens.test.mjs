@@ -320,7 +320,11 @@ test('the open window changes the password and keeps none of it', (context) => {
   body.appendChild(host);
   context.after(() => body.removeChild(host));
   const screen = createGate(root, () => {}, host);
-  const tell = (name, error = '') => globalThis.window.shaarVault.receive({ screen: name, error });
+  // The number of the newest change the page posted.
+  const asked = () => Number((gateSent.at(-1) || '').split('\n')[1]);
+  const tell = (name, error = '', request = asked()) => globalThis.window.shaarVault
+    .receive({ screen: name, error, request });
+  const passwords = () => gateSent.at(-1).replace(/^vault:change\n\d+\n/, '');
   const box = (name) => byFocus(host, 'vault:' + name);
   const problem = () => {
     const node = byClass(host, 'field-error');
@@ -344,19 +348,36 @@ test('the open window changes the password and keeps none of it', (context) => {
   assert.deepEqual(gateSent, ['vault:status']);
 
   submit('bad', 'next', 'next');
-  assert.equal(gateSent.at(-1), 'vault:change\nbad\nnext');
+  assert.equal(passwords(), 'bad\nnext');
+  tell('changed', '', asked() + 1);
+  assert.ok(!box('close') && !box('current'), 'the answer to another request is ignored');
   assert.ok(!box('current') && !box('cancel'), 'nothing to press while the core works');
   tell('changed', 'wrong');
   assert.equal(problem(), t('vault.error.wrong'));
 
   // A store without a password: the current one stays empty.
   submit('', 'next', 'next');
-  assert.equal(gateSent.at(-1), 'vault:change\n\nnext');
+  assert.equal(passwords(), '\nnext');
   tell('changed');
   assert.equal(problem(), '');
   assert.equal(byClass(host, 'warning-text').textContent, t('vault.change.copies'));
   box('close').click();
   assert.equal(host.childNodes.length, 0);
+
+  // Cancel leaves no password behind in the boxes it drops.
+  screen.changePassword();
+  const typed = ['current', 'new', 'repeat'].map(box);
+  for (const input of typed) input.value = 'secret';
+  box('cancel').click();
+  assert.deepEqual(typed.map((input) => input.value), ['', '', '']);
+
+  // Not confirmed by the disk: told, and shown as made.
+  screen.changePassword();
+  submit('old', 'next', 'next');
+  tell('changed', 'unsynced');
+  assert.equal(problem(), t('vault.change.unsynced'));
+  assert.ok(box('close') && !box('current'));
+  box('close').click();
   // A late answer finds no dialog.
   tell('changed', 'failed');
   assert.equal(host.childNodes.length, 0);

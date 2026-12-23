@@ -26,8 +26,8 @@ use crate::store::vault::{OpenError, State, inspect};
 pub const PREFIX: &str = "vault:";
 /// The message that asks which screen to show.
 pub const STATUS: &str = "vault:status";
-/// What a change of the password starts with: the current one follows, empty for a store
-/// without, then a newline and the new one.
+/// What a change of the password starts with: the number of the request, the current password
+/// (empty for a store without) and the new one follow, a newline between them.
 pub const CHANGE: &str = "vault:change\n";
 /// What the user types to start over.
 pub const RESET_WORD: &str = "START OVER";
@@ -44,8 +44,9 @@ pub enum Screen {
     Opened,
     /// Nothing can be entered; the page may ask again.
     Stopped,
-    /// The answer to a change of the password; without a problem it is made.
-    Changed,
+    /// The answer to the change of the password with this number; without a problem it is
+    /// made.
+    Changed(u32),
 }
 
 /// Why the last request did not open the store.
@@ -108,7 +109,11 @@ impl Reply {
             Screen::Unlock => "unlock",
             Screen::Opened => "open",
             Screen::Stopped => "stopped",
-            Screen::Changed => "changed",
+            Screen::Changed(_) => "changed",
+        };
+        let request = match self.screen {
+            Screen::Changed(request) => format!(r#","request":{request}"#),
+            _ => String::new(),
         };
         let error = self.problem.map_or("", |problem| match problem {
             Problem::Wrong => "wrong",
@@ -125,7 +130,7 @@ impl Reply {
             Problem::Failed => "failed",
         });
         format!(
-            r#"window.shaarVault&&window.shaarVault.receive({{"screen":"{screen}","error":"{error}"}})"#
+            r#"window.shaarVault&&window.shaarVault.receive({{"screen":"{screen}","error":"{error}"{request}}})"#
         )
     }
 }
@@ -367,12 +372,23 @@ fn backoff(wrong: &mut u32) -> Duration {
     Duration::from_secs(doubled).min(MAX_DELAY)
 }
 
+/// The number of a change, which its answer repeats, and the rest of the message.
+fn parse_change(message: &str) -> Option<(u32, &str)> {
+    let (request, passwords) = message.strip_prefix(CHANGE)?.split_once('\n')?;
+    Some((request.parse().ok()?, passwords))
+}
+
+/// The number of the change that `message` asks for.
+pub fn change_id(message: &str) -> Option<u32> {
+    parse_change(message).map(|(request, _)| request)
+}
+
 /// Changes the password of the open store as `message` asks; `None` once it is made. A stop
 /// in the middle leaves the old password or the new one (see [`crate::store::vault`]).
 /// Blocks: it derives two keys.
 fn change(vault: &Vault, message: &str) -> Option<Problem> {
-    let request = message.strip_prefix(CHANGE).unwrap_or_default();
-    let Some((old, new)) = request.split_once('\n') else {
+    let passwords = parse_change(message).map_or("", |(_, passwords)| passwords);
+    let Some((old, new)) = passwords.split_once('\n') else {
         return Some(Problem::Failed);
     };
     if new.contains('\n') {
@@ -383,7 +399,12 @@ fn change(vault: &Vault, message: &str) -> Option<Problem> {
         return Some(Problem::Empty);
     }
     let old = (!old.is_empty()).then_some(old);
-    match vault.store.change_password(old, Some(new), vault.cost) {
+    problem_of(vault.store.change_password(old, Some(new), vault.cost))
+}
+
+/// What the page is told of the store's answer to a change.
+fn problem_of(changed: Result<(), OpenError>) -> Option<Problem> {
+    match changed {
         Ok(()) => None,
         Err(OpenError::NoPassword) => Some(Problem::Unprotected),
         Err(OpenError::PasswordNeeded) => Some(Problem::Empty),
@@ -414,9 +435,10 @@ pub async fn changes(
                 None => return,
             },
         };
-        if !message.starts_with(CHANGE) {
+        // Without a number there is nobody to answer.
+        let Some(request) = change_id(&message) else {
             continue;
-        }
+        };
         let held = Arc::clone(&vault);
         // The message goes with the work and is wiped when that ends.
         let problem = tokio::task::spawn_blocking(move || change(&held, &message))
@@ -432,7 +454,7 @@ pub async fn changes(
             wrong = 0;
         }
         let reply = Reply {
-            screen: Screen::Changed,
+            screen: Screen::Changed(request),
             problem,
         };
         if !send(reply) {
@@ -507,15 +529,15 @@ mod tests {
         let folder = Folder::new();
         let parts = folder.made("vault:create\nold");
         for (message, problem) in [
-            ("vault:change\nbad\nnew", Problem::Wrong),
-            ("vault:change\n\nnew", Problem::Empty),
-            ("vault:change\nold\n", Problem::Empty),
-            ("vault:change\nold", Problem::Failed),
-            ("vault:change\nold\nnew\nmore", Problem::Failed),
+            ("vault:change\n7\nbad\nnew", Problem::Wrong),
+            ("vault:change\n7\n\nnew", Problem::Empty),
+            ("vault:change\n7\nold\n", Problem::Empty),
+            ("vault:change\n7\nold", Problem::Failed),
+            ("vault:change\n7\nold\nnew\nmore", Problem::Failed),
         ] {
             assert_eq!(change(&parts.vault, message), Some(problem), "{message:?}");
         }
-        assert_eq!(change(&parts.vault, "vault:change\nold\nnew"), None);
+        assert_eq!(change(&parts.vault, "vault:change\n7\nold\nnew"), None);
         close(parts);
         assert_eq!(folder.problem("vault:unlock\nold"), Some(Problem::Wrong));
         assert_eq!(folder.problem("vault:unlock\nnew"), None);
@@ -526,14 +548,29 @@ mod tests {
         let folder = Folder::new();
         let parts = folder.made("vault:create_open");
         assert_eq!(
-            change(&parts.vault, "vault:change\nguess\nnew"),
+            change(&parts.vault, "vault:change\n7\nguess\nnew"),
             Some(Problem::Unprotected)
         );
-        assert_eq!(change(&parts.vault, "vault:change\n\nnew"), None);
+        assert_eq!(change(&parts.vault, "vault:change\n7\n\nnew"), None);
         close(parts);
         let step = folder.gate().handle(STATUS);
         assert_eq!(step.reply.screen, Screen::Unlock);
         assert_eq!(folder.problem("vault:unlock\nnew"), None);
+    }
+
+    #[test]
+    fn a_change_the_disk_did_not_confirm_is_told_as_such() {
+        let unconfirmed = problem_of(Err(OpenError::Unconfirmed));
+        assert_eq!(unconfirmed, Some(Problem::Unsynced));
+        let reply = Reply {
+            screen: Screen::Changed(7),
+            problem: unconfirmed,
+        };
+        assert!(
+            reply
+                .script()
+                .contains(r#"{"screen":"changed","error":"unsynced","request":7}"#)
+        );
     }
 
     fn message(text: &str) -> Zeroizing<String> {
@@ -557,16 +594,20 @@ mod tests {
         // Not a change: no answer.
         ask.send(message(STATUS)).await.expect("taken");
         for (text, problem, least) in [
-            ("vault:change\nbad\nnew", Some(Problem::Wrong), 1),
-            ("vault:change\nbad\nnew", Some(Problem::Wrong), 2),
-            ("vault:change\nold\nnew", None, 0),
+            ("vault:change\n7\nbad\nnew", Some(Problem::Wrong), 1),
+            ("vault:change\n7\nbad\nnew", Some(Problem::Wrong), 2),
+            ("vault:change\n7\nold\nnew", None, 0),
+            // The success starts the delay over: one second, not four.
+            ("vault:change\n7\nbad\nnext", Some(Problem::Wrong), 1),
         ] {
             let began = tokio::time::Instant::now();
             ask.send(message(text)).await.expect("taken");
             let reply = told.recv().await.expect("a reply");
-            assert_eq!(reply.screen, Screen::Changed);
+            assert_eq!(reply.screen, Screen::Changed(7));
             assert_eq!(reply.problem, problem);
-            assert!(began.elapsed() >= Duration::from_secs(least));
+            let waited = began.elapsed();
+            assert!(waited >= Duration::from_secs(least), "{waited:?}");
+            assert!(waited < Duration::from_secs(least + 1), "{waited:?}");
         }
         drop(closing);
         task.await.expect("ended");
@@ -588,7 +629,7 @@ mod tests {
         let (replies, mut told) = mpsc::unbounded_channel();
         let send = move |reply| replies.send(reply).is_ok();
         let task = tokio::spawn(changes(vault, asked, closed, send));
-        ask.send(message("vault:change\nold\nnew"))
+        ask.send(message("vault:change\n7\nold\nnew"))
             .await
             .expect("taken");
         // Room again: the task took the message and, on this one thread, now waits for it.

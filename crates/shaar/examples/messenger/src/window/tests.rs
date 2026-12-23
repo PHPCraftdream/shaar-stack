@@ -624,7 +624,7 @@ fn a_message_goes_to_the_gate_until_the_store_is_open_and_then_to_the_runtime() 
     for (text, before, after) in [
         (unlock::STATUS, Route::Gate, Route::Reopened),
         (UNLOCK, Route::Gate, Route::Ignored),
-        ("vault:change\na\nb", Route::Ignored, Route::Change),
+        ("vault:change\n1\na\nb", Route::Ignored, Route::Change),
         (PAGE_READY, Route::Refused, Route::Command),
         ("x", Route::Refused, Route::Refused),
     ] {
