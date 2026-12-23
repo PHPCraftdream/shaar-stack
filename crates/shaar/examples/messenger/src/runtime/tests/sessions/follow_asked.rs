@@ -2,6 +2,7 @@
 //! runtime dials, and a conversation of the case on the stream it admits.
 
 use std::net::{Ipv4Addr, SocketAddr};
+use std::panic::Location;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use shaar::identity::Identity;
@@ -98,18 +99,24 @@ impl Raw {
         within(self.asked.recv()).await.expect("an acceptance");
     }
 
-    /// The runtime, listed under `own`, admits no stream of this key.
-    async fn refused(&self, directory: &Directory, own: PeerKey) {
-        let at = directory.get(own).expect("the runtime is listed");
-        let opened = within(self.peer.connect(PeerTarget::direct(own, at))).await;
-        assert!(
-            matches!(
-                opened,
-                Err(SdkError::Network(NetworkError::AccessDenied)
-                    | SdkError::Forward(ForwardError::AccessDenied))
-            ),
-            "the key was admitted"
-        );
+    /// The runtime, listed under `own`, answers a stream of this key with the typed denial.
+    /// A failure names the calling line and what came instead, which is not always an admission.
+    #[track_caller]
+    fn refused(&self, directory: &Directory, own: PeerKey) -> impl Future<Output = ()> {
+        let caller = Location::caller();
+        async move {
+            let at = directory.get(own).expect("the runtime is listed");
+            let opened = within(self.peer.connect(PeerTarget::direct(own, at))).await;
+            let got = opened.map(|opened| opened.path());
+            assert!(
+                matches!(
+                    got,
+                    Err(SdkError::Network(NetworkError::AccessDenied)
+                        | SdkError::Forward(ForwardError::AccessDenied))
+                ),
+                "no denial at {caller}: {got:?}"
+            );
+        }
     }
 
     /// A conversation on the next stream the runtime dials to this key.
