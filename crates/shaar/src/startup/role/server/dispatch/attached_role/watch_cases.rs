@@ -609,3 +609,30 @@ async fn an_open_on_a_silent_link_of_a_denied_owner_is_made_again_with_a_new_one
     })
     .await;
 }
+
+/// Turns red if the same open answers the link's error when the paths go first and the
+/// connection closes only later, as a session does at its idle timeout.
+#[tokio::test(start_paused = true)]
+async fn an_open_that_outlives_the_paths_of_a_denied_owner_is_made_again_when_the_link_closes() {
+    let (native, standby) = (World::new(Next::Link), World::new(Next::Link));
+    let (script, side) = (Rc::clone(&native), Rc::clone(&standby));
+    with_standby_lane(&native, &standby, |opens| async move {
+        assert_eq!(answered(&opens).await, Ok((1, PathKind::Native)));
+        side.key_denied.set(true);
+        script.mute.set(true);
+        let falling = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            script.mute.set(false);
+            script.lose_paths();
+            // Past the loss grace: the owner has reported its denial by now.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            assert_eq!(script.dials(), 1, "the open link is not given up yet");
+            script.dead.set(1);
+            script.close_link(1);
+        };
+        let (answer, ()) = tokio::join!(answered(&opens), falling);
+        assert_eq!(answer, Ok((2, PathKind::Native)));
+        assert_eq!(side.closes(), 1, "the denied owner was closed");
+    })
+    .await;
+}

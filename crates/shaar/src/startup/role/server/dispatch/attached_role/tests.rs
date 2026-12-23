@@ -48,6 +48,8 @@ pub(super) struct World {
     pub(super) silent: Cell<bool>,
     /// Set: the dialer has been denied, until its owner closes it.
     pub(super) key_denied: Cell<bool>,
+    /// An open that waited on a link numbered up to this one fails when that link ends.
+    pub(super) dead: Cell<u32>,
 }
 
 impl World {
@@ -68,6 +70,7 @@ impl World {
             mute: Cell::new(false),
             silent: Cell::new(false),
             key_denied: Cell::new(false),
+            dead: Cell::new(0),
         })
     }
 
@@ -148,6 +151,9 @@ impl LaneStream<u32> for FakeLink {
         self.world.users.borrow_mut().push(user);
         if self.world.mute.get() || *self.world.lost.borrow() >= self.number {
             self.ended().await;
+            if self.number <= self.world.dead.get() {
+                return Err(ForwardError::PeerClosed);
+            }
         }
         match self.world.refuse_open.get() {
             Some(error) => {

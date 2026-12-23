@@ -448,8 +448,9 @@ where
             Ok(_) => None,
             // The owner is built again for a link that fell silent.
             Err(StandbyError::Denied) if link.fell_silent() => None,
-            // A spent owner has nothing else: the open keeps its own answer.
-            Err(_) => Some(open.await),
+            // A spent owner has nothing else: the open keeps its own answer, unless it fails
+            // because the link fell silent later; then it is made again.
+            Err(_) => Some(open.await).filter(|it| it.is_ok() || !link.fell_silent()),
         },
     }
 }
