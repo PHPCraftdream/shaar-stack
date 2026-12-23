@@ -43,8 +43,8 @@ pub(crate) const MAX_MESSAGE_BYTES: usize = 96;
 pub(crate) const OPEN_BUDGET: Duration = Duration::from_secs(1);
 /// Budget for one offer/answer exchange.
 pub(crate) const EXCHANGE_BUDGET: Duration = Duration::from_millis(1500);
-/// Budget of an exchange over a path that has delivered nothing of the peer yet: longer than
-/// any attempt, so the deadline of the attempt ends it.
+/// Budget of an exchange over a path that has delivered nothing of the peer yet, inside the
+/// deadline of the attempt: an attempt of up to this long is listened to its end.
 pub(crate) const UNHEARD_BUDGET: Duration = Duration::from_secs(10);
 /// Interval between copies of the same Offer inside one exchange window: the
 /// first datagram to a cold Yggdrasil path (or to a peer that has not yet

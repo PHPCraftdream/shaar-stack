@@ -278,7 +278,11 @@ async fn a_link_that_asks_for_longer_takes_a_late_answer() {
         "client",
     )
     .await;
-    server.await.expect("server task");
+    // Without the long window no copy is answered: the wait is bounded, so that it fails.
+    tokio::time::timeout(BOUND, server)
+        .await
+        .expect("a late copy was sent")
+        .expect("server task");
     assert!(
         result.is_none(),
         "the recording seam never completes a session"
