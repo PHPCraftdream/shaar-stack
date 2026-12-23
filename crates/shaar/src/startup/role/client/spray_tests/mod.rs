@@ -14,11 +14,11 @@ use tokio::time::Instant;
 
 mod easy;
 
-use super::spray::{Ground, SprayDial, offer_line};
+use super::spray::{Ground, Opening, SprayDial, offer_line};
 use crate::identity::Identity;
 use crate::network::signaling::punch::{EndReason, PunchLink, PunchMessage, SendError};
 use crate::network::signaling::spray::{
-    self, Agreement, DEFAULT_SOCKETS, Kind, MIN_EXCHANGE, MIN_INTERVAL, Role, SprayMessage,
+    self, Agreement, DEFAULT_SOCKETS, Found, Kind, MIN_EXCHANGE, MIN_INTERVAL, Role, SprayMessage,
 };
 use crate::network::{Handover, HitDirection, HitSink, Limits, Session};
 
@@ -114,6 +114,8 @@ struct Fake {
     ip: Option<Ipv4Addr>,
     /// The endpoint a fresh spray socket would learn, if any.
     endpoint: Option<SocketAddrV4>,
+    /// The role that the discovery's two nodes show, if they show one.
+    hint: Option<Role>,
     /// How long opening a spray socket takes.
     slow: Duration,
     /// How many spray sockets were opened.
@@ -128,12 +130,16 @@ impl Ground for Fake {
         self.role
     }
 
-    async fn open(&mut self) -> Option<((), SocketAddrV4)> {
+    fn open(&mut self) -> Opening<()> {
         self.opened.fetch_add(1, Ordering::SeqCst);
         // Held while the open runs, so the cases see it dropped.
-        let _running = Arc::clone(&self.opened);
-        tokio::time::sleep(self.slow).await;
-        self.endpoint.map(|endpoint| ((), endpoint))
+        let running = Arc::clone(&self.opened);
+        let (slow, endpoint, role) = (self.slow, self.endpoint, self.hint);
+        Box::pin(async move {
+            let _running = running;
+            tokio::time::sleep(slow).await;
+            endpoint.map(|endpoint| ((), Found { endpoint, role }))
+        })
     }
 
     fn run_easy(
@@ -165,6 +171,7 @@ fn dial(
         role,
         ip,
         endpoint: None,
+        hint: None,
         slow: Duration::ZERO,
         opened: Arc::new(AtomicUsize::new(0)),
         started,

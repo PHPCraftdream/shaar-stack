@@ -1,7 +1,7 @@
 //! The birthday trial on the Server side (leaf BDAY-1b, slice 4a-2). The punch responder hands every
 //! datagram of its link to [`Spray`] first: a message of the trial is handled here, anything else is
 //! left to the punch code as before. When this device is the easy side, an Offer of the allowlisted
-//! peer is answered with the endpoint of a fresh spray socket (learned from one DHT ping) and the
+//! peer is answered with the endpoint of a fresh spray socket (learned from DHT pings) and the
 //! easy side of the trial runs in a task the responder owns; it is aborted with the responder, so
 //! nothing outlives the composition. When this device is the hard side (leaf BDAY-1b-4b, slice
 //! 4b-1), an easy Offer is answered with the public address of the device (port zero) and the hard

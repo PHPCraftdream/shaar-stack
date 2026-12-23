@@ -30,7 +30,8 @@ mod tests;
 // The leaf that wires the trial into the punch uses these; until then only the cases do.
 #[allow(unused_imports)]
 pub(crate) use discover::{
-    DISCOVER_WINDOW, KnownNodes, MAX_PINGS, discover, open_socket, remember_nodes,
+    DISCOVER_WINDOW, Found, KnownNodes, MAX_PINGS, discover, open_classified, open_socket,
+    remember_nodes,
 };
 #[allow(unused_imports)]
 pub(crate) use negotiate::{
