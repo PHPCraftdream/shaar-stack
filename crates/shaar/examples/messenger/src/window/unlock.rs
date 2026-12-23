@@ -1,10 +1,12 @@
-//! The password gate: opens the stores before the runtime starts. Its messages are not
-//! commands of the typed bridge: `vault:<verb>`, then a newline and the argument. The argument
-//! is never copied out of the message, which its owner wipes.
+//! The password screens: the gate that opens the stores before the runtime starts, and the
+//! change of the password of the open store. Their messages are not commands of the typed
+//! bridge: `vault:<verb>`, then a newline and the argument. A password is never copied out of
+//! the message, which its owner wipes.
 
 use std::fs;
 use std::io;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use shaar::identity::KeyCost;
@@ -24,6 +26,9 @@ use crate::store::vault::{OpenError, State, inspect};
 pub const PREFIX: &str = "vault:";
 /// The message that asks which screen to show.
 pub const STATUS: &str = "vault:status";
+/// What a change of the password starts with: the current one follows, empty for a store
+/// without, then a newline and the new one.
+pub const CHANGE: &str = "vault:change\n";
 /// What the user types to start over.
 pub const RESET_WORD: &str = "START OVER";
 /// Longest wait after a wrong password.
@@ -39,6 +44,8 @@ pub enum Screen {
     Opened,
     /// Nothing can be entered; the page may ask again.
     Stopped,
+    /// The answer to a change of the password; without a problem it is made.
+    Changed,
 }
 
 /// Why the last request did not open the store.
@@ -55,6 +62,8 @@ pub enum Problem {
     Insecure,
     Unreadable,
     Unwritable,
+    /// The password is changed, but the disk did not confirm it.
+    Unsynced,
     Failed,
 }
 
@@ -99,6 +108,7 @@ impl Reply {
             Screen::Unlock => "unlock",
             Screen::Opened => "open",
             Screen::Stopped => "stopped",
+            Screen::Changed => "changed",
         };
         let error = self.problem.map_or("", |problem| match problem {
             Problem::Wrong => "wrong",
@@ -111,6 +121,7 @@ impl Reply {
             Problem::Insecure => "insecure",
             Problem::Unreadable => "unreadable",
             Problem::Unwritable => "unwritable",
+            Problem::Unsynced => "unsynced",
             Problem::Failed => "failed",
         });
         format!(
@@ -124,6 +135,14 @@ pub struct Parts {
     pub keys: FileKeys<RealDisk>,
     pub journal: FileJournal,
     pub net: SdkNet,
+    pub vault: Vault,
+}
+
+/// The open store, for a change of its password.
+pub struct Vault {
+    store: Store<RealDisk>,
+    /// What a new password is derived at.
+    cost: KeyCost,
 }
 
 /// The outcome of one message.
@@ -181,12 +200,36 @@ impl Gate {
         RealDisk::new(&self.root)
     }
 
+    /// The parts of an opened store, or `back` with the reason. A journal that is refused
+    /// leaves its files as they are, and the store is let go.
+    fn opened(&self, store: Result<Store<RealDisk>, OpenError>, back: Screen) -> Step {
+        let cost = self.cost;
+        let parts = store.and_then(|store| {
+            let journal = store.journal()?;
+            let (path, seal) = store.rotation_journal()?;
+            Ok(Parts {
+                keys: store.keys(),
+                journal,
+                net: SdkNet::public().with_rotations(path, seal),
+                vault: Vault { store, cost },
+            })
+        });
+        match parts {
+            Ok(parts) => Step {
+                reply: Reply::OPENED,
+                delay: Duration::ZERO,
+                parts: Some(parts),
+            },
+            Err(error) => Step::show(back, Some(error.into())),
+        }
+    }
+
     /// The screen of the folder as it is; a store without a password is opened at once.
     fn status(&self) -> Step {
         match inspect(&self.disk()) {
             Ok(State::Absent) => Step::show(Screen::Create, None),
             Ok(State::NeedsPassword) => Step::show(Screen::Unlock, None),
-            Ok(State::Open) => opened(Store::unlock(self.disk(), None), Screen::Stopped),
+            Ok(State::Open) => self.opened(Store::unlock(self.disk(), None), Screen::Stopped),
             Err(error) => Step::show(Screen::Stopped, Some(error.into())),
         }
     }
@@ -195,7 +238,7 @@ impl Gate {
         match Store::create(self.disk(), password, self.cost) {
             // The store is there, only not confirmed on disk: it is opened as one.
             Err(OpenError::Unconfirmed) => {
-                opened(Store::unlock(self.disk(), password), Screen::Stopped)
+                self.opened(Store::unlock(self.disk(), password), Screen::Stopped)
             }
             // Another instance made the store meanwhile: one without the password that was
             // just chosen is not opened unasked.
@@ -205,7 +248,7 @@ impl Gate {
                 Step::show(Screen::Stopped, Some(Problem::Unprotected))
             }
             Err(OpenError::Exists) => self.status(),
-            made => opened(made, Screen::Create),
+            made => self.opened(made, Screen::Create),
         }
     }
 
@@ -217,13 +260,11 @@ impl Gate {
             Err(OpenError::Absent) => self.status(),
             Err(OpenError::NoPassword) => Step::show(Screen::Stopped, Some(Problem::Unprotected)),
             Err(OpenError::WrongPassword) => {
-                let doubled = 1_u64 << self.wrong.min(5);
-                self.wrong = self.wrong.saturating_add(1);
                 let mut step = Step::show(Screen::Unlock, Some(Problem::Wrong));
-                step.delay = Duration::from_secs(doubled).min(MAX_DELAY);
+                step.delay = backoff(&mut self.wrong);
                 step
             }
-            found => opened(found, Screen::Unlock),
+            found => self.opened(found, Screen::Unlock),
         }
     }
 
@@ -277,28 +318,6 @@ impl Gate {
     }
 }
 
-/// The parts of an opened store, or `back` with the reason. A journal that is refused leaves
-/// its files as they are, and the store is let go.
-fn opened(store: Result<Store<RealDisk>, OpenError>, back: Screen) -> Step {
-    let parts = store.and_then(|store| {
-        let journal = store.journal()?;
-        let (path, seal) = store.rotation_journal()?;
-        Ok(Parts {
-            keys: store.keys(),
-            journal,
-            net: SdkNet::public().with_rotations(path, seal),
-        })
-    });
-    match parts {
-        Ok(parts) => Step {
-            reply: Reply::OPENED,
-            delay: Duration::ZERO,
-            parts: Some(parts),
-        },
-        Err(error) => Step::show(back, Some(error.into())),
-    }
-}
-
 /// Answers the page until the store is open; `None` when `stop` is sent or dropped, or the
 /// page can be neither heard nor told. [`Reply::OPENED`] is left to the caller, which starts
 /// the runtime first.
@@ -338,5 +357,247 @@ pub async fn open(
         if !send(reply) {
             return None;
         }
+    }
+}
+
+/// The wait after one more wrong password.
+fn backoff(wrong: &mut u32) -> Duration {
+    let doubled = 1_u64 << (*wrong).min(5);
+    *wrong = wrong.saturating_add(1);
+    Duration::from_secs(doubled).min(MAX_DELAY)
+}
+
+/// Changes the password of the open store as `message` asks; `None` once it is made. A stop
+/// in the middle leaves the old password or the new one (see [`crate::store::vault`]).
+/// Blocks: it derives two keys.
+fn change(vault: &Vault, message: &str) -> Option<Problem> {
+    let request = message.strip_prefix(CHANGE).unwrap_or_default();
+    let Some((old, new)) = request.split_once('\n') else {
+        return Some(Problem::Failed);
+    };
+    if new.contains('\n') {
+        return Some(Problem::Failed);
+    }
+    // The store takes `None` as "remove the password": never asked for here.
+    if new.is_empty() {
+        return Some(Problem::Empty);
+    }
+    let old = (!old.is_empty()).then_some(old);
+    match vault.store.change_password(old, Some(new), vault.cost) {
+        Ok(()) => None,
+        Err(OpenError::NoPassword) => Some(Problem::Unprotected),
+        Err(OpenError::PasswordNeeded) => Some(Problem::Empty),
+        Err(OpenError::Unconfirmed) => Some(Problem::Unsynced),
+        Err(error) => Some(error.into()),
+    }
+}
+
+/// Answers the changes of the password of the open window, one at a time, until `closing` is
+/// sent or dropped or the page cannot be told. A change that runs then is finished first.
+/// The key is derived on a blocking thread.
+///
+/// cancel-safe: NO: a change runs on, but its answer is lost.
+pub async fn changes(
+    vault: Vault,
+    mut requests: mpsc::Receiver<Zeroizing<String>>,
+    mut closing: oneshot::Receiver<()>,
+    mut send: impl FnMut(Reply) -> bool,
+) {
+    let vault = Arc::new(vault);
+    let mut wrong = 0;
+    loop {
+        let message = tokio::select! {
+            biased;
+            _ = &mut closing => return,
+            message = requests.recv() => match message {
+                Some(message) => message,
+                None => return,
+            },
+        };
+        if !message.starts_with(CHANGE) {
+            continue;
+        }
+        let held = Arc::clone(&vault);
+        // The message goes with the work and is wiped when that ends.
+        let problem = tokio::task::spawn_blocking(move || change(&held, &message))
+            .await
+            .unwrap_or(Some(Problem::Failed));
+        if problem == Some(Problem::Wrong) {
+            tokio::select! {
+                biased;
+                _ = &mut closing => return,
+                () = tokio::time::sleep(backoff(&mut wrong)) => {}
+            }
+        } else if problem.is_none() {
+            wrong = 0;
+        }
+        let reply = Reply {
+            screen: Screen::Changed,
+            problem,
+        };
+        if !send(reply) {
+            return;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    const CHEAP: KeyCost = KeyCost {
+        memory_kib: 8,
+        passes: 1,
+        lanes: 1,
+    };
+
+    /// A folder of its own, removed on drop.
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let number = NEXT.fetch_add(1, Ordering::Relaxed);
+            let name = format!("shaar-change-{}-{number}", std::process::id());
+            let path = std::env::temp_dir().join(name);
+            fs::create_dir(&path).expect("a new folder");
+            Self(path)
+        }
+
+        fn gate(&self) -> Gate {
+            Gate::new(self.0.join("state"), CHEAP)
+        }
+
+        /// A store made by `message`, left open.
+        fn made(&self, message: &str) -> Parts {
+            self.gate().handle(message).parts.expect("opened")
+        }
+
+        fn problem(&self, message: &str) -> Option<Problem> {
+            let step = self.gate().handle(message);
+            if let Some(parts) = step.parts {
+                close(parts);
+            }
+            step.reply.problem
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn close(parts: Parts) {
+        let Parts {
+            keys,
+            journal,
+            net,
+            vault,
+        } = parts;
+        drop((keys, net, vault));
+        journal.close().expect("closed");
+    }
+
+    #[test]
+    fn a_change_wants_the_current_password_and_a_new_one() {
+        let folder = Folder::new();
+        let parts = folder.made("vault:create\nold");
+        for (message, problem) in [
+            ("vault:change\nbad\nnew", Problem::Wrong),
+            ("vault:change\n\nnew", Problem::Empty),
+            ("vault:change\nold\n", Problem::Empty),
+            ("vault:change\nold", Problem::Failed),
+            ("vault:change\nold\nnew\nmore", Problem::Failed),
+        ] {
+            assert_eq!(change(&parts.vault, message), Some(problem), "{message:?}");
+        }
+        assert_eq!(change(&parts.vault, "vault:change\nold\nnew"), None);
+        close(parts);
+        assert_eq!(folder.problem("vault:unlock\nold"), Some(Problem::Wrong));
+        assert_eq!(folder.problem("vault:unlock\nnew"), None);
+    }
+
+    #[test]
+    fn a_store_without_a_password_gets_one() {
+        let folder = Folder::new();
+        let parts = folder.made("vault:create_open");
+        assert_eq!(
+            change(&parts.vault, "vault:change\nguess\nnew"),
+            Some(Problem::Unprotected)
+        );
+        assert_eq!(change(&parts.vault, "vault:change\n\nnew"), None);
+        close(parts);
+        let step = folder.gate().handle(STATUS);
+        assert_eq!(step.reply.screen, Screen::Unlock);
+        assert_eq!(folder.problem("vault:unlock\nnew"), None);
+    }
+
+    fn message(text: &str) -> Zeroizing<String> {
+        Zeroizing::new(text.to_owned())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_wrong_current_password_is_answered_late() {
+        let folder = Folder::new();
+        let Parts {
+            keys,
+            journal,
+            net,
+            vault,
+        } = folder.made("vault:create\nold");
+        let (ask, asked) = mpsc::channel(1);
+        let (closing, closed) = oneshot::channel();
+        let (replies, mut told) = mpsc::unbounded_channel();
+        let send = move |reply| replies.send(reply).is_ok();
+        let task = tokio::spawn(changes(vault, asked, closed, send));
+        // Not a change: no answer.
+        ask.send(message(STATUS)).await.expect("taken");
+        for (text, problem, least) in [
+            ("vault:change\nbad\nnew", Some(Problem::Wrong), 1),
+            ("vault:change\nbad\nnew", Some(Problem::Wrong), 2),
+            ("vault:change\nold\nnew", None, 0),
+        ] {
+            let began = tokio::time::Instant::now();
+            ask.send(message(text)).await.expect("taken");
+            let reply = told.recv().await.expect("a reply");
+            assert_eq!(reply.screen, Screen::Changed);
+            assert_eq!(reply.problem, problem);
+            assert!(began.elapsed() >= Duration::from_secs(least));
+        }
+        drop(closing);
+        task.await.expect("ended");
+        drop((keys, net));
+        journal.close().expect("closed");
+    }
+
+    #[tokio::test]
+    async fn a_change_that_runs_at_the_close_is_finished() {
+        let folder = Folder::new();
+        let Parts {
+            keys,
+            journal,
+            net,
+            vault,
+        } = folder.made("vault:create\nold");
+        let (ask, asked) = mpsc::channel(1);
+        let (closing, closed) = oneshot::channel();
+        let (replies, mut told) = mpsc::unbounded_channel();
+        let send = move |reply| replies.send(reply).is_ok();
+        let task = tokio::spawn(changes(vault, asked, closed, send));
+        ask.send(message("vault:change\nold\nnew"))
+            .await
+            .expect("taken");
+        // Room again: the task took the message and, on this one thread, now waits for it.
+        drop(ask.reserve().await.expect("taken"));
+        drop(closing);
+        task.await.expect("ended");
+        assert_eq!(told.recv().await.expect("a reply").problem, None);
+        drop((keys, net));
+        journal.close().expect("closed");
+        assert_eq!(folder.problem("vault:unlock\nnew"), None);
     }
 }

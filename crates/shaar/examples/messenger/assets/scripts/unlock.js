@@ -1,5 +1,6 @@
-// The password screen. It talks to the gate of the core outside the typed bridge: `vault:<verb>`,
-// then a newline and the argument. A password goes only into that message and is kept nowhere.
+// The password screens: the gate and the change of the password. They talk to the core outside
+// the typed bridge: `vault:<verb>`, then a newline and the argument. A password goes only into
+// that message and is kept nowhere.
 import { t } from './strings/index.js';
 import { button, clear, el, loadingPanel, uniqueId, warningPanel } from './dom.js';
 
@@ -23,9 +24,165 @@ const PROBLEM_KEYS = {
   'bridge_unavailable': 'error.bridge_unavailable',
 };
 
+const CHANGE_KEYS = {
+  ...PROBLEM_KEYS,
+  'unprotected': 'vault.change.unprotected',
+  'unsynced': 'vault.change.unsynced',
+  'failed': 'vault.change.failed',
+};
+
+function passwordBox(name, label, type) {
+  const id = uniqueId('vault');
+  const input = el('input', {
+    id,
+    class: 'text-input',
+    type,
+    dir: 'auto',
+    autocomplete: 'off',
+    spellcheck: 'false',
+    maxlength: MAX_PASSWORD,
+    'data-focus': 'vault:' + name,
+  });
+  const field = el('div', { class: 'field' }, [
+    el('label', { class: 'field-label', for: id, text: label }),
+    input,
+  ]);
+  return { input, field };
+}
+
+function action(name, label, variant, onClick) {
+  return button(label, { variant, focus: 'vault:' + name, onClick });
+}
+
+function onEnter(input, run) {
+  input.addEventListener('keydown', (event) => {
+    if (event.key !== 'Enter' || event.isComposing) return;
+    event.preventDefault();
+    run();
+  });
+}
+
+/* The change of the password of the open store, in a dialog of its own below `host`. It stays
+   until the core has answered: a change cannot be called back. */
+function createPasswordChange(host) {
+  let dialog = null;
+  let waiting = false;
+  let done = false;
+  let problem = '';
+
+  function close() {
+    if (!dialog || waiting) return;
+    dialog.close();
+    host.removeChild(dialog);
+    dialog = null;
+  }
+
+  function send(message) {
+    const ipc = window.ipc;
+    if (!ipc || typeof ipc.postMessage !== 'function') {
+      problem = 'bridge_unavailable';
+    } else {
+      waiting = true;
+      problem = '';
+      ipc.postMessage(message);
+    }
+    draw();
+  }
+
+  function form() {
+    const current = passwordBox('current', t('vault.change.current'), 'password');
+    const first = passwordBox('new', t('vault.change.new'), 'password');
+    const second = passwordBox('repeat', t('vault.repeat'), 'password');
+    const submit = () => {
+      const old = current.input.value;
+      const next = first.input.value;
+      const repeated = second.input.value;
+      current.input.value = '';
+      first.input.value = '';
+      second.input.value = '';
+      if (next && next === repeated) send('vault:change\n' + old + '\n' + next);
+      else {
+        problem = next ? 'mismatch' : 'empty';
+        draw();
+      }
+    };
+    onEnter(second.input, submit);
+    return {
+      children: [
+        warningPanel(t('vault.change.copies')),
+        current.field,
+        el('p', { class: 'hint-text', text: t('vault.change.none') }),
+        first.field,
+        second.field,
+        el('div', { class: 'dialog-actions' }, [
+          action('cancel', t('common.cancel'), 'ghost', close),
+          action('change', t('vault.change.title'), 'primary', submit),
+        ]),
+      ],
+      input: current.input,
+    };
+  }
+
+  function result() {
+    return {
+      children: [
+        problem ? null : el('p', { class: 'dialog-text', role: 'status', text: t('vault.change.done') }),
+        warningPanel(t('vault.change.copies')),
+        el('div', { class: 'dialog-actions' }, [
+          action('close', t('common.dismiss'), 'primary', close),
+        ]),
+      ],
+    };
+  }
+
+  function draw() {
+    clear(dialog);
+    const content = waiting
+      ? { children: [loadingPanel(t('common.working'))] }
+      : (done ? result() : form());
+    const error = problem
+      ? el('p', { class: 'field-error', role: 'alert', text: t(CHANGE_KEYS[problem] || 'vault.change.failed') })
+      : null;
+    dialog.appendChild(el('div', { class: 'dialog-body' }, [
+      el('h2', { class: 'dialog-title', text: t('vault.change.title') }),
+      error,
+      ...content.children,
+    ]));
+    if (content.input) content.input.focus();
+  }
+
+  function open() {
+    if (dialog) return;
+    done = false;
+    problem = '';
+    dialog = el('dialog', { class: 'dialog' });
+    dialog.addEventListener('cancel', (event) => {
+      event.preventDefault();
+      close();
+    });
+    host.appendChild(dialog);
+    draw();
+    dialog.showModal();
+  }
+
+  function receive(code) {
+    if (!dialog || !waiting) return;
+    waiting = false;
+    problem = typeof code === 'string' ? code : 'failed';
+    // Unconfirmed by the disk is still a change that was made.
+    done = problem === '' || problem === 'unsynced';
+    draw();
+    // A second Escape closes a dialog that refused the first one.
+    if (!dialog.open) dialog.showModal();
+  }
+
+  return { open, receive };
+}
+
 /* Draws into `root` and calls `onOpen` once the store is open. `redraw` follows a change of
-   the language and empties the boxes. */
-export function createGate(root, onOpen) {
+   the language and empties the boxes. `changePassword` asks for a new one below `host`. */
+export function createGate(root, onOpen, host) {
+  const change = createPasswordChange(host);
   // 'create', 'create_open', 'unlock', 'reset', 'stopped' or null before the first answer.
   let view = null;
   let problem = '';
@@ -66,40 +223,9 @@ export function createGate(root, onOpen) {
     draw();
   }
 
-  function box(name, label, type) {
-    const id = uniqueId('vault');
-    const input = el('input', {
-      id,
-      class: 'text-input',
-      type,
-      dir: 'auto',
-      autocomplete: 'off',
-      spellcheck: 'false',
-      maxlength: MAX_PASSWORD,
-      'data-focus': 'vault:' + name,
-    });
-    const field = el('div', { class: 'field' }, [
-      el('label', { class: 'field-label', for: id, text: label }),
-      input,
-    ]);
-    return { input, field };
-  }
-
-  function action(name, label, variant, onClick) {
-    return button(label, { variant, focus: 'vault:' + name, onClick });
-  }
-
-  function onEnter(input, run) {
-    input.addEventListener('keydown', (event) => {
-      if (event.key !== 'Enter' || event.isComposing) return;
-      event.preventDefault();
-      run();
-    });
-  }
-
   function createForm() {
-    const first = box('password', t('vault.password'), 'password');
-    const second = box('repeat', t('vault.repeat'), 'password');
+    const first = passwordBox('password', t('vault.password'), 'password');
+    const second = passwordBox('repeat', t('vault.repeat'), 'password');
     const submit = () => {
       const password = first.input.value;
       const repeated = second.input.value;
@@ -136,7 +262,7 @@ export function createGate(root, onOpen) {
   }
 
   function unlockForm() {
-    const password = box('password', t('vault.password'), 'password');
+    const password = passwordBox('password', t('vault.password'), 'password');
     const submit = () => {
       const value = password.input.value;
       password.input.value = '';
@@ -158,7 +284,7 @@ export function createGate(root, onOpen) {
   }
 
   function resetForm() {
-    const typed = box('word', t('vault.reset.label', { word: RESET_WORD }), 'text');
+    const typed = passwordBox('word', t('vault.reset.label', { word: RESET_WORD }), 'text');
     const submit = () => {
       if (typed.input.value !== RESET_WORD) refuse('unconfirmed');
       else send('reset', typed.input.value);
@@ -213,7 +339,12 @@ export function createGate(root, onOpen) {
   }
 
   function receive(reply) {
-    if (open || !reply || typeof reply !== 'object') return;
+    if (!reply || typeof reply !== 'object') return;
+    if (reply.screen === 'changed') {
+      change.receive(reply.error);
+      return;
+    }
+    if (open) return;
     waiting = false;
     if (reply.screen === 'open') {
       open = true;
@@ -230,5 +361,5 @@ export function createGate(root, onOpen) {
 
   window.shaarVault = Object.freeze({ receive });
   send('status');
-  return { redraw: () => draw(false) };
+  return { redraw: () => draw(false), changePassword: change.open };
 }

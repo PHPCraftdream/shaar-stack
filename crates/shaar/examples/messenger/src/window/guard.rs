@@ -1,11 +1,11 @@
 //! What the window lets the web view do: where it may navigate and which messages of the page
 //! reach the runtime.
 
-use super::unlock::{PREFIX, STATUS};
+use super::unlock::{CHANGE, PREFIX, STATUS};
 use crate::bridge::MAX_MESSAGE_BYTES;
 
-/// Longest message of the password gate.
-pub const MAX_VAULT_BYTES: usize = 1100;
+/// Longest message of a password screen: two passwords of 256 UTF-16 units each.
+pub const MAX_VAULT_BYTES: usize = 1600;
 
 /// The scheme of the custom protocol.
 pub const SCHEME: &str = "shaar";
@@ -43,7 +43,9 @@ pub enum Route {
     Gate,
     /// A reloaded page asks for the screen of a store that is open: answered at once.
     Reopened,
-    /// A late message of the gate: nothing to do.
+    /// A change of the password of the open store.
+    Change,
+    /// A late message of the gate, or a change before the store is open: nothing to do.
     Ignored,
     /// To the runtime.
     Command,
@@ -56,8 +58,10 @@ pub fn route(source: &str, text: &str, open: bool) -> Route {
     if text.starts_with(PREFIX) {
         match (accepts_vault_message(source, text), open) {
             (false, _) => Route::Refused,
+            (true, false) if text.starts_with(CHANGE) => Route::Ignored,
             (true, false) => Route::Gate,
             (true, true) if text == STATUS => Route::Reopened,
+            (true, true) if text.starts_with(CHANGE) => Route::Change,
             (true, true) => Route::Ignored,
         }
     } else if open && accepts_message(source, text) {

@@ -394,8 +394,13 @@ impl Drop for Folder {
 
 /// Lets the store go: the journal thread is waited for.
 fn close(parts: Parts) {
-    let Parts { keys, journal, net } = parts;
-    drop((keys, net));
+    let Parts {
+        keys,
+        journal,
+        net,
+        vault,
+    } = parts;
+    drop((keys, net, vault));
     journal.close().expect("closed");
 }
 
@@ -619,6 +624,7 @@ fn a_message_goes_to_the_gate_until_the_store_is_open_and_then_to_the_runtime() 
     for (text, before, after) in [
         (unlock::STATUS, Route::Gate, Route::Reopened),
         (UNLOCK, Route::Gate, Route::Ignored),
+        ("vault:change\na\nb", Route::Ignored, Route::Change),
         (PAGE_READY, Route::Refused, Route::Command),
         ("x", Route::Refused, Route::Refused),
     ] {

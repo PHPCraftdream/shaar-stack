@@ -66,6 +66,7 @@ let titleNode = null;
 let languageLabel = null;
 let languageSelect = null;
 let skipButton = null;
+let passwordButton = null;
 let gate = null;
 
 onPush((event) => {
@@ -85,8 +86,9 @@ setUiLanguage(initialLanguage);
 gate = createGate(document.getElementById('gate'), () => {
   document.getElementById('gate').hidden = true;
   document.getElementById('main').hidden = false;
+  addPasswordButton();
   loadPage();
-});
+}, document.getElementById('app'));
 
 function buildSkip() {
   skipButton = button(t('common.skip'), {
@@ -120,6 +122,16 @@ function buildShell() {
   ]));
 }
 
+// Offered only over an open store.
+function addPasswordButton() {
+  passwordButton = button(t('vault.change.title'), {
+    variant: 'ghost',
+    focus: 'password',
+    onClick: () => gate.changePassword(),
+  });
+  topbar.firstChild.appendChild(passwordButton);
+}
+
 function buildNavigation() {
   clear(nav);
   for (const item of NAV_ITEMS) {
@@ -140,6 +152,7 @@ function refreshShellTexts() {
   if (titleNode) titleNode.textContent = t('app.title');
   if (languageLabel) languageLabel.textContent = t('common.language');
   if (skipButton) setButtonLabel(skipButton, t('common.skip'));
+  if (passwordButton) setButtonLabel(passwordButton, t('vault.change.title'));
   nav.setAttribute('aria-label', t('nav.label'));
   for (const entry of navButtons.values()) {
     if (entry.label) entry.label.textContent = t(entry.key);

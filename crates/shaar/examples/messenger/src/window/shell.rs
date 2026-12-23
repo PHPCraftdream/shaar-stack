@@ -18,8 +18,10 @@ use zeroize::Zeroizing;
 
 use super::assets::{self, Reply};
 use super::guard::{self, Route, SCHEME, START_URL};
-use super::pump::{RuntimeThread, pump, shut_down};
-use super::unlock::{self, Gate, Parts, Reply as VaultReply};
+use super::pump::{RuntimeThread, SHUTDOWN_BOUND, pump, shut_down};
+use super::unlock::{
+    self, Gate, Parts, Problem as VaultProblem, Reply as VaultReply, Screen as VaultScreen,
+};
 use super::{DialogPicker, SystemClock, state_folder, web_profile};
 use crate::runtime::{CommandSender, Pictures, Runtime};
 
@@ -30,7 +32,7 @@ type Opened = Arc<OnceLock<(CommandSender, Pictures)>>;
 enum Signal {
     /// One event text, escaped for a script context.
     Deliver(String),
-    /// One script of the password gate; it takes no part in the pacing of events.
+    /// One script of a password screen; it takes no part in the pacing of events.
     Vault(String),
     /// The runtime thread has ended.
     Ended,
@@ -63,7 +65,7 @@ pub fn run() -> Result<(), &'static str> {
 
     // One event is in flight at a time, so one place is enough.
     let (done, delivered) = mpsc::channel(1);
-    // The page waits for each answer of the gate, so one place is enough.
+    // The page waits for each answer of a password screen, so one place is enough.
     let (ask, asked) = mpsc::channel(1);
     let opened = Opened::default();
     let gate = Gate::new(state, DEFAULT_KEY_COST);
@@ -160,8 +162,12 @@ fn serve(
         let Some(parts) = unlock::open(gate, &mut asked, &mut stop, tell).await else {
             return;
         };
-        drop(asked);
-        let Parts { keys, journal, net } = parts;
+        let Parts {
+            keys,
+            journal,
+            net,
+            vault,
+        } = parts;
         let runtime = Runtime::start(net, keys, journal, picker, SystemClock);
         // Set here alone, so never refused.
         let _ = opened.set((runtime.commands(), runtime.pictures()));
@@ -169,8 +175,19 @@ fn serve(
             shut_down(runtime).await;
             return;
         }
+        let answers = proxy.clone();
+        let answer =
+            move |reply: VaultReply| answers.send_event(Signal::Vault(reply.script())).is_ok();
+        // Beside the pump: a change neither holds back events nor is held back by them.
+        let (closing, closed) = oneshot::channel();
+        let changes = tokio::spawn(unlock::changes(vault, asked, closed, answer));
         let send = move |text| proxy.send_event(Signal::Deliver(text)).is_ok();
         pump(runtime, send, delivered, stop).await;
+        drop(closing);
+        // A change left running is safe to cut: the old password or the new one stays.
+        if tokio::time::timeout(SHUTDOWN_BOUND, changes).await.is_err() {
+            eprintln!("shaar-messenger: the password change did not end in time");
+        }
     });
     // A blocking call of a given-up shutdown is not waited for.
     tokio.shutdown_background();
@@ -206,6 +223,17 @@ fn receive(
         (Route::Reopened, _) => {
             // Refused only when the loop is gone.
             let _ = proxy.send_event(Signal::Vault(VaultReply::OPENED.script()));
+        }
+        (Route::Change, _) => {
+            if ask.try_send(text).is_err() {
+                eprintln!("shaar-messenger: a change of the password was dropped");
+                let refused = VaultReply {
+                    screen: VaultScreen::Changed,
+                    problem: Some(VaultProblem::Failed),
+                };
+                // Refused only when the loop is gone.
+                let _ = proxy.send_event(Signal::Vault(refused.script()));
+            }
         }
         (Route::Ignored, _) => {}
         (Route::Command, Some((commands, _))) => {

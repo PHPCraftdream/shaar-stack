@@ -205,7 +205,7 @@ function gate(context) {
   body.appendChild(root);
   context.after(() => body.removeChild(root));
   let opened = 0;
-  createGate(root, () => { opened += 1; });
+  createGate(root, () => { opened += 1; }, body);
   const tell = (screen, error = '') => globalThis.window.shaarVault.receive({ screen, error });
   const fill = (name, value) => { byFocus(root, 'vault:' + name).value = value; };
   const press = (name) => byFocus(root, 'vault:' + name).click();
@@ -311,4 +311,53 @@ test('damaged data behind a password names the start over, also after back', (co
   press('back');
   assert.equal(problem(), t('vault.error.damaged'));
   assert.equal(offer(), t('vault.reset.title'));
+});
+
+test('the open window changes the password and keeps none of it', (context) => {
+  gateSent.length = 0;
+  const root = globalThis.document.createElement('div');
+  const host = globalThis.document.createElement('div');
+  body.appendChild(host);
+  context.after(() => body.removeChild(host));
+  const screen = createGate(root, () => {}, host);
+  const tell = (name, error = '') => globalThis.window.shaarVault.receive({ screen: name, error });
+  const box = (name) => byFocus(host, 'vault:' + name);
+  const problem = () => {
+    const node = byClass(host, 'field-error');
+    return node ? node.textContent : '';
+  };
+  const submit = (old, next, repeated) => {
+    box('current').value = old;
+    box('new').value = next;
+    box('repeat').value = repeated;
+    const current = box('current');
+    box('change').click();
+    assert.equal(current.value, '');
+  };
+  tell('open');
+  screen.changePassword();
+  assert.equal(byClass(host, 'warning-text').textContent, t('vault.change.copies'));
+  submit('old', '', '');
+  assert.equal(problem(), t('vault.error.empty'));
+  submit('old', 'one', 'two');
+  assert.equal(problem(), t('vault.error.mismatch'));
+  assert.deepEqual(gateSent, ['vault:status']);
+
+  submit('bad', 'next', 'next');
+  assert.equal(gateSent.at(-1), 'vault:change\nbad\nnext');
+  assert.ok(!box('current') && !box('cancel'), 'nothing to press while the core works');
+  tell('changed', 'wrong');
+  assert.equal(problem(), t('vault.error.wrong'));
+
+  // A store without a password: the current one stays empty.
+  submit('', 'next', 'next');
+  assert.equal(gateSent.at(-1), 'vault:change\n\nnext');
+  tell('changed');
+  assert.equal(problem(), '');
+  assert.equal(byClass(host, 'warning-text').textContent, t('vault.change.copies'));
+  box('close').click();
+  assert.equal(host.childNodes.length, 0);
+  // A late answer finds no dialog.
+  tell('changed', 'failed');
+  assert.equal(host.childNodes.length, 0);
 });
