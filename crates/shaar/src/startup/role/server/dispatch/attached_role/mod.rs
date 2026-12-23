@@ -3,8 +3,8 @@
 //! from the attach stack, holding ONE attach guard for its whole life. Where the Server
 //! runs a punch desk, the role claims the link of its peer on it and punches over that
 //! (PDN-2). Where the Server holds a Yggdrasil payload endpoint, the role claims the
-//! payload binding of its peer and stands by over it, only while the native path is missing
-//! (PDN-3). An open that took a native link which dies under it moves to that standby once the
+//! payload binding of its peer and stands by over it, while the native path is missing and
+//! until a new native link has stayed up for the stable hold (PDN-3). An open that took a native link which dies under it moves to that standby once the
 //! owner routes to it. A lane whose record lookup still runs, or answered none, dials that
 //! standby beside its first native attempt. A native attempt that reaches nothing and a lost
 //! native link ask for another record lookup (PDN-8); the Peer's lanes queue for these, with a
