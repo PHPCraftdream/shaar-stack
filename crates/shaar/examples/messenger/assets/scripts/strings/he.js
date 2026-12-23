@@ -81,6 +81,8 @@ export const he = {
   'contacts.no_addresses': 'אין עדיין כתובת.',
   'contacts.fingerprint_label': 'טביעת אצבע',
   'contacts.open_conversation': 'פתיחת שיחה',
+  'contacts.unread': 'הודעות שלא נקראו: {count}',
+  'contacts.unread_over': 'הודעות שלא נקראו: יותר מ-{limit}',
   'contacts.action.accept': 'אישור',
   'contacts.action.unblock': 'הסרת חסימה',
   'contacts.action.block': 'חסימה',

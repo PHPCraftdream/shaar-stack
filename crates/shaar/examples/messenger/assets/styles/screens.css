@@ -31,6 +31,8 @@
 .qr-image { inline-size: 100%; block-size: auto; }
 .qr-placeholder { color: var(--text-muted); font-size: 0.88rem; }
 .contact-list { display: flex; flex-direction: column; gap: 0.65rem; }
+/* Beside the name; the state badge stays at the far end. */
+.unread-badge { margin-inline-end: auto; }
 .contact-fingerprint { display: flex; flex-direction: column; gap: 0.2rem; }
 .conversation-body {
   flex: 1;

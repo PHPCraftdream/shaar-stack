@@ -482,6 +482,7 @@ fn public_types_have_no_secret_fields_by_construction() {
         name: name.clone(),
         fingerprint: fingerprint.clone(),
         state: ContactState::Active,
+        unread: 0,
     };
     let contacts = ContactsView {
         address_id: address_id.clone(),

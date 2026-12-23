@@ -121,6 +121,8 @@ struct Thread {
     entries: VecDeque<(u64, Entry)>,
     index: HashMap<MessageId, u64>,
     pending: BTreeSet<u64>,
+    /// Incoming entries the user has not read.
+    unread: usize,
     bytes: usize,
     pending_bytes: usize,
     next: u64,
@@ -162,6 +164,7 @@ impl Thread {
             self.pending.insert(sequence);
             self.pending_bytes += size;
         }
+        self.unread += usize::from(is_unread(&entry));
         self.index.insert(entry.id, sequence);
         self.entries.push_back((sequence, entry));
     }
@@ -180,6 +183,7 @@ impl Thread {
             return false;
         };
         self.index.remove(&entry.id);
+        self.unread -= usize::from(is_unread(&entry));
         self.bytes -= entry.text.len();
         self.shrink();
         true
@@ -206,7 +210,9 @@ impl Thread {
             return;
         };
         let entry = &mut self.entries[at].1;
+        let was_unread = is_unread(entry);
         entry.state = state;
+        self.unread -= usize::from(was_unread && !is_unread(entry));
         if self.pending.remove(&sequence) {
             self.pending_bytes -= entry.text.len();
         }
@@ -217,6 +223,10 @@ impl Thread {
         let size = charged(self.bytes, self.entries.len());
         (self.entries.len() > self.pending.len()).then_some(size)
     }
+}
+
+fn is_unread(entry: &Entry) -> bool {
+    entry.direction == MessageDirection::Incoming && entry.state < DeliveryState::Read
 }
 
 /// What `messages` with `bytes` of text count against the bounds of all conversations.
@@ -295,6 +305,13 @@ impl History {
                     .iter()
                     .filter_map(move |&sequence| thread.at(sequence))
             })
+    }
+
+    /// The messages of the peer in `conversation` that the user has not read.
+    pub fn unread(&self, conversation: ConversationId) -> usize {
+        self.threads
+            .get(&conversation)
+            .map_or(0, |thread| thread.unread)
     }
 
     /// Whether `conversation` has a text to deliver.

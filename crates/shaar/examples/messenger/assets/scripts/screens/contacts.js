@@ -14,6 +14,8 @@ import {
   screenTitle,
 } from '../dom.js';
 
+const UNREAD_SHOWN_MAX = 99;
+
 export function createContactsScreen() {
   const root = el('section', { class: 'screen screen-contacts' });
   const pending = new Map();
@@ -73,6 +75,22 @@ export function createContactsScreen() {
     });
   }
 
+  /* The count is seen as a number and read out as a sentence; absent means none. */
+  function unreadMark(value) {
+    const count = Number(value) || 0;
+    if (count <= 0) return null;
+    const over = count > UNREAD_SHOWN_MAX;
+    return el('span', { class: 'badge badge-neutral unread-badge' }, [
+      el('span', { 'aria-hidden': 'true', dir: 'ltr', text: over ? UNREAD_SHOWN_MAX + '+' : String(count) }),
+      el('span', {
+        class: 'visually-hidden',
+        text: over
+          ? t('contacts.unread_over', { limit: UNREAD_SHOWN_MAX })
+          : t('contacts.unread', { count }),
+      }),
+    ]);
+  }
+
   function renderCard(addressId, contact) {
     const key = addressId + ':' + contact.id;
     const entry = pending.get(key) || null;
@@ -83,6 +101,7 @@ export function createContactsScreen() {
     });
     card.appendChild(el('div', { class: 'card-heading' }, [
       peerText('h3', contact.name || t('common.unknown'), 'card-name'),
+      unreadMark(contact.unread),
       el('span', {
         class: 'badge',
         dataset: { state: contact.state || 'unknown' },

@@ -81,6 +81,8 @@ export const ru = {
   'contacts.no_addresses': 'Адреса пока нет.',
   'contacts.fingerprint_label': 'Отпечаток',
   'contacts.open_conversation': 'Открыть беседу',
+  'contacts.unread': 'Непрочитанные сообщения: {count}',
+  'contacts.unread_over': 'Непрочитанные сообщения: больше {limit}',
   'contacts.action.accept': 'Принять',
   'contacts.action.unblock': 'Разблокировать',
   'contacts.action.block': 'Заблокировать',

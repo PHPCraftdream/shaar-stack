@@ -557,7 +557,7 @@ async fn a_text_sent_again_on_a_new_stream_is_shown_once() {
     let dialed = raw.admitted().await;
     deliver(identity(61, 1), a.key, dialed.stream, 7).await;
     let events = a.app.quiet().await;
-    assert_eq!(events.len(), 1, "one new page: {events:?}");
+    assert_eq!(events.len(), 2, "the count and one new page: {events:?}");
 
     let again = raw.dial(a.key).await;
     deliver(identity(61, 1), a.key, again, 7).await;

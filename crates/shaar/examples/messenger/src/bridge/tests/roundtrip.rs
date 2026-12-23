@@ -356,6 +356,7 @@ fn round_trips_every_event_byte_exact() {
                         name: DisplayName::new("Bob").unwrap(),
                         fingerprint: Fingerprint::new("AB CD EF").unwrap(),
                         state: ContactState::Active,
+                        unread: 0,
                     }],
                 }),
             ),

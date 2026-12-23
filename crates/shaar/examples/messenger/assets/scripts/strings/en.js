@@ -81,6 +81,8 @@ export const en = {
   'contacts.no_addresses': 'No address is available yet.',
   'contacts.fingerprint_label': 'Fingerprint',
   'contacts.open_conversation': 'Open conversation',
+  'contacts.unread': 'Unread messages: {count}',
+  'contacts.unread_over': 'Unread messages: more than {limit}',
   'contacts.action.accept': 'Accept',
   'contacts.action.unblock': 'Unblock',
   'contacts.action.block': 'Block',

@@ -584,3 +584,32 @@ async fn the_picker_answers_once_and_the_clock_stays_where_set() {
     clock.set(1_700_000_000);
     assert_eq!(clock.unix_seconds(), 1_700_000_000);
 }
+
+#[test]
+fn unread_counts_the_texts_of_the_peer_that_the_user_has_not_read() {
+    let mut history = History::default();
+    assert_eq!(history.unread(CONV), 0);
+    receive(&mut history, CONV, 1, text("in"));
+    send(&mut history, CONV, 2, text("out")).unwrap();
+    history.advance(CONV, id(2), DeliveryState::Read);
+    receive(&mut history, CONV, 3, text("in"));
+    receive(&mut history, CONV, 3, text("again"));
+    receive(&mut history, conv(2), 4, text("in"));
+    assert_eq!((history.unread(CONV), history.unread(conv(2))), (2, 1));
+    history.read_up_to(CONV, id(2));
+    assert_eq!(history.unread(CONV), 1);
+    history.read_up_to(CONV, id(3));
+    history.read_up_to(CONV, id(3));
+    assert_eq!((history.unread(CONV), history.unread(conv(2))), (0, 1));
+    history.remove(conv(2));
+    assert_eq!(history.unread(conv(2)), 0);
+}
+
+#[test]
+fn an_evicted_text_is_no_longer_unread() {
+    let mut history = History::default();
+    for number in 0..=MAX_CONVERSATION_MESSAGES as u64 {
+        receive(&mut history, CONV, number, text("in"));
+    }
+    assert_eq!(history.unread(CONV), MAX_CONVERSATION_MESSAGES);
+}

@@ -440,6 +440,9 @@ pub struct ContactView {
     pub fingerprint: Fingerprint,
     /// The contact state.
     pub state: ContactState,
+    /// The messages of the contact that the user has not read; left out when none.
+    #[serde(skip_serializing_if = "is_zero", serialize_with = "serialize_number")]
+    pub unread: u64,
 }
 
 /// The contacts snapshot of one address.
@@ -546,6 +549,10 @@ closed_code_enum! {
         /// Removed from the old address after it moved.
         MovedCut => "moved_cut",
     }
+}
+
+fn is_zero(number: &u64) -> bool {
+    *number == 0
 }
 
 fn serialize_number<S: Serializer>(number: &u64, serializer: S) -> Result<S::Ok, S::Error> {

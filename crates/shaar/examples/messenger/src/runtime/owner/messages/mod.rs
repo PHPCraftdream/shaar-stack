@@ -4,15 +4,17 @@
 //! answered and before a session gets it. A read receipt is not saved: one that was never
 //! sent is lost at a restart.
 
+mod incoming;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use super::output::{Chat, Reply, Ticket};
 use super::{Env, Owner};
-use crate::bridge::{self, ErrorCode, EventBody, MessageDirection};
+use crate::bridge::{self, ErrorCode, EventBody};
 use crate::core::contacts::{Contact, ContactId, ConversationId, TrustState};
-use crate::core::proto::{self, ConversationError, DEDUP_WINDOW, MessageId, TextMessage};
+use crate::core::proto::{self, MessageId};
 use crate::core::state::{AddressId, Model};
-use crate::runtime::data::{Clock, DeliveryState, Entry, Record, StoreError};
+use crate::runtime::data::{Clock, DeliveryState, Entry, StoreError};
 
 /// What the owner keeps about messages beside the history.
 pub(super) struct MessagesState<C: Clock> {
@@ -97,45 +99,6 @@ impl<E: Env> Owner<E> {
         }
     }
 
-    /// Marks the incoming messages up to `message` as read. A success has no answer.
-    pub(super) fn conversation_read(
-        &mut self,
-        ticket: Ticket,
-        address: &bridge::AddressId,
-        contact: &bridge::ContactId,
-        message: &bridge::MessageId,
-    ) {
-        let target = named(&self.model, address, contact).and_then(|found| {
-            let id = MessageId::try_from(message)?;
-            Ok((chat_of(found), found.conversation(), id))
-        });
-        let (chat, conversation, id) = match target {
-            Ok(target) => target,
-            Err(code) => return self.output.fail(ticket, code),
-        };
-        self.output.settle(ticket);
-        let records = self.history.read_up_to(conversation, id);
-        if records.is_empty() {
-            return;
-        }
-        if self.output.watched.contains(&chat) {
-            let marked = records.iter().filter_map(|record| match record {
-                Record::State(_, id, _) => Some((chat, *id)),
-                _ => None,
-            });
-            self.output.states.extend(marked);
-        }
-        let receipts = self.messages.receipts.entry(chat.1).or_default();
-        receipts.extend(records.iter().filter_map(|record| match record {
-            Record::State(_, id, _) => Some(*id),
-            _ => None,
-        }));
-        let excess = receipts.len().saturating_sub(DEDUP_WINDOW);
-        receipts.drain(..excess);
-        self.append(records);
-        self.receipts_ready(chat.1);
-    }
-
     /// Takes a text to send. The same text under the same id is answered again and added
     /// once.
     pub(super) fn send_text(
@@ -198,82 +161,6 @@ impl<E: Env> Owner<E> {
         });
     }
 
-    /// A text of the peer arrived. It is dropped unless the contact is accepted, and when the
-    /// conversation already holds its id; its sender is told once the record is durable.
-    pub(super) fn text_arrived(&mut self, contact: ContactId, message: &TextMessage) {
-        let Some(found) = self
-            .model
-            .contact(contact)
-            .filter(|found| found.trust() == TrustState::Accepted)
-        else {
-            return;
-        };
-        let (chat, conversation) = (chat_of(found), found.conversation());
-        let time = self.messages.clock.unix_seconds();
-        let (id, text) = (message.id(), message.text().clone());
-        let record = self.history.insert_incoming(conversation, id, time, text);
-        let new = record.is_some();
-        if let Some(record) = record {
-            self.append(vec![record]);
-        }
-        // An id of one of ours holds nothing of the peer's: nothing to confirm.
-        let held = self.history.entry(conversation, id);
-        let Some(held) = held.filter(|held| held.direction == MessageDirection::Incoming) else {
-            return;
-        };
-        let read = !new && held.state == DeliveryState::Read;
-        // Also for a text held already: its sender may have seen no acknowledgement.
-        self.sessions.confirm_later(contact, self.revision, id);
-        // Read while no conversation knew the text, as after a restart: told again.
-        if read {
-            let receipts = self.messages.receipts.entry(contact).or_default();
-            if receipts.len() < DEDUP_WINDOW && !receipts.contains(&id) {
-                receipts.push_back(id);
-            }
-            self.receipts_ready(contact);
-        }
-        if new && self.output.watched.contains(&chat) {
-            self.output.pages.insert(chat);
-        }
-    }
-
-    /// The peer acknowledged one of our texts.
-    pub(super) fn peer_received(&mut self, contact: ContactId, id: MessageId) {
-        self.advance_text(contact, id, DeliveryState::Delivered);
-    }
-
-    /// The peer read one of our texts; this may come before its acknowledgement.
-    pub(super) fn peer_read(&mut self, contact: ContactId, id: MessageId) {
-        self.advance_text(contact, id, DeliveryState::Read);
-    }
-
-    /// The conversation refused a command. A text stays pending for the next top-up; a read
-    /// mark refused for room is handed out again.
-    pub(super) fn not_queued(
-        &mut self,
-        contact: ContactId,
-        id: MessageId,
-        error: ConversationError,
-    ) {
-        if error != ConversationError::Backpressure {
-            return;
-        }
-        let Some(found) = self.model.contact(contact) else {
-            return;
-        };
-        // A text read may be evicted by now: only one known to be ours has no receipt.
-        let ours = self
-            .history
-            .entry(found.conversation(), id)
-            .is_some_and(|entry| entry.direction == MessageDirection::Outgoing);
-        if !ours {
-            let receipts = self.messages.receipts.entry(contact).or_default();
-            if receipts.len() < DEDUP_WINDOW && !receipts.contains(&id) {
-                receipts.push_front(id);
-            }
-        }
-    }
-
     /// The saved texts of a contact that still wait for delivery, oldest first.
     pub(super) fn pending_texts(&self, contact: ContactId) -> impl Iterator<Item = &Entry> {
         let conversation = self.model.contact(contact).map(Contact::conversation);
@@ -282,17 +169,6 @@ impl<E: Env> Owner<E> {
                 .pending(conversation)
                 .filter(move |entry| !self.messages.unsaved.contains(&(conversation, entry.id)))
         })
-    }
-
-    /// Whether a read mark of the contact waits for a session.
-    pub(super) fn has_receipts(&self, contact: ContactId) -> bool {
-        let waiting = self.messages.receipts.get(&contact);
-        waiting.is_some_and(|receipts| !receipts.is_empty())
-    }
-
-    /// Takes the oldest read mark that no session has taken.
-    pub(super) fn next_receipt(&mut self, contact: ContactId) -> Option<MessageId> {
-        self.messages.receipts.get_mut(&contact)?.pop_front()
     }
 
     /// Moves one of our texts up to `state`: saved, and shown where it is watched.
@@ -320,16 +196,16 @@ mod tests {
 
     use super::*;
     use crate::bridge::{
-        Action, Command as PageCommand, ConversationPage, Event, MessageState, MessageStateView,
-        MessageView, RequestId, decode_event, encode_command,
+        Action, Command as PageCommand, ContactsView, ConversationPage, Event, MessageDirection,
+        MessageState, MessageStateView, MessageView, RequestId, decode_event, encode_command,
     };
     use crate::core::DisplayName;
     use crate::core::contacts::KeyLabel;
-    use crate::core::proto::TimestampHint;
+    use crate::core::proto::{ConversationError, DEDUP_WINDOW, TextMessage, TimestampHint};
     use crate::core::state::Command;
     use crate::runtime::QrKeys;
     use crate::runtime::data::{
-        History, Journal, MemoryClock, MemoryJournal, MemoryKeys, MemoryPicker,
+        History, Journal, MemoryClock, MemoryJournal, MemoryKeys, MemoryPicker, Record,
     };
     use crate::runtime::net::{Directory, SdkNet};
 
@@ -488,6 +364,27 @@ mod tests {
         }))
     }
 
+    /// The unread counts of a pushed contact list, Bob first; `None` for another event.
+    fn unread_of(event: &Event) -> Option<Vec<u64>> {
+        match &event.body {
+            EventBody::Contacts(ContactsView { contacts, .. }) => {
+                Some(contacts.iter().map(|contact| contact.unread).collect())
+            }
+            _ => None,
+        }
+    }
+
+    /// The events without the contact lists.
+    fn talk(events: Vec<Event>) -> Vec<Event> {
+        let talk = events.into_iter();
+        talk.filter(|event| unread_of(event).is_none()).collect()
+    }
+
+    /// The unread counts of the contact lists among `events`.
+    fn counted(events: &[Event]) -> Vec<Vec<u64>> {
+        events.iter().filter_map(unread_of).collect()
+    }
+
     fn pending(owner: &Owner<Seams>) -> Vec<MessageId> {
         owner.pending_texts(BOB).map(|entry| entry.id).collect()
     }
@@ -516,7 +413,9 @@ mod tests {
     async fn an_arrived_text_is_saved_and_pushed_to_a_watched_conversation_only() {
         let mut owner = owner_with(Vec::new()).await;
         owner.text_arrived(BOB, &arrived(1, "a"));
-        assert!(events(&mut owner).is_empty(), "nobody watches yet");
+        let first = events(&mut owner);
+        assert_eq!(counted(&first), [[1, 0]]);
+        assert!(talk(first).is_empty(), "nobody watches yet");
         let entry = owner.history.entry(BOB_TALK, mid(1)).expect("it is held");
         assert_eq!(entry.time, 42, "the local clock stamps it");
 
@@ -529,7 +428,9 @@ mod tests {
             view(2, MessageDirection::Incoming, "b"),
             view(3, MessageDirection::Incoming, "c"),
         ];
-        assert_eq!(events(&mut owner), [Event::push(newest(all))]);
+        let both = events(&mut owner);
+        assert_eq!(counted(&both), [[3, 0]]);
+        assert_eq!(talk(both), [Event::push(newest(all))]);
 
         let revision = owner.revision;
         owner.text_arrived(BOB, &arrived(2, "again"));
@@ -540,6 +441,35 @@ mod tests {
         assert_eq!(owner.history.entries(ConversationId::new(2)).count(), 0);
         let saved = owner.journal.load().await.expect("the journal is read");
         assert!(saved.history == owner.history);
+    }
+
+    #[tokio::test]
+    async fn only_unseen_texts_of_the_peer_are_counted() {
+        let mut owner = owner_with(Vec::new()).await;
+        open(&mut owner);
+        send(&mut owner, 1, "ours");
+        assert!(counted(&events(&mut owner)).is_empty(), "ours never count");
+        owner.peer_received(BOB, mid(1));
+        assert!(counted(&events(&mut owner)).is_empty());
+
+        owner.text_arrived(BOB, &arrived(2, "in"));
+        assert_eq!(counted(&events(&mut owner)), [[1, 0]]);
+        owner.text_arrived(BOB, &arrived(2, "in"));
+        assert!(events(&mut owner).is_empty(), "a repeat counts nothing");
+        // What the page does for the conversation it shows.
+        read(&mut owner, 2);
+        assert_eq!(counted(&events(&mut owner)), [[0, 0]]);
+        read(&mut owner, 2);
+        assert!(events(&mut owner).is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_unread_count_is_shown_again_after_a_load() {
+        let (mut history, mut records) = received(3);
+        records.extend(history.read_up_to(BOB_TALK, mid(1)));
+        let mut owner = owner_with(records).await;
+        command(&mut owner, Action::PageReady);
+        assert_eq!(counted(&events(&mut owner)), [[2, 0]]);
     }
 
     #[tokio::test]
@@ -632,7 +562,8 @@ mod tests {
         records.extend(sent.expect("there is room"));
         let mut owner = owner_with(records).await;
         read(&mut owner, 2);
-        assert!(events(&mut owner).is_empty(), "a success has no answer");
+        let after = events(&mut owner);
+        assert!(talk(after).is_empty(), "a success has no answer");
 
         assert_eq!(owner.next_receipt(BOB), Some(mid(1)));
         owner.not_queued(BOB, mid(1), ConversationError::Backpressure);

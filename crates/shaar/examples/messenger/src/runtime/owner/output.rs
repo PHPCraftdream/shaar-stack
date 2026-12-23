@@ -268,7 +268,7 @@ impl Output {
                     self.rotations = false;
                     rotations_body(model, &self.view)
                 }
-                Reply::Contacts(address) => contacts_body(model, address),
+                Reply::Contacts(address) => contacts_body(model, history, address),
                 Reply::Body(body) => body,
                 Reply::Conversation(chat) => {
                     self.pages.remove(&chat);
@@ -296,7 +296,7 @@ impl Output {
         if let Some(address) = self.contacts.pop_first() {
             return model
                 .address(address)
-                .map(|_| Event::push(contacts_body(model, address)));
+                .map(|_| Event::push(contacts_body(model, history, address)));
         }
         // After the lists, which name the contact.
         if let Some(notice) = self.followed.pop_front() {
@@ -350,7 +350,7 @@ fn address_state(serving: ServingState) -> AddressState {
     }
 }
 
-fn contacts_body(model: &Model, address: AddressId) -> EventBody {
+fn contacts_body(model: &Model, history: &History, address: AddressId) -> EventBody {
     let contacts = model
         .contacts_of(address)
         .filter_map(|contact| {
@@ -359,6 +359,7 @@ fn contacts_body(model: &Model, address: AddressId) -> EventBody {
                 name: contact.name().clone(),
                 fingerprint: fingerprint(contact.keys().current())?,
                 state: contact_state(contact),
+                unread: history.unread(contact.conversation()) as u64,
             })
         })
         .collect();

@@ -6,6 +6,7 @@ import { createGate, RESET_WORD } from '../assets/scripts/unlock.js';
 import * as state from '../assets/scripts/state.js';
 import * as strings from '../assets/scripts/strings/index.js';
 import { createAddContactScreen } from '../assets/scripts/screens/add_contact.js';
+import { createContactsScreen } from '../assets/scripts/screens/contacts.js';
 import { createConversationScreen } from '../assets/scripts/screens/conversation.js';
 import { createRotationScreen } from '../assets/scripts/screens/rotation.js';
 import { createShareScreen } from '../assets/scripts/screens/share.js';
@@ -167,6 +168,35 @@ const contact = (id, status = 'active') => ({ id, name: id, state: status, finge
 const contacts = (address, items) => ({ type: 'contacts', address_id: address, contacts: items });
 const rotation = () => state.getState().rotation;
 const preview = (address) => ({ type: 'rotation_preview', address_id: address, groups: [], warnings: [] });
+
+test('a contact with unread messages is marked, in words for a screen reader', (context) => {
+  context.after(() => strings.setLanguage('en'));
+  state.setSelectedAddress('unread');
+  state.applyEvent({ type: 'addresses', addresses: [{ id: 'unread', name: 'unread', state: 'serving' }] });
+  const counted = (unread) => state.applyEvent(contacts('unread', [Object.assign(contact('a'), { unread })]));
+  counted(undefined);
+  const { root } = mount(context, createContactsScreen);
+  assert.ok(!byClass(root, 'unread-badge'));
+  for (const language of ['en', 'ru', 'he']) {
+    strings.setLanguage(language);
+    for (const [unread, seen, said] of [
+      ['1', '1', t('contacts.unread', { count: 1 })],
+      ['99', '99', t('contacts.unread', { count: 99 })],
+      ['100', '99+', t('contacts.unread_over', { limit: 99 })],
+    ]) {
+      counted(unread);
+      const [number, words] = byClass(root, 'unread-badge').childNodes;
+      assert.equal(number.textContent, seen);
+      assert.equal(number.getAttribute('aria-hidden'), 'true');
+      assert.ok(words.classList.contains('visually-hidden'));
+      assert.equal(words.textContent, said);
+      assert.ok(!said.startsWith('contacts.'), language + ' lacks the text');
+    }
+  }
+  // What follows the conversation_read of the conversation.
+  counted(undefined);
+  assert.ok(!byClass(root, 'unread-badge'));
+});
 
 function rotationScreen(context, address) {
   state.setRotation(Object.assign({}, rotation(), { addressId: null }));
