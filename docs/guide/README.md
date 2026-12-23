@@ -14,7 +14,7 @@ Labels: **Verified** = exercised by tests that ran in GitHub CI; **Source** = re
 
 ## The messenger example window
 
-**Unverified**: the window is written and has not been built or run. It exists only for Windows and needs the Microsoft Edge WebView2 runtime; on other systems the binary says so and exits.
+**Unverified**: the window compiles and its parts that need no window are tested in CI (run 51264324376); the window itself has never been opened. It exists only for Windows and needs the Microsoft Edge WebView2 runtime; on other systems the binary says so and exits.
 
 `cargo run -p shaar-messenger` opens it. The page is embedded in the binary and served by a custom protocol under a strict content policy. Addresses, keys, contacts and message history are kept encrypted in `%LOCALAPPDATA%\shaar\messenger-state` (the web view keeps its profile folder in `%LOCALAPPDATA%\shaar\messenger-web`).
 
