@@ -31,12 +31,12 @@ pub use provision::{
     ConfigAction, ConfigEditError, FileState, NEW_PASSWORD_ENV, NetworkChoice, PASSWORD_ENV,
     PasswordSources, ProvisionError, ProvisionPaths, ProvisionReport, Provisioned, Role,
     allowlist_template_text, change_key_password, check_config_text, client_config_text,
-    config_command, decrypt_key, default_data_dir, editable_keys, encrypt_key, export_key,
-    first_run_summary_lines, import_key, install_password_sources, installed_password_sources,
-    key_load_message, load_unlocked, load_unlocked_default, obtain_new_password, obtain_password,
-    path_as_config_value, provision, provision_with, public_network_text, read_key_text,
-    resolve_data_dir, role_dir, set_config_network, set_config_value, unset_config_key,
-    write_replacing,
+    config_command, decrypt_key, default_data_dir, editable_keys, encrypt_key, export_address_key,
+    export_key, first_run_summary_lines, import_address_key, import_key, install_password_sources,
+    installed_password_sources, key_load_message, load_unlocked, load_unlocked_default,
+    obtain_new_password, obtain_password, path_as_config_value, provision, provision_with,
+    public_network_text, read_key_text, resolve_data_dir, role_dir, set_config_network,
+    set_config_value, unset_config_key, write_replacing,
 };
 pub(crate) use store::open_private_new;
 pub use store::seal::{Cost as KeyCost, DEFAULT_COST as DEFAULT_KEY_COST};

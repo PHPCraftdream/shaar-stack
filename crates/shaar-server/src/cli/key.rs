@@ -191,6 +191,32 @@ pub(super) fn parse(sub: &ArgMatches) -> KeyCommand {
     }
 }
 
+/// `address-key export`.
+pub(super) fn address_export_command() -> Command {
+    Command::new("export")
+        .about("Write the ADDRESS key as text for a Client, to a new private file or the output")
+        .arg(
+            Arg::new("path")
+                .value_name("PATH")
+                .value_parser(value_parser!(PathBuf))
+                .required(true)
+                .help("The address key file"),
+        )
+        .arg(
+            Arg::new("out")
+                .long("out")
+                .value_name("FILE")
+                .value_parser(value_parser!(PathBuf))
+                .help("Write the text to this new file (never overwritten)"),
+        )
+        .arg(
+            Arg::new("print-secret")
+                .long("print-secret")
+                .action(ArgAction::SetTrue)
+                .help("Print the text; it is the key itself"),
+        )
+}
+
 /// Runs a `key` command on the key file; `Public` is answered by the caller, which prints the
 /// same lines as `address`.
 pub(super) async fn run(key_file: &Path, command: KeyCommand) -> Result<Vec<String>, String> {
@@ -269,7 +295,8 @@ pub(super) fn secret_operand_command<T: AsRef<std::ffi::OsStr>>(
     let mut index = 1;
     while let Some(arg) = args.get(index) {
         let arg = arg.as_ref();
-        if arg == std::ffi::OsStr::new("key") {
+        let address = arg == std::ffi::OsStr::new("address-key");
+        if address || arg == std::ffi::OsStr::new("key") {
             index += 1;
             while let Some(flag) = args.get(index) {
                 let flag = flag.as_ref();
@@ -277,7 +304,11 @@ pub(super) fn secret_operand_command<T: AsRef<std::ffi::OsStr>>(
                     return Some("import");
                 }
                 if flag == std::ffi::OsStr::new("export") {
-                    return Some("export");
+                    return Some(if address {
+                        "address-key export"
+                    } else {
+                        "export"
+                    });
                 }
                 index += match KEY_LEVEL_VALUE_FLAGS
                     .iter()
@@ -319,6 +350,12 @@ pub(super) fn redact_operand_error(subcommand: Option<&str>, error: clap::Error)
         "import" => {
             concat!(
                 "key import reads the key text from --from FILE or from the standard input; ",
+                "it is never taken from an argument\n"
+            )
+        }
+        "address-key export" => {
+            concat!(
+                "address-key export writes the key text to --out FILE or to the standard output; ",
                 "it is never taken from an argument\n"
             )
         }

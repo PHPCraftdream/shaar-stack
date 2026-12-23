@@ -14,8 +14,8 @@ use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
 use shaar::config::{MainlineNetwork, ServerOverrides, load_server};
 use shaar::identity::{
     ConfigAction, Identity, NetworkChoice, PasswordSources, Role, config_command, default_data_dir,
-    first_run_summary_lines, install_password_sources, load_unlocked_default, provision_with,
-    role_dir,
+    export_address_key, first_run_summary_lines, install_password_sources, load_unlocked_default,
+    provision_with, role_dir,
 };
 use shaar::{AllowAction, PeerKey, allowlist_command};
 
@@ -67,6 +67,12 @@ pub(crate) enum Invocation {
     Address(Place),
     AddressKey {
         path: PathBuf,
+    },
+    /// `address-key export`: the address key as text, for a Client.
+    AddressKeyExport {
+        path: PathBuf,
+        out: Option<PathBuf>,
+        print_secret: bool,
     },
     /// `key export` or `key import`; `key public` is `address`.
     Key {
@@ -210,7 +216,8 @@ pub(crate) fn command_named(program: &'static str) -> Command {
                                 .value_parser(value_parser!(PathBuf))
                                 .required(true),
                         ),
-                ),
+                )
+                .subcommand(key::address_export_command()),
         )
         .subcommand(place_args(key::command(), true))
         .subcommand(place_args(
@@ -305,12 +312,18 @@ pub(crate) fn parse_named(
         },
         "address" => Invocation::Address(place_of(sub)),
         "address-key" => {
-            let (_, new) = sub.subcommand().expect("a subcommand is required");
-            Invocation::AddressKey {
-                path: new
-                    .get_one::<PathBuf>("path")
-                    .cloned()
-                    .expect("path is required"),
+            let (action, args) = sub.subcommand().expect("a subcommand is required");
+            let path = args
+                .get_one::<PathBuf>("path")
+                .cloned()
+                .expect("path is required");
+            match action {
+                "export" => Invocation::AddressKeyExport {
+                    path,
+                    out: args.get_one::<PathBuf>("out").cloned(),
+                    print_secret: args.get_flag("print-secret"),
+                },
+                _ => Invocation::AddressKey { path },
             }
         }
         "key" => match key::parse(sub) {
@@ -433,6 +446,11 @@ pub(crate) async fn execute(
                     .to_owned(),
             ])
         }
+        Invocation::AddressKeyExport {
+            path,
+            out,
+            print_secret,
+        } => export_address_key(&path, out.as_deref(), print_secret).await,
         Invocation::Key { place, command } => key::run(&file_paths(&place).await?.0, command).await,
         Invocation::Allow { place, action } => {
             let (_, allowlist) = file_paths(&place).await?;
