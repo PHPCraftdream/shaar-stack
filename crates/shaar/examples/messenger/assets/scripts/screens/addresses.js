@@ -17,6 +17,7 @@ export function createAddressesScreen() {
   const root = el('section', { class: 'screen screen-addresses' });
   const pending = new Map();
   let creating = null;
+  let mapping = null;
 
   function codeOf(error) {
     return error && error.code ? error.code : 'internal';
@@ -73,6 +74,44 @@ export function createAddressesScreen() {
       setPending(addressId, { busy: false, code: codeOf(error), retry: () => runRename(addressId, name) });
       render(getState());
     });
+  }
+
+  function setRouterMapping(enabled) {
+    if (mapping && mapping.busy) {
+      render(getState());
+      return;
+    }
+    mapping = { busy: true, code: null, retry: null };
+    render(getState());
+    command({ cmd: 'router_mapping_set', enabled }).then(() => {
+      mapping = null;
+      render(getState());
+    }).catch((error) => {
+      mapping = { busy: false, code: codeOf(error), retry: () => setRouterMapping(enabled) };
+      render(getState());
+    });
+  }
+
+  function renderRouterMapping(on) {
+    const box = el('input', {
+      id: 'router-mapping',
+      class: 'checkbox',
+      type: 'checkbox',
+      checked: on,
+      'aria-describedby': 'router-mapping-hint',
+      'aria-busy': mapping && mapping.busy ? 'true' : null,
+      'data-focus': 'addresses:router',
+    });
+    box.addEventListener('change', () => setRouterMapping(Boolean(box.checked)));
+    const parts = [
+      el('div', { class: 'check-row' }, [
+        box,
+        el('label', { class: 'check-label', for: 'router-mapping', text: t('addresses.router.label') }),
+      ]),
+      el('p', { id: 'router-mapping-hint', class: 'hint-text', text: t('addresses.router.hint') }),
+    ];
+    if (mapping && mapping.code) parts.push(errorPanel(mapping.code, mapping.retry));
+    return el('div', { class: 'field' }, parts);
   }
 
   function askCreate() {
@@ -217,6 +256,7 @@ export function createAddressesScreen() {
         }),
       ]));
       if (creating && creating.code) root.appendChild(errorPanel(creating.code, creating.retry));
+      root.appendChild(renderRouterMapping(addresses.routerMapping === true));
       const items = Array.isArray(addresses.items) ? addresses.items : [];
       if (items.length === 0) {
         root.appendChild(emptyPanel(t('addresses.empty')));

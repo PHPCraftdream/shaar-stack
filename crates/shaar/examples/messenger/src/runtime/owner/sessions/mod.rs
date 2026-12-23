@@ -65,6 +65,7 @@ impl<E: Env> Owner<E> {
                 stream,
                 peer,
                 dialed: false,
+                path: None,
             };
             self.offer(contact, address, wired);
         }
@@ -291,6 +292,7 @@ impl<E: Env> Owner<E> {
             stream,
             peer,
             dialed,
+            ..
         } = wired;
         drop(stream);
         if dialed {
@@ -371,6 +373,7 @@ impl<E: Env> Owner<E> {
             backlog,
         });
         *self.sessions.running.entry(address).or_default() += 1;
+        self.output.set_path(address, contact, wired.path);
         let id = SessionId { contact, epoch };
         let notes = self.sessions.notes.clone();
         let hold = self.sessions.hold_signal();
@@ -488,6 +491,8 @@ impl<E: Env> Owner<E> {
             return;
         };
         talk.conversation = conversation;
+        // The mark is of the session that ended.
+        self.output.set_path(talk.address, contact, None);
         if !broke {
             talk.breaks = 0;
         }

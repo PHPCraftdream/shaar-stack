@@ -49,6 +49,9 @@ impl Pair {
 #[derive(Clone)]
 pub(in crate::startup) struct TrialBook {
     slot: Arc<Semaphore>,
+    /// One socket opened ahead of an Offer at a time: lanes that punch together must not all
+    /// pay for a discovery that one Offer can use.
+    early: Arc<Semaphore>,
     pairs: Arc<Mutex<Vec<Pair>>>,
 }
 
@@ -56,6 +59,7 @@ impl Default for TrialBook {
     fn default() -> Self {
         Self {
             slot: Arc::new(Semaphore::new(1)),
+            early: Arc::new(Semaphore::new(1)),
             pairs: Arc::default(),
         }
     }
@@ -85,6 +89,28 @@ fn entry(pairs: &mut Vec<Pair>, peer: [u8; 32], now: Instant) -> Option<&mut Pai
 impl TrialBook {
     fn pairs(&self) -> MutexGuard<'_, Vec<Pair>> {
         self.pairs.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether [`Self::offer`] would take the slot for `peer` now; nothing is taken or entered,
+    /// so a full book is not seen here.
+    pub(in crate::startup::role) fn could_offer(&self, peer: [u8; 32], now: Instant) -> bool {
+        let pairs = self.pairs();
+        let free = |pair: &Pair| !pair.offering && !pair.held(now) && pair.trial(now).is_none();
+        self.slot.available_permits() > 0
+            && pairs.iter().find(|pair| pair.peer == peer).is_none_or(free)
+    }
+
+    /// The right to open a socket ahead of an Offer to `peer`, or `None` when none could go
+    /// out or another such open runs. The slot of the Offer is not taken.
+    pub(in crate::startup::role) fn early_right(
+        &self,
+        peer: [u8; 32],
+        now: Instant,
+    ) -> Option<OwnedSemaphorePermit> {
+        if !self.could_offer(peer, now) {
+            return None;
+        }
+        Arc::clone(&self.early).try_acquire_owned().ok()
     }
 
     /// Takes the composition's one slot for an Offer to `peer`, or says why none goes out.

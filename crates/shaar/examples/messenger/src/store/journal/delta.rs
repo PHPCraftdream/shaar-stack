@@ -35,6 +35,8 @@ pub(super) enum Change {
     CutRemove(AddressId, PeerKey),
     /// Whether a rotation journal is expected.
     RotationsExpected(bool),
+    /// Whether started addresses ask the home router to open a port.
+    RouterMapping(bool),
     RemovedKey(KeyLabel),
     /// Any record but a model.
     History(Record),
@@ -62,6 +64,7 @@ impl Change {
                 | Self::ContactPut(_)
                 | Self::CutPut(_)
                 | Self::RotationsExpected(_)
+                | Self::RouterMapping(_)
                 | Self::RemovedKey(_)
                 | Self::History(Record::Appended(..))
         )
@@ -119,6 +122,7 @@ struct Model {
     contacts: BTreeMap<ContactId, ContactSnapshot>,
     cuts: BTreeMap<(PeerKey, AddressId), CutMark>,
     rotations_expected: bool,
+    router_mapping: bool,
 }
 
 impl Model {
@@ -136,6 +140,7 @@ impl Model {
             contacts: self.contacts.values().cloned().collect(),
             cuts: self.cuts.values().copied().collect(),
             rotations_expected: self.rotations_expected,
+            router_mapping: self.router_mapping,
         }
     }
 }
@@ -246,6 +251,9 @@ impl Mirror {
         if old.is_some_and(|m| m.rotations_expected) != new.rotations_expected {
             changes.push(Change::RotationsExpected(new.rotations_expected));
         }
+        if old.is_some_and(|m| m.router_mapping) != new.router_mapping {
+            changes.push(Change::RouterMapping(new.router_mapping));
+        }
         changes.extend(removed_keys.into_iter().map(Change::RemovedKey));
         Ok(changes)
     }
@@ -303,6 +311,10 @@ impl Mirror {
             Change::RotationsExpected(expected) => {
                 let model = self.model.as_mut().ok_or(CodecError::Refused)?;
                 model.rotations_expected = expected;
+            }
+            Change::RouterMapping(on) => {
+                let model = self.model.as_mut().ok_or(CodecError::Refused)?;
+                model.router_mapping = on;
             }
             Change::RemovedKey(label) => {
                 if self.model.as_ref().is_some_and(|model| model.names(&label)) {
@@ -369,6 +381,9 @@ impl Mirror {
             }
             if model.rotations_expected {
                 cutter.push(&Op::RotationsExpected(true))?;
+            }
+            if model.router_mapping {
+                cutter.push(&Op::RouterMapping(true))?;
             }
         }
         for label in &self.removed_keys {

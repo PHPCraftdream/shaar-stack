@@ -5,6 +5,7 @@ use crate::identity::Identity;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+mod encrypted;
 mod pins;
 
 struct FixtureDir(PathBuf);

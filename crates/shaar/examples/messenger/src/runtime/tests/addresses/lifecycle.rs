@@ -89,7 +89,11 @@ fn home(state: AddressState) -> Vec<AddressView> {
 }
 
 fn pushed(addresses: Vec<AddressView>) -> Event {
-    Event::push(EventBody::Addresses(AddressesView { addresses }))
+    let view = AddressesView {
+        addresses,
+        router_mapping: false,
+    };
+    Event::push(EventBody::Addresses(view))
 }
 
 /// The page's states are `states`, and the hosts that exist are in them.

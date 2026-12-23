@@ -112,6 +112,20 @@ fn state_push(number: u64, state: MessageState) -> Event {
     }))
 }
 
+/// The unread count of contact 1 in each contact list of address 1 among `events`, and the
+/// other events.
+fn split_counts(events: Vec<Event>) -> (Vec<u64>, Vec<Event>) {
+    let mut counts = Vec::new();
+    let mut others = Vec::new();
+    for event in events {
+        match &event.body {
+            EventBody::Contacts(view) => counts.push(view.contacts[0].unread),
+            _ => others.push(event),
+        }
+    }
+    (counts, others)
+}
+
 /// The page that alone answers `request_id`.
 fn only_page(request_id: &RequestId, events: Vec<Event>) -> ConversationPage {
     let [event] = <[Event; 1]>::try_from(events).expect("one event");
@@ -403,9 +417,17 @@ async fn reading_marks_the_incoming_messages_up_to_one_without_an_answer() {
     let start = app.journal.revision();
 
     // Up to one of ours; then the same again and an unknown one; then up to the newest.
-    for (number, revision) in [(2, 1), (2, 1), (9, 1), (4, 2), (1, 2)] {
+    for (number, revision, unread) in [
+        (2, 1, Some(2)),
+        (2, 1, None),
+        (9, 1, None),
+        (4, 2, Some(0)),
+        (1, 2, None),
+    ] {
         let (_, events) = app.ask(read(number)).await;
-        assert!(events.is_empty(), "{number}");
+        let (counts, others) = split_counts(events);
+        assert_eq!(counts, Vec::from_iter(unread), "{number}");
+        assert!(others.is_empty(), "{number}");
         assert_eq!(app.journal.revision(), start + revision, "{number}");
     }
     let (id, events) = app.ask(page(None)).await;
@@ -428,11 +450,15 @@ async fn reading_a_watched_conversation_pushes_each_new_mark_once() {
     app.ask(page(None)).await;
     let (_, events) = app.ask(read(2)).await;
     let read_up_to_two = [1, 2].map(|number| state_push(number, MessageState::Read));
-    assert_eq!(events, read_up_to_two);
+    let (counts, others) = split_counts(events);
+    assert_eq!(counts, [1]);
+    assert_eq!(others, read_up_to_two);
     let (_, events) = app.ask(read(2)).await;
     assert!(events.is_empty());
     let (_, events) = app.ask(read(3)).await;
-    assert_eq!(events, [state_push(3, MessageState::Read)]);
+    let (counts, others) = split_counts(events);
+    assert_eq!(counts, [0]);
+    assert_eq!(others, [state_push(3, MessageState::Read)]);
 }
 
 #[tokio::test(start_paused = true)]

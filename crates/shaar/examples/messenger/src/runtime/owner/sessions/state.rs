@@ -2,8 +2,8 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
-use shaar::PeerKey;
 use shaar::identity::Identity;
+use shaar::{PeerKey, StreamPath};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 
@@ -23,6 +23,8 @@ pub(super) struct Wired<S> {
     /// The contact's key at its far end.
     pub(super) peer: PeerKey,
     pub(super) dialed: bool,
+    /// The path its open named; an admitted stream has none.
+    pub(super) path: Option<StreamPath>,
 }
 
 /// The task that runs a stream, as the owner sees it.

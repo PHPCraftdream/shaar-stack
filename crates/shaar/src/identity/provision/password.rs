@@ -78,33 +78,44 @@ async fn obtain(
     confirm: bool,
 ) -> Result<Zeroizing<String>, IdentityError> {
     tokio::task::spawn_blocking(move || {
-        let mismatch = std::cell::Cell::new(false);
-        let answer = resolve(
+        resolve_asked(
             &sources,
             env_name,
             &|name| std::env::var(name).ok(),
             &mut stdin_line,
-            &mut || {
-                let first = terminal_password(prompt)?;
-                if confirm {
-                    let again = terminal_password("Repeat the password: ")?;
-                    if *again != *first {
-                        mismatch.set(true);
-                        return None;
-                    }
-                }
-                Some(first)
-            },
-        );
-        match answer {
-            Err(IdentityError::PasswordRequired) if mismatch.get() => {
-                Err(IdentityError::PasswordMismatch)
-            }
-            other => other,
-        }
+            confirm.then_some("Repeat the password: "),
+            &mut |repeat| terminal_password(repeat.unwrap_or(prompt)),
+        )
     })
     .await
     .map_err(|error| IdentityError::Io(std::io::Error::other(error)))?
+}
+
+/// [`resolve`] with a terminal that is asked through `ask`: `None` for the first question, then,
+/// when a new password is set, `repeat` for the second one.
+fn resolve_asked(
+    sources: &PasswordSources,
+    env_name: &str,
+    env: &dyn Fn(&str) -> Option<String>,
+    stdin: &mut dyn FnMut() -> Option<Zeroizing<String>>,
+    repeat: Option<&str>,
+    ask: &mut dyn FnMut(Option<&str>) -> Option<Zeroizing<String>>,
+) -> Result<Zeroizing<String>, IdentityError> {
+    let mut mismatch = false;
+    let answer = resolve(sources, env_name, env, stdin, &mut || {
+        let first = ask(None)?;
+        if let Some(repeat) = repeat
+            && *ask(Some(repeat))? != *first
+        {
+            mismatch = true;
+            return None;
+        }
+        Some(first)
+    });
+    match answer {
+        Err(IdentityError::PasswordRequired) if mismatch => Err(IdentityError::PasswordMismatch),
+        other => other,
+    }
 }
 
 /// The message for a key file that did not load: a password problem is named, anything else stays
@@ -349,6 +360,37 @@ mod tests {
         let (password, _) = run(&with_file, None, None, None);
         assert!(matches!(password, Err(IdentityError::InvalidFormat)));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_new_password_is_asked_twice_and_two_different_answers_are_refused() {
+        let ask = |repeat: Option<&str>, answers: &[&str]| {
+            let mut answers = answers.iter();
+            let mut asked = 0;
+            let result = resolve_asked(
+                &sources(None),
+                PASSWORD_ENV,
+                &|_| None,
+                &mut || None,
+                repeat,
+                &mut |_| {
+                    asked += 1;
+                    answers.next().copied().map(text)
+                },
+            );
+            (result.map(|password| password.to_string()), asked)
+        };
+        let (password, asked) = ask(Some("again"), &["one", "one"]);
+        assert_eq!((password.unwrap().as_str(), asked), ("one", 2));
+        let (password, asked) = ask(Some("again"), &["one", "two"]);
+        assert!(matches!(password, Err(IdentityError::PasswordMismatch)));
+        assert_eq!(asked, 2);
+        let (password, asked) = ask(None, &["one"]);
+        assert_eq!((password.unwrap().as_str(), asked), ("one", 1));
+        for answers in [&[][..], &["one"]] {
+            let (password, _) = ask(Some("again"), answers);
+            assert!(matches!(password, Err(IdentityError::PasswordRequired)));
+        }
     }
 
     #[test]

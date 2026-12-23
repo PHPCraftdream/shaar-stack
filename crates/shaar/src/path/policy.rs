@@ -3,8 +3,11 @@
 //! The path policy: a deterministic state machine over injected monotonic time.
 //!
 //! State is a fixed-size struct. Ordinary retries are bounded by `max_attempts`;
-//! standby maintenance probes wait for the capped cooldown after each failure, and
-//! the ordinary budget refills only after the native path stayed up for `stable_hold`.
+//! standby maintenance probes wait for the capped cooldown after each failure unless the
+//! dialer announces that it is ready (`Event::Expedite`), and the ordinary budget refills
+//! only after the native path stayed up for `stable_hold`.
+//! Once a native link was lost, taking payload back from a usable backup waits that hold too.
+//! Native still takes it at once within the loss grace, with no active path or a dead backup.
 //! Identical evidence changes nothing, so it can never restart a switching cycle.
 
 use super::model::{
@@ -41,6 +44,8 @@ pub(crate) struct PathPolicy {
     clock: Millis,
     closed: bool,
     native: Link,
+    /// A native link was lost before: taking over from a usable backup waits `stable_hold`.
+    native_lost: bool,
     /// Enabled backups, in rank order; `None` beyond the registry size.
     backups: [Option<BackupSlot>; MAX_BACKUPS],
     active: Option<PathKind>,
@@ -86,6 +91,7 @@ impl PathPolicy {
             clock: now,
             closed: false,
             native: down,
+            native_lost: false,
             backups,
             active: None,
             attempts_used: 0,
@@ -147,6 +153,12 @@ impl PathPolicy {
             Event::Tick => {}
         }
         self.decide(now)
+    }
+
+    /// Whether the native link has stayed up for `stable_hold`, as of the last step.
+    pub(crate) fn native_stable(&self) -> bool {
+        let held_from = self.native.since.saturating_add(self.config.stable_hold);
+        self.native.up && self.clock >= held_from
     }
 
     /// The earliest time at which stepping with `Tick` would change something.
@@ -238,6 +250,7 @@ impl PathPolicy {
             self.in_flight = None;
             self.next_attempt_at = None;
         } else {
+            self.native_lost = true;
             self.schedule_retry(now);
         }
     }
@@ -340,7 +353,8 @@ impl PathPolicy {
     }
 
     /// Choose the payload path with hysteresis: fail over only after the grace,
-    /// return to native only after the hold, and never switch without evidence.
+    /// leave a usable backup for a once lost native only after the hold, and never switch
+    /// without evidence.
     /// Native always ranks first; among backups the registry rank decides, so a
     /// lower-ranked backup cannot displace a usable higher-ranked one.
     fn select_payload(&mut self, now: Millis) -> Option<Decision> {
@@ -376,7 +390,8 @@ impl PathPolicy {
                 }
             }
             Some(PathKind::Backup(active)) => {
-                let held = now >= self.native.since.saturating_add(self.config.stable_hold);
+                let held = !self.native_lost
+                    || now >= self.native.since.saturating_add(self.config.stable_hold);
                 let simultaneous =
                     self.native.up && best.is_some_and(|slot| slot.link.since == self.native.since);
                 if self.native.up && (held || simultaneous) {
@@ -527,9 +542,22 @@ mod boundary_tests {
         assert!(!policy.attempt_is_in_flight());
         assert_eq!(policy.step(u64::MAX, Event::Tick), Decision::Closed);
 
+        // Only a return after a loss waits the hold.
         let mut held = spent_standby();
         assert_eq!(
-            held.step(u64::MAX - 1, Event::NativeUp { generation: 1 }),
+            held.step(2, Event::NativeUp { generation: 1 }),
+            Decision::Use(PathKind::Native)
+        );
+        assert_eq!(
+            held.step(3, Event::NativeDown { generation: 1 }),
+            Decision::Wait
+        );
+        assert_eq!(
+            held.step(2_003, Event::Tick),
+            Decision::Use(PathKind::Yggdrasil)
+        );
+        assert_eq!(
+            held.step(u64::MAX - 1, Event::NativeUp { generation: 2 }),
             Decision::Wait
         );
         assert_eq!(held.step(u64::MAX, Event::Tick), Decision::Closed);

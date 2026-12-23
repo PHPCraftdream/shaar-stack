@@ -48,6 +48,16 @@ impl Drop for EndNotice {
     }
 }
 
+/// The variable by which the smoke test of a debug build adds browser arguments.
+#[cfg(debug_assertions)]
+const TEST_ARGUMENTS: &str = "SHAAR_WINDOW_TEST_ARGUMENTS";
+/// What the library passes when the application names no argument of its own.
+#[cfg(debug_assertions)]
+const BROWSER_DEFAULTS: &str = concat!(
+    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection",
+    " --autoplay-policy=no-user-gesture-required",
+);
+
 /// Opens the window and returns once it is closed and the runtime is shut down.
 pub fn run() -> Result<(), &'static str> {
     // Without it WebView2 would make its profile beside the executable.
@@ -84,7 +94,7 @@ pub fn run() -> Result<(), &'static str> {
 
     // Outlives the web view.
     let mut context = WebContext::new(Some(profile));
-    let view = WebViewBuilder::new_with_web_context(&mut context)
+    let builder = WebViewBuilder::new_with_web_context(&mut context)
         .with_custom_protocol(SCHEME.to_owned(), move |_, request| {
             answer(&request, &pictured)
         })
@@ -98,7 +108,15 @@ pub fn run() -> Result<(), &'static str> {
         .with_default_context_menus(false)
         // No cache or page storage of the web view is kept.
         .with_incognito(true)
-        .with_url(START_URL)
+        .with_url(START_URL);
+    // The library sets the browser arguments itself, so the loader's own variable for them
+    // is ignored: a debug build takes them from the test's. A release build reads none.
+    #[cfg(debug_assertions)]
+    let builder = match std::env::var(TEST_ARGUMENTS) {
+        Ok(extra) => builder.with_additional_browser_args(format!("{BROWSER_DEFAULTS} {extra}")),
+        Err(_) => builder,
+    };
+    let view = builder
         .build(&window)
         .map_err(|_| "the web view could not be created: is the WebView2 runtime installed?")?;
 

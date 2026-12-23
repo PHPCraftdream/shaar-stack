@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use shaar::network::{ForwardError, NetworkError};
 use shaar::startup::facade::{Peer, PeerError, PeerTarget};
-use shaar::{OpenedStream, PeerKey, SdkError};
+use shaar::{OpenedStream, PeerKey, SdkError, StreamPath};
 use tokio::sync::oneshot;
 
 /// The one bound of a whole walk.
@@ -33,6 +33,15 @@ pub trait Dialer {
 
     /// Opens one stream to `key`; dropping the future abandons the open.
     fn open(&self, key: PeerKey) -> impl Future<Output = Result<Self::Stream, SdkError>> + Send;
+
+    /// [`Dialer::open`] with the path that carries the stream, where the network names it.
+    fn open_on(
+        &self,
+        key: PeerKey,
+    ) -> impl Future<Output = Result<(Self::Stream, Option<StreamPath>), SdkError>> + Send {
+        let opened = self.open(key);
+        async move { Ok((opened.await?, None)) }
+    }
 
     /// Releases what an open of `key` left behind. It cuts streams opened to that key.
     fn release(&self, key: PeerKey) -> impl Future<Output = Result<(), SdkError>> + Send;
@@ -67,6 +76,8 @@ pub struct Connected<S> {
     pub key: PeerKey,
     /// The open stream.
     pub stream: S,
+    /// The path that carries it, where the network names it.
+    pub path: Option<StreamPath>,
     /// The keys that failed before it, in dial order.
     pub failed: Vec<FailedDial>,
 }
@@ -161,7 +172,7 @@ pub async fn connect_contact<D: Dialer>(
 enum Step<S> {
     Stopped,
     Expired,
-    Opened(Result<S, SdkError>),
+    Opened(Result<(S, Option<StreamPath>), SdkError>),
 }
 
 /// [`connect_contact`] with its bound given as a future.
@@ -185,14 +196,15 @@ async fn walk<D: Dialer>(
             () = &mut expiry => Step::Expired,
             opened = async {
                 started = true;
-                dialer.open(key).await
+                dialer.open_on(key).await
             } => Step::Opened(opened),
         };
         match step {
-            Step::Opened(Ok(stream)) => {
+            Step::Opened(Ok((stream, path))) => {
                 return Ok(Connected {
                     key,
                     stream,
+                    path,
                     failed,
                 });
             }

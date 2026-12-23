@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
 use shaar::identity::{
     DEFAULT_KEY_COST, KeyCost, NEW_PASSWORD_ENV, PasswordSources, change_key_password, decrypt_key,
-    encrypt_key, export_key, import_address_key, import_key, obtain_new_password, obtain_password,
-    read_key_text, refuse_key_text_path,
+    encrypt_key, export_key, import_address_key, import_key, import_key_encrypted,
+    obtain_new_password, obtain_password, read_key_text, refuse_key_text_path,
 };
 
 /// The cost options of `key encrypt` and `key password`; `None` keeps the default.
@@ -40,7 +40,7 @@ pub(crate) struct PasswordArgs {
 }
 
 impl PasswordArgs {
-    fn sources(&self) -> PasswordSources {
+    pub(super) fn sources(&self) -> PasswordSources {
         PasswordSources::new(self.password.clone(), self.file.clone())
     }
 }
@@ -65,6 +65,7 @@ pub(crate) enum KeyCommand {
     },
     Import {
         from: Option<PathBuf>,
+        encrypt: Option<PasswordArgs>,
     },
     Public,
     Encrypt {
@@ -79,6 +80,32 @@ pub(crate) enum KeyCommand {
         passwords: PasswordArgs,
         new_password: PasswordArgs,
     },
+}
+
+/// The `--encrypt` flag of `init` and `key import`.
+pub(super) fn encrypt_arg() -> Arg {
+    Arg::new("encrypt")
+        .long("encrypt")
+        .action(ArgAction::SetTrue)
+        .help("Create the key file already encrypted; the password is asked as by `key encrypt`, but --password is refused")
+}
+
+/// The password sources of `--encrypt`, `None` without the flag. A password given as an argument
+/// is refused.
+pub(super) fn encrypt_of(args: &ArgMatches) -> Result<Option<PasswordArgs>, String> {
+    if !args.get_flag("encrypt") {
+        return Ok(None);
+    }
+    if args.get_one::<String>("password").is_some() {
+        return Err(
+            "--encrypt never takes the password from an argument: use SHAAR_KEY_PASSWORD, --password-file, the standard input or the terminal"
+                .to_owned(),
+        );
+    }
+    Ok(Some(PasswordArgs {
+        password: None,
+        file: args.get_one::<PathBuf>("password-file").cloned(),
+    }))
 }
 
 fn cost_args(command: Command) -> Command {
@@ -129,7 +156,8 @@ pub(super) fn command() -> Command {
                         .value_name("FILE")
                         .value_parser(value_parser!(PathBuf))
                         .help("Read the text from this file (default: the standard input)"),
-                ),
+                )
+                .arg(encrypt_arg()),
         )
         .subcommand(Command::new("public").about("Print the public key of the key"))
         .subcommand(cost_args(Command::new("encrypt").about(
@@ -156,7 +184,7 @@ pub(super) fn command() -> Command {
 }
 
 /// The command a `key` invocation names (`sub` is the matches of `key` itself).
-pub(super) fn parse(sub: &ArgMatches) -> KeyCommand {
+pub(super) fn parse(sub: &ArgMatches) -> Result<KeyCommand, String> {
     let (what, args) = sub.subcommand().expect("a subcommand is required");
     let cost = || CostArgs {
         memory_kib: args.get_one::<u32>("memory-kib").copied(),
@@ -166,7 +194,7 @@ pub(super) fn parse(sub: &ArgMatches) -> KeyCommand {
         password: args.get_one::<String>("password").cloned(),
         file: args.get_one::<PathBuf>("password-file").cloned(),
     };
-    match what {
+    Ok(match what {
         "export" => KeyCommand::Export {
             out: args.get_one::<PathBuf>("out").cloned(),
             print_secret: args.get_flag("print-secret"),
@@ -174,6 +202,7 @@ pub(super) fn parse(sub: &ArgMatches) -> KeyCommand {
         },
         "import" => KeyCommand::Import {
             from: args.get_one::<PathBuf>("from").cloned(),
+            encrypt: encrypt_of(args)?,
         },
         "encrypt" => KeyCommand::Encrypt {
             cost: cost(),
@@ -189,7 +218,7 @@ pub(super) fn parse(sub: &ArgMatches) -> KeyCommand {
             },
         },
         _ => KeyCommand::Public,
-    }
+    })
 }
 
 /// The key text from `from` or the standard input, prompting on a terminal.
@@ -240,7 +269,13 @@ pub(super) async fn run(key_file: &Path, command: KeyCommand) -> Result<Vec<Stri
             print_secret,
             passwords,
         } => export_key(key_file, out.as_deref(), print_secret, passwords.sources()).await,
-        KeyCommand::Import { from } => import_key(key_file, &read_text(from).await?).await,
+        KeyCommand::Import { from, encrypt } => {
+            let text = read_text(from).await?;
+            match encrypt {
+                Some(given) => import_key_encrypted(key_file, &text, given.sources()).await,
+                None => import_key(key_file, &text).await,
+            }
+        }
         KeyCommand::Encrypt { cost, passwords } => {
             let password = obtain_new_password(
                 passwords.sources(),
@@ -337,6 +372,32 @@ pub(super) fn secret_operand_command<T: AsRef<std::ffi::OsStr>>(
         };
     }
     None
+}
+
+/// Whether `--encrypt`, with or without a value, is among the arguments.
+pub(super) fn names_encrypt<T: AsRef<std::ffi::OsStr>>(args: &[T]) -> bool {
+    args.iter()
+        .any(|arg| value_flag(arg.as_ref(), b"--encrypt").is_some())
+}
+
+// A password typed beside `--encrypt` must not come back in clap's rendered error. Only the
+// errors that quote no argument value are kept.
+pub(super) fn redact_encrypt_error(named: bool, error: clap::Error) -> clap::Error {
+    use clap::error::ErrorKind;
+    let quotes_nothing = matches!(
+        error.kind(),
+        ErrorKind::DisplayHelp
+            | ErrorKind::DisplayVersion
+            | ErrorKind::MissingRequiredArgument
+            | ErrorKind::ArgumentConflict
+    );
+    if !named || quotes_nothing {
+        return error;
+    }
+    clap::Error::raw(
+        error.kind(),
+        "the arguments are not shown: --encrypt takes no value and the password is never taken from an argument (see --help)\n",
+    )
 }
 
 // Keep a rejected key-text operand out of clap's rendered error.

@@ -245,6 +245,8 @@ mod tests {
         let client = shaar_client::client_role_command(CLIENT_PROGRAM);
         for (arguments, command) in [
             (vec![SERVER_PROGRAM, "init"], &server),
+            (vec![SERVER_PROGRAM, "init", "--encrypt"], &server),
+            (vec![SERVER_PROGRAM, "key", "import", "--encrypt"], &server),
             (vec![SERVER_PROGRAM, "address"], &server),
             (vec![SERVER_PROGRAM, "config", "show"], &server),
             (vec![SERVER_PROGRAM, "key", "export"], &server),
@@ -253,6 +255,16 @@ mod tests {
                     CLIENT_PROGRAM,
                     "init",
                     "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+                ],
+                &client,
+            ),
+            (vec![CLIENT_PROGRAM, "key", "import", "--encrypt"], &client),
+            (
+                vec![
+                    CLIENT_PROGRAM,
+                    "init",
+                    "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+                    "--encrypt",
                 ],
                 &client,
             ),

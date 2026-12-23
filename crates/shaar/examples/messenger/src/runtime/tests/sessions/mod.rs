@@ -1,12 +1,14 @@
 //! Sessions of owners on one scripted network, driven by bridge texts only. A raw peer is a
 //! scripted host whose side of a stream the case drives itself. `acks` covers what is told
 //! to a sender only once the text is saved, `follow` and `follow_asked` how a contact goes
-//! over to a changed key, `network` two owners that find each other by key alone.
+//! over to a changed key, `network` two owners that find each other by key alone, `path` the
+//! mark of how a dialed session runs.
 
 mod acks;
 mod follow;
 mod follow_asked;
 mod network;
+mod path;
 mod policy;
 
 use std::sync::Arc;
@@ -557,7 +559,7 @@ async fn a_text_sent_again_on_a_new_stream_is_shown_once() {
     let dialed = raw.admitted().await;
     deliver(identity(61, 1), a.key, dialed.stream, 7).await;
     let events = a.app.quiet().await;
-    assert_eq!(events.len(), 1, "one new page: {events:?}");
+    assert_eq!(events.len(), 2, "the count and one new page: {events:?}");
 
     let again = raw.dial(a.key).await;
     deliver(identity(61, 1), a.key, again, 7).await;

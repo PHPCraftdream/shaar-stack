@@ -351,6 +351,24 @@ impl<T: Send + 'static> HeldLookup<T> {
         None
     }
 
+    /// Whether a stored, uncollected answer is a success that `worth` accepts.
+    pub(crate) fn holds(&self, worth: impl Fn(&T) -> bool) -> bool {
+        held(&self.shared)
+            .answer
+            .as_ref()
+            .is_some_and(|(_, answer)| answer.as_ref().is_ok_and(&worth))
+    }
+
+    /// Resolves once [`Self::holds`] is true, without taking the answer; any other end never
+    /// resolves it. cancel-safe: yes — nothing changes here.
+    pub(crate) async fn ready(&self, worth: impl Fn(&T) -> bool) {
+        let mut seen = self.shared.changed.subscribe();
+        while !self.holds(&worth) {
+            // The sender lives in `shared`, so this cannot fail.
+            let _ = seen.changed().await;
+        }
+    }
+
     /// Whether the lookup ended without an answer to collect (its task is gone), so the holder
     /// can be dropped and the next dial starts a fresh lookup.
     pub(crate) fn is_spent(&self) -> bool {

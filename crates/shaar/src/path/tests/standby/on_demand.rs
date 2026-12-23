@@ -1,7 +1,7 @@
 // Copyright 2026 PHPCraftdream
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The on-demand fallback (leaf PDN-3): dialed only while the native path is missing and
-//! released when it carries payload again. `config()`: grace 20, attempt timeout 30,
+//! released once it has carried payload and stayed up for the hold. `config()`: grace 20, attempt timeout 30,
 //! backoff 5 doubling to 20, hold 50.
 
 use std::sync::Arc;
@@ -51,10 +51,14 @@ async fn a_returned_native_path_releases_the_fallback_and_a_new_loss_dials_it_ag
     );
     assert_eq!(rig.owner.follow().await, Ok(PathKind::Yggdrasil));
     let lease = ygg_lease(rig.owner.route());
-    // Native is up at 5; payload returns to it one hold later.
+    // Native is up at 5; as the first link it carries payload at once.
     assert_eq!(rig.owner.follow().await, Ok(PathKind::Native));
-    assert_eq!(ms(rig.start), 55);
+    assert_eq!(ms(rig.start), 5);
+    // Held for one hold, until 55.
     assert!(cancelled_after(40, rig.owner.follow()).await);
+    // The link and the watch of its loss hold it.
+    assert!(Arc::strong_count(&lease) > 1, "the owner still holds it");
+    assert!(cancelled_after(20, rig.owner.follow()).await);
     assert_eq!(log(&rig.fallback).links_dropped, 0, "the lease holds it");
     assert_eq!(Arc::strong_count(&lease), 1, "the owner let go");
     drop(lease);
@@ -65,6 +69,25 @@ async fn a_returned_native_path_releases_the_fallback_and_a_new_loss_dials_it_ag
     assert_eq!(rig.owner.follow().await, Ok(PathKind::Yggdrasil));
     assert_eq!(ms(rig.start), 120);
     assert_eq!(rig.fallback_dials()[1], (100, 130));
+}
+
+/// Turns red if the standby is released as soon as the first native link carries payload:
+/// the redial would hang, and the early loss would find no standby.
+#[tokio::test(start_paused = true)]
+async fn a_first_link_that_dies_early_moves_to_the_still_held_standby() {
+    let mut rig = on_demand(
+        &[Dial::Fail, Dial::Up(Some(30)), Dial::Fail, Dial::Fail],
+        &[Dial::Up(None), Dial::Hang],
+        roomy(),
+    );
+    assert_eq!(rig.owner.follow().await, Ok(PathKind::Yggdrasil));
+    assert_eq!(rig.owner.follow().await, Ok(PathKind::Native));
+    assert_eq!(ms(rig.start), 5);
+    // Lost at 30, inside the hold: the grace ends at 50.
+    assert_eq!(rig.owner.follow().await, Ok(PathKind::Yggdrasil));
+    assert_eq!(ms(rig.start), 50);
+    assert_eq!(rig.fallback_dials(), [(0, 30)], "no redial");
+    assert_eq!(log(&rig.fallback).links_dropped, 0);
 }
 
 /// Turns red if the route observer misses a loss or a return, or names a path that carries

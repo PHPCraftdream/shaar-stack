@@ -343,6 +343,8 @@ async fn an_answer_reaches_the_claim_and_a_refused_key_gets_no_answer() {
         let mut channel = PunchChannel::open(&peer, server_key)
             .await
             .expect("the peer's channel opens");
+        // Nothing of the peer was read yet: the path may still be cold.
+        assert_eq!(channel.exchange_budget(), punch::UNHEARD_BUDGET);
 
         // The responder answers the peer's Offer, which never reaches the claim.
         let offer = message(Kind::Offer, 1);
@@ -350,6 +352,7 @@ async fn an_answer_reaches_the_claim_and_a_refused_key_gets_no_answer() {
             got.kind == Kind::Answer && got.epoch == 1
         })
         .await;
+        assert_eq!(channel.exchange_budget(), punch::EXCHANGE_BUDGET);
         // The responder paces its bursts in the page of the key.
         timeout(BUDGET, async {
             let peer = *peer_key.as_bytes();

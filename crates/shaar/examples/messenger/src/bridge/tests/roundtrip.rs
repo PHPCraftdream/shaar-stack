@@ -141,6 +141,13 @@ fn round_trips_every_command_byte_exact() {
         (
             Command {
                 request_id: request_id(),
+                action: Action::RouterMappingSet { enabled: true },
+            },
+            r#"{"id":"r1","cmd":"router_mapping_set","enabled":true}"#,
+        ),
+        (
+            Command {
+                request_id: request_id(),
                 action: Action::ShareExport {
                     address_id: address_id(),
                 },
@@ -336,6 +343,7 @@ fn round_trips_every_event_byte_exact() {
                         name: DisplayName::new("Ada").unwrap(),
                         state: AddressState::Serving,
                     }],
+                    router_mapping: false,
                 }),
             ),
             r#"{"id":"r1","type":"addresses","addresses":[{"id":"a1","name":"Ada","state":"serving"}]}"#,
@@ -343,8 +351,16 @@ fn round_trips_every_event_byte_exact() {
         (
             Event::push(EventBody::Addresses(AddressesView {
                 addresses: Vec::new(),
+                router_mapping: false,
             })),
             r#"{"type":"addresses","addresses":[]}"#,
+        ),
+        (
+            Event::push(EventBody::Addresses(AddressesView {
+                addresses: Vec::new(),
+                router_mapping: true,
+            })),
+            r#"{"type":"addresses","addresses":[],"router_mapping":true}"#,
         ),
         (
             Event::answer(
@@ -356,6 +372,8 @@ fn round_trips_every_event_byte_exact() {
                         name: DisplayName::new("Bob").unwrap(),
                         fingerprint: Fingerprint::new("AB CD EF").unwrap(),
                         state: ContactState::Active,
+                        unread: 0,
+                        path: None,
                     }],
                 }),
             ),
@@ -627,6 +645,7 @@ fn escapes_script_context_characters() {
             name,
             state: AddressState::Serving,
         }],
+        router_mapping: false,
     }));
     let encoded = encode_event(&event).unwrap();
     assert_eq!(

@@ -21,6 +21,9 @@ NESTED_MANIFESTS = {MESSENGER_DIR + "Cargo.toml": "shaar-messenger"}
 # The window's page and the node tests of its logic; the tests stay outside the shipped assets.
 PAGE_TESTS = MESSENGER_DIR + "page-tests/"
 PAGE_INPUTS = (MESSENGER_DIR + "assets/", PAGE_TESTS)
+# What the Windows window is built from, and the smoke test that drives the built binary.
+WINDOW_TESTS = MESSENGER_DIR + "window-tests/"
+WINDOW_INPUTS = (*(MESSENGER_DIR + name for name in ("src/", "assets/", "Cargo.toml")), WINDOW_TESTS)
 # Manifests that link the Yggdrasil adapter into the guarded normal SDK graph; changing one runs the graph proof.
 GRAPH_INPUTS = frozenset({"crates/shaar-ygg/Cargo.toml", "crates/shaar-ygg-core/Cargo.toml"})
 # Recipes whose prepared trees the graph proof compares by digest against the control revision's own
@@ -366,6 +369,9 @@ def select(paths, *, full=False):
         elif path.startswith(PAGE_TESTS):
             # No Rust source reads them: the node step alone owns them.
             owned = ["page"]
+        elif path.startswith(WINDOW_TESTS):
+            # The Windows smoke step alone owns them.
+            owned = ["window"]
         elif path == "crates/shaar/Cargo.toml":
             add(target("shaar"))
             flags["license"] = True
@@ -445,11 +451,11 @@ def select(paths, *, full=False):
                     else:
                         # The cli library is shared: it feeds both the server library tests and
                         # the unified bin, so neither selection may replace the other. The
-                        # shared contract sources (lib.rs, mod.rs, tests.rs) need both; every
+                        # shared contract sources (lib.rs, mod.rs, tests/mod.rs) need both; every
                         # other cli file keeps the plain server library mapping.
                         add(target("shaar-server"))
                         owned = ["package:shaar-server"]
-                        if source in {"lib.rs", "mod.rs", "tests.rs"}:
+                        if source in {"lib.rs", "mod.rs", "tests/mod.rs"}:
                             add(target("shaar-server", kind="bin", name="shaar",
                                        features=REQUIRED_FEATURES[("shaar-server", "bin", "shaar")]))
                             owned = ["package:shaar-server", "bin:shaar"]
@@ -488,6 +494,10 @@ def select(paths, *, full=False):
             flags["page"] = True
             if "page" not in owned:
                 owned.append("page")
+        if not full and path.startswith(WINDOW_INPUTS) and not path.endswith(".md"):
+            flags["window"] = True
+            if "window" not in owned:
+                owned.append("window")
         suites.update(owned)
         reasons.append({"path": path, "suites": owned})
     if (GRAPH_INPUTS & set(paths) or any(path.startswith(GRAPH_RECIPES) for path in paths)) and not full:
@@ -496,8 +506,8 @@ def select(paths, *, full=False):
     if CARRIER_FRAME_INPUTS & set(paths) and not full:
         flags["carrier_frames"] = True
     if full:
-        flags["page"] = True
+        flags["page"] = flags["window"] = True
     flags.update(full=full, rust=full or bool(targets), product=bool(targets))
-    flags["prepare"] = full or bool(targets) or any(flags[name] for name in DOMAINS)
+    flags["prepare"] = full or bool(targets) or any(flags[name] for name in DOMAINS) or flags.get("window", False)
     return {"selection": flags, "targets": [targets[key] for key in sorted(targets)],
             "suites": sorted(suites), "reasons": reasons}

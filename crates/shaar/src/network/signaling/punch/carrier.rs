@@ -28,33 +28,25 @@ use tokio::sync::watch;
 
 use super::scan::{ScanEpoch, scan_then_connect};
 use super::{PunchLink, PunchMessage, SendError, client_attempt, encode, local_candidates};
+use crate::network::observe::{SignalLog, Via};
 use crate::network::{NetworkError, Session, SignaledEndpoint, signaling::peer_id};
 
 /// Queued inbound messages per allowlisted peer; a full queue drops the message because the
 /// peer repeats its Offer.
 const PEER_QUEUE: usize = 8;
 
-/// Encodes and sends one message on the peer's current carrier link. No link yet, a saturated
-/// queue and a timeout are transient (the link can come back and the Offer is repeated); only
-/// a closed carrier is permanent.
-async fn send_encoded(
-    sender: &PunchSender,
-    peer: PeerId,
-    message: &PunchMessage,
-    budget: Duration,
-) -> Result<(), SendError> {
-    let bytes = encode(message).ok_or(SendError::Closed)?;
-    send_bytes(sender, peer, &bytes, budget).await
-}
-
-/// Sends already encoded bytes on the peer's current carrier link, with the same ends as above.
+/// Sends already encoded bytes on the peer's current carrier link. No link yet, a saturated queue
+/// and a timeout are transient (the link can come back and the Offer is repeated); only a closed
+/// carrier is permanent.
 async fn send_bytes(
+    log: &SignalLog,
     sender: &PunchSender,
     peer: PeerId,
     bytes: &[u8],
     budget: Duration,
 ) -> Result<(), SendError> {
-    match timeout(budget, sender.send(peer, bytes)).await {
+    let sending = log.sending(bytes);
+    let sent = match timeout(budget, sender.send(peer, bytes)).await {
         Ok(Ok(())) => Ok(()),
         Ok(Err(error)) => Err(match error.kind() {
             std::io::ErrorKind::NotConnected
@@ -63,7 +55,13 @@ async fn send_bytes(
             _ => SendError::Closed,
         }),
         Err(_) => Err(SendError::Refused),
-    }
+    };
+    sending.done(match sent {
+        Ok(()) => "sent",
+        Err(SendError::Refused) => "refused",
+        Err(SendError::Closed) => "closed",
+    });
+    sent
 }
 
 /// The Client's punch link: the whole port, filtered to the one Server peer.
@@ -71,6 +69,7 @@ pub(crate) struct CarrierPunch {
     sender: PunchSender,
     port: PunchPort,
     peer: PeerId,
+    log: SignalLog,
 }
 
 impl CarrierPunch {
@@ -79,6 +78,7 @@ impl CarrierPunch {
         Some(Self {
             sender: port.sender(),
             peer: peer_id(service).ok()?,
+            log: SignalLog::new(Via::Carrier),
             port,
         })
     }
@@ -86,18 +86,21 @@ impl CarrierPunch {
 
 impl PunchLink for CarrierPunch {
     async fn send(&self, message: &PunchMessage, budget: Duration) -> Result<(), SendError> {
-        send_encoded(&self.sender, self.peer, message, budget).await
+        let bytes = encode(message).ok_or(SendError::Closed)?;
+        self.send_raw(&bytes, budget).await
     }
 
     async fn send_raw(&self, bytes: &[u8], budget: Duration) -> Result<(), SendError> {
-        send_bytes(&self.sender, self.peer, bytes, budget).await
+        send_bytes(&self.log, &self.sender, self.peer, bytes, budget).await
     }
 
     async fn recv_raw(&mut self) -> Option<Vec<u8>> {
         loop {
             let inbound = self.port.recv().await?;
             if inbound.peer == self.peer {
-                return Some(inbound.payload().to_vec());
+                let raw = inbound.payload().to_vec();
+                self.log.received(&raw);
+                return Some(raw);
             }
         }
     }
@@ -108,19 +111,23 @@ pub(crate) struct CarrierPeerLink {
     sender: PunchSender,
     peer: PeerId,
     inbound: mpsc::Receiver<Vec<u8>>,
+    log: SignalLog,
 }
 
 impl PunchLink for CarrierPeerLink {
     async fn send(&self, message: &PunchMessage, budget: Duration) -> Result<(), SendError> {
-        send_encoded(&self.sender, self.peer, message, budget).await
+        let bytes = encode(message).ok_or(SendError::Closed)?;
+        self.send_raw(&bytes, budget).await
     }
 
     async fn send_raw(&self, bytes: &[u8], budget: Duration) -> Result<(), SendError> {
-        send_bytes(&self.sender, self.peer, bytes, budget).await
+        send_bytes(&self.log, &self.sender, self.peer, bytes, budget).await
     }
 
     async fn recv_raw(&mut self) -> Option<Vec<u8>> {
-        self.inbound.recv().await
+        let raw = self.inbound.recv().await?;
+        self.log.received(&raw);
+        Some(raw)
     }
 }
 
@@ -176,6 +183,7 @@ fn route_with(
                 sender: sender.clone(),
                 peer: *peer,
                 inbound,
+                log: SignalLog::new(Via::Carrier),
             },
         ));
     }

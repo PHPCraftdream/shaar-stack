@@ -92,6 +92,37 @@ fn remove_is_idempotent_and_capacity_refuses_a_new_key() {
 }
 
 #[test]
+fn a_key_removed_after_the_mark_stays_out_of_an_admission_that_read_earlier() {
+    let (a, b, c) = (key(1), key(2), key(3));
+    let table = Allowlist::new(&[a]).expect("list builds");
+    let before = Allowlist::removal_mark();
+    table.remove(a, false).expect("removed");
+    assert_eq!(table.allow_unless_removed(a, before), Ok(false));
+    assert!(!table.contains(&a));
+    // A step that read after the removal admits it, as does one for another key.
+    assert_eq!(table.allow_unless_removed(b, before), Ok(true));
+    let after = Allowlist::removal_mark();
+    assert_eq!(table.allow_unless_removed(a, after), Ok(true));
+    table.remove(c, false).expect("an absent key");
+    assert_eq!(table.allow_unless_removed(c, after), Ok(false));
+    assert_eq!(table.allow(c), Ok(()), "the program calls for it");
+    assert_eq!(table.allow_unless_removed(c, after), Ok(true));
+    // A table of two keys keeps the two latest removals.
+    let small = Allowlist::live(&[], 2, key(9), None).expect("list builds");
+    let since = Allowlist::removal_mark();
+    for gone in [a, b, a, c] {
+        small.remove(gone, false).expect("removed");
+    }
+    assert_eq!(small.allow_unless_removed(a, since), Ok(false));
+    assert_eq!(small.allow_unless_removed(c, since), Ok(false));
+    assert_eq!(
+        small.allow_unless_removed(b, since),
+        Ok(true),
+        "the oldest went"
+    );
+}
+
+#[test]
 fn set_access_on_an_absent_key_is_typed() {
     let table = Allowlist::new(&[key(1)]).expect("list builds");
     assert_eq!(

@@ -108,12 +108,14 @@ where
         Ok(())
     }
 
-    /// Lets an on-demand fallback go once the native path carries payload: its dial or loss
+    /// Lets an on-demand fallback go once the native path carries payload and has stayed up
+    /// for `stable_hold`, so that a link that dies early finds it held: its dial or loss
     /// watch is cancelled, then its link is dropped and the policy is told.
     fn release_fallback(&mut self) -> Result<(), StandbyError> {
         if !self.on_demand
             || self.native.link.is_none()
             || self.policy.active() != Some(PathKind::Native)
+            || !self.policy.native_stable()
         {
             return Ok(());
         }

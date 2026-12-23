@@ -73,8 +73,8 @@ fn client_role_config_without_relay(
 const PUNCH_SERVICE: u8 = 0x21;
 const PUNCH_CLIENT: u8 = 0x22;
 const PUNCH_TRANSIT: u8 = 0x23;
-/// Covers two full dial attempts (`max_attempts: 2`), each bounded by the
-/// 1.5 s punch exchange and the 2 s client probe window, plus startup.
+/// Covers two full dial attempts (`max_attempts: 2`), each bounded by its punch
+/// exchange and the 2 s client probe window, plus startup.
 const PUNCH_BUDGET: Duration = Duration::from_secs(90);
 /// Deadline of the Ygg path warm-up probe (same value as the signal cases).
 const PROBE_BUDGET: Duration = Duration::from_secs(10);

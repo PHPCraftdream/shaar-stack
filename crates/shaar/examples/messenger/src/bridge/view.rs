@@ -365,6 +365,16 @@ closed_code_enum! {
 }
 
 closed_code_enum! {
+    /// The path that carries the session this side dialed to a contact.
+    pub enum ContactPath {
+        /// The direct path.
+        Direct => "direct",
+        /// A backup path.
+        Standby => "standby",
+    }
+}
+
+closed_code_enum! {
     /// The direction of one message.
     pub enum MessageDirection {
         /// Received from the contact.
@@ -426,6 +436,9 @@ pub struct AddressView {
 pub struct AddressesView {
     /// The addresses.
     pub addresses: Vec<AddressView>,
+    /// Whether started addresses ask the home router to open a port; left out when off.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub router_mapping: bool,
 }
 
 /// One contact of an address.
@@ -440,6 +453,12 @@ pub struct ContactView {
     pub fingerprint: Fingerprint,
     /// The contact state.
     pub state: ContactState,
+    /// The messages of the contact that the user has not read; left out when none.
+    #[serde(skip_serializing_if = "is_zero", serialize_with = "serialize_number")]
+    pub unread: u64,
+    /// The path of the live session this side dialed; left out otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<ContactPath>,
 }
 
 /// The contacts snapshot of one address.
@@ -546,6 +565,10 @@ closed_code_enum! {
         /// Removed from the old address after it moved.
         MovedCut => "moved_cut",
     }
+}
+
+fn is_zero(number: &u64) -> bool {
+    *number == 0
 }
 
 fn serialize_number<S: Serializer>(number: &u64, serializer: S) -> Result<S::Ok, S::Error> {

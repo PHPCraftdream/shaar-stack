@@ -7,11 +7,11 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write;
 
-use shaar::{PeerKey, ServingState};
+use shaar::{PeerKey, ServingState, StreamPath};
 
 use crate::bridge::{
     self, AddressState, AddressView, AddressesView, ContactFollowedView, ContactMovedView,
-    ContactState, ContactView, ContactsView, ErrorCode, Event, EventBody, Fingerprint,
+    ContactPath, ContactState, ContactView, ContactsView, ErrorCode, Event, EventBody, Fingerprint,
     FollowResult, MAX_CONTACTS, MessageStateView, RequestId, RotationGroupStateView,
     RotationMemberView, RotationProgress, RotationStateView, RotationsView, encode_event,
 };
@@ -83,6 +83,8 @@ pub(super) struct Output {
     pub(super) rotations: bool,
     /// The key changes as last read.
     view: Vec<Rotation>,
+    /// The paths of the live sessions that this side dialed. They outlive a reload of the page.
+    paths: BTreeMap<ContactId, ContactPath>,
 }
 
 impl Output {
@@ -160,9 +162,29 @@ impl Output {
         }
     }
 
+    /// The path of the stream that the session of a contact of `address` runs on; `None`
+    /// without a session, or when its open named no path.
+    pub(super) fn set_path(
+        &mut self,
+        address: AddressId,
+        contact: ContactId,
+        path: Option<StreamPath>,
+    ) {
+        let path = path.and_then(shown_path);
+        let before = match path {
+            Some(path) => self.paths.insert(contact, path),
+            None => self.paths.remove(&contact),
+        };
+        if before != path {
+            self.contacts.insert(address);
+        }
+    }
+
     /// A contact moved: the page is told, and its conversation goes by the new address.
     pub(super) fn contact_moved(&mut self, from: AddressId, to: AddressId, contact: ContactId) {
         let (old, new) = ((from, contact), (to, contact));
+        // The mark was of the session on the old address.
+        self.paths.remove(&contact);
         if self.watched.remove(&old) {
             self.watched.insert(new);
         }
@@ -268,7 +290,7 @@ impl Output {
                     self.rotations = false;
                     rotations_body(model, &self.view)
                 }
-                Reply::Contacts(address) => contacts_body(model, address),
+                Reply::Contacts(address) => contacts_body(model, history, &self.paths, address),
                 Reply::Body(body) => body,
                 Reply::Conversation(chat) => {
                     self.pages.remove(&chat);
@@ -296,7 +318,7 @@ impl Output {
         if let Some(address) = self.contacts.pop_first() {
             return model
                 .address(address)
-                .map(|_| Event::push(contacts_body(model, address)));
+                .map(|_| Event::push(contacts_body(model, history, &self.paths, address)));
         }
         // After the lists, which name the contact.
         if let Some(notice) = self.followed.pop_front() {
@@ -312,6 +334,15 @@ impl Output {
             return newest_page(model, history, chat).map(Event::push);
         }
         self.errors.pop_front().map(Event::push_error)
+    }
+}
+
+/// The mark of a path; nothing for one that this version does not know.
+fn shown_path(path: StreamPath) -> Option<ContactPath> {
+    match path {
+        StreamPath::Native => Some(ContactPath::Direct),
+        StreamPath::YggdrasilStandby | StreamPath::GenericBackup => Some(ContactPath::Standby),
+        _ => None,
     }
 }
 
@@ -337,7 +368,10 @@ fn addresses_body(model: &Model) -> EventBody {
             state: address_state(address.serving()),
         })
         .collect();
-    EventBody::Addresses(AddressesView { addresses })
+    EventBody::Addresses(AddressesView {
+        addresses,
+        router_mapping: model.router_mapping(),
+    })
 }
 
 fn address_state(serving: ServingState) -> AddressState {
@@ -350,7 +384,12 @@ fn address_state(serving: ServingState) -> AddressState {
     }
 }
 
-fn contacts_body(model: &Model, address: AddressId) -> EventBody {
+fn contacts_body(
+    model: &Model,
+    history: &History,
+    paths: &BTreeMap<ContactId, ContactPath>,
+    address: AddressId,
+) -> EventBody {
     let contacts = model
         .contacts_of(address)
         .filter_map(|contact| {
@@ -359,6 +398,8 @@ fn contacts_body(model: &Model, address: AddressId) -> EventBody {
                 name: contact.name().clone(),
                 fingerprint: fingerprint(contact.keys().current())?,
                 state: contact_state(contact),
+                unread: history.unread(contact.conversation()) as u64,
+                path: paths.get(&contact.id()).copied(),
             })
         })
         .collect();

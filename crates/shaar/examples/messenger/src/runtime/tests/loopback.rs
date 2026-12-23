@@ -3,15 +3,20 @@
 
 use std::sync::Arc;
 
+use shaar::identity::Identity;
+use shaar::{AllowList, SdkError};
+use tokio::sync::mpsc;
+
 use super::{App, TestJournal, TestKeys, within};
 use crate::bridge::{
-    Action, AddressId, AddressState, ContactId, ConversationPage, DisplayName, Event, EventBody,
-    MessageDirection, MessageId, MessageState, MessageText, ShareCodeText, decode_event,
+    Action, AddressId, AddressState, ContactId, ContactPath, ConversationPage, DisplayName,
+    ErrorCode, Event, EventBody, MessageDirection, MessageId, MessageState, MessageText,
+    ShareCodeText, decode_event,
 };
-use crate::core::proto;
+use crate::core::{proto, state};
 use crate::runtime::Runtime;
 use crate::runtime::data::{MemoryClock, MemoryPicker};
-use crate::runtime::net::{Directory, SdkNet};
+use crate::runtime::net::{Directory, Inbox, Net, SdkNet};
 
 use MessageDirection::{Incoming, Outgoing};
 
@@ -122,6 +127,23 @@ async fn serving(directory: &Directory) -> (App, ShareCodeText) {
     (app, view.code)
 }
 
+/// The mark of the one contact, as a reloaded page gets it.
+async fn mark(app: &mut App) -> Option<ContactPath> {
+    let request = app.send(Action::PageReady);
+    within(async {
+        let mut answered = false;
+        loop {
+            let text = app.handle.recv().await.expect("the runtime is up");
+            let event = decode_event(&text).expect("a bridge event");
+            answered |= event.request_id.as_ref() == Some(&request);
+            if answered && let EventBody::Contacts(view) = event.body {
+                return view.contacts[0].path;
+            }
+        }
+    })
+    .await
+}
+
 /// Whether a page holds the message of `number` in this direction and state.
 fn holds(
     page: &ConversationPage,
@@ -182,20 +204,25 @@ async fn exchange(order: Order) {
         .await;
         assert_eq!(added.request_id, Some(request));
     }
-    match order {
+    // The marks of `a` and `b` where the order settles who dials: the later one does.
+    let direct = Some(ContactPath::Direct);
+    let marked = match order {
         Order::FirstThenSecond => {
             a.ask(accept()).await;
             b.ask(accept()).await;
+            Some((None, direct))
         }
         Order::SecondThenFirst => {
             b.ask(accept()).await;
             a.ask(accept()).await;
+            Some((direct, None))
         }
         Order::Together => {
             a.send(accept());
             b.send(accept());
+            None
         }
-    }
+    };
     // Both watch their conversations before anything is sent.
     newest(&mut a).await;
     newest(&mut b).await;
@@ -210,6 +237,9 @@ async fn exchange(order: Order) {
         assert_eq!(page.messages.len(), 2, "each text once");
         assert!(holds(&page, ours, Outgoing, MessageState::Delivered));
         assert!(holds(&page, theirs, Incoming, MessageState::Delivered));
+    }
+    if let Some(marked) = marked {
+        assert_eq!((mark(&mut a).await, mark(&mut b).await), marked);
     }
     within(a.handle.shutdown()).await;
     within(b.handle.shutdown()).await;
@@ -228,4 +258,56 @@ async fn two_runtimes_exchange_texts_when_the_second_accepts_first() {
 #[tokio::test]
 async fn two_runtimes_exchange_texts_when_both_accept_together() {
     exchange(Order::Together).await;
+}
+
+/// The builder refuses router mapping without a network, which shows that it was asked for
+/// and that no router is touched.
+#[tokio::test]
+async fn a_direct_host_asked_to_map_a_port_is_refused() {
+    let net = SdkNet::direct(Directory::default());
+    let (sender, _inbound) = mpsc::channel(1);
+    let inbox = Inbox::new(state::AddressId::new(1), sender);
+    let start = net.start(
+        Identity::from_seed([0x5A; 32]),
+        AllowList::empty(),
+        Vec::new(),
+        false,
+        true,
+        inbox,
+    );
+    assert!(matches!(
+        within(start).await,
+        Err(SdkError::Setup("router_mapping needs a network"))
+    ));
+}
+
+#[tokio::test]
+async fn the_router_mapping_setting_is_shown_and_reaches_the_next_start() {
+    let mut app = boot(&Directory::default());
+    let request = app.send(Action::PageReady);
+    let first = until(&mut app, |body| matches!(body, EventBody::Addresses(_))).await;
+    assert_eq!(first.request_id, Some(request));
+    assert!(matches!(first.body, EventBody::Addresses(view) if !view.router_mapping));
+
+    let request = app.send(Action::RouterMappingSet { enabled: true });
+    let set = until(&mut app, |body| matches!(body, EventBody::Addresses(_))).await;
+    assert_eq!(set.request_id, Some(request));
+    assert!(matches!(set.body, EventBody::Addresses(view) if view.router_mapping));
+
+    app.send(Action::AddressCreate {
+        name: DisplayName::new("Home").expect("the name is valid"),
+    });
+    until(
+        &mut app,
+        |body| matches!(body, EventBody::Addresses(view) if !view.addresses.is_empty()),
+    )
+    .await;
+    app.send(Action::AddressStart {
+        address_id: address(),
+    });
+    until(&mut app, |body| {
+        matches!(body, EventBody::Error(ErrorCode::StartFailed))
+    })
+    .await;
+    within(app.handle.shutdown()).await;
 }

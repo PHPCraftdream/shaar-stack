@@ -55,12 +55,13 @@ impl Net for HeldNet {
         allow: AllowList,
         places: Vec<PeerKey>,
         start_paused: bool,
+        router_mapping: bool,
         inbox: Inbox<ServiceStream>,
     ) -> Result<HeldHost, SdkError> {
         let own = PeerKey::of(&identity);
         let inner = self
             .inner
-            .start(identity, allow, places, start_paused, inbox)
+            .start(identity, allow, places, start_paused, router_mapping, inbox)
             .await?;
         Ok(HeldHost {
             own,

@@ -85,13 +85,20 @@ pub(crate) mod negotiation_frames;
 mod negotiation_tests;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-// First post-RX eliciting send can reset idle within the 2 s keepalive.
-// 5 s idle + 2 s keepalive + default 2 s grace leaves payload headroom.
+// First post-RX eliciting send can reset idle within the 1.5 s keepalive.
+// 5 s idle + 1.5 s keepalive + default 2 s grace leaves payload headroom.
 // The SDK handshake limit stays 10 s; backend idle timeout can expire first.
 const NATIVE_IDLE_TIMEOUT_MS: u32 = 5_000;
 // Retire a silent path before connection idle can kill a usable backup.
 const NATIVE_PATH_IDLE_TIMEOUT: Duration = Duration::from_secs(4);
-const NATIVE_PATH_KEEPALIVE: Duration = Duration::from_secs(2);
+const NATIVE_PATH_KEEPALIVE: Duration = Duration::from_millis(1500);
+// A received PING restarts the keep-alive of the side that got it, and its ACK leaves on the
+// selected path. So on a spare path one side sends, and the other only one interval later:
+// both must hear each other before the path idles, also when the selected path just died.
+const _: () = assert!(
+    2 * NATIVE_PATH_KEEPALIVE.as_millis() < NATIVE_PATH_IDLE_TIMEOUT.as_millis(),
+    "two keep-alive intervals must fit into the path idle timeout"
+);
 const _: () = assert!(
     NATIVE_PATH_IDLE_TIMEOUT.as_millis() < NATIVE_IDLE_TIMEOUT_MS as u128,
     "path idle must precede connection idle"

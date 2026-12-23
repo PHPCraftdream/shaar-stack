@@ -546,6 +546,7 @@ impl Model {
             contacts,
             cuts: self.cuts().collect(),
             rotations_expected: self.expects_rotations(),
+            router_mapping: self.router_mapping(),
         }
     }
 
@@ -585,6 +586,9 @@ impl Model {
         if snapshot.rotations_expected {
             model.apply(Command::ExpectRotations)?;
         }
+        model.apply(Command::SetRouterMapping {
+            on: snapshot.router_mapping,
+        })?;
         model.check()?;
         Ok(model)
     }

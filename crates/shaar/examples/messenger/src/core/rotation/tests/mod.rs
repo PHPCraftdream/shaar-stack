@@ -212,3 +212,27 @@ fn settle(model: &mut Model, rotations: &mut Vec<RotationFacts>) -> Steps {
     assert!(next.is_empty(), "{next:?}");
     steps
 }
+
+#[test]
+fn only_a_cancel_or_a_cut_of_the_rotation_keeps_an_advance_back() {
+    let steps = Steps {
+        calls: vec![
+            Call::Cut {
+                rotation: [1; 16],
+                contact: key(1),
+            },
+            Call::Cancel {
+                rotation: [2; 16],
+                contacts: keys(&[2]),
+            },
+            Call::Lift {
+                rotation: [3; 16],
+                contact: key(3),
+            },
+            Call::Forget { rotation: [3; 16] },
+        ],
+        ..Steps::default()
+    };
+    assert!(steps.keeps_out([1; 16]) && steps.keeps_out([2; 16]));
+    assert!(!steps.keeps_out([3; 16]) && !steps.keeps_out([4; 16]));
+}

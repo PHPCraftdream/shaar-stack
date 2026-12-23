@@ -137,7 +137,14 @@ async fn the_sdk_network_hands_the_names_to_its_server() {
     let inbox = Inbox::new(HOME, sender);
     // A name outside the list is what the builder refuses.
     let names = vec![peer(1)];
-    let start = net.start(identity(60, 1), AllowList::empty(), names, false, inbox);
+    let start = net.start(
+        identity(60, 1),
+        AllowList::empty(),
+        names,
+        false,
+        false,
+        inbox,
+    );
     assert!(matches!(
         within(start).await,
         Err(SdkError::Setup(

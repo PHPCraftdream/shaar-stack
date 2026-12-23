@@ -305,6 +305,7 @@ async fn launch<N: Net>(
         allow,
         Vec::new(),
         start_paused,
+        false,
         inbox,
     ))
     .await
@@ -580,8 +581,15 @@ async fn join_alone_stops_the_host_and_frees_its_key<N: Net>(net: N) {
     let a = start(&net, 9, 1, &[]).await;
     let (sender, _inbound) = mpsc::channel(1);
     let inbox = Inbox::new(a.address, sender);
-    let second =
-        within(net.start(identity(9, 1), AllowList::empty(), Vec::new(), false, inbox)).await;
+    let second = within(net.start(
+        identity(9, 1),
+        AllowList::empty(),
+        Vec::new(),
+        false,
+        false,
+        inbox,
+    ))
+    .await;
     assert!(matches!(
         second,
         Err(SdkError::Address(AddressError::KeyInUse))

@@ -211,6 +211,7 @@ fn sample(field: &str) -> &'static str {
         "chosen" => r#"["1"]"#,
         "grouping" => r#"{"kind":"per_contact"}"#,
         "groups" => r#"[["1"]]"#,
+        "enabled" => "true",
         other => panic!("no command has a field {other}"),
     }
 }
@@ -251,7 +252,7 @@ fn the_page_sends_exactly_the_fields_of_the_bridge_commands() {
             added.extend(assigned.filter(|field| is_name(field)));
         }
     }
-    assert_eq!(sent.len(), 25, "{sent:?}");
+    assert_eq!(sent.len(), 26, "{sent:?}");
     assert_eq!(groupings.len(), 3, "{groupings:?}");
     // The one field a script adds after the literal.
     assert_eq!(added, ["before"]);

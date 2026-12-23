@@ -584,3 +584,60 @@ async fn the_picker_answers_once_and_the_clock_stays_where_set() {
     clock.set(1_700_000_000);
     assert_eq!(clock.unix_seconds(), 1_700_000_000);
 }
+
+#[test]
+fn unread_counts_the_texts_of_the_peer_that_the_user_has_not_read() {
+    let mut history = History::default();
+    assert_eq!(history.unread(CONV), 0);
+    receive(&mut history, CONV, 1, text("in"));
+    send(&mut history, CONV, 2, text("out")).unwrap();
+    history.advance(CONV, id(2), DeliveryState::Read);
+    receive(&mut history, CONV, 3, text("in"));
+    receive(&mut history, CONV, 3, text("again"));
+    receive(&mut history, conv(2), 4, text("in"));
+    assert_eq!((history.unread(CONV), history.unread(conv(2))), (2, 1));
+    history.read_up_to(CONV, id(2));
+    assert_eq!(history.unread(CONV), 1);
+    history.read_up_to(CONV, id(3));
+    history.read_up_to(CONV, id(3));
+    assert_eq!((history.unread(CONV), history.unread(conv(2))), (0, 1));
+    history.remove(conv(2));
+    assert_eq!(history.unread(conv(2)), 0);
+}
+
+#[test]
+fn an_evicted_text_is_no_longer_unread() {
+    let mut history = History::default();
+    for number in 0..=MAX_CONVERSATION_MESSAGES as u64 {
+        receive(&mut history, CONV, number, text("in"));
+    }
+    assert_eq!(history.unread(CONV), MAX_CONVERSATION_MESSAGES);
+}
+
+#[test]
+fn eviction_names_only_a_conversation_that_lost_an_unread_text() {
+    let mut history = History::default();
+    let most = MAX_CONVERSATION_MESSAGES as u64;
+    for number in 0..most {
+        receive(&mut history, CONV, number, text("in"));
+    }
+    assert!(history.take_uncounted().is_empty());
+    send(&mut history, CONV, most, text("out")).unwrap();
+    assert_eq!(Vec::from_iter(history.take_uncounted()), [CONV]);
+    assert!(history.take_uncounted().is_empty(), "taken once");
+    // A read text that goes changes no count.
+    history.read_up_to(CONV, id(most - 1));
+    receive(&mut history, CONV, most + 1, text("in"));
+    assert!(history.take_uncounted().is_empty());
+
+    // The bound of all conversations: the one that gives way is named, not the sender.
+    let mut history = History::default();
+    for conversation in 1..=8 {
+        for number in 0..256 {
+            let number = conversation * 1000 + number;
+            receive(&mut history, conv(conversation), number, even()).unwrap();
+        }
+    }
+    send(&mut history, conv(9), 9000, text("a")).unwrap();
+    assert_eq!(Vec::from_iter(history.take_uncounted()), [conv(1)]);
+}

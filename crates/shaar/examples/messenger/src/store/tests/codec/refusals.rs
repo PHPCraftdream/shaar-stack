@@ -368,6 +368,24 @@ fn the_reader_bounds_addresses_contacts_removed_keys_and_parts() {
 }
 
 #[test]
+fn a_damaged_router_mapping_value_reads_as_off() {
+    for (value, on) in [
+        ("true", true),
+        ("false", false),
+        ("1", false),
+        (r#""on""#, false),
+    ] {
+        let op = format!(r#"{{"router_mapping":{value}}}"#);
+        let mut replay = Replay::default();
+        replay.read(&padded(EMPTY_END)).unwrap();
+        let plain = format!(r#"{{"batch":{{"ops":[{MODEL},{op}]}}}}"#);
+        assert_eq!(replay.read(&padded(&plain)), Ok(()), "{value}");
+        let model = replay.finish().and_then(|mirror| mirror.saved().model);
+        assert_eq!(model.map(|model| model.router_mapping), Some(on), "{value}");
+    }
+}
+
+#[test]
 fn cut_marks_are_bounded_and_checked() {
     let key = key(1);
     let put = |address: usize, state: &str| {

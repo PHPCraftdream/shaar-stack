@@ -120,7 +120,7 @@ impl ClientBuilder {
         }
         if self.network == Network::Direct && self.server_address.is_none() {
             return Err(SdkError::Setup(
-                "the direct shape needs the Server's address (server_address)",
+                "the direct shape needs the Server's address (server_address); to find the Server by its key, set a network with network(..)",
             ));
         }
         let mut text = Text::new();

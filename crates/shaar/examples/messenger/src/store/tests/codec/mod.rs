@@ -426,6 +426,40 @@ fn the_largest_ids_and_times_survive() {
     }
 }
 
+/// The count is not written: the states that earlier versions wrote give it.
+#[test]
+fn the_unread_count_follows_from_the_saved_message_states() {
+    let talk = ConversationId::new(1);
+    let mut history = History::default();
+    let mut records: Vec<Record> = (1..=3)
+        .filter_map(|number| history.insert_incoming(talk, id(number), 0, text("in")))
+        .collect();
+    records.extend(history.read_up_to(talk, id(1)));
+    let mut log = Log::new();
+    log.append(records);
+    assert_eq!(log.replay().saved().history.unread(talk), 2);
+    log.compact();
+    assert_eq!(log.replay().saved().history.unread(talk), 2);
+
+    // A text of the earlier format, as an earlier version wrote it.
+    let entry = |id, state| {
+        format!(
+            r#"{{"appended":{{"conversation":1,"id":{id},"direction":"incoming","text":"in","time":0,"state":"{state}"}}}}"#
+        )
+    };
+    let mut old = format!(
+        r#"{{"batch":{{"ops":[{},{}]}}}}"#,
+        entry(1, "read"),
+        entry(2, "delivered")
+    )
+    .into_bytes();
+    old.resize(old.len().next_multiple_of(PAD_BYTES), b' ');
+    let mut texts = Log::new().texts;
+    texts.push(old);
+    let saved = replay(&texts).unwrap().saved();
+    assert_eq!(saved.history.unread(talk), 1);
+}
+
 #[test]
 fn an_offered_key_and_spent_keys_survive() {
     let mut held = contact(1, vec![key(2), key(3)]);
@@ -477,6 +511,7 @@ fn model(addresses: Vec<AddressSnapshot>, contacts: Vec<ContactSnapshot>) -> Sna
         contacts,
         cuts: Vec::new(),
         rotations_expected: false,
+        router_mapping: false,
     }
 }
 
@@ -527,6 +562,21 @@ fn cut_marks_and_the_journal_flag_are_written_as_differences_and_replay() {
     let lifted = vec![Record::Model(marked(cut[..2].to_vec(), true))];
     let changes = mirror.append(lifted).unwrap();
     assert!(!changes.is_empty() && changes.removes());
+}
+
+#[test]
+fn the_router_mapping_setting_replays_from_batches_and_parts() {
+    let mut log = Log::new();
+    for on in [false, true, false, true] {
+        let snapshot = Snapshot {
+            router_mapping: on,
+            ..model(Vec::new(), Vec::new())
+        };
+        log.append(vec![Record::Model(snapshot.clone())]);
+        assert!(log.replay().saved().model == Some(snapshot.clone()));
+        log.compact();
+        assert!(log.replay().saved().model == Some(snapshot));
+    }
 }
 
 #[test]

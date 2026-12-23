@@ -16,12 +16,12 @@ use shaar::config::{ClientOverrides, load_client};
 use shaar::identity::{
     ConfigAction, FileState, NetworkChoice, PasswordSources, Role, config_command,
     default_data_dir, first_run_summary_lines, install_password_sources, load_unlocked_default,
-    provision_with, role_dir,
+    provision_encrypted, provision_with, role_dir,
 };
 
 mod key;
 
-use key::KeyCommand;
+use key::{KeyCommand, PasswordArgs};
 
 /// First arguments that select this module instead of the legacy parser.
 const SUBCOMMANDS: [&str; 6] = ["init", "address", "address-key", "connect", "config", "key"];
@@ -55,6 +55,8 @@ pub(crate) enum Invocation {
         address: Option<SocketAddr>,
         dir: Option<PathBuf>,
         private: bool,
+        /// `--encrypt`: where the password of the new key file comes from.
+        encrypt: Option<PasswordArgs>,
     },
     Address(Place),
     /// `address-key import`: the address key file from the Server's text.
@@ -141,7 +143,8 @@ pub(crate) fn command_named(program: &'static str) -> Command {
                         .long("private")
                         .action(ArgAction::SetTrue)
                         .help("Write a direct-only configuration without public networks"),
-                ),
+                )
+                .arg(key::encrypt_arg()),
         )
         .subcommand(place_args(
             Command::new("address").about("Print this Client's key for the Server's allowlist"),
@@ -217,9 +220,13 @@ pub(crate) fn parse_named(
 ) -> Result<Invocation, ParseError> {
     let args: Vec<String> = args.into_iter().collect();
     let key_operand = key::secret_operand_command(&args);
+    let encrypt_named = key::names_encrypt(&args);
     let matches = command_named(program)
         .try_get_matches_from(args)
-        .map_err(|error| ParseError::Clap(key::redact_operand_error(key_operand, error)))?;
+        .map_err(|error| {
+            let error = key::redact_operand_error(key_operand, error);
+            ParseError::Clap(key::redact_encrypt_error(encrypt_named, error))
+        })?;
     let (name, sub) = matches.subcommand().expect("a subcommand is required");
     Ok(match name {
         "init" => {
@@ -242,6 +249,7 @@ pub(crate) fn parse_named(
                 address,
                 dir: sub.get_one::<PathBuf>("dir").cloned(),
                 private,
+                encrypt: key::encrypt_of(sub).map_err(ParseError::Value)?,
             }
         }
         "address" => Invocation::Address(place_of(sub)),
@@ -256,7 +264,7 @@ pub(crate) fn parse_named(
             }
         }
         "connect" => Invocation::Connect(place_of(sub)),
-        "key" => match key::parse(sub) {
+        "key" => match key::parse(sub).map_err(ParseError::Value)? {
             KeyCommand::Public => Invocation::Address(place_of(sub)),
             command => Invocation::Key {
                 place: place_of(sub),
@@ -331,7 +339,8 @@ pub(crate) async fn execute(
             address,
             dir,
             private,
-        } => init(server, address, dir, private, program).await,
+            encrypt,
+        } => init(server, address, dir, private, encrypt, program).await,
         Invocation::Address(place) => {
             let identity = load_unlocked_default(key_file(&place).await?, "Key password: ")
                 .await
@@ -352,6 +361,7 @@ async fn init(
     address: Option<SocketAddr>,
     dir: Option<PathBuf>,
     private: bool,
+    encrypt: Option<PasswordArgs>,
     program: &'static str,
 ) -> Result<Vec<String>, String> {
     let base = base_dir(&dir)?;
@@ -361,14 +371,15 @@ async fn init(
         NetworkChoice::Public
     };
     let address_text = address.map(|address| address.to_string());
-    let provisioned = provision_with(
-        Role::Client,
-        &base,
-        Some(&server.to_string()),
-        address_text.as_deref(),
-        choice,
-    )
-    .await
+    let server_text = server.to_string();
+    let (pin, address_pin) = (Some(server_text.as_str()), address_text.as_deref());
+    let provisioned = match encrypt {
+        Some(passwords) => {
+            let sources = passwords.sources();
+            provision_encrypted(Role::Client, &base, pin, address_pin, choice, sources).await
+        }
+        None => provision_with(Role::Client, &base, pin, address_pin, choice).await,
+    }
     .map_err(|error| format!("init: {error}"))?;
     let own = PeerKey::of(&provisioned.identity);
     let mut lines =

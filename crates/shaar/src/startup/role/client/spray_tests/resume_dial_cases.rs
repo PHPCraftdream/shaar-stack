@@ -242,6 +242,23 @@ async fn non_hit_session(endpoint: &Arc<SignaledEndpoint>) -> (Session, Session,
     )
 }
 
+/// A lookup asked before the loss must not answer for the lost link, nor wake its retry.
+#[tokio::test]
+async fn a_lost_link_drops_the_pending_lookup() {
+    let mut dialer = detached_dialer(key(SERVER), &RoleEventLog::new()).await;
+    let (link, peer_side, _plain_server) = non_hit_session(&dialer.endpoint).await;
+    dialer.pending_resolve = Some(crate::startup::resources::HeldLookup::spawn(
+        std::future::pending(),
+        |_| (String::new(), 0),
+    ));
+    drop(peer_side);
+    tokio::time::timeout(Duration::from_secs(10), link.closed())
+        .await
+        .expect("the peer close is observed");
+    dialer.lost(&link).await;
+    assert!(dialer.pending_resolve.is_none());
+}
+
 /// The Server admits another key than the Client's: the handover of the hit is denied, and the
 /// owner ends as denied, whether the close arrives inside the connect or after it.
 #[tokio::test]

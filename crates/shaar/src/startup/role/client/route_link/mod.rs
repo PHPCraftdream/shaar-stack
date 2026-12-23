@@ -1,5 +1,5 @@
 //! The type-erased route handle and standby owner seam of the retained client role, the
-//! native socket seam, the punch phase and the fallback dialers (moved out of `dialers.rs`,
+//! native socket seam, the punch phase and the fallback dialers (moved out of the `dialers` module,
 //! which holds the native dial sequence). What a lane knows and asks of its lookups is in
 //! `lane`.
 
@@ -134,6 +134,49 @@ pub(in crate::startup::role) fn negotiation_target(
 pub(in crate::startup::role) enum DialLink {
     Own(PunchChannel),
     Desk(DeskLink),
+    #[cfg(test)]
+    Scripted(ScriptedLink),
+}
+
+/// The punch link of the paused-clock cases: it says nothing, or answers every Offer at once,
+/// a punch with no candidates and a birthday trial as an Easy side.
+#[cfg(test)]
+pub(in crate::startup::role) struct ScriptedLink {
+    answers: bool,
+    sent: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    inbox: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+}
+
+#[cfg(test)]
+impl ScriptedLink {
+    pub(in crate::startup::role) fn new(answers: bool) -> Self {
+        let (sent, inbox) = tokio::sync::mpsc::unbounded_channel();
+        Self {
+            answers,
+            sent,
+            inbox,
+        }
+    }
+
+    fn answer(&self, offer: &[u8]) {
+        use crate::network::signaling::spray;
+        let answer = if let Some(mut message) = punch::decode(offer) {
+            message.kind = punch::Kind::Answer;
+            message.candidates.clear();
+            punch::encode(&message)
+        } else {
+            spray::decode(offer).and_then(|mut message| {
+                message.kind = spray::Kind::Answer;
+                message.role = spray::Role::Easy;
+                message.address = std::net::SocketAddrV4::new([203, 0, 113, 9].into(), 40_000);
+                message.planned = 100;
+                spray::encode(&message)
+            })
+        };
+        if let Some(answer) = answer {
+            let _ = self.sent.send(answer);
+        }
+    }
 }
 
 impl DialLink {
@@ -142,6 +185,8 @@ impl DialLink {
         match self {
             Self::Own(_) => None,
             Self::Desk(link) => link.spray(peer),
+            #[cfg(test)]
+            Self::Scripted(_) => None,
         }
     }
 
@@ -158,6 +203,11 @@ impl DialLink {
                 (*own_epoch, own_scan.clone())
             }
             Self::Desk(link) => (link.next_epoch(), link.scan_epoch()),
+            #[cfg(test)]
+            Self::Scripted(_) => {
+                *own_epoch = own_epoch.wrapping_add(1);
+                (*own_epoch, own_scan.clone())
+            }
         }
     }
 }
@@ -167,6 +217,11 @@ impl PunchLink for DialLink {
         match self {
             Self::Own(link) => link.send(message, budget).await,
             Self::Desk(link) => link.send(message, budget).await,
+            #[cfg(test)]
+            Self::Scripted(_) => match punch::encode(message) {
+                Some(bytes) => self.send_raw(&bytes, budget).await,
+                None => Err(SendError::Closed),
+            },
         }
     }
 
@@ -174,6 +229,13 @@ impl PunchLink for DialLink {
         match self {
             Self::Own(link) => link.send_raw(bytes, budget).await,
             Self::Desk(link) => link.send_raw(bytes, budget).await,
+            #[cfg(test)]
+            Self::Scripted(link) => {
+                if link.answers {
+                    link.answer(bytes);
+                }
+                Ok(())
+            }
         }
     }
 
@@ -181,6 +243,15 @@ impl PunchLink for DialLink {
         match self {
             Self::Own(link) => link.recv_raw().await,
             Self::Desk(link) => link.recv_raw().await,
+            #[cfg(test)]
+            Self::Scripted(link) => link.inbox.recv().await,
+        }
+    }
+
+    fn exchange_budget(&self) -> Duration {
+        match self {
+            Self::Own(link) => link.exchange_budget(),
+            _ => punch::EXCHANGE_BUDGET,
         }
     }
 }

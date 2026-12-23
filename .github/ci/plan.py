@@ -15,7 +15,7 @@ CONTROL_KEYS = ("selection", "scope", "head", "base", "checkout")
 CONTROL_OUTPUT = "control_metadata"
 SELECTION_KEYS = frozenset((*POLICY.DOMAINS, "ci_policy", "identity_probe", "full", "rust", "product", "prepare"))
 # Present only when selected, so the receipt of any other diff keeps its bytes.
-OPTIONAL_KEYS = frozenset(("page",))
+OPTIONAL_KEYS = frozenset(("page", "window"))
 CONTROL_LIMIT = 4096
 FULL_MARKER = re.compile(r"(?m)^\[ci:full\]\r?$")
 

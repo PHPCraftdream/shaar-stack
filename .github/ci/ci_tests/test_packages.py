@@ -22,7 +22,7 @@ class MessengerPackageTests(unittest.TestCase):
                 result = POLICY.select([MESSENGER + name])
                 selection = result["selection"]
                 self.assertEqual(result["targets"], [POLICY.target("shaar-messenger")])
-                self.assertEqual(result["suites"], ["apps"])
+                self.assertEqual(result["suites"], ["apps", "window"])
                 expected = ["apps", "license"] if name == "Cargo.toml" else ["apps"]
                 self.assertEqual([key for key in POLICY.DOMAINS if selection[key]], expected)
                 self.assertTrue(selection["rust"])

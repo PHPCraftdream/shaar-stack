@@ -8,7 +8,9 @@ use shaar::identity::Identity;
 use shaar::network::NetworkError;
 use shaar::startup::StartupError;
 use shaar::startup::facade::{MAX_PEERS, PeerError};
-use shaar::{AccessError, AddressError, AllowList, ControlError, PeerKey, SdkError, ServingState};
+use shaar::{
+    AccessError, AddressError, AllowList, ControlError, PeerKey, SdkError, ServingState, StreamPath,
+};
 use tokio::io::{DuplexStream, copy_bidirectional, duplex};
 use tokio::sync::{mpsc, watch};
 use tokio::task::AbortHandle;
@@ -66,6 +68,8 @@ struct Script {
     /// What the last start of each host named for the places.
     places: HashMap<PeerKey, Vec<PeerKey>>,
     calls: Vec<Call>,
+    /// What an open names as its path, by the dialing host and the dialed key.
+    paths: HashMap<(PeerKey, PeerKey), StreamPath>,
 }
 
 fn is_ending(state: ServingState) -> bool {
@@ -182,6 +186,11 @@ impl ScriptNet {
         self.lock().failed_starts.insert(host, error);
     }
 
+    /// Names the path of every later stream that `host` dials to `key`.
+    pub(super) fn set_path(&self, host: PeerKey, key: PeerKey, path: StreamPath) {
+        self.lock().paths.insert((host, key), path);
+    }
+
     /// Publishes `state` as the status of `host`, as if its Server had changed on its own.
     pub(super) fn drive(&self, host: PeerKey, state: ServingState) {
         self.lock().publish(host, state);
@@ -240,6 +249,7 @@ impl Net for ScriptNet {
         allow: AllowList,
         places: Vec<PeerKey>,
         start_paused: bool,
+        _router_mapping: bool,
         inbox: Inbox<DuplexStream>,
     ) -> Result<ScriptHost, SdkError> {
         let key = PeerKey::of(&identity);
@@ -305,6 +315,12 @@ impl Dialer for ScriptHost {
             Some(Dial::Hang) => std::future::pending().await,
             None => self.net.lock().connect(self.key, key),
         }
+    }
+
+    async fn open_on(&self, key: PeerKey) -> Result<(DuplexStream, Option<StreamPath>), SdkError> {
+        let stream = self.open(key).await?;
+        let path = self.net.lock().paths.get(&(self.key, key)).copied();
+        Ok((stream, path))
     }
 
     async fn release(&self, key: PeerKey) -> Result<(), SdkError> {
@@ -458,6 +474,7 @@ async fn a_scripted_start_failure_applies_once() {
         AllowList::empty(),
         Vec::new(),
         false,
+        false,
         inbox,
     ))
     .await;
@@ -512,7 +529,7 @@ async fn a_start_list_above_the_capacity_is_refused_as_the_composed_shape_does()
     let allow = AllowList::new((1..=17).map(|index| key(36, index))).expect("the list is valid");
     let (sender, _inbound) = mpsc::channel(1);
     let inbox = Inbox::new(AddressId::new(1), sender);
-    let refused = within(net.start(identity(36, 0), allow, Vec::new(), false, inbox)).await;
+    let refused = within(net.start(identity(36, 0), allow, Vec::new(), false, false, inbox)).await;
     assert!(matches!(
         refused,
         Err(SdkError::Startup(StartupError::TooManyAppPeers {

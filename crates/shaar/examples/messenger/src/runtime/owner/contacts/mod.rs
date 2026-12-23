@@ -420,7 +420,7 @@ impl<E: Env> Owner<E> {
         // Fail closed: the host first, also when the block cannot be saved.
         self.contacts.unsaved.remove(&contact);
         let keys = self.keys_of(contact);
-        self.shut_out(address, &keys);
+        self.shut_everywhere(address, &keys);
         self.hush_talk(contact);
         if !changes.is_empty() || marked {
             self.commit();
@@ -448,7 +448,7 @@ impl<E: Env> Owner<E> {
             .map_err(|error| ErrorCode::from(&error))?;
         self.contacts.unsaved.remove(&contact);
         self.follows.forget(contact);
-        self.shut_out(address, &keys);
+        self.shut_everywhere(address, &keys);
         self.forget_talk(contact);
         self.output.forget_chat((address, contact));
         // The contact and its history go as one revision.
@@ -515,6 +515,27 @@ impl<E: Env> Owner<E> {
                 Err(error) => owner.output.error((&error).into()),
             },
         );
+    }
+
+    /// [`Self::shut_out`] on `address`, and on every other host that does not admit a key:
+    /// a key change that still runs must not bring a cut contact onto a new address.
+    fn shut_everywhere(&mut self, address: AddressId, keys: &[PeerKey]) {
+        self.shut_out(address, keys);
+        let elsewhere: Vec<(AddressId, Vec<PeerKey>)> = {
+            let admission = self.changes.admission(&self.model);
+            let others = self.lifecycle.hosts.keys().copied();
+            others
+                .filter(|&other| other != address)
+                .map(|other| {
+                    let admitted = admission.admitted(other, |_| true);
+                    let gone = keys.iter().copied();
+                    (other, gone.filter(|key| !admitted.contains(key)).collect())
+                })
+                .collect()
+        };
+        for (other, gone) in elsewhere {
+            self.shut_out(other, &gone);
+        }
     }
 
     /// Refuses `keys` on the host of `address` and closes the streams they dialed to it.
@@ -611,6 +632,11 @@ pub(in crate::runtime) mod probe {
         pub(in crate::runtime) fn advance(&mut self, id: RotationId) {
             self.owner.read_rotations();
             self.owner.advance_rotation(id);
+        }
+
+        /// Whether an advance of the rotation runs, or waits to be applied.
+        pub(in crate::runtime) fn advancing(&self, id: RotationId) -> bool {
+            self.owner.changes.advancing(id)
         }
 
         /// Applies the result of every call, and of the calls that those start.

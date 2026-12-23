@@ -6,6 +6,9 @@ import { createGate, RESET_WORD } from '../assets/scripts/unlock.js';
 import * as state from '../assets/scripts/state.js';
 import * as strings from '../assets/scripts/strings/index.js';
 import { createAddContactScreen } from '../assets/scripts/screens/add_contact.js';
+import { createAddressesScreen } from '../assets/scripts/screens/addresses.js';
+import { createContactsScreen } from '../assets/scripts/screens/contacts.js';
+import { isolate } from '../assets/scripts/dom.js';
 import { createConversationScreen } from '../assets/scripts/screens/conversation.js';
 import { createRotationScreen } from '../assets/scripts/screens/rotation.js';
 import { createShareScreen } from '../assets/scripts/screens/share.js';
@@ -167,6 +170,131 @@ const contact = (id, status = 'active') => ({ id, name: id, state: status, finge
 const contacts = (address, items) => ({ type: 'contacts', address_id: address, contacts: items });
 const rotation = () => state.getState().rotation;
 const preview = (address) => ({ type: 'rotation_preview', address_id: address, groups: [], warnings: [] });
+
+test('a contact with unread messages is marked, in words for a screen reader', (context) => {
+  context.after(() => strings.setLanguage('en'));
+  state.setSelectedAddress('unread');
+  state.applyEvent({ type: 'addresses', addresses: [{ id: 'unread', name: 'unread', state: 'serving' }] });
+  const counted = (unread) => state.applyEvent(contacts('unread', [Object.assign(contact('a'), { unread })]));
+  counted(undefined);
+  const { root } = mount(context, createContactsScreen);
+  assert.ok(!byClass(root, 'unread-badge'));
+  for (const language of ['en', 'ru', 'he']) {
+    strings.setLanguage(language);
+    for (const [unread, seen, said] of [
+      ['1', '1', t('contacts.unread', { count: 1 })],
+      ['99', '99', t('contacts.unread', { count: 99 })],
+      ['100', '99+', t('contacts.unread_over', { limit: 99 })],
+    ]) {
+      counted(unread);
+      const [number, words] = byClass(root, 'unread-badge').childNodes;
+      assert.equal(number.textContent, seen);
+      assert.equal(number.getAttribute('aria-hidden'), 'true');
+      assert.ok(words.classList.contains('visually-hidden'));
+      assert.equal(words.textContent, said);
+      assert.ok(!said.startsWith('contacts.'), language + ' lacks the text');
+    }
+  }
+  // What follows the conversation_read of the conversation.
+  counted(undefined);
+  assert.ok(!byClass(root, 'unread-badge'));
+});
+
+const addresses = (...ids) => ({
+  type: 'addresses',
+  addresses: ids.map((id) => ({ id, name: id, state: 'serving' })),
+});
+const unreadContacts = (address, ...counts) => contacts(address, counts.map((unread, at) => (
+  Object.assign(contact(address + at), { unread })
+)));
+const summed = (name, count) => t('contacts.address_unread', { name: isolate(name), count });
+
+test('each address of the selector carries the unread sum of its contacts', (context) => {
+  context.after(() => strings.setLanguage('en'));
+  state.setSelectedAddress('sum-a');
+  state.applyEvent(addresses('sum-a', 'sum-b'));
+  state.applyEvent(unreadContacts('sum-a', '0'));
+  state.applyEvent(unreadContacts('sum-b', '0', '0'));
+  const { root } = mount(context, createContactsScreen);
+  const said = () => byFocus(root, 'contacts:address').childNodes.map((option) => option.textContent);
+  assert.deepEqual(said(), ['sum-a', 'sum-b']);
+
+  // A message arrives for the address that is not shown.
+  state.applyEvent(unreadContacts('sum-b', '2', '1'));
+  assert.deepEqual(said(), ['sum-a', summed('sum-b', 3)]);
+  state.applyEvent(unreadContacts('sum-b', '0', '1'));
+  assert.deepEqual(said(), ['sum-a', summed('sum-b', 1)]);
+  state.applyEvent(unreadContacts('sum-b', '98', '2'));
+  const over = () => t('contacts.address_unread_over', { name: isolate('sum-b'), limit: 99 });
+  assert.equal(said()[1], over());
+  for (const language of ['ru', 'he', 'en']) {
+    strings.setLanguage(language);
+    state.setUiLanguage(language);
+    assert.equal(said()[1], over());
+    assert.ok(!said()[1].startsWith('contacts.'), language + ' lacks the text');
+  }
+  state.applyEvent(unreadContacts('sum-b', '0', '0'));
+  assert.deepEqual(said(), ['sum-a', 'sum-b']);
+});
+
+test('the address selector keeps its element while the list under it changes', (context) => {
+  state.setSelectedAddress('keep-a');
+  state.applyEvent(addresses('keep-a', 'keep-b'));
+  state.applyEvent(unreadContacts('keep-a', '0'));
+  state.applyEvent(unreadContacts('keep-b', '0'));
+  const { root } = mount(context, createContactsScreen);
+  const select = byFocus(root, 'contacts:address');
+  const field = select.parentNode;
+  const options = Array.from(select.childNodes);
+  const put = select.inserted.length;
+  const kept = () => {
+    assert.equal(byFocus(root, 'contacts:address'), select);
+    // Never taken out of the page and put back.
+    assert.equal(root.inserted.filter((node) => node === field).length, 1);
+    assert.equal(select.inserted.length, put);
+    options.forEach((option, at) => assert.equal(select.childNodes[at], option));
+  };
+
+  state.applyEvent(unreadContacts('keep-a', '0'));
+  kept();
+  state.applyEvent(unreadContacts('keep-b', '4'));
+  kept();
+  assert.equal(options[1].textContent, summed('keep-b', 4));
+  state.setSelectedAddress('keep-b');
+  kept();
+  assert.equal(select.value, 'keep-b');
+  assert.equal(root.childNodes.length, 3);
+
+  // A new address replaces the options, in the same selector.
+  state.applyEvent(addresses('keep-a', 'keep-b', 'keep-c'));
+  assert.equal(byFocus(root, 'contacts:address'), select);
+  assert.equal(select.childNodes.length, 3);
+  assert.equal(select.value, 'keep-b');
+  state.applyEvent(addresses());
+  assert.ok(!byFocus(root, 'contacts:address'));
+  assert.ok(root.textContent.includes(t('contacts.no_addresses')));
+});
+
+test('a contact shows how its dialed session runs, and nothing without one', (context) => {
+  context.after(() => strings.setLanguage('en'));
+  state.setSelectedAddress('reached');
+  state.applyEvent({ type: 'addresses', addresses: [{ id: 'reached', name: 'reached', state: 'serving' }] });
+  const reached = (path) => state.applyEvent(contacts('reached', [Object.assign(contact('a'), { path })]));
+  reached(undefined);
+  const { root } = mount(context, createContactsScreen);
+  assert.ok(!byClass(root, 'contact-path'));
+  for (const language of ['en', 'ru', 'he']) {
+    strings.setLanguage(language);
+    for (const path of ['direct', 'standby']) {
+      reached(path);
+      const said = byClass(root, 'contact-path').textContent;
+      assert.equal(said, t('contacts.path.' + path));
+      assert.ok(!said.startsWith('contacts.'), language + ' lacks the text');
+    }
+  }
+  reached(undefined);
+  assert.ok(!byClass(root, 'contact-path'));
+});
 
 function rotationScreen(context, address) {
   state.setRotation(Object.assign({}, rotation(), { addressId: null }));
@@ -429,4 +557,25 @@ test('the open window changes the password and keeps none of it', (context) => {
   // A late answer finds no dialog.
   tell('changed', 'failed');
   assert.equal(host.childNodes.length, 0);
+});
+
+test('the router setting is off until the core says on, and a change is asked of it', async (context) => {
+  state.applyEvent(addresses('router-a'));
+  const { root } = mount(context, createAddressesScreen);
+  const box = () => byFocus(root, 'addresses:router');
+  assert.ok(!box().checked);
+  assert.ok(root.textContent.includes(t('addresses.router.hint')));
+  box().checked = true;
+  box().dispatch('change');
+  const asked = lastSent('router_mapping_set');
+  assert.equal(asked.enabled, true);
+  // Until the core answers, the box shows what is saved.
+  assert.ok(!box().checked);
+  await answer(asked, Object.assign(addresses('router-a'), { router_mapping: true }));
+  assert.equal(box().checked, true);
+  box().checked = false;
+  box().dispatch('change');
+  await answer(lastSent('router_mapping_set'), refusal('internal'));
+  assert.equal(box().checked, true);
+  assert.ok(byClass(root, 'panel-error'));
 });

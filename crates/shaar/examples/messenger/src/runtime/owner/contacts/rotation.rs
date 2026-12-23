@@ -72,6 +72,14 @@ impl KeyChanges {
         self.journal.is_some()
     }
 
+    /// Whether an advance of `id` was started and its end is not applied yet.
+    #[cfg(test)]
+    pub(super) fn advancing(&self, id: RotationId) -> bool {
+        self.advances
+            .get(&id)
+            .is_some_and(|advance| advance.running)
+    }
+
     /// The journal as it was last read.
     pub(super) fn facts(&self) -> &[RotationFacts] {
         &self.facts
@@ -567,10 +575,17 @@ impl<E: Env> Owner<E> {
             }
             return;
         }
+        let starting = self.changes.start.as_deref().unwrap_or_default();
+        let waits = reconcile(&self.model, &self.changes.facts, starting).keeps_out(id);
         let advance = self.changes.advances.entry(id).or_default();
         advance.due = None;
         if advance.running {
             advance.again = true;
+            return;
+        }
+        // A block or a removal that the journal does not have yet goes there first.
+        if waits {
+            advance.due = Some(later(&mut advance.delay));
             return;
         }
         advance.running = true;

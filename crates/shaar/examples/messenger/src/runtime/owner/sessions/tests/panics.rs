@@ -137,6 +137,7 @@ impl Net for BrokenNet {
         _: AllowList,
         _: Vec<PeerKey>,
         _: bool,
+        _: bool,
         _: Inbox<Broken>,
     ) -> Result<BrokenHost, SdkError> {
         Err(SdkError::Closed)

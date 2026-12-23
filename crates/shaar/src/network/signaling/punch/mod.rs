@@ -21,7 +21,7 @@ use std::{
     time::Duration,
 };
 
-use crate::network::observe;
+use crate::network::observe::{self, SignalLog, Via};
 use iroh_base::PublicKey;
 use tokio::time::{Instant, timeout_at};
 
@@ -43,6 +43,9 @@ pub(crate) const MAX_MESSAGE_BYTES: usize = 96;
 pub(crate) const OPEN_BUDGET: Duration = Duration::from_secs(1);
 /// Budget for one offer/answer exchange.
 pub(crate) const EXCHANGE_BUDGET: Duration = Duration::from_millis(1500);
+/// Budget of an exchange over a path that has delivered nothing of the peer yet, inside the
+/// deadline of the attempt: an attempt of up to this long is listened to its end.
+pub(crate) const UNHEARD_BUDGET: Duration = Duration::from_secs(10);
 /// Interval between copies of the same Offer inside one exchange window: the
 /// first datagram to a cold Yggdrasil path (or to a peer that has not yet
 /// registered its control capability) can be lost.
@@ -288,6 +291,10 @@ pub(crate) trait PunchLink {
     /// Receives one raw datagram; `None` when the link is closed. Must be
     /// cancel-safe: callers bound it with timeouts and call it again.
     fn recv_raw(&mut self) -> impl Future<Output = Option<Vec<u8>>> + Send;
+    /// How long one exchange waits for its Answer, inside the deadline of the attempt.
+    fn exchange_budget(&self) -> Duration {
+        EXCHANGE_BUDGET
+    }
     /// Sends already encoded control bytes: the exchange of the birthday trial (leaf BDAY-1b)
     /// rides the same link. The default refuses for good, so a link that cannot carry them stays
     /// as it is.
@@ -302,12 +309,22 @@ pub(crate) trait PunchLink {
 
 /// The send half of a punch channel; clones send over the same registration.
 #[derive(Clone)]
-pub(crate) struct ChannelSender(shaar_ygg::DatagramSender);
+pub(crate) struct ChannelSender {
+    datagrams: shaar_ygg::DatagramSender,
+    log: SignalLog,
+}
 
 impl ChannelSender {
+    /// The log of this registration, for the reader of its receive half.
+    pub(crate) fn log(&self) -> SignalLog {
+        self.log.clone()
+    }
+
     /// Sends already encoded control bytes.
     pub(crate) async fn send(&self, bytes: &[u8], budget: Duration) -> Result<(), SendError> {
-        self.0
+        let sending = self.log.sending(bytes);
+        let sent = self
+            .datagrams
             .send(bytes, budget)
             .await
             .map_err(|error| match error {
@@ -315,7 +332,13 @@ impl ChannelSender {
                     SendError::Refused
                 }
                 _ => SendError::Closed,
-            })
+            });
+        sending.done(match sent {
+            Ok(()) => "sent",
+            Err(SendError::Refused) => "refused",
+            Err(SendError::Closed) => "closed",
+        });
+        sent
     }
 }
 
@@ -323,6 +346,8 @@ impl ChannelSender {
 pub(crate) struct PunchChannel {
     sender: ChannelSender,
     receiver: shaar_ygg::PeerDatagrams,
+    /// Whether a datagram of the peer has arrived.
+    heard: bool,
 }
 
 impl PunchChannel {
@@ -333,8 +358,12 @@ impl PunchChannel {
     ) -> Result<Self, shaar_ygg::DatagramError> {
         let datagrams = bridge.open_control_datagrams(peer, OPEN_BUDGET).await?;
         Ok(Self {
-            sender: ChannelSender(datagrams.sender()),
+            sender: ChannelSender {
+                datagrams: datagrams.sender(),
+                log: SignalLog::new(Via::Ygg),
+            },
             receiver: datagrams,
+            heard: false,
         })
     }
 
@@ -356,7 +385,20 @@ impl PunchLink for PunchChannel {
     }
 
     async fn recv_raw(&mut self) -> Option<Vec<u8>> {
-        self.receiver.recv().await.ok()
+        let raw = self.receiver.recv().await.ok()?;
+        self.sender.log.received(&raw);
+        self.heard = true;
+        Some(raw)
+    }
+
+    /// A cold Yggdrasil path delivers first after several seconds: until the peer was heard,
+    /// the Offer is repeated to the end of the attempt, so that a late Answer is still taken.
+    fn exchange_budget(&self) -> Duration {
+        if self.heard {
+            EXCHANGE_BUDGET
+        } else {
+            UNHEARD_BUDGET
+        }
     }
 }
 
@@ -467,9 +509,10 @@ where
         epoch,
         candidates,
     };
-    let exchange_end = deadline.min(started + EXCHANGE_BUDGET);
+    let budget = channel.exchange_budget();
+    let exchange_end = deadline.min(started + budget);
     // Why the window ends without an Answer: the attempt deadline cut it short, or the full budget ran out.
-    let window_end = if deadline <= started + EXCHANGE_BUDGET {
+    let window_end = if deadline <= started + budget {
         EndReason::Deadline
     } else {
         EndReason::NoAnswer

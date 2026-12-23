@@ -1,10 +1,10 @@
 //! Refusals of untrusted page input and the size, depth and count limits.
 
 use crate::bridge::{
-    Action, AddressId, AddressState, AddressView, AddressesView, Command, ContactId, ContactState,
-    ContactView, ContactsView, ConversationPage, DisplayName, ErrorCode, Event, EventBody,
-    Fingerprint, Grouping, MAX_ADDRESSES, MAX_CONTACTS, MAX_CONTACTS_MESSAGE_BYTES, MAX_DEPTH,
-    MAX_MESSAGE_BYTES, MAX_PAGE_MESSAGES, MAX_ROTATION_CONTACTS, MAX_ROTATION_GROUPS,
+    Action, AddressId, AddressState, AddressView, AddressesView, Command, ContactId, ContactPath,
+    ContactState, ContactView, ContactsView, ConversationPage, DisplayName, ErrorCode, Event,
+    EventBody, Fingerprint, Grouping, MAX_ADDRESSES, MAX_CONTACTS, MAX_CONTACTS_MESSAGE_BYTES,
+    MAX_DEPTH, MAX_MESSAGE_BYTES, MAX_PAGE_MESSAGES, MAX_ROTATION_CONTACTS, MAX_ROTATION_GROUPS,
     MAX_ROTATION_WARNINGS, MessageDirection, MessageId, MessageState, MessageText, MessageView,
     RequestId, RotationPreviewView, decode_command, decode_event, encode_command, encode_event,
 };
@@ -50,6 +50,8 @@ fn a_full_contacts_snapshot_fits_its_own_bound() {
             name: DisplayName::new(&"<".repeat(64)).unwrap(),
             fingerprint: Fingerprint::new(&"<".repeat(128)).unwrap(),
             state: ContactState::Redirecting,
+            unread: u64::MAX,
+            path: Some(ContactPath::Standby),
         })
         .collect();
     let event = Event::answer(
@@ -60,7 +62,7 @@ fn a_full_contacts_snapshot_fits_its_own_bound() {
         }),
     );
     let encoded = encode_event(&event).unwrap();
-    assert_eq!(encoded.len(), 326_584);
+    assert_eq!(encoded.len(), 339_128);
     assert!(encoded.len() <= MAX_CONTACTS_MESSAGE_BYTES);
     assert_eq!(decode_event(&encoded).unwrap(), event);
 
@@ -498,7 +500,10 @@ fn refuses_oversize_and_unbounded_output() {
             state: AddressState::Serving,
         })
         .collect();
-    let event = Event::push(EventBody::Addresses(AddressesView { addresses }));
+    let event = Event::push(EventBody::Addresses(AddressesView {
+        addresses,
+        router_mapping: false,
+    }));
     assert_eq!(encode_event(&event).unwrap_err(), ErrorCode::LimitExceeded);
 
     let long_text = MessageText::new(&"t".repeat(4096)).unwrap();
@@ -657,5 +662,31 @@ fn the_state_update_takes_exactly_its_fields_within_their_bounds() {
 fn message_text_keeps_bidirectional_controls_and_mixed_scripts() {
     for text in ["a\u{202e}b", "\u{2067}שלום\u{2069} мир", "Привет שלום 42"] {
         assert_eq!(MessageText::new(text).unwrap().as_str(), text);
+    }
+}
+
+#[test]
+fn an_unread_count_is_a_canonical_number_above_zero_or_absent() {
+    let contacts = |unread: &str| {
+        format!(
+            r#"{{"type":"contacts","address_id":"a1","contacts":[{{"id":"c1","name":"N","fingerprint":"F","state":"active"{unread}}}]}}"#
+        )
+    };
+    for (field, expected) in [("", 0), (r#","unread":"7""#, 7)] {
+        let text = contacts(field);
+        let event = decode_event(&text).unwrap();
+        assert!(
+            matches!(&event.body, EventBody::Contacts(view) if view.contacts[0].unread == expected)
+        );
+        assert_eq!(encode_event(&event).unwrap(), text);
+    }
+    for (field, code) in [
+        (r#","unread":7"#, ErrorCode::WrongType),
+        (r#","unread":"0""#, ErrorCode::InvalidField),
+        (r#","unread":"07""#, ErrorCode::InvalidField),
+        (r#","unread":"+7""#, ErrorCode::InvalidField),
+        (r#","unread":"""#, ErrorCode::InvalidField),
+    ] {
+        assert_eq!(decode_event(&contacts(field)).unwrap_err(), code, "{field}");
     }
 }

@@ -62,7 +62,7 @@ pub(super) const ROLE_BUDGET: Duration = Duration::from_secs(30);
 /// Tight but legal policy per `PolicyConfig::validate`
 /// (crates/shaar/src/path/model.rs): every field nonzero and
 /// `backoff_base <= backoff_cap`. `attempt_timeout` stays above the 5s
-/// per-resolve Mainline budget (`dialers::RESOLVE_BUDGET`) plus one relay
+/// per-resolve Mainline budget (`dialers::resolve::RESOLVE_BUDGET`) plus one relay
 /// negotiation, so a single cold attempt can complete even when the resolve
 /// must first time out against the silent bootstrap; `max_attempts: 2`
 /// bounds worst-case retry latency far inside [`ROLE_BUDGET`].

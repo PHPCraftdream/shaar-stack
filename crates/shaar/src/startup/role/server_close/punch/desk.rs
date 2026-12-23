@@ -20,7 +20,7 @@ use tokio::sync::{Notify, mpsc};
 use super::super::spray::{Ground, Memory};
 use super::{BATCH_CHANNEL_CAPACITY, TrialBook, rechecked, responder, run_batches};
 use crate::identity::PeerKey;
-use crate::network::observe;
+use crate::network::observe::{self, SignalLog};
 use crate::network::signaling::punch::{
     self, ChannelSender, Kind, OfferBatch, PunchChannel, PunchLink, PunchMessage, ScanEpoch,
     SendError,
@@ -237,11 +237,12 @@ impl DeskHandle {
                 let worker = members
                     .contains_bytes(&peer)
                     .then(|| respond(peer, key, sender.clone()));
+                let log = sender.log();
                 links.push(Link {
                     peer,
                     key,
                     sender,
-                    pump: Box::pin(pump(self.clone(), peer, datagrams)),
+                    pump: Box::pin(pump(self.clone(), peer, datagrams, log)),
                     worker,
                 });
             }
@@ -574,8 +575,9 @@ fn route(raw: &[u8]) -> Option<Queue> {
 }
 
 /// Reads one registration and routes its datagrams until it is revoked or closed.
-async fn pump(desk: DeskHandle, peer: [u8; 32], mut datagrams: PeerDatagrams) {
+async fn pump(desk: DeskHandle, peer: [u8; 32], mut datagrams: PeerDatagrams, log: SignalLog) {
     while let Ok(raw) = datagrams.recv().await {
+        log.received(&raw);
         match route(&raw) {
             Some(Queue::Worker) => desk.offer(&peer, raw),
             Some(Queue::Claim) => desk.answer(&peer, raw),

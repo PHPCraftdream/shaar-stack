@@ -273,9 +273,10 @@ fn a_ready_yggdrasil_route_carries_payload_before_native_exists_and_native_takes
                 }],
             ),
             Step::Event(100, ygg_ready(1), &[Decision::Use(YGG)]),
-            Step::Event(200, up(1), &[]),
+            // The first native link takes over at once; its hold only refills the budget.
+            Step::Event(200, up(1), &[Decision::Use(NATIVE)]),
             Step::Wakeup(Some(5200)),
-            Step::Time(5200, &[Decision::Use(NATIVE)]),
+            Step::Time(5200, &[]),
         ],
     );
 }

@@ -74,6 +74,15 @@ impl Steps {
     pub fn is_empty(&self) -> bool {
         self.commands.is_empty() && self.calls.is_empty()
     }
+
+    /// Whether a call that takes a contact out of `rotation` is still to be made: an advance
+    /// started before it would admit that contact on its new address.
+    pub fn keeps_out(&self, rotation: RotationId) -> bool {
+        self.calls.iter().any(|call| match call {
+            Call::Cancel { rotation: of, .. } | Call::Cut { rotation: of, .. } => *of == rotation,
+            _ => false,
+        })
+    }
 }
 
 /// What all rotations together say of one contact record.

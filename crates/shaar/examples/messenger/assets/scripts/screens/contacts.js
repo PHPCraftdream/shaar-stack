@@ -7,6 +7,7 @@ import {
   el,
   emptyPanel,
   errorPanel,
+  isolate,
   loadingPanel,
   monoText,
   paint,
@@ -14,9 +15,26 @@ import {
   screenTitle,
 } from '../dom.js';
 
+const UNREAD_SHOWN_MAX = 99;
+const PATH_KEYS = {
+  direct: 'contacts.path.direct',
+  standby: 'contacts.path.standby',
+};
+
 export function createContactsScreen() {
   const root = el('section', { class: 'screen screen-contacts' });
   const pending = new Map();
+  // Kept across renders: a select that leaves the page closes its open list.
+  const title = screenTitle(t('screen.contacts.title'));
+  const addressLabel = el('label', { class: 'field-label', for: 'contacts-address' });
+  const select = el('select', {
+    id: 'contacts-address',
+    class: 'select-input',
+    'data-focus': 'contacts:address',
+    onChange: (event) => setSelectedAddress(event.target.value),
+  });
+  const picker = el('div', { class: 'field' }, [addressLabel, select]);
+  root.appendChild(title);
 
   function codeOf(error) {
     return error && error.code ? error.code : 'internal';
@@ -73,6 +91,29 @@ export function createContactsScreen() {
     });
   }
 
+  /* The count is seen as a number and read out as a sentence; absent means none. */
+  function unreadMark(value) {
+    const count = Number(value) || 0;
+    if (count <= 0) return null;
+    const over = count > UNREAD_SHOWN_MAX;
+    return el('span', { class: 'badge badge-neutral unread-badge' }, [
+      el('span', { 'aria-hidden': 'true', dir: 'ltr', text: over ? UNREAD_SHOWN_MAX + '+' : String(count) }),
+      el('span', {
+        class: 'visually-hidden',
+        text: over
+          ? t('contacts.unread_over', { limit: UNREAD_SHOWN_MAX })
+          : t('contacts.unread', { count }),
+      }),
+    ]);
+  }
+
+  /* How the session this side dialed runs; absent without one. */
+  function pathMark(path) {
+    const key = PATH_KEYS[path];
+    if (!key) return null;
+    return el('p', { class: 'field-label contact-path', dataset: { path }, text: t(key) });
+  }
+
   function renderCard(addressId, contact) {
     const key = addressId + ':' + contact.id;
     const entry = pending.get(key) || null;
@@ -83,12 +124,15 @@ export function createContactsScreen() {
     });
     card.appendChild(el('div', { class: 'card-heading' }, [
       peerText('h3', contact.name || t('common.unknown'), 'card-name'),
+      unreadMark(contact.unread),
       el('span', {
         class: 'badge',
         dataset: { state: contact.state || 'unknown' },
         text: t(CONTACT_STATE_KEYS[contact.state] || 'common.unknown'),
       }),
     ]));
+    const reached = pathMark(contact.path);
+    if (reached) card.appendChild(reached);
     card.appendChild(el('div', { class: 'contact-fingerprint' }, [
       el('span', { class: 'field-label', text: t('contacts.fingerprint_label') }),
       monoText('p', contact.fingerprint || '', 'fingerprint'),
@@ -119,15 +163,58 @@ export function createContactsScreen() {
     return card;
   }
 
+  function setText(node, text) {
+    if (node.textContent !== text) node.textContent = text;
+  }
+
+  /* An option holds text only: the sum of the address's unread messages follows its name. */
+  function optionText(address, entry) {
+    const items = entry && Array.isArray(entry.items) ? entry.items : [];
+    const count = items.reduce((sum, contact) => sum + (Number(contact.unread) || 0), 0);
+    const name = address.name || t('common.unknown');
+    if (count <= 0) return name;
+    if (count > UNREAD_SHOWN_MAX) {
+      return t('contacts.address_unread_over', { name: isolate(name), limit: UNREAD_SHOWN_MAX });
+    }
+    return t('contacts.address_unread', { name: isolate(name), count });
+  }
+
+  /* The options are replaced only when the addresses themselves changed. */
+  function updatePicker(state, items, addressId) {
+    setText(addressLabel, t('contacts.address_label'));
+    const same = select.childNodes.length === items.length
+      && items.every((address, at) => select.childNodes[at].value === address.id);
+    if (!same) {
+      clear(select);
+      for (const address of items) select.appendChild(el('option', { value: address.id, dir: 'auto' }));
+    }
+    items.forEach((address, at) => {
+      setText(select.childNodes[at], optionText(address, state.contacts[address.id]));
+    });
+    if (select.value !== addressId) select.value = addressId;
+  }
+
+  /* Keeps the title, and the picker when `listed`; drops what follows them. */
+  function keepHead(listed) {
+    if (listed && picker.parentNode !== root) {
+      while (title.nextSibling) root.removeChild(title.nextSibling);
+      root.appendChild(picker);
+    }
+    const last = listed ? picker : title;
+    while (last.nextSibling) root.removeChild(last.nextSibling);
+  }
+
   function render(state) {
     const addresses = state.addresses || { status: 'loading', items: [] };
     const items = Array.isArray(addresses.items) ? addresses.items : [];
     const addressId = items.some((item) => item.id === state.selectedAddressId)
       ? state.selectedAddressId
       : (items.length ? items[0].id : null);
+    const listed = addresses.status !== 'loading' && addresses.status !== 'error' && Boolean(addressId);
     paint(root, () => {
-      clear(root);
-      root.appendChild(screenTitle(t('screen.contacts.title')));
+      setText(title, t('screen.contacts.title'));
+      if (listed) updatePicker(state, items, addressId);
+      keepHead(listed);
       if (addresses.status === 'loading') {
         root.appendChild(loadingPanel(t('addresses.loading')));
         return;
@@ -137,24 +224,10 @@ export function createContactsScreen() {
         root.appendChild(errorPanel(codeOf(error), error.retry));
         return;
       }
-      if (items.length === 0 || !addressId) {
+      if (!listed) {
         root.appendChild(emptyPanel(t('contacts.no_addresses')));
         return;
       }
-      const select = el('select', {
-        id: 'contacts-address',
-        class: 'select-input',
-        'data-focus': 'contacts:address',
-        onChange: (event) => setSelectedAddress(event.target.value),
-      });
-      for (const address of items) {
-        select.appendChild(el('option', { value: address.id, dir: 'auto', text: address.name || t('common.unknown') }));
-      }
-      select.value = addressId;
-      root.appendChild(el('div', { class: 'field' }, [
-        el('label', { class: 'field-label', for: 'contacts-address', text: t('contacts.address_label') }),
-        select,
-      ]));
       const entry = state.contacts ? state.contacts[addressId] : null;
       if (!entry || entry.status === 'loading') {
         root.appendChild(loadingPanel(t('contacts.loading')));

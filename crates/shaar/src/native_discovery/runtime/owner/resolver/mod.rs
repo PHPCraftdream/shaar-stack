@@ -55,6 +55,17 @@ impl ResolvedAddresses {
     pub(crate) fn addresses(&self) -> &[SocketAddr] {
         &self.addresses
     }
+
+    /// A result with its own delivery charge, for the cases of its holders.
+    #[cfg(test)]
+    pub(crate) fn for_tests(addresses: Vec<SocketAddr>) -> Self {
+        let permit = Arc::new(Semaphore::new(1)).try_acquire_owned();
+        Self {
+            addresses,
+            _completion: None,
+            _delivery: permit.expect("a fresh semaphore has a permit"),
+        }
+    }
 }
 
 pub(super) struct ResolverState {

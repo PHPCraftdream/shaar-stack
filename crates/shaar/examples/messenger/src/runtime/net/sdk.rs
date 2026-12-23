@@ -10,7 +10,7 @@ use shaar::startup::facade::{Peer, PeerError, PeerTarget};
 use shaar::{
     AccessError, AllowList, ControlError, JournalSeal, Network, PeerKey, RotationFailure,
     RotationNotice, RotatorError, SdkError, Server, ServerControl, ServiceStream, ServingState,
-    SessionClose, VerifiedRotation,
+    SessionClose, StreamPath, VerifiedRotation,
 };
 use tokio::sync::watch;
 
@@ -104,6 +104,7 @@ impl Net for SdkNet {
         allow: AllowList,
         places: Vec<PeerKey>,
         start_paused: bool,
+        router_mapping: bool,
         inbox: Inbox<ServiceStream>,
     ) -> Result<SdkHost, SdkError> {
         let builder = Server::builder(identity).allow(allow).handler(
@@ -119,6 +120,9 @@ impl Net for SdkNet {
         builder = builder.fallback_priority(places);
         if start_paused {
             builder = builder.start_paused();
+        }
+        if router_mapping {
+            builder = builder.router_mapping();
         }
         // Right before the start: the journal as it is now.
         if let Some(shelf) = &self.shelf {
@@ -185,6 +189,10 @@ impl Dialer for SdkHost {
     type Stream = ServiceStream;
 
     async fn open(&self, key: PeerKey) -> Result<ServiceStream, SdkError> {
+        Ok(self.open_on(key).await?.0)
+    }
+
+    async fn open_on(&self, key: PeerKey) -> Result<(ServiceStream, Option<StreamPath>), SdkError> {
         // A Peer would still dial after its Server was asked to stop.
         if matches!(
             self.control.state(),
@@ -196,7 +204,8 @@ impl Dialer for SdkHost {
             None => self.peer.open(key).await?,
             Some(_) => self.peer.connect(self.destination(key)?).await?,
         };
-        Ok(opened.into_stream())
+        let path = opened.path();
+        Ok((opened.into_stream(), Some(path)))
     }
 
     async fn release(&self, key: PeerKey) -> Result<(), SdkError> {
