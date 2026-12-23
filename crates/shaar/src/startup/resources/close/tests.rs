@@ -25,6 +25,7 @@ fn shared_with(resources: StartupResources) -> Arc<SharedState> {
     let (status_tx, status_rx) = watch::channel(Status::Pending);
     let (completion_tx, _) = watch::channel(None);
     Arc::new(SharedState {
+        trial_world_for_tests: std::sync::OnceLock::new(),
         configured_relay: Some(loopback_relay()),
         slot: std::sync::Mutex::new(super::super::CompositionSlot {
             resources: Some(resources),

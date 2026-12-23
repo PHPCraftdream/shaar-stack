@@ -92,10 +92,14 @@ impl Ground for Real {
     type Port = UdpSocket;
 
     fn role(&self) -> Option<Role> {
-        spray::local_role()
+        self.resources.nat_role()
     }
 
     async fn open(&mut self) -> Option<(UdpSocket, SocketAddrV4)> {
+        #[cfg(test)]
+        if let Some(world) = self.resources.trial_world() {
+            return world.open();
+        }
         spray::open_socket(&self.nodes).await
     }
 
@@ -107,15 +111,19 @@ impl Ground for Real {
         let sink = self.sink.clone();
         // The peer of the channel this responder was built for: the accept only admits it.
         let expected = self.peer;
+        #[cfg(test)]
+        let world = self.resources.trial_world().cloned();
         Box::pin(async move {
-            // The task is aborted to cancel; the sender stays alive for the whole run.
-            let (_keep, cancel) = watch::channel(false);
-            let done =
-                spray::run_easy_agreed(&mut port, &agreement, &mut Rng::from_os(), cancel).await;
-            observe::emit(done.line(Role::Easy));
+            #[cfg(not(test))]
+            let found = easy_hit(&mut port, &agreement).await;
+            #[cfg(test)]
+            let found = match &world {
+                Some(world) => Some(world.heard().await),
+                None => easy_hit(&mut port, &agreement).await,
+            };
             // The endpoint heard is the hard side's, and the spray socket is the one it heard us on.
             if let Some(sink) = sink
-                && let Some(peer) = done.found
+                && let Some(peer) = found
             {
                 sink.deliver(port, peer, HitDirection::AcceptExpected(expected))
                     .await;
@@ -156,6 +164,15 @@ impl Ground for Real {
             }
         })
     }
+}
+
+/// The easy side's run, to the endpoint it heard if it has a hit.
+async fn easy_hit(port: &mut UdpSocket, agreement: &Agreement) -> Option<SocketAddrV4> {
+    // The task is aborted to cancel; the sender stays alive for the whole run.
+    let (_keep, cancel) = watch::channel(false);
+    let done = spray::run_easy_agreed(port, agreement, &mut Rng::from_os(), cancel).await;
+    observe::emit(done.line(Role::Easy));
+    done.found
 }
 
 /// What a responder remembers of its peer: the cooldown of the trial and the

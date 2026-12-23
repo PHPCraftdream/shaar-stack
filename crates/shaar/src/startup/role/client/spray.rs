@@ -66,7 +66,7 @@ impl Ground for Real {
     type Port = UdpSocket;
 
     fn role(&self) -> Option<Role> {
-        spray::local_role()
+        self.resources.nat_role()
     }
 
     async fn open(&mut self) -> Option<(UdpSocket, SocketAddrV4)> {
@@ -94,6 +94,10 @@ impl Ground for Real {
     }
 
     fn public_ip(&self) -> Option<Ipv4Addr> {
+        #[cfg(test)]
+        if self.resources.trial_world().is_some() {
+            return Some(crate::startup::resources::TrialWorld::PUBLIC_IP);
+        }
         match self.resources.punch_address()? {
             IpAddr::V4(ip) => Some(ip),
             IpAddr::V6(_) => None,
@@ -102,18 +106,31 @@ impl Ground for Real {
 
     fn run(&self, agreement: Agreement) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
         let sink = self.sink.clone();
+        #[cfg(test)]
+        let world = self.resources.trial_world().cloned();
         Box::pin(async move {
-            // The sender stays alive for the whole run: dropping it would cancel the trial.
-            let (_keep, cancel) = watch::channel(false);
-            let done = spray::run_hard_agreed(&mut UdpOpener, &agreement, cancel).await;
-            crate::network::observe::emit(done.line(Role::Hard));
+            #[cfg(not(test))]
+            let hit = hard_hit(&agreement).await;
+            #[cfg(test)]
+            let hit = match &world {
+                Some(world) => world.hit().await,
+                None => hard_hit(&agreement).await,
+            };
             // The socket that heard the easy side holds the mapping that the hit created.
-            if let (Some((sink, key)), Some(hit)) = (sink, done.found) {
-                sink.deliver(hit.port, hit.peer, HitDirection::Dial(key))
-                    .await;
+            if let (Some((sink, key)), Some((port, peer))) = (sink, hit) {
+                sink.deliver(port, peer, HitDirection::Dial(key)).await;
             }
         })
     }
+}
+
+/// The hard side's run, to its hit if it has one.
+async fn hard_hit(agreement: &Agreement) -> Option<(UdpSocket, SocketAddrV4)> {
+    // The sender stays alive for the whole run: dropping it would cancel the trial.
+    let (_keep, cancel) = watch::channel(false);
+    let done = spray::run_hard_agreed(&mut UdpOpener, agreement, cancel).await;
+    crate::network::observe::emit(done.line(Role::Hard));
+    done.found.map(|hit| (hit.port, hit.peer))
 }
 
 /// How long after an Offer that nobody answered the next may go out (leaf BDAY-5c): a Server that

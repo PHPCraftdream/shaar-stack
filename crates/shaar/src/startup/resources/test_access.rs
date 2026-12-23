@@ -7,11 +7,13 @@ use crate::config::PublishAddress;
 use crate::identity::Identity;
 use crate::network::Limits;
 use crate::network::observe::SinkContext;
+use crate::network::signaling::spray::Role;
 use crate::startup::preflight::ComposedStartupPlan;
 use iroh::{EndpointAddr, Watcher};
-use std::net::SocketAddr;
-use std::sync::PoisonError;
-use tokio::sync::{mpsc, oneshot, watch};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::sync::{Arc, PoisonError};
+use tokio::net::UdpSocket;
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 /// The detached shared state behind [`SharedResources::detached_for_tests`] and
 /// `SharedResourcesStart::detached_start_for_tests`: an empty slot and live watch channels.
@@ -39,7 +41,75 @@ pub(super) fn detached_shared_state() -> std::sync::Arc<super::SharedState> {
         cleanup_hold_armed_for_tests: std::sync::atomic::AtomicBool::new(false),
         cleanup_hold_observer_for_tests: std::sync::Mutex::new(None),
         mainline_actor_id_for_tests: std::sync::Mutex::new(None),
+        trial_world_for_tests: std::sync::OnceLock::new(),
     })
+}
+
+/// What a case gives one composition in place of the NAT observation and of the network ground
+/// of its birthday trial (leaf PDN-4): a Hard lane or an Easy responder. Its hit is a real
+/// socket that goes into the production handover.
+pub(crate) struct TrialWorld {
+    pub(super) role: Role,
+    /// The other end of the hit; `None` for a trial that never ends.
+    peer: Option<SocketAddrV4>,
+    /// The socket of the hit until a trial takes it.
+    socket: std::sync::Mutex<Option<UdpSocket>>,
+    /// Signalled as a trial reaches its wait for the hit.
+    pub(crate) started: Notify,
+}
+
+impl TrialWorld {
+    /// The public address of a Hard side; documentation range, never contacted.
+    pub(crate) const PUBLIC_IP: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 7);
+
+    pub(crate) fn new(role: Role, socket: UdpSocket, peer: Option<SocketAddrV4>) -> Arc<Self> {
+        Arc::new(Self {
+            role,
+            peer,
+            socket: std::sync::Mutex::new(Some(socket)),
+            started: Notify::new(),
+        })
+    }
+
+    fn take(&self) -> Option<UdpSocket> {
+        self.socket
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+
+    /// Whether a trial took the socket.
+    pub(crate) fn spent(&self) -> bool {
+        self.socket
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_none()
+    }
+
+    /// The Easy side's spray socket and the endpoint it has.
+    pub(crate) fn open(&self) -> Option<(UdpSocket, SocketAddrV4)> {
+        let socket = self.take()?;
+        match socket.local_addr().ok()? {
+            SocketAddr::V4(address) => Some((socket, address)),
+            SocketAddr::V6(_) => None,
+        }
+    }
+
+    /// The endpoint of the hit. cancel-safe: YES.
+    pub(crate) async fn heard(&self) -> SocketAddrV4 {
+        self.started.notify_one();
+        match self.peer {
+            Some(peer) => peer,
+            None => std::future::pending().await,
+        }
+    }
+
+    /// The Hard side's hit; the socket is held for as long as the wait is.
+    /// cancel-safe: NO — a dropped wait drops the socket.
+    pub(crate) async fn hit(&self) -> Option<(UdpSocket, SocketAddrV4)> {
+        let socket = self.take()?;
+        Some((socket, self.heard().await))
+    }
 }
 
 /// The detached owner-command channel: no test of these seams sends a request, so the bounded
@@ -52,6 +122,18 @@ fn detached_owner_commands() -> mpsc::Sender<super::OwnerRequest> {
 }
 
 impl SharedResources {
+    /// Gives this composition its trial world, once, before its first trial.
+    pub(crate) fn set_trial_world(&self, world: Arc<TrialWorld>) {
+        assert!(
+            self.shared.trial_world_for_tests.set(world).is_ok(),
+            "one world per composition"
+        );
+    }
+
+    pub(crate) fn trial_world(&self) -> Option<&Arc<TrialWorld>> {
+        self.shared.trial_world_for_tests.get()
+    }
+
     /// The smallest construction seam for the dialer resume cases (leaf RESUME-2): a handle over
     /// an empty slot. Every retained operation answers its typed `Closed` at once — `resolve`
     /// and `resolve_fresh` find no retained maintenance and answer `RuntimeError::Closed` before
