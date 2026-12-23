@@ -75,6 +75,7 @@ fn only_subcommands_help_and_version_select_the_cli_layer() {
     for first in [
         "init",
         "address",
+        "address-key",
         "connect",
         "config",
         "key",
@@ -212,7 +213,7 @@ pub(super) const CLIENT_PROGRAM: &str = "shaar client";
 
 #[test]
 fn role_scoped_help_names_the_role_qualified_command() {
-    for command in ["init", "address", "config", "key"] {
+    for command in ["init", "address", "address-key", "config", "key"] {
         let arguments = [CLIENT_PROGRAM, command, "--help"]
             .map(str::to_owned)
             .into_iter();
@@ -449,6 +450,7 @@ fn a_positional_key_text_operand_is_redacted() {
     for parts in [
         &["key", "import", SENTINEL][..],
         &["key", "export", SENTINEL],
+        &["address-key", "import", "address.key", SENTINEL],
     ] {
         match refused(parts) {
             ParseError::Clap(error) => {
@@ -465,6 +467,40 @@ fn a_positional_key_text_operand_is_redacted() {
             other => panic!("{parts:?}: {other:?}"),
         }
     }
+}
+
+#[tokio::test]
+async fn an_address_key_text_becomes_a_new_key_file_and_other_texts_do_not() {
+    let fixture = Fixture::new();
+    let text = shaar::identity::AddressKey::generate().export_text();
+    let from = fixture.0.join("address.txt");
+    std::fs::write(&from, text.unwrap().as_bytes()).unwrap();
+    let from = from.to_str().unwrap();
+    let path = fixture.0.join("address.key");
+    let path_text = path.to_str().unwrap();
+    let import = ["address-key", "import", path_text, "--from", from];
+    let lines = run(&import).await.unwrap();
+    assert!(lines[0].starts_with("imported: "), "{lines:?}");
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 32);
+    let again = run(&import).await.unwrap_err();
+    assert!(again.contains("not overwritten"), "{again}");
+    // A text in place of the path is refused before the text is read.
+    let text = shaar::identity::AddressKey::generate()
+        .export_text()
+        .unwrap();
+    let missing = run(&["address-key", "import", &text, "--from", "no-such-file"])
+        .await
+        .unwrap_err();
+    assert!(
+        missing.contains("never taken from an argument"),
+        "{missing}"
+    );
+    let identity = shaar::identity::Identity::generate().export_text();
+    std::fs::write(from, identity.unwrap().as_bytes()).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let wrong = run(&import).await.unwrap_err();
+    assert!(wrong.contains("different kind of key"), "{wrong}");
+    assert!(!path.exists());
 }
 
 #[tokio::test]

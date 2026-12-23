@@ -5,30 +5,34 @@
 //! close runs every adapter close exactly once. It also carries the live
 //! fixed-TARGET-plan case: an admitted overlay session on the REAL
 //! `ServerRole` path is forwarded to the configured TCP target (transit
-//! listener seed 0xF7). (The other
-//! positive dispatch and refusal cases live in `role_cases`.)
+//! listener seed 0xF7), and the live case of the accept loop's bound on
+//! refused-session lines (seed 0xE8). (The other positive dispatch and
+//! refusal cases live in `role_cases`.)
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::timeout;
 
 use crate::identity::PeerKey;
-use crate::network::{AdmissionSlots, Allowlist, Limits};
+use crate::network::observe::{SinkContext, SinkHandle};
+use crate::network::{AdmissionSlots, Allowlist, Limits, NetworkError};
 use crate::path::{AdapterRegistryBuilder, PathKind};
 use crate::startup::role::RoleEvent;
 use crate::startup::role::RoleEventLog;
 use crate::startup::role::RoleOptions;
 use crate::startup::role::server::ServerRole;
-use crate::startup::role::server::dispatch::{Dispatcher, ServicePlan, admit_or_reject};
+use crate::startup::role::server::dispatch::{
+    AdmissionGate, Dispatcher, Rejection, ServicePlan, admit_or_reject,
+};
 use crate::startup::role::server::serve::drive_loop;
 
 use super::tests::{
-    GateFlag, ScriptedAdapter, WAIT, client_endpoint, echo_target, exchange, fixture_parts,
-    gated_pending_handshake, marked, pong_handler, probing_handshake, shared_endpoint,
-    standby_role_config, stop_echo_target, transit_listener, yielding_handshake,
+    AlwaysReadyAdapter, GateFlag, ScriptedAdapter, WAIT, client_endpoint, echo_target, exchange,
+    fixture_parts, gated_pending_handshake, marked, pong_handler, probing_handshake,
+    shared_endpoint, standby_role_config, stop_echo_target, transit_listener, yielding_handshake,
 };
 use super::{returned_adapters, spawn_acceptors};
 
@@ -367,5 +371,122 @@ async fn target_plan_reaches_the_target() {
         "the admitted session reached the configured target exactly once"
     );
     role.shutdown().await.expect("the role closes");
+    transit.close().await.expect("the transit listener closes");
+}
+
+/// Turns red if the REAL composed accept loop (`role/server/serve.rs`), or the
+/// acceptor task feeding it, prints refusals outside the loop's bound of 8 lines
+/// per 10 s, or prints a route line for a refused native session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_composed_loop_bounds_the_lines_of_refused_sessions() {
+    timeout(CASE, bounded_refusal_lines())
+        .await
+        .expect("the bounded-lines case finishes in time");
+}
+
+async fn bounded_refusal_lines() {
+    const REFUSALS: usize = 64;
+    let server = marked(0x71);
+    let client_identity = marked(0x72);
+    let server_key = PeerKey::of(&server);
+    let client_key = PeerKey::of(&client_identity);
+    let limits = Limits::new(4).expect("the limits build");
+    let (target, accepts, accept_loop) = echo_target().await;
+    let (transit, transit_port) = transit_listener(0xE8).await;
+    let events = RoleEventLog::new();
+    let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink = Arc::clone(&lines);
+    let context = SinkContext::from_sink(SinkHandle::new(move |line: &str| {
+        sink.lock()
+            .expect("the line log locks")
+            .push(line.to_owned());
+    }));
+    // The closed gate refuses the allowlisted native session at the ingress.
+    let mut role = ServerRole::with_events(
+        standby_role_config(target, transit_port),
+        &server,
+        Allowlist::new(&[client_key]).expect("the allowlist builds"),
+        limits,
+        RoleOptions::default(),
+        events.clone(),
+    )
+    .expect("the standby role builds")
+    .with_gates(AdmissionGate::closed(), false);
+    role.with_overlay_adapter(Box::new(AlwaysReadyAdapter::new(3).0))
+        .expect("adapter 3 registers");
+    let started = tokio::time::Instant::now();
+    // The acceptor task inherits the sink of the start.
+    context
+        .clone()
+        .wrap_scope(role.start())
+        .await
+        .expect("the real role starts");
+    let address = std::net::SocketAddr::from((
+        [127, 0, 0, 1],
+        role.native_addr().expect("a native endpoint").port(),
+    ));
+    let client = client_endpoint(&client_identity, &[server_key], limits).await;
+
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    {
+        let mut shutdown = std::pin::pin!(async move {
+            let _ = stop_rx.await;
+        });
+        let mut run = std::pin::pin!(context.clone().wrap_scope(role.run(&mut shutdown)));
+        let traffic = async {
+            // The key is allowlisted, so a typed denial is the closed gate's: the attempt
+            // reached the loop. It may end the dial itself or the session after it.
+            let denial = match client.connect(server_key, address).await {
+                Ok(session) => session.closed().await,
+                Err(error) => error,
+            };
+            assert_eq!(denial, NetworkError::AccessDenied);
+            let refused = |event: &RoleEvent| matches!(event, RoleEvent::OverlayRefused(_));
+            loop {
+                let seen = events.snapshot();
+                if seen.iter().filter(|event| refused(event)).count() >= REFUSALS {
+                    break;
+                }
+                events.wait_after(seen.len(), refused).await;
+            }
+        };
+        timeout(WAIT, async {
+            tokio::select! {
+                () = traffic => {}
+                outcome = &mut run => panic!("the loop ended under refusals: {outcome:?}"),
+            }
+        })
+        .await
+        .expect("the refusals are handled in time");
+        let _ = stop_tx.send(());
+        let outcome = timeout(WAIT, &mut run).await.expect("the loop breaks");
+        assert!(outcome.is_ok(), "the loop ended with an error: {outcome:?}");
+    }
+    context
+        .wrap_scope(role.shutdown())
+        .await
+        .expect("the role closes");
+    let windows = 1 + started.elapsed().as_secs() / 10;
+    let lines = lines.lock().expect("the line log locks").clone();
+    let refused = lines
+        .iter()
+        .filter(|line| {
+            *line == Rejection::NoProvenance.line() || line.starts_with("shaar: ingress ")
+        })
+        .count();
+    assert!(refused >= 1, "the first refusal is printed: {lines:?}");
+    assert!(refused as u64 <= 8 * windows, "unbounded: {lines:?}");
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with("shaar: refused-session lines suppressed=")),
+        "the rest is counted: {lines:?}"
+    );
+    assert!(
+        !lines.iter().any(|line| line.contains("route path=")),
+        "a refused session has no route line: {lines:?}"
+    );
+    stop_echo_target(accept_loop).await;
+    assert_eq!(accepts.load(Ordering::SeqCst), 0);
     transit.close().await.expect("the transit listener closes");
 }

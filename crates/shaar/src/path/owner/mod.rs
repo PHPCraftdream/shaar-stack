@@ -63,6 +63,12 @@ pub(crate) trait Dialer {
         std::future::pending::<()>().await;
     }
 
+    /// Whether the peer has denied this dialer's key, in a dial or on a link: it dials no more,
+    /// and a standby owner that holds no link ends.
+    fn denied(&self) -> bool {
+        false
+    }
+
     /// Whether the dial that has ended had what a direct path starts from, asked of the dialer
     /// of a native path: an owner that holds its fallback back for a first answer lets go
     /// after such a dial (leaf PDN-3).

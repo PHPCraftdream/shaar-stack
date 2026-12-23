@@ -156,6 +156,7 @@ fn touch_error_code(code: ErrorCode) -> &'static str {
         | ErrorCode::NoQrCode
         | ErrorCode::SeveralAddresses
         | ErrorCode::PictureTooLarge
+        | ErrorCode::PictureNotSaved
         | ErrorCode::RotationRefused
         | ErrorCode::TooManyRunning
         | ErrorCode::ContactMovedAway
@@ -186,6 +187,7 @@ fn touch_action(action: &Action) -> &'static str {
         | Action::AddressRename { .. }
         | Action::ShareExport { .. }
         | Action::ShareImport { .. }
+        | Action::ShareSavePicture { .. }
         | Action::ContactAdd { .. }
         | Action::ContactRename { .. }
         | Action::ContactAccept { .. }
@@ -213,6 +215,7 @@ fn touch_event_body(body: &EventBody) -> &'static str {
         | EventBody::ContactFollowed(_)
         | EventBody::ShareCode(_)
         | EventBody::ShareImported(_)
+        | EventBody::SharePictureSaved(_)
         | EventBody::Error(_)
         | EventBody::ContactError { .. } => "event",
     }
@@ -334,6 +337,7 @@ fn public_types_have_no_secret_fields_by_construction() {
         ErrorCode::NoQrCode,
         ErrorCode::SeveralAddresses,
         ErrorCode::PictureTooLarge,
+        ErrorCode::PictureNotSaved,
         ErrorCode::RotationRefused,
         ErrorCode::TooManyRunning,
         ErrorCode::ContactMovedAway,
@@ -394,6 +398,9 @@ fn public_types_have_no_secret_fields_by_construction() {
         },
         Action::ShareImport {
             code: share_code.clone(),
+        },
+        Action::ShareSavePicture {
+            address_id: address_id.clone(),
         },
         Action::ContactAdd {
             address_id: address_id.clone(),
@@ -559,6 +566,10 @@ fn public_types_have_no_secret_fields_by_construction() {
         Event::push(EventBody::ContactFollowed(contact_followed)),
         Event::answer(request_id.clone(), EventBody::ShareCode(share_code_view)),
         Event::push(EventBody::ShareImported(share_imported_view)),
+        Event::answer(
+            request_id.clone(),
+            EventBody::SharePictureSaved(address_id.clone()),
+        ),
         Event::answer_error(request_id.clone(), ErrorCode::UnknownAddress),
         Event::answer(
             request_id.clone(),

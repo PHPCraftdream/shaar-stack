@@ -11,7 +11,8 @@ use std::path::{Path, PathBuf};
 use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
 use shaar::identity::{
     DEFAULT_KEY_COST, KeyCost, NEW_PASSWORD_ENV, PasswordSources, change_key_password, decrypt_key,
-    encrypt_key, export_key, import_key, obtain_new_password, obtain_password, read_key_text,
+    encrypt_key, export_key, import_address_key, import_key, obtain_new_password, obtain_password,
+    read_key_text, refuse_key_text_path,
 };
 
 /// The cost options of `key encrypt` and `key password`; `None` keeps the default.
@@ -191,6 +192,44 @@ pub(super) fn parse(sub: &ArgMatches) -> KeyCommand {
     }
 }
 
+/// The key text from `from` or the standard input, prompting on a terminal.
+async fn read_text(from: Option<PathBuf>) -> Result<impl std::ops::Deref<Target = String>, String> {
+    let terminal = from.is_none() && std::io::stdin().is_terminal();
+    if terminal {
+        eprintln!("paste the key text and press Enter:");
+    }
+    read_key_text(from, terminal).await
+}
+
+/// `address-key import`.
+pub(super) fn address_import_command() -> Command {
+    Command::new("import")
+        .about("Create an address key file from the text made by the Server's `address-key export`")
+        .arg(
+            Arg::new("path")
+                .value_name("PATH")
+                .value_parser(value_parser!(PathBuf))
+                .required(true)
+                .help("The new address key file (never overwritten)"),
+        )
+        .arg(
+            Arg::new("from")
+                .long("from")
+                .value_name("FILE")
+                .value_parser(value_parser!(PathBuf))
+                .help("Read the text from this file (default: the standard input)"),
+        )
+}
+
+pub(super) async fn import_address(
+    key_file: &Path,
+    from: Option<PathBuf>,
+) -> Result<Vec<String>, String> {
+    // Before the standard input is read or prompted for.
+    refuse_key_text_path(key_file)?;
+    import_address_key(key_file, &read_text(from).await?).await
+}
+
 /// Runs a `key` command on the key file; `Public` is answered by the caller, which prints the
 /// same lines as `address`.
 pub(super) async fn run(key_file: &Path, command: KeyCommand) -> Result<Vec<String>, String> {
@@ -201,14 +240,7 @@ pub(super) async fn run(key_file: &Path, command: KeyCommand) -> Result<Vec<Stri
             print_secret,
             passwords,
         } => export_key(key_file, out.as_deref(), print_secret, passwords.sources()).await,
-        KeyCommand::Import { from } => {
-            let terminal = from.is_none() && std::io::stdin().is_terminal();
-            if terminal {
-                eprintln!("paste the key text and press Enter:");
-            }
-            let text = read_key_text(from, terminal).await?;
-            import_key(key_file, &text).await
-        }
+        KeyCommand::Import { from } => import_key(key_file, &read_text(from).await?).await,
         KeyCommand::Encrypt { cost, passwords } => {
             let password = obtain_new_password(
                 passwords.sources(),
@@ -269,12 +301,17 @@ pub(super) fn secret_operand_command<T: AsRef<std::ffi::OsStr>>(
     let mut index = 1;
     while let Some(arg) = args.get(index) {
         let arg = arg.as_ref();
-        if arg == std::ffi::OsStr::new("key") {
+        let address = arg == std::ffi::OsStr::new("address-key");
+        if address || arg == std::ffi::OsStr::new("key") {
             index += 1;
             while let Some(flag) = args.get(index) {
                 let flag = flag.as_ref();
                 if flag == std::ffi::OsStr::new("import") {
-                    return Some("import");
+                    return Some(if address {
+                        "address-key import"
+                    } else {
+                        "import"
+                    });
                 }
                 if flag == std::ffi::OsStr::new("export") {
                     return Some("export");
@@ -316,6 +353,12 @@ pub(super) fn redact_operand_error(subcommand: Option<&str>, error: clap::Error)
         return error;
     }
     let hint = match subcommand {
+        "address-key import" => {
+            concat!(
+                "address-key import reads the key text from --from FILE or from the standard input; ",
+                "it is never taken from an argument\n"
+            )
+        }
         "import" => {
             concat!(
                 "key import reads the key text from --from FILE or from the standard input; ",

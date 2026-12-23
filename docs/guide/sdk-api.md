@@ -399,6 +399,8 @@ let mut stream = running_client.connect().await?;      // AsyncRead + AsyncWrite
 | `ServiceStream` | One bidirectional byte stream. `shutdown()` finishes the sending side and keeps written bytes deliverable; dropping an unfinished stream resets it (QUIC-backed streams reset on drop — this includes what the Server's handlers receive, in both shapes; a composed Client's `connect()` returns the ordinary TCP wrapper with normal socket-drop semantics). |
 | `SdkError` | Wraps the config, identity, allowlist, startup, network, stream and local I/O errors (`From` for each); forwarding failures wrap as `SdkError::Forward(ForwardError)`, including `LimitReached` for the peer's stream-budget refusal (see the `shaar::network` wire protocol below). `SdkError::Rotation(RotationFailure)` is a rotation that was not offered or accepted (see [Rotating the contacts of an address](#rotating-the-contacts-of-an-address)). `SdkError::Peer(PeerError)` carries the messenger preconditions, lookup outcomes and Direct peer-down (the destination limit reached, a Direct Peer asked to resolve or given a key-only target, a key with no record, a lookup without an answer, `PeerDown` for a Direct destination that went away). `SdkError::Address(AddressError)` refuses a second live Server with one key (below), and `SdkError::Budget(BudgetError)` a [program budget](#program-wide-stream-budget) that could not be installed, registered or activated. Plus `Setup(&'static str)` for builder misuse and `Closed`; `RolePanicked` is returned by `wait()` when the joined role panics after publishing `Ok(())`. Display names fields and stages only; exceptions: identity I/O errors forward the OS error's text, which may include a path, and `SdkError::Io` retains its `std::io::Error` as `source()`. |
 
+**A denied composed Client is final.** A composed Client that the Server denies (its key removed, refused or moved, or the Server paused) ends with `SdkError::Network(NetworkError::AccessDenied)`, and open requests that wait for a route answer `SdkError::Forward(ForwardError::AccessDenied)`. It does not dial again, even after the key is allowed again or the Server resumes: start a new Client. A denial of another dial does not end a live session: the Client ends once no session is left to it.
+
 **One live Server per key (process-wide lease).** `Server::start`, `Server::run` and `Peer::start` (both Direct and composed shapes) take a process-wide lease on the Server's `PeerKey` before any bind, generation claim or budget activation; a second live Server with the same key in the same process is refused with `SdkError::Address(AddressError::KeyInUse)` (the message carries no key text). The lease is released when the Server's resources are gone: after its joined close and before `wait()`/`shutdown()` returns, so a same-key restart starts directly without a retry loop (the `Stopped` status comes a moment earlier and is not that barrier); a failed start, a dropped start future or handle, and a panicked role release it too. A dropped `run` future without a log sink releases it at once, while its resources may still be closing. Two Clients, or a Client and a Server, may still share one key. The lease does not cover other processes, other devices holding the same seed, or crate-internal roles that bypass the facade.
 
 ### Several addresses in one program
@@ -464,7 +466,9 @@ What it does with `publish_address`:
 
 - `Off` (the default): the record is unchanged. It carries **neither the mapped external port nor
   any external address**, so a client that only resolves the key learns nothing from the mapping.
-  The forward helps only a peer that reaches the router's external address and port some other way.
+  An admitted peer still learns the public address in the signaling exchange, with the local port:
+  a router that granted that same port and whose external address is the observed one is reached
+  there. Otherwise the forward helps only a peer that learns the address and port some other way.
 - `Plain` or `Encrypted`: the public entry of the record (the DHT-voted public IP with the local
   port) takes the granted external port when the two differ. When the second-NAT mapping succeeds
   with a public address, the outer router's granted address and port are published in place of
@@ -1220,9 +1224,16 @@ answers none of its offers. While the lane lives, the destination takes one of t
 this Server, and with all of them in use it takes that of the last place holder, which gets it back
 when the lane ends. Without a standby (below) a key without a record is still `NotFound`: no lane is
 built without a lookup answer.
-A silent public address takes a whole attempt, so a punching lane leaves the public addresses that
-just failed out of its next attempt and punches in it; the attempt after that dials them again, as does
-the first one after a lost path.
+With a punch channel (a lane, or a composed Client) a direct phase that starts with at least 2.5 s
+of the attempt left gives all public addresses, a configured server address hint of public scope
+included, one limit: 2 s before the end of the attempt, but at least 1 s. A private or local address
+beside them ends by it too, so the punch runs in the same attempt with at least 1.5 s. A phase with
+less left, as after a lookup of 1 s, is not cut. This happens once until a link is lost: a cut
+address has not failed, and the next attempt that dials it gives it its usual time. With a pinned
+relay, an address cut in the first attempt is not dialed with its full time while a relay-negotiated
+link lives. A
+punching lane also leaves the public addresses that just failed out of its next attempt and punches
+in it; the attempt after that dials them again, as does the first one after a lost path.
 
 Where the Server runs Yggdrasil in `standby`, this leg also has the Yggdrasil standby. The lane asks for the payload binding of the destination for as long as it lives, also
 without a [fallback place](#fallback-places), and dials the destination over it only while the native

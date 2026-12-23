@@ -14,6 +14,7 @@ use tokio::sync::watch;
 
 use super::tests::{dialer, identity, listener};
 use super::*;
+use crate::network::observe::{SinkHandle, install_sink};
 use crate::network::{Allowlist, Limits};
 
 struct Fixture {
@@ -547,4 +548,56 @@ async fn a_parked_yggdrasil_handshake_removed_before_the_endpoint_check_is_refus
     })
     .await
     .expect("parked Yggdrasil handshake deadline");
+}
+
+/// Each inbound attempt prints a parked line before the allowlist check, so
+/// the endpoint bounds those lines and counts the rest.
+#[tokio::test]
+async fn parked_lines_of_repeated_attempts_are_bounded_and_counted() {
+    let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured = Arc::clone(&lines);
+    install_sink(Some(SinkHandle::new(move |line: &str| {
+        captured.lock().expect("log lines").push(line.to_owned());
+    })));
+    let began = std::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let mut fix = pair(0x21, 0x22, 1).await;
+        let server_id = fix.server.id();
+        for _ in 0..10 {
+            let (accepted, connected) = tokio::select! {
+                both = async {
+                    tokio::join!(fix.server.accept(), fix.client.connect(server_id))
+                } => both,
+                result = fix.client_pump.run() => panic!("client writer stopped: {result:?}"),
+                result = fix.server_pump.run() => panic!("server writer stopped: {result:?}"),
+            };
+            accepted.expect("the attempt is admitted").close();
+            connected.expect("the dial completes").close();
+        }
+        fix.server.close(&mut fix.server_pump).await.unwrap();
+        fix.client.close(&mut fix.client_pump).await.unwrap();
+        fix.client_bridge.close().await.unwrap();
+        fix.server_bridge.close().await.unwrap();
+    })
+    .await
+    .expect("parked line bound deadline");
+    install_sink(None);
+
+    let logged = lines.lock().expect("log lines").clone();
+    // Holds at any speed: at most 8 per window that could have opened, none lost.
+    let windows = began.elapsed().as_secs() / 10 + 1;
+    let printed = logged
+        .iter()
+        .filter(|line| *line == "shaar: ygg accept parked")
+        .count() as u64;
+    let suppressed: u64 = logged
+        .iter()
+        .filter_map(|line| line.strip_prefix("shaar: ygg accept parked lines suppressed="))
+        .map(|count| count.parse::<u64>().expect("a count"))
+        .sum();
+    assert!(
+        (8..=8 * windows).contains(&printed),
+        "the bound: {logged:?}"
+    );
+    assert_eq!(printed + suppressed, 10, "the rest are counted: {logged:?}");
 }

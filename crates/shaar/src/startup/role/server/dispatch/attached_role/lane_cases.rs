@@ -5,11 +5,14 @@
 
 use tokio::net::UdpSocket;
 
+use crate::network::KeyAccess;
+use crate::path::Dialer;
 use crate::startup::facade::{OpenedStream, RunningServer, SessionClose};
+use crate::startup::role::dialers::LaneYgg;
 use crate::startup::role::server::dispatch::attached::AttachedStack;
 
 use super::standby_cases::{
-    closed, connected, echoed, key_of, replied, seed, served, standing, transit_closed,
+    LONG, closed, connected, echoed, key_of, replied, seed, served, standing, transit_closed,
 };
 use super::*;
 
@@ -378,4 +381,58 @@ async fn a_removal_by_the_dialing_side_leaves_the_native_session_of_its_lane() {
         .await
         .expect("transit A closes within the budget")
         .expect("transit A closes cleanly");
+}
+
+/// The fallback dialer of a lane keeps the peer's denial; a key that its own Server does
+/// not admit is no denial of the peer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lane_fallback_that_the_peer_denies_dials_no_more() {
+    let (key_a, key_b) = (key_of(71), key_of(73));
+    let (transit, port) = transit_listener(seed(72)).await;
+    let of_a = Allowlist::new(&[key_b]).expect("A's allowlist builds");
+    let of_b = Allowlist::new(&[key_a]).expect("B's allowlist builds");
+    let (table_a, table_b) = (of_a.clone(), of_b.clone());
+    let mut a = standing(71, port, of_a).await;
+    let mut b = standing(73, port, of_b).await;
+    let dial_a = a.role.attached_stack().expect("A's stack").standby;
+    let dial_a = dial_a.expect("A's payload endpoint");
+    let claim = dial_a.claim(key_b.to_iroh());
+    {
+        let mut shutdown_a = std::pin::pin!(std::future::pending::<()>());
+        let mut shutdown_b = std::pin::pin!(std::future::pending::<()>());
+        let mut run_a = std::pin::pin!(a.role.run(&mut shutdown_a));
+        let mut run_b = std::pin::pin!(b.role.run(&mut shutdown_b));
+        let case = async {
+            let (refusals, told) = tokio::sync::watch::channel(None);
+            let lane = || LaneYgg::new(Some(dial_a.clone()), key_b.to_iroh(), refusals.clone());
+            let deadline = || tokio::time::Instant::now() + LONG;
+            // B answers a refused key only while a session of it lives.
+            let session = connected(&dial_a, key_b).await;
+            served(&session, key_a).await;
+            table_a
+                .set_access(key_b, KeyAccess::Refused)
+                .expect("B is refused by A");
+            let mut own = lane();
+            assert!(own.dial(deadline()).await.is_err());
+            assert!(!own.denied(), "A's own table refused, not B");
+            assert_eq!(*told.borrow(), None);
+            table_a
+                .set_access(key_b, KeyAccess::Active)
+                .expect("B is admitted again");
+            table_b
+                .set_access(key_a, KeyAccess::Refused)
+                .expect("A is refused by B");
+            let mut denied = lane();
+            if let Ok(session) = denied.dial(deadline()).await {
+                denied.lost(&session).await;
+            }
+            assert!(denied.denied());
+            drop(session);
+        };
+        driving(run_a.as_mut(), driving(run_b.as_mut(), case)).await;
+    }
+    drop((claim, dial_a));
+    closed(a).await;
+    closed(b).await;
+    transit_closed(transit).await;
 }

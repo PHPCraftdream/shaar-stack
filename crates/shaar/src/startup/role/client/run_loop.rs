@@ -111,6 +111,16 @@ fn spawn_tracked_forward(
     }
 }
 
+/// Answers every queued open with the denial and takes no more.
+fn refuse_openings(openings: &mut Option<tokio::sync::mpsc::Receiver<OpenReply>>) {
+    if let Some(openings) = openings.as_mut() {
+        openings.close();
+        while let Ok(reply) = openings.try_recv() {
+            let _ = reply.send(Err(ForwardError::AccessDenied));
+        }
+    }
+}
+
 /// The live role loop over retained parts (biased select, same arm order and emission points as
 /// before). Once the outcome is set, `run` returns that error immediately; `Ok` closes nothing.
 /// cancel-safe: YES — parts retain all owners; cancelling drops borrowed waiters only.
@@ -200,6 +210,13 @@ pub(super) async fn run_parts(
                 }
                 // The owner is closed; end the loop cleanly.
                 Err(StandbyError::Closed) => break,
+                // The denial is the answer of every open that waits.
+                Err(StandbyError::Denied) => {
+                    refuse_openings(&mut parts.openings);
+                    let error = StartupError::AccessDenied;
+                    parts.outcome = Some(error.clone());
+                    return Err(error);
+                }
                 // Truthful exhaustion of the attempt budget.
                 Err(_) => {
                     let error = StartupError::Exhausted;
@@ -287,6 +304,29 @@ pub(super) async fn run_parts(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod refuse_openings_tests {
+    use super::{ForwardError, OpenReply, refuse_openings};
+
+    #[test]
+    fn queued_opens_are_answered_with_the_denial_and_no_more_are_taken() {
+        let (opener, receiver) = tokio::sync::mpsc::channel::<OpenReply>(2);
+        let mut openings = Some(receiver);
+        let mut answers = Vec::new();
+        for _ in 0..2 {
+            let (reply, answer) = tokio::sync::oneshot::channel();
+            opener.try_send(reply).expect("the queue has room");
+            answers.push(answer);
+        }
+        refuse_openings(&mut openings);
+        for mut answer in answers {
+            let answered = answer.try_recv().expect("answered at once");
+            assert!(matches!(answered, Err(ForwardError::AccessDenied)));
+        }
+        assert!(opener.is_closed());
+    }
 }
 
 #[cfg(test)]

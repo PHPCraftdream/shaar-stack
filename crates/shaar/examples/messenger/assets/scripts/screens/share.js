@@ -1,5 +1,6 @@
-import { command, setRoute, setShare } from '../state.js';
-import { t } from '../strings/index.js';
+import { command, getState, setRoute, setShare } from '../state.js';
+import { request } from '../bridge.js';
+import { describeError, t } from '../strings/index.js';
 import {
   announce,
   button,
@@ -17,6 +18,9 @@ import {
 export function createShareScreen() {
   const root = el('section', { class: 'screen screen-share' });
   let started = false;
+  // Ends the wait for the save dialog; present while one is asked for.
+  let saveWait = null;
+  let saveEnd = null;
 
   function load(addressId) {
     setShare({ addressId, status: 'loading', code: null, error: null });
@@ -43,6 +47,31 @@ export function createShareScreen() {
       announce(t('share.copied'));
     }).catch(() => {
       statusNode.textContent = t('share.copy_failed');
+    });
+  }
+
+  /* The core shows the dialog and writes the file; no path reaches the page. */
+  function savePicture(addressId) {
+    if (saveWait) return;
+    const wait = new AbortController();
+    saveWait = wait;
+    saveEnd = null;
+    render(getState());
+    request({ cmd: 'share_save_picture', address_id: addressId }, wait.signal).then(() => {
+      saveWait = null;
+      saveEnd = { code: null };
+      announce(t('share.saved'));
+      render(getState());
+    }).catch((error) => {
+      saveWait = null;
+      if (wait.signal.aborted) return;
+      const code = error && error.code ? error.code : 'internal';
+      // Closing the dialog is a choice, not a failure.
+      if (code !== 'dialog_cancelled') {
+        saveEnd = { code };
+        announce(describeError(code));
+      }
+      render(getState());
     });
   }
 
@@ -88,8 +117,21 @@ export function createShareScreen() {
           focus: 'share:copy',
           onClick: () => copyCode(share.code || '', status),
         }),
+        button(t('share.save_picture'), {
+          variant: 'secondary',
+          focus: 'share:save',
+          busy: Boolean(saveWait),
+          onClick: () => savePicture(addressId),
+        }),
       ]));
       card.appendChild(status);
+      if (saveEnd) {
+        card.appendChild(el('p', {
+          class: saveEnd.code ? 'field-error' : 'status-text',
+          role: 'status',
+          text: saveEnd.code ? describeError(saveEnd.code) : t('share.saved'),
+        }));
+      }
       card.appendChild(el('p', { class: 'hint-text', text: t('share.hint') }));
       root.appendChild(card);
       root.appendChild(el('div', { class: 'qr-frame', role: 'img', 'aria-label': t('share.qr_label') }, [
@@ -118,6 +160,9 @@ export function createShareScreen() {
         if (params.addressId) load(params.addressId);
       }
       render(state);
+    },
+    dispose() {
+      if (saveWait) saveWait.abort();
     },
   };
 }

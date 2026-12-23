@@ -44,6 +44,12 @@ pub(super) struct World {
     pub(super) users: RefCell<Vec<watch::Receiver<()>>>,
     /// Set: opening a stream is never answered.
     pub(super) mute: Cell<bool>,
+    /// Set: every link counts as one that fell silent.
+    pub(super) silent: Cell<bool>,
+    /// Set: the dialer has been denied, until its owner closes it.
+    pub(super) key_denied: Cell<bool>,
+    /// An open that waited on a link numbered up to this one fails when that link ends.
+    pub(super) dead: Cell<u32>,
 }
 
 impl World {
@@ -62,6 +68,9 @@ impl World {
             paths: watch::channel(None).0,
             users: RefCell::default(),
             mute: Cell::new(false),
+            silent: Cell::new(false),
+            key_denied: Cell::new(false),
+            dead: Cell::new(0),
         })
     }
 
@@ -125,6 +134,10 @@ impl LaneLink for FakeLink {
         self.number <= self.world.denied.get()
     }
 
+    fn fell_silent(&self) -> bool {
+        self.world.silent.get() || (!self.is_open() && !self.is_denied())
+    }
+
     async fn ended(&self) {
         let mut closed = self.world.closed.subscribe();
         let _ = closed
@@ -138,6 +151,9 @@ impl LaneStream<u32> for FakeLink {
         self.world.users.borrow_mut().push(user);
         if self.world.mute.get() || *self.world.lost.borrow() >= self.number {
             self.ended().await;
+            if self.number <= self.world.dead.get() {
+                return Err(ForwardError::PeerClosed);
+            }
         }
         match self.world.refuse_open.get() {
             Some(error) => {
@@ -193,7 +209,12 @@ impl Dialer for FakeDialer {
         }
     }
 
+    fn denied(&self) -> bool {
+        self.0.key_denied.get()
+    }
+
     async fn close(&mut self) -> Result<(), DialError> {
+        self.0.key_denied.set(false);
         self.0.closes.send_modify(|closes| *closes += 1);
         Ok(())
     }

@@ -60,6 +60,15 @@ where
         }
     }
 
+    /// Whether a denial is all that is left: no link is held and either idle dialer was denied;
+    /// a busy one answers when its task ends. A held link outlives a denial of another dial.
+    fn denied(&mut self) -> bool {
+        self.native.link.is_none()
+            && self.fallback.link.is_none()
+            && (self.native.idle_dialer().is_some_and(|d| d.denied())
+                || self.fallback.idle_dialer().is_some_and(|d| d.denied()))
+    }
+
     /// Feed one event to the policy and keep what its decision asks for.
     fn step(&mut self, event: Event) -> Result<(), StandbyError> {
         let now = self.millis(Instant::now());
@@ -273,6 +282,7 @@ where
     /// failover is reported when the policy emits `Use(Yggdrasil)`, a return to
     /// native only when it emits `Use(Native)`; a hot standby fallback becoming
     /// ready under a healthy native route returns nothing. Errors: `Closed`;
+    /// `Denied` once a dialer was denied by the peer and no link is held;
     /// `Exhausted` for owners without a usable fallback once the native budget is
     /// spent and no native link is held; `Unavailable` for standby owners when in
     /// addition no fallback link is held and a fallback dial fails while this call
@@ -303,6 +313,9 @@ where
         let mut failed_seen = false;
         let mut event = Event::Tick;
         loop {
+            if self.denied() {
+                return Err(StandbyError::Denied);
+            }
             self.step(event)?;
             self.tell_held()?;
             self.release_fallback()?;

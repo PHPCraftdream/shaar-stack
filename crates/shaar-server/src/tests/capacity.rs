@@ -418,6 +418,8 @@ async fn file_config_quota_direct_shape_child() {
             }
         }
     };
+    let mut refusals_a = shaar::network::RefusalLines::default();
+    let mut refusals_b = shaar::network::RefusalLines::default();
     let loop_a = super::super::server_loop_with_options(
         &mut endpoint_a,
         config_a.target(),
@@ -429,6 +431,7 @@ async fn file_config_quota_direct_shape_child() {
         },
         &mut sessions_a,
         after_serve,
+        &mut refusals_a,
     );
     let loop_b = super::super::server_loop_with_options(
         &mut endpoint_b,
@@ -441,6 +444,7 @@ async fn file_config_quota_direct_shape_child() {
         },
         &mut sessions_b,
         || std::future::ready(()),
+        &mut refusals_b,
     );
 
     let scenario = async {

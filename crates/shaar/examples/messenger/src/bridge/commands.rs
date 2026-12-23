@@ -50,6 +50,9 @@ pub enum Action {
     /// Let the user choose a QR picture; the core opens the dialog and reads the file, so
     /// no path crosses the bridge.
     SharePickPicture,
+    /// Let the user save the QR picture of an address; the core draws it, opens the dialog
+    /// and writes the file.
+    ShareSavePicture { address_id: AddressId },
     /// Add a contact from a share code text.
     ContactAdd {
         address_id: AddressId,
@@ -212,6 +215,10 @@ impl Serialize for Command {
             Action::ShareImport { code } => {
                 map.serialize_entry("cmd", "share_import")?;
                 map.serialize_entry("code", code)?;
+            }
+            Action::ShareSavePicture { address_id } => {
+                map.serialize_entry("cmd", "share_save_picture")?;
+                map.serialize_entry("address_id", address_id)?;
             }
             Action::ContactAdd {
                 address_id,
@@ -405,6 +412,12 @@ pub(crate) fn command_from_wire(value: WireValue) -> Result<Command, ErrorCode> 
             fields.deny_unknown(&["code"])?;
             Action::ShareImport {
                 code: take_share_code(&mut fields)?,
+            }
+        }
+        "share_save_picture" => {
+            fields.deny_unknown(&["address_id"])?;
+            Action::ShareSavePicture {
+                address_id: take_address_id(&mut fields)?,
             }
         }
         "contact_add" => {

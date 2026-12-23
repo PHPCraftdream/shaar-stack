@@ -12,19 +12,20 @@
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use iroh::endpoint::{Connection, ConnectionError, VarInt};
 use iroh::{Endpoint, EndpointAddr, TransportAddr};
 use tokio::io::AsyncRead;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::time::Instant;
 
 use super::{ACCESS_DENIED, ControlLease};
 use crate::identity::PeerKey;
 use crate::network::admission::hit::HitEndpoint;
 use crate::network::admission::policy::Refusal;
-use crate::network::{Allowlist, CONTROL_ALPN, NetworkError, Session, observe};
+use crate::network::{Allowlist, CONTROL_ALPN, NetworkError, RefusalLines, Session, observe};
 
 mod offer;
 mod rotation;
@@ -44,6 +45,42 @@ pub(crate) type AnswerFuture<'a> = Pin<Box<dyn Future<Output = Answer> + Send + 
 
 /// Resolves when the asking connection is gone.
 pub(crate) type Gone<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+
+/// The one bound of a Server's control refusal lines, shared by its endpoints and control
+/// tasks. The lock covers the count alone: the application's sink is called after it is
+/// released, so a slow sink stalls only the caller.
+#[derive(Clone)]
+struct Refusals(Arc<Mutex<RefusalLines>>);
+
+impl Default for Refusals {
+    fn default() -> Self {
+        let lines = RefusalLines::of("control refusal");
+        Self(Arc::new(Mutex::new(lines)))
+    }
+}
+
+impl Refusals {
+    fn lines(&self) -> MutexGuard<'_, RefusalLines> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn note(&self, line: &str) {
+        let (due, print) = self.lines().admit(Instant::now());
+        if let Some(due) = due {
+            observe::emit_str(&due);
+        }
+        if print {
+            observe::emit_str(line);
+        }
+    }
+
+    fn flush(&self) {
+        let due = self.lines().take_count();
+        if let Some(due) = due {
+            observe::emit_str(&due);
+        }
+    }
+}
 
 /// What the control requests of one Server are answered from; `peer` is TLS-authenticated.
 /// A request that only waits for another one of the same contact ends with `gone`, so a
@@ -153,12 +190,22 @@ pub(crate) struct ControlContext {
     slots: ControlSlots,
     gate: AdmissionGate,
     desk: Option<Arc<dyn RotationAnswers>>,
+    refusals: Refusals,
 }
 
 impl ControlContext {
     pub(crate) fn new(slots: ControlSlots, gate: AdmissionGate) -> Self {
-        let desk = None;
-        Self { slots, gate, desk }
+        Self {
+            slots,
+            gate,
+            desk: None,
+            refusals: Refusals::default(),
+        }
+    }
+
+    /// Reports the refusal lines that the bound held back.
+    pub(crate) fn flush_refusals(&self) {
+        self.refusals.flush();
     }
 
     /// Answers from `desk`; without one no contact has a rotation.
@@ -195,6 +242,7 @@ struct Contact {
     gate: AdmissionGate,
     allowlist: Allowlist,
     desk: Option<Arc<dyn RotationAnswers>>,
+    refusals: Refusals,
 }
 
 impl Contact {
@@ -264,12 +312,12 @@ pub(crate) fn classify_control(
         return Err(NetworkError::Protocol);
     };
     if peer == own || !control.gate.is_open() {
-        observe::emit_str("shaar: control refused (gate)");
+        control.refusals.note("shaar: control refused (gate)");
         connection.close(VarInt::from_u32(ACCESS_DENIED), b"");
         return Err(NetworkError::AccessDenied);
     }
     let Ok(permit) = control.slots.try_admit() else {
-        observe::emit_str("shaar: control refused (capacity)");
+        control.refusals.note("shaar: control refused (capacity)");
         connection.close(VarInt::from_u32(PROTOCOL_CLOSE_CODE), b"");
         return Err(NetworkError::Capacity);
     };
@@ -281,6 +329,7 @@ pub(crate) fn classify_control(
                 gate: control.gate.clone(),
                 allowlist: allowlist.clone(),
                 desk: control.desk.clone(),
+                refusals: control.refusals.clone(),
             },
             _lease: lease,
             owner: None,
@@ -288,13 +337,13 @@ pub(crate) fn classify_control(
         }),
         Err(Refusal::Inactive) => {
             drop(permit);
-            observe::emit_str("shaar: control refused (gate)");
+            control.refusals.note("shaar: control refused (gate)");
             connection.close(VarInt::from_u32(ACCESS_DENIED), b"");
             Err(NetworkError::AccessDenied)
         }
         Err(Refusal::Full) => {
             drop(permit);
-            observe::emit_str("shaar: control refused (capacity)");
+            control.refusals.note("shaar: control refused (capacity)");
             connection.close(VarInt::from_u32(PROTOCOL_CLOSE_CODE), b"");
             Err(NetworkError::Capacity)
         }
@@ -325,7 +374,7 @@ async fn wait_stopped(stop: &mut watch::Receiver<bool>) {
 /// second frame.
 async fn serve_exchange(connection: &Connection, contact: &Contact) {
     let refuse = |code: u32, line: &str| {
-        observe::emit_str(line);
+        contact.refusals.note(line);
         connection.close(VarInt::from_u32(code), b"");
     };
     let (mut send, _recv, request) = match receive_request(connection.accept_bi()).await {
@@ -369,8 +418,8 @@ async fn serve_exchange(connection: &Connection, contact: &Contact) {
     match answer {
         Answer::Proof(_) => observe::emit_str("shaar: control proof issued"),
         Answer::Accepted => observe::emit_str("shaar: control accepted"),
-        Answer::Stale => observe::emit_str("shaar: control stale"),
-        Answer::Refused => observe::emit_str("shaar: control acceptance refused"),
+        Answer::Stale => contact.refusals.note("shaar: control stale"),
+        Answer::Refused => contact.refusals.note("shaar: control acceptance refused"),
         Answer::NoRotation | Answer::WindowClosed => {}
     }
     let _ = tokio::time::timeout(CLOSE_WAIT, connection.closed()).await;

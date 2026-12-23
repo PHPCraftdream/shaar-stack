@@ -472,7 +472,7 @@ class WorkflowTests(unittest.TestCase):
         }
         for name, owner in expected.items():
             with self.subTest(step=name):
-                self.assertTrue(steps[name].startswith("\n        if: fromJSON(needs.plan.outputs.selection)." + owner + "\n"))
+                self.assertTrue(steps[name].startswith("\n        if: fromJSON(needs.plan.outputs.selection)." + owner + " && !cancelled() "))
 
     def test_publication_has_own_runner_archives_and_always_evidence(self):
         steps = named_steps(WORKFLOW.read_text(encoding="utf-8"))
@@ -644,7 +644,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("if: fromJSON(needs.plan.outputs.selection).ci_policy", steps["Verify selected-test runner with real libtest filters"])
         self.assertIn("run.py self-test", steps["Verify selected-test runner with real libtest filters"])
         self.assertIn("if: fromJSON(needs.plan.outputs.selection).ci_policy", steps["Structural guard tests"])
-        self.assertNotIn("        if:", steps["Structural limits"])
+        self.assertNotIn("selection).", steps["Structural limits"])
         self.assertIn("CI_TARGETS: ${{ needs.plan.outputs.targets }}", text)
         self.assertNotIn("continue-on-error:", text)
         self.assertIn("target/ci-selected/", text)

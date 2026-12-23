@@ -30,6 +30,7 @@ pub use network::{
     NetworkSettings, RelayPeerId, RelayPeerIdError, SignalingNetwork, YggNetwork,
 };
 pub use raw::{Fallback, PublishAddress};
+pub(crate) use server::DEFAULT_KEY_FILE;
 pub use server::{ServerConfig, ServerEndpointOverrides, ServerOverrides};
 
 /// Hard upper bound on configuration file size in bytes (1 MiB).

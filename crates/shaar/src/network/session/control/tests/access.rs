@@ -236,3 +236,53 @@ async fn control_log_lines_are_fixed_and_carry_no_key() {
     assert_eq!(format!("{:?}", Request::AskProof), "AskProof");
     assert_eq!(format!("{:?}", Answer::Proof([0_u8; 192])), "Proof(..)");
 }
+
+#[tokio::test]
+async fn repeated_control_refusals_are_bounded_and_counted() {
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&lines);
+    install_sink(Some(SinkHandle::new(move |line: &str| {
+        captured.lock().expect("log lines").push(line.to_owned());
+    })));
+
+    let server_key = key(1);
+    let began = std::time::Instant::now();
+    timeout(WAIT, async {
+        let gate = AdmissionGate::new();
+        gate.close();
+        let context = ControlContext::new(ControlSlots::of(), gate);
+        let mut server = bind(1, &[key(2)], 1).await;
+        server.attach_control(context.clone());
+        let harness = Harness::start(server);
+        let client = bind(2, &[server_key], 1).await;
+        for _ in 0..10 {
+            let answer =
+                exchange_control(&client, server_key, harness.address, &Request::AskProof).await;
+            assert_eq!(answer, Err(NetworkError::AccessDenied));
+        }
+        client.close().await;
+        harness.shutdown().await;
+        context.flush_refusals();
+    })
+    .await
+    .expect("bounded refusal deadline");
+    install_sink(None);
+
+    let logged = lines.lock().expect("log lines").clone();
+    // Holds at any speed: at most 8 per window that could have opened, none lost.
+    let windows = began.elapsed().as_secs() / 10 + 1;
+    let printed = logged
+        .iter()
+        .filter(|line| *line == "shaar: control refused (gate)")
+        .count() as u64;
+    let suppressed: u64 = logged
+        .iter()
+        .filter_map(|line| line.strip_prefix("shaar: control refusal lines suppressed="))
+        .map(|count| count.parse::<u64>().expect("a count"))
+        .sum();
+    assert!(
+        (8..=8 * windows).contains(&printed),
+        "the bound: {logged:?}"
+    );
+    assert_eq!(printed + suppressed, 10, "the rest are counted: {logged:?}");
+}

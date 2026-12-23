@@ -403,6 +403,9 @@ async fn address_key_new_creates_a_key_and_never_overwrites() {
     let again = run(&["address-key", "new", &path]).await.unwrap_err();
     assert!(again.starts_with("address key: "), "{again}");
     assert_eq!(std::fs::metadata(&path).unwrap().len(), 32);
+    let export = ["address-key", "export", &path, "--print-secret", "--dir"];
+    let shown = run(&[&export[..], &[fixture.dir()]].concat()).await;
+    assert_eq!(shown.unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -494,6 +497,7 @@ fn a_positional_key_text_operand_is_redacted() {
     for parts in [
         &["key", "import", SENTINEL][..],
         &["key", "export", SENTINEL],
+        &["address-key", "export", "address.key", SENTINEL],
     ] {
         match refused(parts) {
             ParseError::Clap(error) => {

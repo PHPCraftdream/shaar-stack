@@ -318,6 +318,9 @@ export function applyEvent(event) {
       };
       notify();
       return true;
+    case 'share_picture_saved':
+      // Only the waiting screen shows it.
+      return true;
     case 'share_imported':
       state.imported = {
         status: 'ready',

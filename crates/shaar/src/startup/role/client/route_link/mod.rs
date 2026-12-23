@@ -26,9 +26,15 @@ use crate::path::{DialError, Dialer, PathKind, Route, StandbyError, StandbyOwner
 use crate::startup::role::client::spray::{Real, SprayDial};
 use crate::startup::role::server_close::DeskLink;
 
+mod denial;
+mod held;
 mod lane;
+mod relay;
 mod trial;
+pub(in crate::startup) use denial::Denial;
+pub(in crate::startup::role) use held::{HELD_SESSIONS, Held, LaneLink, LaneStream, state_of};
 pub(crate) use lane::{LaneAddresses, LaneDial, PhaseRefusals, Refreshes};
+pub(in crate::startup::role) use relay::{negotiated, reserve_once};
 pub(in crate::startup) use trial::{LaneOffers, LaneTrials, TrialKit};
 
 /// The native socket a `NativeDialer` works over: the Client's own endpoint, or the dial
@@ -180,11 +186,12 @@ impl PunchLink for DialLink {
 }
 
 /// One punch attempt over `link` (leaf L4): the exchange, then the probes and the dial of
-/// what answered. A lane's refused dial is told like that of a direct candidate.
+/// what answered. A refused dial is noted, and a lane's is told like that of a direct
+/// candidate.
 /// cancel-safe: NO — handshakes may complete after cancellation.
 #[allow(clippy::too_many_arguments)]
-pub(in crate::startup::role) async fn punch_round<P: NativePort>(
-    link: &mut DialLink,
+pub(in crate::startup::role) async fn punch_round<P: NativePort, L: PunchLink>(
+    link: &mut L,
     endpoint: P,
     slot: P::Slot,
     peer: PublicKey,
@@ -192,9 +199,11 @@ pub(in crate::startup::role) async fn punch_round<P: NativePort>(
     reflexive: Option<IpAddr>,
     deadline: Instant,
     refusals: Option<&PhaseRefusals>,
+    denial: &Denial,
 ) -> (Option<Session>, EndReason) {
     let candidates = punch::local_candidates(endpoint.bound(), reflexive);
     let told = refusals.cloned();
+    let denial = denial.clone();
     let (session, reason) = punch::client_attempt_reasoned(
         link,
         move |address| {
@@ -202,6 +211,7 @@ pub(in crate::startup::role) async fn punch_round<P: NativePort>(
             let slot = slot.clone();
             let scan = scan.clone();
             let told = told.clone();
+            let denial = denial.clone();
             async move {
                 let connected = punch::scan_then_connect(
                     address,
@@ -214,8 +224,11 @@ pub(in crate::startup::role) async fn punch_round<P: NativePort>(
                     |dial_address| endpoint.dial_native(&slot, peer, dial_address),
                 )
                 .await;
-                if let (Some(told), Err(error)) = (&told, &connected) {
-                    told.candidate(*error);
+                if let Err(error) = &connected {
+                    denial.note(*error);
+                    if let Some(told) = &told {
+                        told.candidate(*error);
+                    }
                 }
                 connected
             }
@@ -377,6 +390,8 @@ pub(crate) struct YggDialer {
     peer: PublicKey,
     /// Receives the native dialer's last resolve observation for the route line.
     note: tokio::sync::watch::Receiver<Option<ResolveObservation>>,
+    /// The peer refused this key: it dials no more.
+    denied: bool,
 }
 
 impl YggDialer {
@@ -389,6 +404,7 @@ impl YggDialer {
             endpoint,
             peer,
             note,
+            denied: false,
         }
     }
 }
@@ -400,7 +416,7 @@ impl Dialer for YggDialer {
     /// custom transport. cancel-safe: NO — the handshake may complete after
     /// cancellation; the abandoned session closes on drop.
     async fn dial(&mut self, deadline: Instant) -> Result<Self::Link, DialError> {
-        if Instant::now() >= deadline {
+        if Instant::now() >= deadline || self.denied {
             return Err(DialError);
         }
         let started = std::time::Instant::now();
@@ -417,14 +433,21 @@ impl Dialer for YggDialer {
                 ));
                 Ok(session)
             }
-            Ok(Err(_)) => Err(DialError),
+            Ok(Err(error)) => {
+                self.denied |= error == NetworkError::AccessDenied;
+                Err(DialError)
+            }
             Err(_) => Err(DialError),
         }
     }
 
+    fn denied(&self) -> bool {
+        self.denied
+    }
+
     /// cancel-safe: yes — level-triggered loss observation.
     async fn lost(&mut self, link: &Self::Link) {
-        let _ = link.closed().await;
+        self.denied |= link.closed().await == NetworkError::AccessDenied;
     }
 
     /// The endpoint is closed by the role; nothing is owned here.
@@ -485,8 +508,17 @@ impl Dialer for LaneYgg {
                 ));
                 Ok(session)
             }
+            // The peer's denial only: a key that this Server does not admit is refused here.
+            Ok(Err(NetworkError::AccessDenied)) if dial.admits(PeerKey::from_iroh(self.peer)) => {
+                self.denied = true;
+                Err(DialError)
+            }
             Ok(Err(_)) | Err(_) => Err(DialError),
         }
+    }
+
+    fn denied(&self) -> bool {
+        self.denied
     }
 
     /// Also lost once the Server no longer admits the key: the link takes no new stream, and

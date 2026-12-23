@@ -107,6 +107,8 @@ pub enum ErrorCode {
     SeveralAddresses,
     /// The picture file or its pixel size exceeds the bound.
     PictureTooLarge,
+    /// The picture could not be written to the chosen place.
+    PictureNotSaved,
     /// The rotation planner refused the choice or the grouping.
     RotationRefused,
     /// A key change needs more running addresses than there may be.
@@ -151,6 +153,7 @@ impl ErrorCode {
             Self::NoQrCode => "no_qr_code",
             Self::SeveralAddresses => "several_addresses",
             Self::PictureTooLarge => "picture_too_large",
+            Self::PictureNotSaved => "picture_not_saved",
             Self::RotationRefused => "rotation_refused",
             Self::TooManyRunning => "too_many_running",
             Self::ContactMovedAway => "contact_moved_away",
@@ -187,6 +190,7 @@ impl ErrorCode {
             "no_qr_code" => Some(Self::NoQrCode),
             "several_addresses" => Some(Self::SeveralAddresses),
             "picture_too_large" => Some(Self::PictureTooLarge),
+            "picture_not_saved" => Some(Self::PictureNotSaved),
             "rotation_refused" => Some(Self::RotationRefused),
             "too_many_running" => Some(Self::TooManyRunning),
             "contact_moved_away" => Some(Self::ContactMovedAway),

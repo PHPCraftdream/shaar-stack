@@ -21,7 +21,7 @@ One 32-byte Ed25519 seed is one identity. The same seed yields the QUIC endpoint
 - The binaries can now also **create** keys: both binaries provision a `shaar.key` identity on first run (see [First run](#first-run)). `shaar-client` also prints its own public key in the first-run output. If you prefer explicit key files, create them with the public SDK: [`examples/keygen.rs`](examples/keygen.rs) is a complete program (`keygen create <file>` prints the 64-hex public key, `keygen show <file>` prints it again). The integration tests compile it and call its `create_key` and `show_key` functions; they do not invoke its argument parser as a child process (`crates/shaar/tests/sdk_network.rs`). **Unverified**: building it as a separate crate outside the workspace.
 - `create` never overwrites (`identity key file already exists`). On Unix the file is created with mode 0600 in one step; on Windows with an owner-only ACL before the first byte is written (exercised by the identity test suites in Linux and Windows CI).
 - Loading rejects a non-regular file, a wrong size, and (Unix) any group/other permission bit or (Windows) an ACL that is not owner-only. A rejected key is never repaired, regenerated or overwritten. On other platforms only the type and size checks apply.
-- The address key of the encrypted publication (`address_key_file`, see [What the DHT record discloses](#what-the-dht-record-discloses)) is a second secret of the same format: 32 random bytes, owner-only, loaded by the same checks. Create it with the same keygen program (`keygen create address.key`; the printed public key is meaningless for it) and give the same file to the Server and to every Client that may learn the address (SDK embeddings can instead supply `AddressKey` in memory).
+- The address key of the encrypted publication (`address_key_file`, see [What the DHT record discloses](#what-the-dht-record-discloses)) is a second secret of the same format: 32 random bytes, owner-only, loaded by the same checks. Create it with the same keygen program (`keygen create address.key`; the printed public key is meaningless for it) and give the same file to the Server and to every Client that may learn the address, or carry it as text with `address-key export` and `address-key import` (see [Subcommands](#subcommands); SDK embeddings can instead supply `AddressKey` in memory).
 - Protect the parent directory yourself: the checks cover the file, not its directory. Back the key up: a lost seed is a lost identity, a leaked seed allows impersonation of that identity.
 
 ## Allowlist (server)
@@ -92,6 +92,7 @@ Where the files are: `--config <path.ktav>` names the configuration file; identi
 | `init [--dir D] [--private]` | Creates `shaar.key`, `server.ktav` and `allowed.txt` (existing files are kept); the generated config has no target. The Server creates no client pin. |
 | `address` | Prints `public_key=`, `peer_id=` and `ygg_ip=` of the Server's key: the key is the address a Client needs. |
 | `address-key new <path>` | Creates a 32-byte key file (owner-only, never overwrites) for `publish_address: encrypted`; give the same file to every Client that may learn the address. |
+| `address-key export <path> [--out FILE] [--print-secret] [--config P \| --dir D]` | Writes the address key of the file `<path>` (the one `address_key_file` names) as one line of text, to a new owner-only file (`--out`, never overwritten) and/or to the output (`--print-secret`); without one of the two flags the command refuses. Whoever holds the text can open the published address. Identity and address key files look alike, so the identity key is refused: a file named `shaar.key`, or one with the same bytes as the `shaar.key` beside it or as the identity key file of `--config` / `--dir` (default: the per-user data directory). Pass the same `--config` as the Server uses, or a custom `key_file` is not compared; a relative `key_file` resolves against the current directory, and one not found there refuses the export. An encrypted identity file is refused too, but a plain copy of an encrypted identity cannot be recognized. A positional operand after `<path>`, or a key text used as a path, is refused without being echoed. |
 | `key export [--out FILE] [--print-secret] [--config P \| --dir D]` | Leaf KEY-1. Writes the Server's key as one line of text (base58 of a version byte, an identity-key kind byte, the 32-byte seed and a four-byte checksum; a different kind from an address-key text, so the two are not interchangeable), to a new owner-only file (`--out`, never overwritten) and/or to the output (`--print-secret`). The text is the identity key itself: without one of the two flags the command refuses. Carry the text to the other device over a channel you trust. |
 | `key import [--from FILE] [--config P \| --dir D]` | Leaf KEY-1. Creates the key file of the place from an identity-key text made by `key export`, read from FILE or the standard input (one line when the input is a terminal), never from an argument; a positional operand is rejected with a fixed hint that names no key text. The directory is created when missing; an existing key file is never overwritten; a text that is not an identity key (an address-key text is a different kind and is refused), or whose checksum does not match, creates nothing. A text of the earlier version 1 (no kind byte) is refused as invalid; re-export the key from its file. |
 | `key public [--config P \| --dir D]` | Prints what `address` prints. |
@@ -115,6 +116,7 @@ Where the files are: `--config <path.ktav>` names the configuration file; identi
 |---|---|
 | `init <server-key> [--address ip:port] [--dir D] [--private]` | Client provisioning validates supplied key/address pins and writes them only when it creates `client.ktav`; an existing config is unchanged and is not re-pinned. Server provisioning ignores supplied pins. |
 | `address` | Prints this Client's `public_key=`, `peer_id=` and `ygg_ip=`. |
+| `address-key import <path> [--from FILE]` | Creates the address key file `<path>` (owner-only, never overwritten; a missing directory is created) from the text of the Server's `address-key export`, read from FILE or the standard input (one line when the input is a terminal), never from an argument. Any other text, an identity-key text included, creates nothing. Then name the file with `config set address_key_file <path>`, using an absolute path: a relative one is resolved against the working directory of the running Client, not against the configuration file; it opens an `encrypted` record only with a `network` object (not in a direct-only configuration). |
 | `key export [--out FILE] [--print-secret] [--config P \| --dir D]` | Leaf KEY-1. Writes the Client's key as one line of text (base58 of a version byte, an identity-key kind byte, the 32-byte seed and a four-byte checksum; a different kind from an address-key text, so the two are not interchangeable), to a new owner-only file (`--out`, never overwritten) and/or to the output (`--print-secret`). The text is the identity key itself: without one of the two flags the command refuses. Carry the text to the other device over a channel you trust. |
 | `key import [--from FILE] [--config P \| --dir D]` | Leaf KEY-1. Creates the key file of the place from an identity-key text made by `key export`, read from FILE or the standard input (one line when the input is a terminal), never from an argument; a positional operand is rejected with a fixed hint that names no key text. The directory is created when missing; an existing key file is never overwritten; a text that is not an identity key (an address-key text is a different kind and is refused), or whose checksum does not match, creates nothing. A text of the earlier version 1 (no kind byte) is refused as invalid; re-export the key from its file. |
 | `key public [--config P \| --dir D]` | Prints what `address` prints. |
@@ -188,7 +190,7 @@ Client route line — printed once when a dial establishes or adopts a link:
 shaar-client: route path=<P> candidates=record:<R>,hint:<H> resolve=<X> elapsed_ms=<MS>
 ```
 
-The listed lines are product observations: a Client route line describes the link established or adopted for that dial, not a path/policy selection for later traffic. A Server route line reports the path of a session that an endpoint accepted and handed to the Server's single ingress; it is emitted before role-level admission, so a session that the dispatcher then refuses still has its route line (followed by the rejection line) and the route line alone does not show that the session was admitted. A Server `session result=ok` reports the serving task's outcome, not success of every stream; handler bytes are not measured.
+The listed lines are product observations: a Client route line describes the link established or adopted for that dial, not a path/policy selection for later traffic. A composed Server route line reports the path of a session that passed the Server's single ingress; a refused session has no route line, only its bounded rejection line. The command-line direct-only Server likewise prints its route line only after its per-key session limit. A Server `session result=ok` reports the serving task's outcome, not success of every stream; handler bytes are not measured.
 
 ```text
 shaar-server: route path=<P>
@@ -245,6 +247,12 @@ shaar: ygg accept parked
 shaar: ygg accept completed
 shaar: rejected/failed session
 shaar: rejected/failed session: <fixed NetworkError display text>
+shaar: refused-session lines suppressed=<N>
+shaar: ygg accept parked lines suppressed=<N>
+shaar: control refused (<gate|capacity|read bound|malformed>)
+shaar: control stale
+shaar: control acceptance refused
+shaar: control refusal lines suppressed=<N>
 shaar: router mapping outcome=granted protocol=<pcp|nat-pmp|upnp> lifetime_s=<N>
 shaar: router mapping outcome=unavailable reason=<refused:<CODE>|silent|unsupported|io|no-gateway>
 shaar: pkarr read relay=<I> result=<TOKEN> ms=<MS>
@@ -268,6 +276,21 @@ Ingress rejections are reported by lines such as
 `shaar: ingress rejected a session outside the allowlist` and
 `shaar: ingress rejected a session over the live-session limit of its key`. The Ygg core `phase=` lines go to
 stderr directly.
+
+The refused-session lines of one SDK Server accept loop (`rejected/failed session`, `ingress rejected` and `ingress refused`)
+share one bound: at most 8 in a window of 10 seconds, which opens at the first refusal after the previous
+window ended. The rest are only counted, and `shaar: refused-session lines suppressed=<N>` reports the count
+when the window ends or the Server closes. The accept loop of the command-line direct-only Server has the same
+bound for its `rejected/failed session` lines. One `ingress` line is outside the bound: the refusal of a
+resumed hit session is printed directly, at most once per session, after which that session's task ends.
+
+Two more groups of lines have a bound of the same size, each of its own. The count of such a group is
+reported with its next line after the window, or when its owner closes, not by a timer:
+
+- the `control refused`, `control stale` and `control acceptance refused` lines, one bound per Server;
+  their count is reported as `shaar: control refusal lines suppressed=<N>`;
+- `shaar: ygg accept parked`, one bound per Yggdrasil endpoint; it is printed before the allowlist check,
+  and its count is reported as `shaar: ygg accept parked lines suppressed=<N>`.
 
 - A punch attempt names why it ended. The Client counts the candidate list it offered; in a server burst the count is the eligible candidate list received from the peer. A side can offer a usable bound address without a reflexive vote, so a count does not prove a public observation.
 - `punch ports` lists candidate ports offered by this side (`own`) and offered or answered by the peer (`peer`), comma separated and at most four per side, `-` for none; it never prints an address. These are offered candidate values, not observed source ports, and do not establish NAT source-port rewriting. The Client prints it when the Answer arrives, the Server when it answers an Offer. Mainline's port comparison refers to the DHT UDP socket, not the QUIC socket.

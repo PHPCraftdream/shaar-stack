@@ -276,7 +276,12 @@ impl Handover {
                 // Reported at once: the socket is detached first, and the drain of the endpoint
                 // (which waits for a peer that never answered) runs in the background, so a failed
                 // dial ends inside its window and not after it (leaf RESUME-2, CI run 46618568363).
-                endpoint.close_in_background();
+                // A dialer learns of a denial only from the close frame, so that one leaves first.
+                if error == NetworkError::AccessDenied {
+                    endpoint.close_after_flush();
+                } else {
+                    endpoint.close_in_background();
+                }
                 (Err(error), counts)
             }
         }
@@ -289,6 +294,44 @@ pub(crate) const HANDOVER_WINDOW: Duration = Duration::from_secs(15);
 /// session that nobody collects in time is closed, not kept.
 const DELIVERY_WINDOW: Duration = Duration::from_secs(5);
 
+/// Where a hit tells the dialing side that its peer denied the key; clones share it.
+#[derive(Clone)]
+pub(crate) struct HitDenial(tokio::sync::watch::Sender<bool>);
+
+impl Default for HitDenial {
+    fn default() -> Self {
+        Self(tokio::sync::watch::channel(false).0)
+    }
+}
+
+impl HitDenial {
+    fn report(&self) {
+        self.0.send_replace(true);
+    }
+
+    /// Whether a denial was reported since the last take.
+    pub(crate) fn take(&self) -> bool {
+        self.0.send_if_modified(std::mem::take)
+    }
+
+    /// Resolves while a reported denial is not taken.
+    /// cancel-safe: YES — it only watches.
+    pub(crate) async fn reported(&self) {
+        let _ = self.0.subscribe().wait_for(|denied| *denied).await;
+    }
+
+    /// The session if it is still open; one that the peer ended with its denial is reported.
+    pub(crate) fn usable(&self, session: Session) -> Option<Session> {
+        if session.is_open() {
+            return Some(session);
+        }
+        if session.is_denied() {
+            self.report();
+        }
+        None
+    }
+}
+
 /// The handover of a role together with the one-slot channel on which the sessions of its hits
 /// reach the role (the accept loop of the Server, the next dial of the Client).
 #[derive(Clone)]
@@ -296,6 +339,7 @@ pub(crate) struct HitSink {
     handover: Arc<Handover>,
     sessions: tokio::sync::mpsc::Sender<Session>,
     controls: Option<tokio::sync::mpsc::Sender<ControlConnection>>,
+    denial: Option<HitDenial>,
 }
 
 impl HitSink {
@@ -305,7 +349,14 @@ impl HitSink {
             handover: Arc::new(handover),
             sessions,
             controls: None,
+            denial: None,
         }
+    }
+
+    /// Also tells `denial` when the peer denies a hit that this side dials.
+    pub(crate) fn reporting(mut self, denial: HitDenial) -> Self {
+        self.denial = Some(denial);
+        self
     }
 
     /// The sink and the receiver that the role reads the sessions of its hits from.
@@ -316,6 +367,7 @@ impl HitSink {
                 handover: Arc::new(handover),
                 sessions,
                 controls: None,
+                denial: None,
             },
             receiver,
         )
@@ -336,6 +388,7 @@ impl HitSink {
                 handover: Arc::new(handover),
                 sessions,
                 controls: Some(controls),
+                denial: None,
             },
             session_receiver,
             control_receiver,
@@ -353,6 +406,7 @@ impl HitSink {
     ) -> bool {
         let started = tokio::time::Instant::now();
         let dir = direction_word(&direction);
+        let dials = matches!(direction, Direction::Dial(_));
         let (opened, counts) = self
             .handover
             .open_counted_accepted(socket, peer, direction, HANDOVER_WINDOW)
@@ -373,7 +427,16 @@ impl HitSink {
                 // Client sinks never accept control.
                 None => Err("undelivered"),
             },
-            Err(error) => Err(failure_token(&error)),
+            Err(error) => {
+                // An accepting side that fails this way has refused its dialer itself.
+                if dials
+                    && error == NetworkError::AccessDenied
+                    && let Some(denial) = &self.denial
+                {
+                    denial.report();
+                }
+                Err(failure_token(&error))
+            }
         };
         crate::network::observe::emit(outcome_line(outcome, started.elapsed(), counts, dir));
         outcome.is_ok()

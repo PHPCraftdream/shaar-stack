@@ -7,7 +7,7 @@ use shaar::{
     ShareCodeError,
 };
 
-use super::data::{HistoryError, StoreError};
+use super::data::{HistoryError, SaveError, StoreError};
 use crate::bridge::ErrorCode;
 use crate::core::share::PictureError;
 use crate::core::state::ModelError;
@@ -70,6 +70,16 @@ impl From<&PictureError> for ErrorCode {
             PictureError::SeveralCodes => Self::SeveralAddresses,
             PictureError::NotAnAddress(_) => Self::InvalidShareCode,
             PictureError::NotDrawn => Self::Internal,
+        }
+    }
+}
+
+impl From<SaveError> for ErrorCode {
+    fn from(error: SaveError) -> Self {
+        match error {
+            SaveError::Cancelled => Self::DialogCancelled,
+            SaveError::Unavailable => Self::Unsupported,
+            SaveError::Failed => Self::PictureNotSaved,
         }
     }
 }

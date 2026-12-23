@@ -490,3 +490,36 @@ async fn a_plain_clients_trial_is_still_answered() {
     tokio::task::yield_now().await;
     assert_eq!(answers.starts(), 2, "as before after ten minutes");
 }
+
+/// A denial that a trial reported after its dialer had gone does not deny the dialer that the
+/// claim builds next: the key may be allowed again by then.
+#[tokio::test]
+async fn a_rebuilt_lane_reads_no_denial_that_an_earlier_one_left() {
+    let (own, contact) = (identity(1), public(&identity(2)));
+    let trials = LaneTrials::new();
+    // The connect refuses a key that the handover does not admit, which the sink reports.
+    let other = Handover::new(
+        &own,
+        &[public(&identity(3))],
+        Limits::new(2).expect("two sessions fit"),
+        AdmissionSlots::of(2),
+    );
+    let sink = HitSink::over(other, trials.sender()).reporting(trials.denial());
+    let socket = UdpSocket::bind("127.0.0.1:0").await.expect("a socket");
+    let (_peer, address) = loopback().await;
+    let direction = HitDirection::Dial(contact);
+    assert!(!sink.deliver(socket, address, direction).await);
+    timeout(WAIT, trials.denial().reported())
+        .await
+        .expect("the denial is reported");
+    let book = TrialBook::default();
+    let allowed = members(&[*contact.as_bytes()]);
+    let dial = lane(
+        &book,
+        &allowed,
+        &AdmissionGate::new(),
+        trials,
+        instant_trial(),
+    );
+    assert!(!dial.denial().take());
+}

@@ -251,7 +251,7 @@ fn the_page_sends_exactly_the_fields_of_the_bridge_commands() {
             added.extend(assigned.filter(|field| is_name(field)));
         }
     }
-    assert_eq!(sent.len(), 24, "{sent:?}");
+    assert_eq!(sent.len(), 25, "{sent:?}");
     assert_eq!(groupings.len(), 3, "{groupings:?}");
     // The one field a script adds after the literal.
     assert_eq!(added, ["before"]);
@@ -284,6 +284,7 @@ fn the_page_handles_exactly_the_events_of_the_bridge() {
         "rotations",
         "share_code",
         "share_imported",
+        "share_picture_saved",
     ];
     assert_eq!(handled, BTreeSet::from(events));
     for name in events {
@@ -308,7 +309,7 @@ fn every_error_code_has_a_text() {
             .clone()
             .all(|code| ErrorCode::from_code(code).is_some())
     );
-    assert_eq!(codes.count(), 30, "one text for each code of the bridge");
+    assert_eq!(codes.count(), 31, "one text for each code of the bridge");
 }
 
 #[test]

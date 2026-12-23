@@ -160,10 +160,27 @@ pub trait Journal: Send + Sync + 'static {
     }
 }
 
-/// The user's choice of a picture file; the core never sees a path.
+/// Why a picture was not saved; names no path.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SaveError {
+    /// The user closed the dialog without a choice.
+    Cancelled,
+    /// There is no save dialog here.
+    Unavailable,
+    /// The dialog or the write failed.
+    Failed,
+}
+
+/// The user's choice of picture files; the core never sees a path.
 pub trait PicturePicker: Send + Sync + 'static {
     /// The chosen file, or `None` when the user closes the dialog.
     fn pick(&self) -> impl Future<Output = Option<Box<dyn Read + Send>>> + Send;
+
+    /// Writes `picture` where the user chooses; a picker without a save dialog refuses.
+    fn save(&self, picture: Vec<u8>) -> impl Future<Output = Result<(), SaveError>> + Send {
+        drop(picture);
+        std::future::ready(Err(SaveError::Unavailable))
+    }
 }
 
 /// The wall clock that stamps messages.

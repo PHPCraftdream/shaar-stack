@@ -14,7 +14,8 @@ use shaar::{
         provision::{Role, first_run_summary_lines, provision},
     },
     network::{
-        Allowlist, Endpoint, ForwardError, Limits, MAX_SESSIONS_PER_KEY, ServeReport, observe,
+        Allowlist, Endpoint, ForwardError, Limits, MAX_SESSIONS_PER_KEY, RefusalLines, ServeReport,
+        observe,
     },
 };
 use tokio::{
@@ -434,6 +435,7 @@ async fn run_configured_inner(
         },
         &mut sessions,
         || std::future::ready(()),
+        &mut RefusalLines::default(),
     )
     .await;
     drop(activation);
@@ -468,7 +470,8 @@ async fn shutdown_signal() -> std::io::Result<()> {
 }
 
 trait SessionSource: Send {
-    /// cancel-safe: NO — dropping an accept may reject the incoming attempt.
+    /// cancel-safe: YES — the accept loop drops this call whenever another arm wins and
+    /// calls it again, so a dropped call must lose no attempt.
     fn next_session(
         &mut self,
     ) -> impl std::future::Future<
@@ -521,6 +524,7 @@ where
         },
         sessions,
         after_serve,
+        &mut RefusalLines::default(),
     )
     .await
 }
@@ -533,6 +537,7 @@ async fn server_loop_with_options<F, G>(
     options: GateLoopOptions,
     sessions: &mut JoinSet<Result<ServeReport, ForwardError>>,
     after_serve: F,
+    refusals: &mut RefusalLines,
 ) -> Result<(), String>
 where
     F: Fn() -> G + Clone + Send + 'static,
@@ -566,12 +571,14 @@ where
                 Err(error) => break 'run Err(format!("session task failed: {error}")),
             }
         }
+        let due = refusals.deadline();
         tokio::select! {
             biased;
             signal = shutdown.as_mut() => match signal {
                 Ok(()) => break 'run Ok(()),
                 Err(error) => break 'run Err(format!("console signal handler failed: {error}")),
             },
+            () = RefusalLines::wait(due) => refusals.flush(),
             result = sessions.join_next(), if sessions.len() >= session_limit => {
                 match result {
                     Some(Ok(Ok(report))) => {
@@ -598,17 +605,17 @@ where
             accepted = endpoint.next_session(), if sessions.len() < session_limit => {
                 match accepted {
                     Ok(mut session) => {
-                        observe::emit(observe::server_route(observe::RoutePath::Native));
                         let peer = session.peer_id();
                         places.retain(|(_, task)| !task.is_finished());
                         let held = places.iter().filter(|(key, _)| *key == peer).count();
                         if held >= MAX_SESSIONS_PER_KEY {
-                            eprintln!(
+                            refusals.refused(&format!(
                                 "{program}: rejected/failed session: \
                                  over the live-session limit of its key"
-                            );
+                            ));
                             continue 'run;
                         }
+                        observe::emit(observe::server_route(observe::RoutePath::Native));
                         let mut stop = stop_receiver.clone();
                         let after_serve = after_serve.clone();
                         let budget = options.serving_budget.clone();
@@ -629,7 +636,9 @@ where
                         places.push((peer, task));
                     }
                     Err(shaar::network::NetworkError::Closed) => break 'run Err("SDK endpoint closed unexpectedly".into()),
-                    Err(error) => eprintln!("{program}: rejected/failed session: {error}"),
+                    Err(error) => {
+                        refusals.refused(&format!("{program}: rejected/failed session: {error}"));
+                    }
                 }
             }
         }

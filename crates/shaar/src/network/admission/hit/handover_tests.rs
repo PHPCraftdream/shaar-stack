@@ -428,27 +428,16 @@ async fn a_resume_of_a_key_that_is_not_allowed_is_refused_with_access_denied() {
             server.open(Direction::Accept, window),
         );
         assert_eq!(accepted.err(), Some("access-denied"));
-        // The handshake had completed on the dialer's side when the allowlist was checked, so its
-        // side holds a session. The accepting side closes its endpoint at once and the close
-        // detaches the socket first (a new endpoint may attach it), so the close frame with the
-        // access-denied code may not leave: the session ends with that code or by its idle timeout.
-        let session = dialed.unwrap();
-        let reason = tokio::time::timeout(Duration::from_secs(10), session.connection.closed())
-            .await
-            .expect("the denied session is closed");
-        assert!(
-            matches!(
-                reason,
-                iroh::endpoint::ConnectionError::TimedOut
-                    | iroh::endpoint::ConnectionError::ApplicationClosed(_)
-            ),
-            "{reason:?}"
-        );
-        if let iroh::endpoint::ConnectionError::ApplicationClosed(close) = &reason {
-            assert_eq!(
-                close.error_code,
-                iroh::endpoint::VarInt::from_u32(ACCESS_DENIED)
-            );
+        // The close frame with the access-denied code leaves before the socket is detached: the
+        // dialer reads it, in its connect or as the end of the session it already holds.
+        match dialed {
+            Ok(session) => {
+                let ended = tokio::time::timeout(Duration::from_secs(10), session.closed())
+                    .await
+                    .expect("the denied session is closed");
+                assert_eq!(ended, NetworkError::AccessDenied);
+            }
+            Err(token) => assert_eq!(token, "access-denied"),
         }
     })
     .await

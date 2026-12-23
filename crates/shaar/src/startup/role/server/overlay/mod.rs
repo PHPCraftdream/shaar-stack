@@ -69,8 +69,6 @@ use tokio::time::Instant;
 use crate::network::Session;
 use crate::path::{AdapterError, AdmissionSlots, BackupId, Bearer, OverlayAdapter};
 
-use super::dispatch::Rejection;
-
 use crate::network::observe::SinkContext;
 use crate::startup::facade::WorkLane;
 
@@ -230,7 +228,6 @@ pub(in crate::startup::role) async fn acceptor_task(
                         // any handler or target, exactly like an ingress
                         // refusal.
                         drop(bearer);
-                        crate::network::observe::emit_str(Rejection::NoProvenance.line());
                         if !send_or_stop(stop.clone(), &results,
                             AcceptorMessage::Refused(id)).await
                         {

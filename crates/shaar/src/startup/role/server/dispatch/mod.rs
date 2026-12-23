@@ -28,7 +28,7 @@ pub(in crate::startup) mod serve;
 mod dispatch_tests;
 
 use crate::identity::Identity;
-use crate::network::{Allowlist, Session, StreamGate};
+use crate::network::{Allowlist, RefusalLines, Session, StreamGate};
 use crate::startup::facade::ServerBudget;
 use ingress::Ingress;
 pub(in crate::startup) use ingress::{AdmissionGate, AdmittedSession, Rejection};
@@ -117,16 +117,36 @@ pub(in crate::startup) fn admit_or_reject(
     dispatcher: &Dispatcher,
     session: Session,
 ) -> Option<AdmittedSession> {
+    admit_or_line(dispatcher, session)
+        .map_err(crate::network::observe::emit_str)
+        .ok()
+}
+
+/// [`admit_or_reject`] for an accept loop: the rejection's line goes through the loop's bound.
+pub(in crate::startup) fn admit_bounded(
+    dispatcher: &Dispatcher,
+    session: Session,
+    refusals: &mut RefusalLines,
+) -> Option<AdmittedSession> {
+    admit_or_line(dispatcher, session)
+        .map_err(|line| refusals.refused(line))
+        .ok()
+}
+
+/// The terminal reject without the print: a refusal yields its operator line.
+fn admit_or_line(
+    dispatcher: &Dispatcher,
+    session: Session,
+) -> Result<AdmittedSession, &'static str> {
     match dispatcher.admit(session) {
-        Ok(admitted) => Some(admitted),
+        Ok(admitted) => Ok(admitted),
         Err((session, rejection)) => {
             if matches!(rejection, Rejection::Paused | Rejection::NotAllowlisted) {
                 session.deny();
             } else {
                 session.refuse();
             }
-            crate::network::observe::emit_str(rejection.line());
-            None
+            Err(rejection.line())
         }
     }
 }

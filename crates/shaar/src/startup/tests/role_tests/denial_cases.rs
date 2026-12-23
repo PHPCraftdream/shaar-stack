@@ -26,16 +26,19 @@ use super::fixtures::{
 };
 
 // Unique seeds: server 0x57, allowed client 0x58, denied client 0x59,
-// independent transit 0x5A.
+// independent transit 0x5A, Yggdrasil-only denied client 0xED.
 const CASE_FIVE_SERVICE: u8 = 0x57;
 const CASE_FIVE_ALLOWED: u8 = 0x58;
 const CASE_FIVE_DENIED: u8 = 0x59;
 const CASE_FIVE_TRANSIT: u8 = 0x5A;
+const CASE_FIVE_DENIED_YGG: u8 = 0xED;
 const DENIAL_BUDGET: Duration = Duration::from_secs(90);
+// The Yggdrasil-only refusal spends every attempt of its role before the positive control.
+const CASE_BUDGET: Duration = Duration::from_secs(180);
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn disallowed_key_causes_zero_target_connections_and_allowed_key_succeeds() {
-    tokio::time::timeout(DENIAL_BUDGET, async {
+    tokio::time::timeout(CASE_BUDGET, async {
         let mut service_peer = LoopbackPeer::bind().await;
         let mut denied_peer = LoopbackPeer::bind().await;
         let fixture = RelayFixture::start().await;
@@ -118,10 +121,7 @@ async fn disallowed_key_causes_zero_target_connections_and_allowed_key_succeeds(
         let server_bridge = server_role
             .ygg_bridge_for_tests()
             .expect("started server retains its Ygg bridge");
-        let (queued_before_denial, dropped_before_denial) = (
-            server_bridge.queued_datagrams(),
-            server_bridge.dropped_datagrams(),
-        );
+        let queued_before_denial = server_bridge.queued_datagrams();
         assert_eq!(queued_before_denial, 0, "no carrier traffic precedes denial");
 
         // Keep one server run waiter live across both client phases. Its actual
@@ -206,12 +206,6 @@ async fn disallowed_key_causes_zero_target_connections_and_allowed_key_succeeds(
             .await
             .expect("denied client's PUT is ACKed");
 
-            // Retain the denied client's lifetime sender observation before run;
-            // the same server's dropped-envelope counter below independently
-            // confirms the unauthorized carrier attempt reached its registry.
-            let denied_bridge = denied_role
-                .ygg_bridge_for_tests()
-                .expect("started denied client retains its bridge");
             {
                 let mut denied_shutdown = std::pin::pin!(async move {
                     let _ = denied_stop_rx.await;
@@ -250,8 +244,8 @@ async fn disallowed_key_causes_zero_target_connections_and_allowed_key_succeeds(
                 .await
                 .expect("denied role completes within budget");
                 assert!(
-                    matches!(denied_result, Err(StartupError::Exhausted)),
-                    "denial preserves truthful attempt exhaustion: {denied_result:?}"
+                    matches!(denied_result, Err(StartupError::AccessDenied)),
+                    "the denial ends the role: {denied_result:?}"
                 );
                 assert_eq!(echo.count(), 0, "denied key never reaches fixed target");
             }
@@ -269,12 +263,8 @@ async fn disallowed_key_causes_zero_target_connections_and_allowed_key_succeeds(
             .await
             .expect("denied joined shutdown completes");
             assert!(
-                matches!(denied_close, Err(StartupError::Exhausted)),
-                "denied joined shutdown returns the retained typed exhaustion error"
-            );
-            assert!(
-                denied_bridge.carrier_submitted_datagrams() > 0,
-                "denied client invoked carrier sends before terminal Exhausted"
+                matches!(denied_close, Err(StartupError::AccessDenied)),
+                "denied joined shutdown returns the retained typed denial"
             );
             assert!(
                 server_log
@@ -283,18 +273,110 @@ async fn disallowed_key_causes_zero_target_connections_and_allowed_key_succeeds(
                 "server recorded real typed native AdmissionDenied: {:?}",
                 server_log.snapshot()
             );
-            let dropped_after_denial = server_bridge.dropped_datagrams();
-            assert!(
-                dropped_after_denial > dropped_before_denial,
-                "unauthorized valid carrier envelopes were rejected by the same server registry: \
-                 before={dropped_before_denial} after={dropped_after_denial}"
-            );
             assert_eq!(
                 server_bridge.queued_datagrams(),
                 queued_before_denial,
                 "denied carrier envelopes were not delivered"
             );
             assert_eq!(echo.count(), 0, "zero target connections through denied shutdown");
+
+            // A second denied key whose service record is never served: only Yggdrasil
+            // reaches the Server, which drops its envelopes unanswered.
+            let mut ygg_peer = LoopbackPeer::bind().await;
+            let ygg_config: ClientConfig = client_role_config(
+                &server_key_hex,
+                bootstrap_v4(&ygg_peer),
+                &relay_id,
+                dead_relay_address(),
+                &transit_uri,
+                "standby",
+                None,
+            );
+            let (ygg_log, _unused_ygg_log) = role_logs();
+            let mut ygg_role = ClientRole::with_events(
+                ygg_config,
+                &identity(CASE_FIVE_DENIED_YGG),
+                Limits::new(4).expect("fixture limits"),
+                tuned_policy(),
+                ygg_log,
+            )
+            .expect("Yggdrasil-only denied role builds");
+            let (ygg_started, captured_ygg_put) = {
+                let mut capture = Box::pin(ygg_peer.capture_put_record());
+                let mut start = Box::pin(ygg_role.start());
+                let (mut started, mut captured) = (None, None);
+                tokio::time::timeout(DENIAL_BUDGET, async {
+                    while started.is_none() || captured.is_none() {
+                        tokio::select! {
+                            result = &mut start, if started.is_none() => started = Some(result),
+                            put = capture.as_mut(), if captured.is_none() => captured = Some(put),
+                            result = &mut server_run => panic!("server ended during Ygg-only startup: {result:?}"),
+                        }
+                    }
+                })
+                .await
+                .expect("Ygg-only start and its PUT capture complete");
+                (
+                    started.expect("Ygg-only start completes"),
+                    captured.expect("Ygg-only client's PUT is captured"),
+                )
+            };
+            ygg_started.expect("Ygg-only denied role starts");
+            let (source, transaction, _signed, _item) = captured_ygg_put;
+            tokio::time::timeout(DENIAL_BUDGET, async {
+                tokio::select! {
+                    _ = ygg_peer.acknowledge(source, &transaction) => {}
+                    result = &mut server_run => panic!("server ended during Ygg-only PUT ACK: {result:?}"),
+                }
+            })
+            .await
+            .expect("Ygg-only client's PUT is ACKed");
+            let ygg_bridge = ygg_role
+                .ygg_bridge_for_tests()
+                .expect("started Ygg-only client retains its bridge");
+            let dropped_before = server_bridge.dropped_datagrams();
+            let (_ygg_stop, ygg_stop_rx) = tokio::sync::oneshot::channel::<()>();
+            {
+                let mut ygg_shutdown = std::pin::pin!(async move {
+                    let _ = ygg_stop_rx.await;
+                });
+                let mut ygg_run = Box::pin(ygg_role.run(&mut ygg_shutdown));
+                let ygg_result = tokio::time::timeout(DENIAL_BUDGET, async {
+                    tokio::select! {
+                        result = &mut server_run => panic!("server ended during Ygg-only refusal: {result:?}"),
+                        result = &mut ygg_run => result,
+                    }
+                })
+                .await
+                .expect("Ygg-only denied role completes within budget");
+                assert!(
+                    matches!(ygg_result, Err(StartupError::Exhausted)),
+                    "an unanswered refusal is attempt exhaustion: {ygg_result:?}"
+                );
+            }
+            tokio::time::timeout(DENIAL_BUDGET, async {
+                tokio::select! {
+                    result = ygg_role.shutdown() => result,
+                    result = &mut server_run => panic!("server ended during Ygg-only shutdown: {result:?}"),
+                }
+            })
+            .await
+            .expect("Ygg-only joined shutdown completes")
+            .expect_err("Ygg-only shutdown keeps the exhaustion error");
+            assert!(
+                ygg_bridge.carrier_submitted_datagrams() > 0,
+                "Ygg-only client invoked carrier sends"
+            );
+            assert!(
+                server_bridge.dropped_datagrams() > dropped_before,
+                "unauthorized carrier envelopes were rejected by the server registry"
+            );
+            assert_eq!(
+                server_bridge.queued_datagrams(),
+                queued_before_denial,
+                "denied carrier envelopes were not delivered"
+            );
+            assert_eq!(echo.count(), 0, "zero target connections for the Ygg-only key");
 
             // Allowed positive control has its own live bootstrap for PUT ACK,
             // but no service record responder; dead relay prevents native rescue.
@@ -494,6 +576,7 @@ async fn disallowed_key_causes_zero_target_connections_and_allowed_key_succeeds(
         probe_claim_free(CASE_FIVE_ALLOWED, "allowed identity claim released").await;
         probe_claim_free(CASE_FIVE_DENIED, "denied identity claim released").await;
         probe_claim_free(CASE_FIVE_TRANSIT, "transit identity claim released").await;
+        probe_claim_free(CASE_FIVE_DENIED_YGG, "Ygg-only identity claim released").await;
     })
     .await
     .expect("case 5 completes within its denial budget");

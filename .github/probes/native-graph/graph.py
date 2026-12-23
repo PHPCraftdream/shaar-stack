@@ -535,11 +535,14 @@ def audit_consumer_lock(product_bytes: bytes, consumer_bytes: bytes, *, projecti
         old_edges = lock_edges(identity, old_text - new_text, product_names)
         new_edges = lock_edges(identity, new_text - old_text, consumer_names)
         if not new_edges.keys() <= old_edges.keys():
-            raise ValueError(f"consumer lock adds dependency edges: {identity}")
+            raise ValueError(f"consumer lock adds dependency edges: {identity} -> {sorted(new_edges.keys() - old_edges.keys())}")
         for target in sorted(old_edges.keys() - new_edges.keys()):
             if projection_context is None:
                 raise ValueError(f"removed direct edge requires projection evidence: {identity}: {old_edges[target]}")
-            proven_edges.append(_prove_dev_projection(identity, target, projection_context, target_retained=target not in missing))
+            try:
+                proven_edges.append(_prove_dev_projection(identity, target, projection_context, target_retained=target not in missing))
+            except ValueError as error:
+                raise ValueError(f"{error}: {identity} -> {target}") from error
     return {"consumer_only": sorted(additions), "removed_projection_packages": sorted(missing),
             "proven_projection_edges": proven_edges,
             "metadata_sha256": projection_context.get("metadata_sha256", {}) if projection_context is not None else {}}

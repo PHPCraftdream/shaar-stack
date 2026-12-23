@@ -1,4 +1,4 @@
-//! Subcommands of `shaar-client`: init, address, connect, config and key.
+//! Subcommands of `shaar-client`: init, address, address-key, connect, config and key.
 //!
 //! The legacy invocations (`shaar-client`, `shaar-client <server-key> [address]`,
 //! `shaar-client --config <path>`) are parsed by the package library entry and stay
@@ -24,7 +24,7 @@ mod key;
 use key::KeyCommand;
 
 /// First arguments that select this module instead of the legacy parser.
-const SUBCOMMANDS: [&str; 5] = ["init", "address", "connect", "config", "key"];
+const SUBCOMMANDS: [&str; 6] = ["init", "address", "address-key", "connect", "config", "key"];
 
 /// A valid public key that lets the path of a file be read before `server` is set.
 const PLACEHOLDER_SERVER: &str = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
@@ -57,6 +57,11 @@ pub(crate) enum Invocation {
         private: bool,
     },
     Address(Place),
+    /// `address-key import`: the address key file from the Server's text.
+    AddressKeyImport {
+        path: PathBuf,
+        from: Option<PathBuf>,
+    },
     Connect(Place),
     Config {
         place: Place,
@@ -142,6 +147,12 @@ pub(crate) fn command_named(program: &'static str) -> Command {
             Command::new("address").about("Print this Client's key for the Server's allowlist"),
             false,
         ))
+        .subcommand(
+            Command::new("address-key")
+                .about("Manage the key that opens a sealed published address")
+                .subcommand_required(true)
+                .subcommand(key::address_import_command()),
+        )
         .subcommand(place_args(
             Command::new("connect").about("Connect and forward the local port to the Server"),
             false,
@@ -234,6 +245,16 @@ pub(crate) fn parse_named(
             }
         }
         "address" => Invocation::Address(place_of(sub)),
+        "address-key" => {
+            let (_, import) = sub.subcommand().expect("a subcommand is required");
+            Invocation::AddressKeyImport {
+                path: import
+                    .get_one::<PathBuf>("path")
+                    .cloned()
+                    .expect("path is required"),
+                from: import.get_one::<PathBuf>("from").cloned(),
+            }
+        }
         "connect" => Invocation::Connect(place_of(sub)),
         "key" => match key::parse(sub) {
             KeyCommand::Public => Invocation::Address(place_of(sub)),
@@ -320,6 +341,7 @@ pub(crate) async fn execute(
         Invocation::Config { place, action } => {
             config_command(Role::Client, &config_path(&place)?, action).await
         }
+        Invocation::AddressKeyImport { path, from } => key::import_address(&path, from).await,
         Invocation::Key { place, command } => key::run(&key_file(&place).await?, command).await,
         Invocation::Connect(_) => Err("connect is not an administration command".to_owned()),
     }

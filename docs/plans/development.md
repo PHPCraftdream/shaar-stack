@@ -253,11 +253,17 @@ of the review above:
    targets with `--keep-going`, all packages of a train in one call.
 2. **Formatting does not wait for the lint tree.** `rustfmt` of the CI toolchain runs directly on the
    changed files of a branch, before each commit.
-3. **A red CI round runs every batch and every target** and then fails, so it names all failing cases.
-4. **Review before the first push.** A leaf goes write, commit, independent review and the engineer's
-   reading at the same time, repair, and only then into a train.
+3. **A red CI round runs every batch and every target** and then fails, so it names all failing cases. The
+   same holds between the steps of the job: on 2026-12-23 the full run 51275925757 stopped on Windows after
+   10 minutes at one step and left every later step, `cargo test` included, without a verdict. A step that
+   does not need the result of a failed one still runs.
+4. **Compiler first, reader second, push last.** A leaf goes write, commit, lint, independent review and the
+   engineer's reading, repair, and only then into a train. On 2026-12-23 the lint found an error that two
+   readers had called absent, so a reader is asked about behaviour, and about compilation only for code
+   that the lint cannot reach.
 5. **A train, not a queue.** At most two trains are open: one in CI and one that collects finished leaves.
-   A leaf is not linted or pushed alone. New write lanes start only while fewer than six written leaves
+   A leaf is not pushed alone. It is linted alone, because a warm pass took 1 to 9 minutes on 2026-12-23,
+   and once more together with its train. New write lanes start only while fewer than six written leaves
    wait for their first compiler; until then lanes review or design.
 6. **CI time is work time for the goals.** While a train is in CI, the machine is free for the builds and
    the preparation that goals 1 and 2 of the north star need.
@@ -286,6 +292,14 @@ of the review above:
     source, series summary), all found with the phone already connected.
 14. **Decisions live in the repository, not in a task.** Before a task is rewritten or deleted, the
     decisions, limits and gaps in its text go to a document or to another task.
+
+15. **The messenger is linted without its web view.** The sources of `wry` and `tao` are not on the
+    development machine. In a scratch copy the manifest loses the two dependencies, `window/shell.rs` is
+    removed and `main.rs` is emptied; everything else of the application and the dialog FFI are then
+    linted. Only `window/shell.rs` and `main.rs` meet their first compiler in CI.
+16. **A finding of a reader is checked in the code before it is repaired.** On 2026-12-23 one finding about
+    the identity file of a Server started without `--config` was wrong, and an independent check saved a
+    needless change.
 
 ### 6.4. Bounded delivery commitment after the second process review
 

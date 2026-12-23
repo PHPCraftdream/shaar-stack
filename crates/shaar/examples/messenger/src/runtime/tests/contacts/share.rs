@@ -16,7 +16,7 @@ use super::super::{App, TestJournal, TestKeys, lock, settle, within};
 use super::{app_on, code, contacts_body, fingerprint_of, page_address, peer, refused, saved};
 use crate::bridge::{Action, ErrorCode, Event, EventBody, ShareCodeView, ShareImportedView};
 use crate::core::share::to_picture;
-use crate::runtime::data::PicturePicker;
+use crate::runtime::data::{PicturePicker, SaveError};
 
 /// What the next dialog ends with; with none left the user closes it.
 enum Choice {
@@ -58,6 +58,10 @@ struct TestPicker {
     /// Dialogs stay open while this is false.
     open: watch::Sender<bool>,
     picks: AtomicUsize,
+    /// What the next save dialogs end with; with none left the user closes it.
+    save_ends: Mutex<VecDeque<Result<(), SaveError>>>,
+    /// The pictures handed to a save dialog.
+    saves: Mutex<Vec<Vec<u8>>>,
 }
 
 impl Default for TestPicker {
@@ -66,6 +70,8 @@ impl Default for TestPicker {
             choices: Mutex::default(),
             open: watch::Sender::new(true),
             picks: AtomicUsize::new(0),
+            save_ends: Mutex::default(),
+            saves: Mutex::default(),
         }
     }
 }
@@ -77,6 +83,15 @@ impl TestPicker {
 }
 
 impl PicturePicker for Arc<TestPicker> {
+    async fn save(&self, picture: Vec<u8>) -> Result<(), SaveError> {
+        lock(&self.saves).push(picture);
+        let mut open = self.open.subscribe();
+        let opened = open.wait_for(|open| *open).await.map(drop);
+        opened.map_err(|_| SaveError::Failed)?;
+        let end = lock(&self.save_ends).pop_front();
+        end.unwrap_or(Err(SaveError::Cancelled))
+    }
+
     async fn pick(&self) -> Option<Box<dyn Read + Send>> {
         self.picks.fetch_add(1, SeqCst);
         let mut open = self.open.subscribe();
@@ -270,6 +285,63 @@ async fn a_picker_that_panics_fails_its_command_and_stays_usable() {
     picker.choose(Choice::File(file));
     let (request, events) = app.ask(Action::SharePickPicture).await;
     assert_eq!(events, [Event::answer(request, imported(peer(1)))]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_saved_picture_is_the_displayed_one_and_gives_its_key_back() {
+    let (mut app, picker, own) = app_with_picker().await;
+    let revision = app.journal.revision();
+    lock(&picker.save_ends).push_back(Ok(()));
+    let save = |id| Action::ShareSavePicture {
+        address_id: page_address(id),
+    };
+    let (request, events) = app.ask(save(2)).await;
+    let body = EventBody::SharePictureSaved(page_address(2));
+    assert_eq!(events, [Event::answer(request, body)]);
+    let file = lock(&picker.saves).pop().expect("a saved picture");
+    assert_eq!(app.handle.qr_png("qr/2.png"), Some(file.clone()));
+
+    picker.choose(Choice::File(file));
+    let (request, events) = app.ask(Action::SharePickPicture).await;
+    assert_eq!(events, [Event::answer(request, imported(own[1]))]);
+    assert_eq!(app.journal.revision(), revision);
+}
+
+#[tokio::test(start_paused = true)]
+async fn every_refused_save_has_its_code() {
+    let (mut app, picker, _) = app_with_picker().await;
+    let save = |id| Action::ShareSavePicture {
+        address_id: page_address(id),
+    };
+    let cases = [
+        (SaveError::Cancelled, ErrorCode::DialogCancelled),
+        (SaveError::Unavailable, ErrorCode::Unsupported),
+        (SaveError::Failed, ErrorCode::PictureNotSaved),
+    ];
+    for (end, code) in cases {
+        lock(&picker.save_ends).push_back(Err(end));
+        let (request, events) = app.ask(save(1)).await;
+        assert_eq!(events, [refused(request, code)]);
+    }
+    // No dialog opens for an address that is not there.
+    let (request, events) = app.ask(save(9)).await;
+    assert_eq!(events, [refused(request, ErrorCode::UnknownAddress)]);
+    assert_eq!(lock(&picker.saves).len(), cases.len());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_save_dialog_is_the_one_dialog_and_shutdown_ends_its_wait() {
+    let (mut app, picker, _) = app_with_picker().await;
+    picker.open.send_replace(false);
+    app.send(Action::ShareSavePicture {
+        address_id: page_address(1),
+    });
+    settle().await;
+    let (second, events) = app.ask(Action::SharePickPicture).await;
+    assert_eq!(events, [refused(second, ErrorCode::LimitExceeded)]);
+    assert_eq!(picker.picks.load(SeqCst), 0);
+    within(app.handle.shutdown()).await;
+    assert_eq!(Arc::strong_count(&picker), 1);
 }
 
 /// The clock runs: a paused one does not move while a blocking read is in flight.

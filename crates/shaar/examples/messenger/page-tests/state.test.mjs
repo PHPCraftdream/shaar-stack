@@ -108,6 +108,14 @@ test('a cancelled dialog is silent, another error raises the notice', () => {
   assert.deepEqual(state.getState().notice, { code: 'internal' });
 });
 
+test('a save dialog has no time limit', async () => {
+  const saving = outcome(bridge.request({ cmd: 'share_save_picture', address_id: 'a1' }));
+  const asked = lastSent('share_save_picture');
+  advance(60000);
+  await answer(asked, { type: 'share_picture_saved', address_id: 'a1' });
+  assert.equal(saving.state, 'resolved');
+});
+
 test('the answer to a picture choice is kept after more than 15 s', async () => {
   const picture = outcome(bridge.request({ cmd: 'share_pick_picture' }));
   const asked = lastSent('share_pick_picture');

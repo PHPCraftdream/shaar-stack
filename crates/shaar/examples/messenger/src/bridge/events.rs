@@ -50,6 +50,8 @@ pub enum EventBody {
     ShareCode(ShareCodeView),
     /// The validated result of a share code import.
     ShareImported(ShareImportedView),
+    /// The picture of one address is written where the user chose.
+    SharePictureSaved(AddressId),
     /// A typed error with a stable code and no internals.
     Error(ErrorCode),
     /// A typed error about one contact, on the wire an `error` that names it.
@@ -148,6 +150,10 @@ impl Serialize for Event {
                 map.serialize_entry("type", "share_imported")?;
                 map.serialize_entry("code", &view.code)?;
                 map.serialize_entry("fingerprint", &view.fingerprint)?;
+            }
+            EventBody::SharePictureSaved(address_id) => {
+                map.serialize_entry("type", "share_picture_saved")?;
+                map.serialize_entry("address_id", address_id)?;
             }
             EventBody::Error(code) => {
                 map.serialize_entry("type", "error")?;
@@ -267,6 +273,11 @@ pub(crate) fn event_from_wire(value: WireValue) -> Result<Event, ErrorCode> {
             let code = ShareCodeText::from_string(fields.take_string("code")?)?;
             let fingerprint = Fingerprint::from_string(fields.take_string("fingerprint")?)?;
             EventBody::ShareImported(ShareImportedView { code, fingerprint })
+        }
+        "share_picture_saved" => {
+            fields.deny_unknown(&["address_id"])?;
+            let address_id = AddressId::from_string(fields.take_string("address_id")?)?;
+            EventBody::SharePictureSaved(address_id)
         }
         "error" => {
             fields.deny_unknown(&["code", "contact_id"])?;
@@ -512,6 +523,7 @@ pub(crate) fn validate_event(event: &Event) -> Result<(), ErrorCode> {
         | EventBody::MessageState(_)
         | EventBody::ShareCode(_)
         | EventBody::ShareImported(_)
+        | EventBody::SharePictureSaved(_)
         | EventBody::Error(_)
         | EventBody::ContactError { .. } => {}
     }
