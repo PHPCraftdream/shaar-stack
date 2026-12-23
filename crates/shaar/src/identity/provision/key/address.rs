@@ -57,10 +57,12 @@ pub async fn export_address_key(
     if let Some(out) = out {
         let path = out.to_path_buf();
         let bytes = text.clone();
-        tokio::task::spawn_blocking(move || store::create_private_new_blocking(&path, &bytes))
-            .await
-            .map_err(|error| format!("output file: {error}"))?
-            .map_err(|error| format!("output file: {}", describe(&error, "the output file")))?;
+        tokio::task::spawn_blocking(move || {
+            store::create_private_new_blocking(&path, bytes.as_bytes())
+        })
+        .await
+        .map_err(|error| format!("output file: {error}"))?
+        .map_err(|error| format!("output file: {}", describe(&error, "the output file")))?;
         lines.push(format!("written: {}", out.display()));
     }
     if print_secret {
