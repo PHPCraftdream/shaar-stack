@@ -80,6 +80,7 @@ class PatchedCodecProjectionTests(unittest.TestCase):
 
     def test_exact_patched_codec_edge_has_full_source_and_root_provenance(self):
         proof = self.check_case()
+        self.assertEqual(proof["ground"], "dev-only")
         self.assertEqual(proof["archive_sha256"], "a70dfc7b7438b99896e7f8992363ab8e2c4ba26aa5ec675d32d1c3c2c33d413e")
         self.assertEqual(proof["alias"], "serde_bencode")
         self.assertEqual(proof["target_conditions"], [""])
@@ -190,3 +191,93 @@ class PreparedNoqProjectionTests(unittest.TestCase):
         with self.assertRaises(ValueError) as raised:
             self.check_case("duplicate_dev_edge")
         self.assertEqual(str(raised.exception), "product projection edge is not exclusively dev")
+
+
+def _lock(packages):
+    lines = ["version = 4"]
+    for name, version, dependencies in packages:
+        lines += ["[[package]]", f'name = "{name}"', f'version = "{version}"']
+        if name not in ("shaar", "native-graph-normal-consumer"):
+            lines.append(f'source = "{graph.REGISTRY}"')
+        lines.append(f"dependencies = {json.dumps(dependencies)}")
+    return "\n".join(lines).encode()
+
+
+class FeatureGatedProjectionTests(unittest.TestCase):
+    """A loader whose optional helper is on only in the product, plus a re-spelled edge."""
+
+    def audit(self, mutate=None):
+        def package(name, dependencies=(), features=None):
+            return {"id": name, "name": name, "version": "1.0.0", "source": graph.REGISTRY,
+                    "manifest_path": f"/fixture/{name}/Cargo.toml",
+                    "dependencies": list(dependencies), "features": features or {}}
+
+        declaration = {"name": "helper", "rename": None, "kind": None, "optional": True,
+                       "source": graph.REGISTRY}
+        features = {"default": ["derive"], "derive": ["helper"], "helper": ["dep:helper"],
+                    "weak": ["helper?/std"]}
+        product = {"packages": [package("loader", [declaration], features), package("helper")],
+                   "resolve": {"nodes": [
+                       {"id": "loader", "features": ["default", "derive", "helper"],
+                        "deps": [{"name": "helper", "pkg": "helper",
+                                  "dep_kinds": [{"kind": None, "target": None}]}]},
+                       {"id": "helper", "features": [], "deps": []}]}}
+        consumer = {"packages": [copy.deepcopy(product["packages"][0])],
+                    "resolve": {"nodes": [{"id": "loader", "features": [], "deps": []}]}}
+        product_lock = [("shaar", "0.1.0", ["loader", "asn"]),
+                        ("loader", "1.0.0", ["helper"]), ("helper", "1.0.0", []),
+                        ("asn", "1.0.0", ["bits 0.9.1"]), ("bits", "0.9.1", []), ("bits", "0.10.2", [])]
+        consumer_lock = [("native-graph-normal-consumer", "0.0.0", ["shaar"]),
+                         ("shaar", "0.1.0", ["loader", "asn"]), ("loader", "1.0.0", []),
+                         ("asn", "1.0.0", ["bits"]), ("bits", "0.9.1", [])]
+        if mutate:
+            mutate({"declaration": declaration, "features": features,
+                    "product": product["resolve"]["nodes"][0], "consumer": consumer["resolve"]["nodes"][0],
+                    "packages": consumer["packages"], "nodes": consumer["resolve"]["nodes"], "helper": product["packages"][1],
+                    "product_lock": product_lock, "consumer_lock": consumer_lock})
+        return graph.audit_consumer_lock(_lock(product_lock), _lock(consumer_lock),
+                                         projection_context={"product": product, "consumer": consumer})
+
+    def test_optional_edge_and_respelled_edge_are_accepted_with_their_ground(self):
+        cases = {
+            "implicit": (None, ["default", "derive", "helper"]),
+            "explicit": (lambda case: (case["features"].update(derive=["dep:helper"]),
+                                       case["product"].update(features=["derive"])), ["derive"]),
+            "strong": (lambda case: (case["features"].update(derive=["helper/std"]),
+                                     case["product"].update(features=["derive"])), ["derive"]),
+        }
+        for label, (mutate, activators) in cases.items():
+            with self.subTest(label):
+                edges = self.audit(mutate)["proven_projection_edges"]
+                self.assertEqual(len(edges), 1)
+                self.assertEqual(edges[0]["ground"], "feature-gated")
+                self.assertEqual(edges[0]["target"], ["helper", "1.0.0", graph.REGISTRY])
+                self.assertEqual(edges[0]["product_only_activators"], activators)
+
+    def test_feature_gated_refusals(self):
+        def retain(case):
+            case["packages"].append(case["helper"])
+            case["nodes"].append({"id": "helper", "deps": []})
+            case["consumer_lock"].append(("helper", "1.0.0", []))
+            case["consumer"]["deps"] = [{"name": "helper", "pkg": "helper"}]
+
+        cases = {
+            "not optional": (lambda case: case["declaration"].update(optional=False),
+                             "not exclusively dev"),
+            "active in consumer": (lambda case: case["consumer"].update(features=["derive"]),
+                                   "consumer features activate"),
+            "consumer edge": (retain, "retains an edge"),
+            "no product-only activator": (lambda case: case["product"].update(features=[]),
+                                          "no product-only feature"),
+            "weak reference only": (lambda case: case["product"].update(features=["weak"]),
+                                    "no product-only feature"),
+            "added edge": (lambda case: case["consumer_lock"].__setitem__(4, ("bits", "0.9.1", ["loader"])),
+                           "adds dependency edges"),
+            "ambiguous edge": (lambda case: case["product_lock"].__setitem__(3, ("asn", "1.0.0", ["bits"])),
+                               "not uniquely identified"),
+            "unresolvable edge": (lambda case: case["consumer_lock"].__setitem__(3, ("asn", "1.0.0", ["bits 9.0.0"])),
+                                  "not uniquely identified"),
+        }
+        for label, (mutate, message) in cases.items():
+            with self.subTest(label), self.assertRaisesRegex(ValueError, message):
+                self.audit(mutate)

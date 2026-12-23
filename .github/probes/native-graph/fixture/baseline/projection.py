@@ -84,8 +84,62 @@ def _root_patch(context, root: Path) -> dict:
     return tomllib.loads(path.read_text(encoding="utf-8")).get("patch", {}).get("crates-io", {})
 
 
+def _activated(features: dict, enabled) -> set:
+    """Dependency aliases that the enabled features switch on through the feature map."""
+    pending, seen, active = list(enabled), set(), set()
+    while pending:
+        item = pending.pop()
+        if item in seen:
+            continue
+        seen.add(item)
+        if item.startswith("dep:"):
+            active.add(item[4:])
+        elif "/" in item:
+            alias = item.split("/", 1)[0]
+            # A weak "alias?/feature" entry never switches the dependency on.
+            if not alias.endswith("?"):
+                active.add(alias)
+                if features.get(alias) == ["dep:" + alias]:
+                    pending.append(alias)
+        else:
+            pending.extend(features.get(item, ()))
+    return active
+
+
+def _prove_feature_gated(owner, target, owner_node, consumer_node, consumer) -> dict:
+    """Prove a removed non-dev edge is optional and switched on only in the product."""
+    declarations = [dep for dep in owner.get("dependencies", [])
+                    if dep.get("name") == target["name"] and dep.get("source") == target.get("source")
+                    and dep.get("kind") != "dev"]
+    if not declarations or any(dep.get("optional") is not True for dep in declarations):
+        raise ValueError("product projection edge is not exclusively dev")
+    aliases = {dep.get("rename") or dep["name"] for dep in declarations}
+    if len(aliases) != 1:
+        raise ValueError("projection dependency alias is ambiguous")
+    alias = next(iter(aliases))
+    identity = (target.get("name"), target.get("version"), target.get("source"))
+    consumer_packages = {pkg["id"]: pkg for pkg in consumer.get("packages", [])}
+    for dep in consumer_node.get("deps", []):
+        found = consumer_packages.get(dep.get("pkg"))
+        if found is None or (found.get("name"), found.get("version"), found.get("source")) == identity:
+            raise ValueError("consumer owner retains an edge to projected target")
+    features = owner.get("features")
+    product_enabled, consumer_enabled = owner_node.get("features"), consumer_node.get("features")
+    if not (isinstance(features, dict) and isinstance(product_enabled, list)
+            and isinstance(consumer_enabled, list)):
+        raise ValueError("feature-gated projection requires feature evidence")
+    if alias in consumer_enabled or alias in _activated(features, consumer_enabled):
+        raise ValueError("consumer features activate the projected dependency")
+    activators = [name for name in sorted(set(product_enabled) - set(consumer_enabled))
+                  if alias in _activated(features, [name])]
+    if not activators:
+        raise ValueError("no product-only feature activates the projected dependency")
+    return {"ground": "feature-gated", "alias": alias,
+            "consumer_features": sorted(consumer_enabled), "product_only_activators": activators}
+
+
 def prove_dev_projection(owner_identity, target_identity, context, *, target_retained=False, registry, generated_paths) -> dict:
-    """Prove a removed lock edge is dev-only from both Cargo graphs and manifest."""
+    """Prove a removed lock edge is dev-only, or else feature-gated."""
     def norm(value):
         return value.replace("-", "_")
 
@@ -111,7 +165,8 @@ def prove_dev_projection(owner_identity, target_identity, context, *, target_ret
     if Path(owner["manifest_path"]).resolve() != Path(consumer_owner["manifest_path"]).resolve():
         raise ValueError("product and consumer owner manifest paths differ")
     edges = [dep for dep in owner_node.get("deps", []) if dep.get("pkg") == target["id"]]
-    if len(edges) != 1 or not edges[0].get("dep_kinds") or any(k.get("kind") != "dev" for k in edges[0]["dep_kinds"]):
+    gated = len(edges) == 1 and any(k.get("kind") != "dev" for k in edges[0].get("dep_kinds") or [])
+    if len(edges) != 1 or not edges[0].get("dep_kinds"):
         raise ValueError("product projection edge is not exclusively dev")
     retained = [pkg for pkg in consumer.get("packages", []) if (pkg.get('name'), pkg.get('version'), pkg.get('source') or 'path') == target_identity]
     if len(retained) > 1:
@@ -125,6 +180,9 @@ def prove_dev_projection(owner_identity, target_identity, context, *, target_ret
             raise ValueError("consumer target is not resolved")
         if any(dep.get("pkg") == retained[0]["id"] for dep in consumer_node.get("deps", [])):
             raise ValueError("consumer owner retains an edge to projected target")
+    if gated:
+        proof = _prove_feature_gated(owner, target, owner_node, consumer_node, consumer)
+        return {"owner": list(owner_identity), "target": list(target_identity), **proof}
 
     manifest_path = Path(owner["manifest_path"])
     workspace_root_value = product.get("workspace_root")
@@ -280,6 +338,7 @@ def prove_dev_projection(owner_identity, target_identity, context, *, target_ret
                 # must be the prepared path package, never the plain registry package.
                 if target["name"] in _root_patch(context, workspace_root):
                     raise ValueError("approved patched target resolved to the plain registry package")
-    return {"owner": list(owner_identity), "target": list(target_identity), "manifest_path": str(manifest_path),
+    return {"owner": list(owner_identity), "target": list(target_identity), "ground": "dev-only",
+            "manifest_path": str(manifest_path),
             "manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest(), "alias": alias,
             "target_conditions": sorted(edge_conditions), **patch_proof}

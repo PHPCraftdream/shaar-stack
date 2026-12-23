@@ -56,7 +56,7 @@ The three fixed repair modules are `.github/scripts/p2p/discovery/mainline/prepa
 
 ## Graph and CI contract
 
-`.github/probes/native-graph/graph.py` audits exact Cargo lock identities and the isolated normal-consumer metadata graph. `audit_consumer_lock` allows only the consumer root addition, requires the consumer's sole lock dependency to be `shaar`, preserves exact source/version/checksum for packages present in both locks, and reports the dev/test-only identities absent from the normal projection. Unknown transitive additions are rejected with their complete name/version/source identity except for these reviewed registry identities and dependency shapes:
+`.github/probes/native-graph/graph.py` audits exact Cargo lock identities and the isolated normal-consumer metadata graph. `audit_consumer_lock` allows only the consumer root addition, requires the consumer's sole lock dependency to be `shaar`, preserves exact source/version/checksum for packages present in both locks, and reports the dev/test-only identities absent from the normal projection. Lock edges are compared by the package each one resolves to in its own lock, so an ambiguous or unresolvable edge fails. A removed edge needs one of two proofs, recorded as `ground` in the receipt: `dev-only`, or `feature-gated` (every non-dev declaration is optional, the consumer neither resolves the edge nor enables a feature that switches it on, and a product-only feature does). Unknown transitive additions are rejected with their complete name/version/source identity except for these reviewed registry identities and dependency shapes:
 
 | Registry package | Version | Checksum | Reviewed dependency shape |
 | --- | --- | --- | --- |
