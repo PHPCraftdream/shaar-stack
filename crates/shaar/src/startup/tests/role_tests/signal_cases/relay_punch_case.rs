@@ -9,17 +9,22 @@
 //! negotiation would reach a Native route too, so the route event alone proves nothing.
 //!
 //! The second case changes the allowed keys of such a Server while it runs: which of them its
-//! carrier still links.
+//! carrier still links. The third removes a key of a live Server and allows it again: the punch
+//! channel of that key is silent in between and serves it again afterwards.
 
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::time::Duration;
 
 use iroh_base::PublicKey;
+use shaar_p2p::RelayAddr;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::oneshot;
+use tokio::time::Instant;
 
 use crate::identity::{Identity, PeerKey};
-use crate::network::signaling::punch::carrier_punched_for_tests;
+use crate::network::signaling::punch::{
+    CarrierPunch, EndReason, carrier_punched_for_tests, client_attempt_reasoned,
+};
 use crate::network::{Allowlist, Limits, NetworkError, RelayFixture, Session, SignaledEndpoint};
 use crate::path::PathKind;
 use crate::startup::role::server_close::set_punch_candidates_for_tests;
@@ -236,7 +241,7 @@ async fn a_pinned_relay_composition_punches_a_direct_session_over_the_carrier() 
 // The carrier admission case: a transit seed unused elsewhere in this binary.
 const CARRIER_TRANSIT: u8 = 0x1D;
 
-/// The identities of the carrier admission case.
+/// The identities of the carrier admission cases.
 fn carrier_identity(tag: u8) -> Identity {
     let mut seed = [tag; 32];
     seed[..4].copy_from_slice(b"pinr");
@@ -260,6 +265,50 @@ async fn echoed(session: &Session, pattern: &[u8]) {
     assert_eq!(reply, pattern);
 }
 
+/// A bound socket that never answers, to serve as the Mainline bootstrap.
+fn silent_bootstrap() -> (UdpSocket, SocketAddrV4) {
+    let socket = UdpSocket::bind("127.0.0.1:0").expect("the bootstrap binds");
+    let address = match socket.local_addr().expect("its address") {
+        SocketAddr::V4(address) => address,
+        SocketAddr::V6(_) => panic!("loopback bootstrap binds IPv4"),
+    };
+    (socket, address)
+}
+
+/// A started Server that pins `relay`, forwards to `target` and admits by `allowlist`.
+async fn carrier_server(
+    identity: &Identity,
+    allowlist: Allowlist,
+    relay: RelayAddr,
+    transit_port: u16,
+    target: SocketAddr,
+    bootstrap: SocketAddrV4,
+) -> ServerRole {
+    let config = server_role_config(
+        target,
+        bootstrap,
+        &relay.peer_id().to_string(),
+        relay.socket_addr(),
+        &format!("tcp://127.0.0.1:{transit_port}"),
+        "signal",
+    );
+    let (server_log, _) = role_logs();
+    let mut role = ServerRole::with_events(
+        config,
+        identity,
+        allowlist,
+        Limits::new(4).expect("fixture limits"),
+        tuned_policy(),
+        server_log,
+    )
+    .expect("server role builds");
+    tokio::time::timeout(ROLE_BUDGET, role.start())
+        .await
+        .expect("server start completes within the budget")
+        .expect("server role starts");
+    role
+}
+
 /// Turns red if the carrier of a running Server no longer links a removed key of its start,
 /// does not serve it once allowed again, or links a key added while it runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -269,12 +318,7 @@ async fn a_pinned_relay_carrier_links_the_keys_of_the_start_only() {
         let relay = fixture.address;
         let (transit, transit_port) = start_listener(CARRIER_TRANSIT).await;
         let (echo, echo_address) = echo_target().await;
-        // A bound socket that never answers.
-        let bootstrap = std::net::UdpSocket::bind("127.0.0.1:0").expect("the bootstrap binds");
-        let bootstrap_address = match bootstrap.local_addr().expect("its address") {
-            SocketAddr::V4(address) => address,
-            SocketAddr::V6(_) => panic!("loopback bootstrap binds IPv4"),
-        };
+        let (_bootstrap, bootstrap_address) = silent_bootstrap();
         let server_identity = carrier_identity(1);
         let start_identity = carrier_identity(2);
         let added_identity = carrier_identity(3);
@@ -283,28 +327,15 @@ async fn a_pinned_relay_carrier_links_the_keys_of_the_start_only() {
         let start_key = PeerKey::of(&start_identity);
         let allowlist = Allowlist::new(&[start_key]).expect("fixture allowlist");
         let table = allowlist.clone();
-        let config = server_role_config(
-            echo_address,
-            bootstrap_address,
-            &relay.peer_id().to_string(),
-            relay.socket_addr(),
-            &format!("tcp://127.0.0.1:{transit_port}"),
-            "signal",
-        );
-        let (server_log, _) = role_logs();
-        let mut server_role = ServerRole::with_events(
-            config,
+        let mut server_role = carrier_server(
             &server_identity,
             allowlist,
-            Limits::new(4).expect("fixture limits"),
-            tuned_policy(),
-            server_log,
+            relay,
+            transit_port,
+            echo_address,
+            bootstrap_address,
         )
-        .expect("server role builds");
-        tokio::time::timeout(ROLE_BUDGET, server_role.start())
-            .await
-            .expect("server start completes within the budget")
-            .expect("server role starts");
+        .await;
         let port = server_role.native_addr().expect("a native address").port();
         let native = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
         // Removed before it has linked: what links it now was built at the start.
@@ -383,4 +414,132 @@ async fn a_pinned_relay_carrier_links_the_keys_of_the_start_only() {
     })
     .await
     .expect("the carrier admission case completes within its budget");
+}
+
+// The allow-again case: a transit seed unused elsewhere in this binary.
+const READMIT_TRANSIT: u8 = 0x18;
+/// Deadline of one punch attempt, well past its exchange window.
+const PUNCH_ATTEMPT: Duration = Duration::from_secs(10);
+
+/// One punch of `client` over `link`: the direct session, or why there is none.
+async fn punch(
+    client: &SignaledEndpoint,
+    link: &mut CarrierPunch,
+    server: PublicKey,
+    epoch: u32,
+) -> (Option<Session>, EndReason) {
+    client_attempt_reasoned(
+        link,
+        |address| client.connect(server, address),
+        vec![client.local_addr()],
+        epoch,
+        Instant::now() + PUNCH_ATTEMPT,
+        "client",
+    )
+    .await
+}
+
+/// Punches until a session stands, in three attempts at most, as the Client's dial retries.
+async fn punched(
+    client: &SignaledEndpoint,
+    link: &mut CarrierPunch,
+    server: PublicKey,
+    epoch: &mut u32,
+) -> Session {
+    let mut last = None;
+    for _ in 0..3 {
+        *epoch += 1;
+        match punch(client, link, server, *epoch).await {
+            (Some(session), _) => return session,
+            (None, reason) => last = Some(reason),
+        }
+    }
+    panic!("no punched session, the last attempt ended with {last:?}");
+}
+
+/// Turns red if a removed key of a live Server with a pinned relay gets an Answer to its punch
+/// Offer, or does not punch a direct session again once it is allowed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pinned_relay_carrier_punches_again_for_a_key_allowed_again() {
+    tokio::time::timeout(RELAY_PUNCH_BUDGET, async {
+        let fixture = RelayFixture::start().await;
+        let relay = fixture.address;
+        let (transit, transit_port) = start_listener(READMIT_TRANSIT).await;
+        let (echo, echo_address) = echo_target().await;
+        let (_bootstrap, bootstrap_address) = silent_bootstrap();
+        let server_identity = carrier_identity(4);
+        let client_identity = carrier_identity(5);
+        let server =
+            PublicKey::from_bytes(&server_identity.public_key_bytes()).expect("fixture server key");
+        let client_key = PeerKey::of(&client_identity);
+        let allowlist = Allowlist::new(&[client_key]).expect("fixture allowlist");
+        let table = allowlist.clone();
+        let mut server_role = carrier_server(
+            &server_identity,
+            allowlist,
+            relay,
+            transit_port,
+            echo_address,
+            bootstrap_address,
+        )
+        .await;
+        let port = server_role.native_addr().expect("a native address").port();
+        // Fake-NAT seam, as above: the Answer carries loopback plus the bound port.
+        set_punch_candidates_for_tests(port, vec![SocketAddr::from((Ipv4Addr::LOCALHOST, port))]);
+
+        let (server_stop, server_stop_rx) = oneshot::channel::<()>();
+        {
+            let mut server_shutdown = std::pin::pin!(async move {
+                let _ = server_stop_rx.await;
+            });
+            let mut server_run = std::pin::pin!(server_role.run(&mut server_shutdown));
+            let case = async {
+                let client = bare_client(&client_identity, server).await;
+                client.link_via(server, relay).await.expect("the key links");
+                let channel = client.punch_port().expect("the punch side channel");
+                let mut link = CarrierPunch::new(channel, &server).expect("a punch link");
+                let mut epoch = 0;
+                // The running Server has a punch channel for the key before the removal.
+                let session = punched(&client, &mut link, server, &mut epoch).await;
+                echoed(&session, b"punched").await;
+                drop(session);
+
+                table.remove(client_key, true).expect("the key is removed");
+                epoch += 1;
+                let (session, reason) = punch(&client, &mut link, server, epoch).await;
+                assert!(session.is_none(), "a removed key gets no session");
+                assert_eq!(reason, EndReason::NoAnswer, "a removed key gets no Answer");
+
+                // Same Server run and same link, so the silence above was the Server's refusal.
+                table.allow(client_key).expect("the key is allowed again");
+                let session = punched(&client, &mut link, server, &mut epoch).await;
+                echoed(&session, b"punched-again").await;
+                drop(session);
+                client.close().await.expect("the client closes");
+            };
+            tokio::select! {
+                result = &mut server_run => panic!("server ended during the case: {result:?}"),
+                () = case => {}
+            }
+            let _ = server_stop.send(());
+            tokio::time::timeout(ROLE_BUDGET, &mut server_run)
+                .await
+                .expect("the server run loop joins within the budget")
+                .expect("server run ends successfully");
+        }
+        tokio::time::timeout(ROLE_BUDGET, server_role.shutdown())
+            .await
+            .expect("server joined close completes within the budget")
+            .expect("server joined close succeeds");
+        assert_eq!(echo.count(), 2, "one target connection per punched session");
+        echo.close().await;
+        fixture.close().await;
+        tokio::time::timeout(ROLE_BUDGET, transit.close())
+            .await
+            .expect("transit closes within the budget")
+            .expect("transit closes cleanly");
+        probe_claim_free(READMIT_TRANSIT, "readmit transit claim released").await;
+    })
+    .await
+    .expect("the allow-again case completes within its budget");
 }
