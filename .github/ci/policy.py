@@ -9,7 +9,8 @@ PACKAGES = {
     "shaar-ygg-core": ("lib", "shaar_ygg_core"),
     # S1: the role packages are library-plus-binary; the unit-test inventory lives in the libraries.
     "shaar-server": ("lib", "shaar_server"), "shaar-client": ("lib", "shaar_client"),
-    # The messenger example application: a root workspace member with one library target.
+    # The messenger example application: a root workspace member; its tests are all in the library
+    # (the window binary only calls it, and lint covers every target).
     "shaar-messenger": ("lib", "shaar_messenger"),
 }
 # Packages outside the root workspace: own manifest and lock, run by manifest path.

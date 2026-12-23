@@ -1,7 +1,7 @@
 //! Runs the messenger core over the SDK: one owner task, one task per live session, and
 //! bounded text channels to the window.
 //!
-//! The window sees bridge texts and [`RuntimeHandle::qr_png`] only. Commands go in through
+//! The window sees bridge texts and the pictures of [`Pictures`] only. Commands go in through
 //! [`RuntimeHandle::submit`], events come out of [`RuntimeHandle::recv`] one at a time; a
 //! window that stops reading makes the owner stop reading too.
 
@@ -68,9 +68,9 @@ impl Runtime {
         let (qr, qr_keys) = watch::channel(QrKeys::new());
         let seams = (net, keys, journal, picker, clock);
         RuntimeHandle {
-            input,
+            input: CommandSender(input),
             output,
-            qr_keys,
+            pictures: Pictures(qr_keys),
             owner: tokio::spawn(owner::run(seams, commands, events, qr)),
         }
     }
@@ -88,18 +88,54 @@ impl fmt::Display for Full {
 
 impl std::error::Error for Full {}
 
+/// Where the window puts the command texts of the page.
+#[derive(Clone, Debug)]
+pub struct CommandSender(mpsc::Sender<String>);
+
+impl CommandSender {
+    /// Hands one command text of the page to the owner without waiting.
+    pub fn submit(&self, command: String) -> Result<(), Full> {
+        self.0.try_send(command).map_err(|_| Full)
+    }
+}
+
+/// The pictures of the addresses, readable from any thread.
+#[derive(Clone, Debug)]
+pub struct Pictures(watch::Receiver<QrKeys>);
+
+impl Pictures {
+    /// The picture of the address a path `qr/<address id>.png` names.
+    pub fn png(&self, path: &str) -> Option<Vec<u8>> {
+        let id = path.strip_prefix("qr/")?.strip_suffix(".png")?;
+        let id = AddressId::try_from(&bridge::AddressId::new(id).ok()?).ok()?;
+        let key = self.0.borrow().get(&id).copied()?;
+        to_picture(key).ok()
+    }
+}
+
 /// The window's side of a runtime. Dropping it shuts the runtime down without waiting.
 pub struct RuntimeHandle {
-    input: mpsc::Sender<String>,
+    input: CommandSender,
     output: mpsc::Receiver<String>,
-    qr_keys: watch::Receiver<QrKeys>,
+    pictures: Pictures,
     owner: JoinHandle<()>,
 }
 
 impl RuntimeHandle {
     /// Hands one command text of the page to the owner without waiting.
     pub fn submit(&self, command: String) -> Result<(), Full> {
-        self.input.try_send(command).map_err(|_| Full)
+        self.input.submit(command)
+    }
+
+    /// A sender of commands for another thread. It does not keep the runtime alive past
+    /// [`RuntimeHandle::shutdown`].
+    pub fn commands(&self) -> CommandSender {
+        self.input.clone()
+    }
+
+    /// The pictures for another thread.
+    pub fn pictures(&self) -> Pictures {
+        self.pictures.clone()
     }
 
     /// The next event text, escaped for a script context; `None` when the owner is gone.
@@ -111,10 +147,7 @@ impl RuntimeHandle {
 
     /// The picture of the address a path `qr/<address id>.png` names.
     pub fn qr_png(&self, path: &str) -> Option<Vec<u8>> {
-        let id = path.strip_prefix("qr/")?.strip_suffix(".png")?;
-        let id = AddressId::try_from(&bridge::AddressId::new(id).ok()?).ok()?;
-        let key = self.qr_keys.borrow().get(&id).copied()?;
-        to_picture(key).ok()
+        self.pictures.png(path)
     }
 
     /// Stops reading commands, lets the calls in flight end and waits until everything is

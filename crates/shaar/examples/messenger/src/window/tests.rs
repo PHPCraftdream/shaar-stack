@@ -1,0 +1,251 @@
+use std::fs;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use tokio::sync::{mpsc, oneshot, watch};
+
+use super::assets::{CONTENT_SECURITY_POLICY, HEADERS, respond};
+use super::guard::{START_URL, accepts_message, is_page};
+use super::pump::{Ended, RuntimeThread, pump};
+use super::{NoPicker, SystemClock};
+use crate::bridge::MAX_MESSAGE_BYTES;
+use crate::runtime::data::{
+    Journal, MemoryJournal, MemoryKeys, Record, Revision, Saved, StoreError,
+};
+use crate::runtime::net::SdkNet;
+use crate::runtime::{Runtime, RuntimeHandle};
+
+const PAGE_READY: &str = r#"{"id":"r1","cmd":"page_ready"}"#;
+const UNKNOWN_START: &str = r#"{"id":"r2","cmd":"address_start","address_id":"a1"}"#;
+
+fn no_picture(path: &str) -> Option<Vec<u8>> {
+    panic!("no picture is asked for {path}")
+}
+
+/// Every file under `folder`, as a URL path below the assets.
+fn files(folder: &Path, prefix: &str, found: &mut Vec<String>) {
+    for entry in fs::read_dir(folder).expect("assets folder") {
+        let entry = entry.expect("assets entry");
+        let name = format!("{prefix}/{}", entry.file_name().to_string_lossy());
+        if entry.path().is_dir() {
+            files(&entry.path(), &name, found);
+        } else {
+            found.push(name);
+        }
+    }
+}
+
+#[test]
+fn every_file_of_the_page_is_served_with_its_type() {
+    let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
+    let mut found = Vec::new();
+    files(&assets, "", &mut found);
+    assert!(!found.is_empty());
+    for path in found {
+        let reply = respond("GET", &path, no_picture);
+        assert_eq!(reply.status, 200, "{path}");
+        let kind = match path.rsplit_once('.').map(|(_, extension)| extension) {
+            Some("html") => "text/html",
+            Some("css") => "text/css",
+            Some("js") => "text/javascript",
+            _ => panic!("an asset of an unknown kind: {path}"),
+        };
+        assert!(reply.content_type.starts_with(kind), "{path}");
+        let file = fs::read(assets.join(&path[1..])).expect("asset");
+        assert_eq!(reply.body.as_ref(), file, "{path}");
+    }
+}
+
+#[test]
+fn other_paths_and_methods_are_refused() {
+    for path in [
+        "",
+        "/",
+        "index.html",
+        "//index.html",
+        "/scripts",
+        "/scripts/../index.html",
+        "/%2e%2e/Cargo.toml",
+        "/../Cargo.toml",
+        "/Cargo.toml",
+        "/INDEX.HTML",
+    ] {
+        let reply = respond("GET", path, no_picture);
+        assert_eq!(reply.status, 404, "{path}");
+        assert!(reply.body.is_empty(), "{path}");
+    }
+    for method in ["POST", "HEAD", "PUT", "get"] {
+        assert_eq!(respond(method, "/index.html", no_picture).status, 405);
+    }
+}
+
+#[test]
+fn pictures_come_from_the_runtime_alone() {
+    let mut asked = None;
+    let reply = respond("GET", "/qr/a1.png", |path| {
+        asked = Some(path.to_owned());
+        Some(vec![1, 2, 3])
+    });
+    assert_eq!(asked.as_deref(), Some("qr/a1.png"));
+    assert_eq!((reply.status, reply.content_type), (200, "image/png"));
+    assert_eq!(reply.body.as_ref(), [1, 2, 3]);
+    assert_eq!(respond("GET", "/qr/a2.png", |_| None).status, 404);
+}
+
+#[test]
+fn the_content_policy_is_no_weaker_than_the_page_states() {
+    let page = respond("GET", "/index.html", no_picture);
+    let page = std::str::from_utf8(&page.body).expect("page text");
+    let (_, rest) = page
+        .split_once(r#"http-equiv="Content-Security-Policy" content=""#)
+        .expect("the page states a policy");
+    let (stated, _) = rest.split_once('"').expect("closed attribute");
+    assert!(CONTENT_SECURITY_POLICY.starts_with(stated));
+    assert!(CONTENT_SECURITY_POLICY.starts_with("default-src 'none';"));
+    assert!(CONTENT_SECURITY_POLICY.contains("frame-ancestors 'none'"));
+    for loose in ["unsafe-", "http:", "https:", "data:", "*"] {
+        assert!(!CONTENT_SECURITY_POLICY.contains(loose), "{loose}");
+    }
+    assert!(HEADERS.contains(&("content-security-policy", CONTENT_SECURITY_POLICY)));
+    assert!(HEADERS.contains(&("x-content-type-options", "nosniff")));
+}
+
+#[test]
+fn only_the_embedded_page_may_be_navigated_to() {
+    assert!(is_page(START_URL));
+    assert!(is_page("http://shaar.localhost/index.html"));
+    assert!(is_page("http://shaar.localhost/index.html#main"));
+    for url in [
+        "https://example.org/",
+        "http://shaar.localhost/",
+        "http://shaar.localhost/index.html.evil",
+        "http://shaar.localhost/index.html?next=1",
+        "http://shaar.localhost.example.org/index.html",
+        "http://user@shaar.localhost/index.html",
+        "http://localhost/index.html",
+        "file:///index.html",
+        "data:text/html,x",
+        "javascript:alert(1)",
+        "about:blank",
+        "",
+    ] {
+        assert!(!is_page(url), "{url}");
+    }
+}
+
+#[test]
+fn a_message_is_bounded_and_comes_from_the_page() {
+    assert!(accepts_message(START_URL, PAGE_READY));
+    assert!(!accepts_message("https://example.org/", PAGE_READY));
+    for text in ["", "[]", "\"x\"", " {}"] {
+        assert!(!accepts_message(START_URL, text), "{text:?}");
+    }
+    let mut longest = "{".repeat(MAX_MESSAGE_BYTES);
+    assert!(accepts_message(START_URL, &longest));
+    longest.push('}');
+    assert!(!accepts_message(START_URL, &longest));
+}
+
+/// A journal that records that the runtime let it go.
+struct Finished {
+    inner: MemoryJournal,
+    finished: Arc<AtomicBool>,
+}
+
+impl Journal for Finished {
+    async fn load(&self) -> Result<Saved, StoreError> {
+        self.inner.load().await
+    }
+
+    fn append(&self, records: Vec<Record>) -> Revision {
+        self.inner.append(records)
+    }
+
+    fn durable(&self) -> watch::Receiver<Revision> {
+        self.inner.durable()
+    }
+
+    async fn finish(self) {
+        self.finished.store(true, Ordering::Release);
+    }
+}
+
+/// A runtime with no address, so nothing of it touches a network.
+fn runtime() -> (RuntimeHandle, Arc<AtomicBool>) {
+    let finished = Arc::new(AtomicBool::new(false));
+    let journal = Finished {
+        inner: MemoryJournal::default(),
+        finished: Arc::clone(&finished),
+    };
+    let handle = Runtime::start(
+        SdkNet::public(),
+        MemoryKeys::default(),
+        journal,
+        NoPicker,
+        SystemClock,
+    );
+    (handle, finished)
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_event_at_a_time_and_a_stop_shuts_the_runtime_down() {
+    let (handle, finished) = runtime();
+    let commands = handle.commands();
+    commands.submit(PAGE_READY.to_owned()).expect("room");
+    commands.submit(UNKNOWN_START.to_owned()).expect("room");
+    let (events, mut seen) = mpsc::unbounded_channel();
+    let (done, delivered) = mpsc::channel(1);
+    let (stop, stopped) = oneshot::channel();
+    let pumping = tokio::spawn(pump(
+        handle,
+        move |text| events.send(text).is_ok(),
+        delivered,
+        stopped,
+    ));
+
+    let first = seen.recv().await.expect("an answer");
+    assert!(first.contains(r#""id":"r1""#), "{first}");
+    // The paused clock moves only when every task is idle.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(seen.try_recv().is_err(), "the first is not yet delivered");
+    done.send(()).await.expect("pump");
+    let second = seen.recv().await.expect("the next answer");
+    assert!(second.contains(r#""id":"r2""#), "{second}");
+    assert!(!finished.load(Ordering::Acquire));
+
+    // The second is never reported delivered: a closing window does not wait for it.
+    drop(stop);
+    assert_eq!(pumping.await.expect("pump"), Ended::Window);
+    assert!(finished.load(Ordering::Acquire));
+    assert!(commands.submit(PAGE_READY.to_owned()).is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_window_that_takes_no_event_ends_the_runtime() {
+    let (handle, finished) = runtime();
+    handle
+        .commands()
+        .submit(PAGE_READY.to_owned())
+        .expect("room");
+    let (_done, delivered) = mpsc::channel(1);
+    let (_stop, stopped) = oneshot::channel();
+    let ended = pump(handle, |_| false, delivered, stopped).await;
+    assert_eq!(ended, Ended::Window);
+    assert!(finished.load(Ordering::Acquire));
+}
+
+#[test]
+fn dropping_the_runtime_thread_stops_it_and_waits() {
+    let ended = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&ended);
+    let thread = RuntimeThread::spawn(move |stop| {
+        // Resolves when the sender is dropped.
+        let _ = stop.blocking_recv();
+        seen.store(true, Ordering::Release);
+    })
+    .expect("thread");
+    drop(thread);
+    assert!(ended.load(Ordering::Acquire));
+}

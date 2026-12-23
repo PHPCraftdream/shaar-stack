@@ -12,6 +12,12 @@ Sha'ar forwards one local TCP port of a client to one fixed loopback TCP service
 
 Labels: **Verified** = exercised by tests that ran in GitHub CI; **Source** = read from the code only; **Unverified** = no evidence. Public run 43671098240 completed an exchange whose Yggdrasil-standby route was inferred by exclusion; run 43751396899 directly observed Yggdrasil standby. Later local runs observed sealed-record opening/native forwarding on one Windows/LTE-Android pair; controlled fixtures cover only their specified cone-NAT case. These are bounded observations, not general acceptance: they establish neither general NAT traversal nor reliable cold discovery.
 
+## The messenger example window
+
+**Unverified**: the window is written and has not been built or run. It exists only for Windows and needs the Microsoft Edge WebView2 runtime; on other systems the binary says so and exits.
+
+`cargo run -p shaar-messenger` opens it. The page is embedded in the binary and served by a custom protocol under a strict content policy. Present limits: nothing is kept on disk, so addresses, keys, contacts and messages are lost when the window closes; there is no file dialog, so a share code cannot be imported from a picture (paste the text); a contact is reached by its key over a direct path only.
+
 ## Choose a shape
 
 | | Direct-only | Composed |

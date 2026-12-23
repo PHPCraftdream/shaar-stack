@@ -57,7 +57,7 @@ This page separates source-verified limits, what ran in GitHub CI, local device 
 
 ### Other
 
-- A Server serves one fixed loopback TCP target or, embedded through the SDK, one in-process handler; no UDP forwarding. No GUI is shipped: the messenger example (`crates/shaar/examples/messenger`, the one application for which a GUI is planned) is a library with page assets and has no window yet. One CLI invocation runs one role; an embedding can start several independently keyed Servers in one process, each with its own service and allowlist (a duplicate live composed identity is refused).
+- A Server serves one fixed loopback TCP target or, embedded through the SDK, one in-process handler; no UDP forwarding. No GUI is shipped: the messenger example (`crates/shaar/examples/messenger`, the one application for which a GUI is planned) has a Windows window that is written and [not yet built or run](README.md#the-messenger-example-window). One CLI invocation runs one role; an embedding can start several independently keyed Servers in one process, each with its own service and allowlist (a duplicate live composed identity is refused).
 - The client listener does not authenticate local applications: any local process that can reach `listen` uses the client's access. The listener is loopback-only; protect the host.
 - Third-party notices assemble for the linked graph with no distributed blockers (`docs/legal/`); the elected-canonical-text rows are an engineering election on the owner's delegation — this guide still gives no license clearance, and no release has been made.
 
