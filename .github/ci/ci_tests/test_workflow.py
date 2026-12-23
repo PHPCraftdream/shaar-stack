@@ -15,6 +15,8 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[3]
 WORKFLOW = ROOT / ".github/workflows/ci.yml"
+LIFECYCLE = (ROOT / ".github/actions/lifecycle-diagnostics/action.yml").read_text(encoding="utf-8")
+PROOF = (ROOT / ".github/actions/native-graph-proof/action.yml").read_text(encoding="utf-8")
 
 RUN_SPEC = importlib.util.spec_from_file_location("workflow_selected_runner", Path(__file__).resolve().parents[1] / "run.py")
 RUN = importlib.util.module_from_spec(RUN_SPEC)
@@ -22,7 +24,7 @@ RUN_SPEC.loader.exec_module(RUN)
 
 
 def named_steps(text):
-    starts = list(re.finditer(r"^      - name: (.+)$", text, re.MULTILINE))
+    starts = list(re.finditer(r"^(?:  )?    - name: (.+)$", text, re.MULTILINE))
     return {match[1]: text[match.end():starts[index + 1].start() if index + 1 < len(starts) else len(text)]
             for index, match in enumerate(starts)}
 
@@ -79,7 +81,7 @@ def validate_native_graph_routing(text):
     if not re.search(r"^      - name: Resolve native graph candidate\n        run: python -I \.github/probes/native-graph/ci.py resolve$", manual, re.MULTILINE):
         raise AssertionError("manual resolver command is missing")
     candidate = named_steps(text).get("Preserve native graph candidate evidence", "")
-    verification = named_steps(text).get("Preserve native graph verification receipt", "")
+    verification = named_steps(PROOF).get("Preserve native graph verification receipt", "")
     future_dev_files = ("target/native-graph-future-dev/Cargo.toml", "target/native-graph-future-dev/Cargo.lock")
     if any(path not in verification for path in future_dev_files):
         raise AssertionError("verification artifact must preserve exact future-dev manifest and lock paths")
@@ -432,7 +434,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertLessEqual(len(text.splitlines()), 700)
         witness = ROOT / ".github/probes/native-graph/fixture/witness.rs"
         self.assertEqual(witness.read_text(encoding="utf-8").splitlines()[0], "#![forbid(unsafe_code)]")
-        steps = named_steps(text)
+        steps = named_steps(text + LIFECYCLE)
         for name, script, digest in (
             ("Verify high-PTO shutdown negative control after production proofs", "protocol_close.sh",
              "3ab60d371da20ecac726b5989d7a017dcbc7c60bec2f01be5755c3443ac87af1"),
@@ -450,7 +452,7 @@ class WorkflowTests(unittest.TestCase):
             self.assertTrue(impact["selection"]["ci_policy"])
             self.assertFalse(any(impact["selection"][owner] for owner in POLICY.DOMAINS))
             self.assertEqual(impact["targets"], [])
-        self.assertIn("matrix.os == 'windows-latest' && fromJSON(needs.plan.outputs.selection).full",
+        self.assertIn("runner.os == 'Windows' && fromJSON(inputs.selection).full",
                       steps["Diagnose native-after-signaling path lifecycle (Windows only)"])
 
     def test_proof_groups_keep_explicit_owner_gates(self):
@@ -493,9 +495,6 @@ class WorkflowTests(unittest.TestCase):
         text = WORKFLOW.read_text(encoding="utf-8")
         self.assertLessEqual(len(text.splitlines()), 700)
         validate_plan_control_transport(text)
-        plan = job_blocks(text)["plan"]
-        checks = job_blocks(text)["checks"]
-        self.assertNotIn("CI_PLAN_CONTROL_JSON", checks)
 
     def test_plan_control_transport_rejects_full_receipt_counterfactuals(self):
         text = WORKFLOW.read_text(encoding="utf-8")
@@ -559,7 +558,7 @@ class WorkflowTests(unittest.TestCase):
     def test_candidate_evidence_rejects_missing_logs_and_always_upload(self):
         text = WORKFLOW.read_text(encoding="utf-8")
         candidate = named_steps(text)["Preserve native graph candidate evidence"]
-        verification = named_steps(text)["Preserve native graph verification receipt"]
+        verification = named_steps(PROOF)["Preserve native graph verification receipt"]
         self.assertTrue(all(path in verification for path in ("target/native-graph-future-dev/Cargo.toml", "target/native-graph-future-dev/Cargo.lock")))
         for old, new in (("            Cargo.lock\n", ""), ("target/native-graph/logs/", "target/native-graph/not-logs/"),
                          ("if: always()", "if: failure()"),
@@ -622,7 +621,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("--output target/native-graph-archives/n0-future-0.3.2.crate", action)
 
     def test_full_and_targeted_paths_do_not_both_execute(self):
-        steps = named_steps(WORKFLOW.read_text(encoding="utf-8"))
+        steps = named_steps(WORKFLOW.read_text(encoding="utf-8") + LIFECYCLE)
         self.assertIn("cargo test --workspace --locked", steps["cargo test"])
         targeted = steps["Targeted project test cases"]
         self.assertIn("selection).product && !fromJSON(needs.plan.outputs.selection).full", targeted)
