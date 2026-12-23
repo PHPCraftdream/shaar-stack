@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# The documented steps that add the SDK to an application with its own lock and dependencies.
+# Run from the checkout root with prepared sources.
+integrate="$PWD/.github/actions/prepare-sources/sdk-consumer/integrate.py"
+fixture=.github/actions/prepare-sources/sdk-consumer/existing
+app="target/existing application"
+export CARGO_TARGET_DIR="$PWD/target/sdk consumer target"
+
+rm -rf -- "$app"
+mkdir -p -- "$app/src"
+cp "$fixture/Cargo.toml" "$app/Cargo.toml"
+cp "$fixture/main.rs" "$app/src/main.rs"
+# The lock comes from the product lock: every registry version is a reviewed one.
+cp Cargo.lock "$app/Cargo.lock"
+cargo fetch --locked
+(cd "$app" && cargo metadata --format-version 1 >/dev/null)
+(cd "$app" && cargo update -p tokio --precise 1.53.0)
+
+# Negative control: before the steps the check fails, and for the registry copy.
+(cd "$app" && cargo metadata --format-version 1 --locked >metadata.json)
+if python -I "$integrate" check --metadata "$app/metadata.json" 2>"$app/before.txt"; then
+    echo "the check passed before the SDK was added" >&2
+    exit 1
+fi
+cat "$app/before.txt"
+grep -q 'multibase 0\.9\.3 is a registry copy' "$app/before.txt"
+grep -q 'does not depend on shaar' "$app/before.txt"
+
+# Step 1: paste the fragment.
+python -I "$integrate" fragment --app "$app" >>"$app/Cargo.toml"
+
+# From here Cargo may pick only downloaded crates, so no version younger than the tested ones.
+export CARGO_NET_OFFLINE=true
+
+# Step 2: run what `align` prints until it prints nothing.
+first=$(python -I "$integrate" align --app-lock "$app/Cargo.lock")
+grep -qx 'cargo update -p tokio@1\.53\.0 --precise 1\.54\.1' <<<"$first"
+commands=$first
+for _ in 1 2 3; do
+    (cd "$app" && bash -euxo pipefail <<<"$commands")
+    commands=$(python -I "$integrate" align --app-lock "$app/Cargo.lock")
+    [ -n "$commands" ] || break
+done
+if [ -n "$commands" ]; then
+    echo "align still prints commands: $commands" >&2
+    exit 1
+fi
+
+# Step 3: check, then build.
+(cd "$app" && cargo metadata --format-version 1 >metadata.json)
+python -I "$integrate" check --metadata "$app/metadata.json"
+# Stronger than the documented check: nothing untested is compiled here.
+python -I .github/scripts/tests/notice_tests/sdk_consumer_lock.py \
+    --product-lock Cargo.lock --consumer-lock "$app/Cargo.lock" --root-package existing-application
+(cd "$app" && cargo build --locked)
