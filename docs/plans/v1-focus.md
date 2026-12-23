@@ -1,6 +1,10 @@
 # V1 delivery focus and standing reminders
 
-## Where the plan stands (2026-12-08)
+## Where the plan stands (2026-12-23)
+
+**Now.** Goal 1: in the series of 2026-12-23 the direct link stood in five of five runs and payload used it in three (item 143). Goal 2 is not met: three of five cold lookups within 10 s; the repeat of silent rounds is merged, its effect waits for the next series on the owner's phone, and item 144 waits for that result. Goal 3: the key commands exist, and moving the address key between devices is written (item 145). The work beside the goals is the SDK and its messenger example; its Windows window compiles in CI and has never been opened, so opening it is the first messenger leaf.
+
+The rest of this section is the state of 2026-12-08.
 
 **In force.** Items 125 to 130 at the end of this file. Item 125 orders the work after the review of 2026-12-04 (the SDK leaves, the reading of the record lookup, two bounded repairs, the rules for the next series; its section E lists what stays deferred). Item 126 is the overlap diagnostic, item 127 the result of the series OVERLAP-1 and OVERLAP-2, item 128 the external review of 2026-12-08 with the leaves that followed from it (key text kinds, the weighted program budgets, the consumer path, the reseed repairs, OVERLAP-3). The order of work of 2026-11-18 and every item below 125 are history and live in the archive.
 
@@ -59,7 +63,7 @@ native peer session is absent merely because Rush reports no live workers.
 
 The sections of finished work were moved verbatim on 2026-11-18 to [implemented sections](history/v1-focus-implemented-sections.md), which opens with an index of their headings: the P09 acceptance record; P07 acceptance and non-goals; the P10 leaves (4b, 4c, shared startup 5, the corrections and the finish correction); the transition audit for #215; the measurement acceptance boundary for #25; the consolidated review after three failures (#48); the audit-adjusted delivery passes; the primary custody, integration and delegation notes and the permission decisions of 2026-11-04; SDK and command line; the leaves FIX-3d, FIX-3f and FIX-7.
 
-## Live plan items (125 to 142)
+## Live plan items (125 to 145)
 
 The items below are the plan in force. Items 1 to 124 are in the archive above.
 
@@ -114,3 +118,15 @@ The items below are the plan in force. Items 1 to 124 are in the archive above.
 **The reader.** The series summary of the harness first marked every run unreadable because it wanted the verdict on the first line of the run file; the check was corrected, and no verdict of a run changed.
 
 144. *Design of LOOKUP-ROUND-PACE and the decision to build it only after the next series (2026-12-23; owner goal 2, north-star step 3; a record item, it changes no code).* The record walk starts a round only when no request is in flight, so one silent node costs the whole request timeout. The rule designed from the logs of item 143: for a record GET that holds no item, start the next round when every request of the round has left the pacer, at least 500 ms have passed since its first reply and at most 8 requests are unanswered; the next round asks at most 16 minus the unanswered ones; late replies still count; the sixth round and the end of the walk wait as today; a silent round is still repeated only with nothing in flight. Estimated lookups of the five runs: about 5.5, 10.3, 7.1, 6.6 and 8.2 s instead of 6.2, 13.4, 9.1, 9.5 and 10.5 s. The estimate replays the same nodes and is optimistic; the average send rate on the public DHT and through the carrier NAT would rise by roughly a quarter to a third. **Decision (engineer's, open to the owner's correction):** measure the repeat of silent rounds alone first; build this rule only if lookups still come near the 10 s criterion.
+
+145. *Decisions and accepted gaps of the leaves of 2026-12-23 (north-star steps 2, 4 and 6; a record item; written and linted, not yet built or run by CI when this was recorded).* All decisions are the engineer's and open to the owner's correction.
+
+**Denials.** A denial received in any phase of a dial, the handover of a birthday-trial hit included, reaches the caller as access denied. It is final for a composed Client, and a denial of another dial never ends a session that holds a link. Accepted gaps: a report of an older trial that arrives within the latency of a close frame can deny a new dialer, for a lane until the next open and for a Client for good; a denied session that waits unread is judged only at the next dial; at most 8 refusal flushes run in a process, and a refusal beyond them is not carried to the peer.
+
+**Refusal lines.** An accept loop prints at most 8 refused-session lines per 10 s and a count of the rest; control refusals and the parked line of the Yggdrasil accept have bounds of their own. Lines of admitted sessions and of successful control answers stay unbounded, because they record real events. Accepted gap: overlay refusals still queued when a Server closes are neither printed nor counted.
+
+**Address key.** `address-key export` refuses the identity key file by its standard name and by comparison. It cannot recognize a plain copy of an identity that is now encrypted, nor a custom `key_file` when the `--config` of the Server is not passed.
+
+**Share picture.** The picture is written directly: a write that fails after the user confirmed a replacement can leave the old picture cut short.
+
+**Open: how a messenger address becomes reachable from outside.** The messenger asks for no router mapping and does not publish the public address of the user. Published in plain form, it is readable by everybody who holds the address code and by the DHT nodes that store the record, so the default stays off; an opt-in setting is the proposal, after a check of what each part gains alone.
