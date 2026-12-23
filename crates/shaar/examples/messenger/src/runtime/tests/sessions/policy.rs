@@ -367,7 +367,7 @@ async fn a_pause_calls_off_the_walks_with_nothing_to_send() {
     let net = ScriptNet::default();
     let mut a = started(&net).await;
     let keys = [key(77, 1), key(77, 2)];
-    for (index, &nobody) in keys.iter().enumerate() {
+    for &nobody in &keys {
         net.script_dial(nobody, Dial::Hang);
         a.app.ask(add(&code_of(nobody))).await;
     }
