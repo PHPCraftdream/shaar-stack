@@ -537,5 +537,13 @@ async fn asking_whether_an_offer_could_go_out_takes_nothing() {
     assert!(!book.could_offer(other, now));
     offer.unanswered();
     assert!(!book.could_offer(peer, now), "the retry gap");
-    assert!(book.could_offer(other, now));
+    assert!(book.early_right(peer, now).is_none());
+    let right = book.early_right(other, now).expect("free");
+    assert!(
+        book.early_right(other, now).is_none(),
+        "one early open at a time"
+    );
+    assert!(book.is_free(), "the Offer's slot is not taken");
+    drop(right);
+    assert!(book.early_right(other, now).is_some());
 }

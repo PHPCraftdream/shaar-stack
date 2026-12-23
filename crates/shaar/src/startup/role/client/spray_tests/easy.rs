@@ -242,6 +242,20 @@ async fn a_peer_inside_the_cooldown_or_refused_by_the_lane_costs_no_early_socket
         .await;
     assert!(early.is_none());
     assert_eq!(opened.load(Ordering::SeqCst), 0);
+
+    // A lane that serves the key opens beside the round, as an own dialer does.
+    let offers = LaneOffers::new(
+        TrialBook::default(),
+        Allowlist::new(&[other]).expect("the allowlist builds"),
+        AdmissionGate::new(),
+        LaneTrials::new(),
+    );
+    let (ground, _started, opened) = slow_ground(Some(Role::Easy), Some(EASY));
+    let mut dial = SprayDial::for_lane(ground, offers);
+    let round = punched(1, None, EndReason::Probe);
+    let (_, early) = dial.beside(*other.as_bytes(), 1, later(), round).await;
+    assert!(early.is_some());
+    assert_eq!(opened.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test(start_paused = true)]

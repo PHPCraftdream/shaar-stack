@@ -6,7 +6,7 @@ use std::future::{Future, poll_fn};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use iroh_base::PublicKey;
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, mpsc};
 use tokio::task::JoinSet;
 
 use crate::identity::Identity;
@@ -102,9 +102,16 @@ impl LaneOffers {
         self.book.offer(peer, tokio::time::Instant::now())
     }
 
-    /// Whether [`Self::begin`] would go through now; nothing is taken.
-    pub(in crate::startup::role) fn could_begin(&self, peer: [u8; 32]) -> bool {
-        self.serves(peer) && self.book.could_offer(peer, tokio::time::Instant::now())
+    /// The right to open a socket ahead of an Offer to `peer`, while [`Self::begin`] would go
+    /// through; see [`TrialBook::early_right`].
+    pub(in crate::startup::role) fn early_right(
+        &self,
+        peer: [u8; 32],
+    ) -> Option<OwnedSemaphorePermit> {
+        if !self.serves(peer) {
+            return None;
+        }
+        self.book.early_right(peer, tokio::time::Instant::now())
     }
 
     /// Whether the Server serves and admits `peer` now.

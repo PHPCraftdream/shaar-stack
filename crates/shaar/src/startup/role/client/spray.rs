@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use iroh_base::PublicKey;
 use tokio::net::UdpSocket;
-use tokio::sync::watch;
+use tokio::sync::{OwnedSemaphorePermit, watch};
 use tokio::time::Instant;
 
 use crate::network::observe::SinkContext;
@@ -353,9 +353,10 @@ impl<G: Ground> SprayDial<G> {
         deadline: Instant,
         round: impl Future<Output = (Option<T>, EndReason)>,
     ) -> ((Option<T>, EndReason), Early<G::Port>) {
-        if !self.opens_early(peer, epoch, deadline) {
+        // Held until this returns, while the discovery runs.
+        let Some(_right) = self.early_right(peer, epoch, deadline) else {
             return (round.await, None);
-        }
+        };
         let mut round = pin!(round);
         let mut open = pin!(self.ground.open());
         let mut early = None;
@@ -376,23 +377,29 @@ impl<G: Ground> SprayDial<G> {
         (ended, early)
     }
 
-    /// Whether an easy side's Offer to `peer` could go out as things stand now.
-    fn opens_early(&self, peer: [u8; 32], epoch: u32, deadline: Instant) -> bool {
+    /// `Some` when an easy side's Offer to `peer` could go out as things stand now; a lane's
+    /// holds the one early open of its composition.
+    fn early_right(
+        &self,
+        peer: [u8; 32],
+        epoch: u32,
+        deadline: Instant,
+    ) -> Option<Option<OwnedSemaphorePermit>> {
         let now = Instant::now();
         if self.ground.role() != Some(Role::Easy)
             || deadline.saturating_duration_since(now) < MIN_EXCHANGE
         {
-            return false;
+            return None;
         }
         match &self.bounds {
             Bounds::Own {
                 cooldown, retry_at, ..
             } => {
-                !retry_at.is_some_and(|at| now < at)
-                    && cooldown.check(peer, epoch, now) == Admit::Fresh
+                let held = retry_at.is_some_and(|at| now < at);
+                (!held && cooldown.check(peer, epoch, now) == Admit::Fresh).then_some(None)
             }
-            // Read only: a slot taken here could turn another lane's Offer away.
-            Bounds::Lane(lane) => lane.could_begin(peer),
+            // The Offer's own slot is not taken here: that would turn other lanes away.
+            Bounds::Lane(lane) => lane.early_right(peer).map(Some),
         }
     }
 
