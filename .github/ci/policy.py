@@ -360,7 +360,6 @@ def select(paths, *, full=False):
         elif path in {
             ".github/scripts/tests/notice_tests/sdk_consumer_lock.py",
             ".github/scripts/tests/notice_tests/test_sdk_consumer_lock.py",
-            ".github/scripts/tests/notice_tests/test_sdk_integrate.py",
         }:
             flags["sdk"] = True
             owned = ["sdk-consumer"]

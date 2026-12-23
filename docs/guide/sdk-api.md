@@ -6,12 +6,13 @@ The crate is `publish = false` and lives in this workspace. Add it as a path dep
 
 ## Step 0: set up the build
 
-Do this before you write code: first [prepare the sources](#prepare-the-sources). Then either [add the SDK to an application you already have](#add-the-sdk-to-an-existing-application), or start a new one with the [consumer recipe](#appendix-detached-direct-consumer-checkout). Both change the build of the whole application:
+Do this before you write code: first [prepare the sources](#prepare-the-sources), then set up your crate with the [consumer recipe](#appendix-detached-direct-consumer-checkout). Know what that recipe changes before you use it on an application you already have:
 
-- **The patches apply to the whole application.** The `[patch.crates-io]` table redirects those crates for every member of your workspace and every dependency of theirs, not only for the crate that uses `shaar`.
-- **Some patches fail silently.** Without the patch, `hickory-resolver`, `multibase` and `n0-future` still compile and the protection of the patched copy is lost, so run the [check](#add-the-sdk-to-an-existing-application) after every dependency change. The `libp2p-swarm` patch matters for wasm only.
-- **It pins `tokio`.** `shaar` requires `tokio` exactly `=1.54.1`, so every crate built together with it must accept that version.
-- **The new-application recipe overwrites the lock.** `cp ../shaar-stack/Cargo.lock Cargo.lock` replaces `Cargo.lock`; do not use it on an application that has its own.
+- **It overwrites your lock.** `cp ../shaar-stack/Cargo.lock Cargo.lock` replaces the application's `Cargo.lock`.
+- **It pins `tokio` and patches your whole workspace.** `shaar` requires `tokio` exactly `=1.54.1`, so every crate built together with it must accept that version. The `[patch.crates-io]` table redirects those crates for every member of your workspace, not only for the crate that uses `shaar`.
+- **Its lock check accepts only the bare fixture.** `lock_check.py` rejects every package that is not in the product lock, including your other dependencies and your own workspace crates. It does not check a real application.
+
+No procedure for merging into an existing application is tested. If you keep your own lock, the versions Cargo resolves may differ from the reviewed set.
 
 ### Prepare the sources
 
@@ -51,36 +52,6 @@ python -I .github/actions/prepare-sources/local_prepare.py --archives ../shaar-a
 ```
 
 It exits nonzero and names each missing or mismatched archive with its expected SHA-256. It never overwrites a prepared tree: if it reports a stale one, remove or move that tree yourself and run it again. The other registry dependencies are fetched by Cargo as usual.
-
-### Add the SDK to an existing application
-
-For an application with its own `Cargo.lock` and dependencies. The script only reads; you edit the manifests and run Cargo. It needs the checkout at a path the application can keep, with its sources prepared. Run these from the workspace root of the application (commit its manifests and lock first):
-
-1. Print the lines to add:
-
-   ```sh
-   python -I ../shaar-stack/.github/actions/prepare-sources/sdk-consumer/integrate.py fragment --app Cargo.toml
-   ```
-
-   Put the `shaar` line under `[dependencies]` of the crate that uses the SDK, and the `[patch.crates-io]` entries into the workspace root manifest. If another crate than the root uses the SDK, add `--member path/to/its/Cargo.toml` so that the path is relative to it. If the application already has a `[patch.crates-io]` table, merge the entries into it; if it patches one of the same crates itself, the two cannot both apply.
-2. Move the shared crates to the tested versions:
-
-   ```sh
-   python -I ../shaar-stack/.github/actions/prepare-sources/sdk-consumer/integrate.py align --app-lock Cargo.lock
-   ```
-
-   Run each `cargo update` command that it prints, then run `align` again until it prints none. If it printed none the first time, run `cargo metadata --format-version 1` once so that the lock contains `shaar`, then run `align` again. Each `warning: untested version` names a package of the SDK graph at a version the product was not tested with. That is not a failure: Cargo resolves new packages to the newest version, which may also be very recently published, so prefer the tested one (`cargo update -p name@version --precise tested`, the versions are in the `Cargo.lock` of the checkout). A command that Cargo refuses means that your own requirements exclude the tested version; you then keep yours, untested.
-3. Check what Cargo resolved, then build:
-
-   ```sh
-   cargo metadata --format-version 1 > metadata.json
-   python -I ../shaar-stack/.github/actions/prepare-sources/sdk-consumer/integrate.py check --metadata metadata.json
-   cargo build
-   ```
-
-   `check` prints `SDK_CHECK_OK`, or fails naming each problem: a patched crate that `shaar` uses and that is not the prepared copy, any other copy at the patched version, `shaar` missing, or the test-only `iroh` feature `shaar-native-gate`. A copy at the patched version comes with the `cargo update` command that removes it. It reads the graph of all platforms and features that Cargo resolved; run it again after every change of dependencies.
-
-CI runs these steps on Ubuntu and Windows on the fixture [`existing/`](../../.github/actions/prepare-sources/sdk-consumer/existing/run.sh), an application with a registry `multibase` and an older `tokio`: the check fails before the steps and passes after them, and the application builds. CI resolves offline among already downloaded crates, so an online resolution with untested versions, a merge into an existing patch table and a multi-crate workspace are not covered there.
 
 ## A program with its own key and contacts
 
@@ -1867,17 +1838,17 @@ Read [step 0](#step-0-set-up-the-build) first: it names what this recipe changes
 python -I .github/actions/prepare-sources/sdk-consumer/render_consumer_manifest.py Cargo.toml ../shaar-sdk-consumer/Cargo.toml
 ```
 
-The helper reads the product root manifest and writes the consumer `Cargo.toml` with every `[patch.crates-io]` entry rebased to a forward-slash path. It fails with a nonzero status, and writes nothing, when the table is missing or empty, when an entry or another patch source carries more than a plain `path` (the helper cannot copy it faithfully), or when a patch target is absent: the message names the missing path and says that the product sources must be prepared first. It never falls back to the crates.io registry. It also never overwrites: when the output file already exists it fails and leaves that file byte-for-byte unchanged, so for an existing application use [the steps for it](#add-the-sdk-to-an-existing-application) instead. CI runs this recipe on every change of the fixture, in a consumer directory whose name contains a space and which is not the checked-in fixture directory. Use a binary root beginning with `#![forbid(unsafe_code)]`. To demonstrate the bounded public API path, copy `../shaar-stack/.github/actions/prepare-sources/sdk-consumer/src/main.rs` to `src/main.rs`. It starts an in-process handler Server and a Client explicitly configured for `Network::Direct`, exchanges and compares 300,000 exact binary bytes, reports a nonzero mismatch error, then shuts down Client before Server. With the product sources prepared, from the consumer application directory generate and verify its lock without hand-writing it:
+The helper reads the product root manifest and writes the consumer `Cargo.toml` with every `[patch.crates-io]` entry rebased to a forward-slash path. It fails with a nonzero status, and writes nothing, when the table is missing or empty, when an entry or another patch source carries more than a plain `path` (the helper cannot copy it faithfully), or when a patch target is absent: the message names the missing path and says that the product sources must be prepared first. It never falls back to the crates.io registry. It also never overwrites: when the output file already exists it fails and leaves that file byte-for-byte unchanged, so for an existing application render to a fresh file name beside the host workspace manifest and merge its patch table and two dependencies into the host manifest by hand. CI runs this recipe on every change of the fixture, in a consumer directory whose name contains a space and which is not the checked-in fixture directory. Use a binary root beginning with `#![forbid(unsafe_code)]`. To demonstrate the bounded public API path, copy `../shaar-stack/.github/actions/prepare-sources/sdk-consumer/src/main.rs` to `src/main.rs`. It starts an in-process handler Server and a Client explicitly configured for `Network::Direct`, exchanges and compares 300,000 exact binary bytes, reports a nonzero mismatch error, then shuts down Client before Server. With the product sources prepared, from the consumer application directory generate and verify its lock without hand-writing it:
 
 ```sh
 cp ../shaar-stack/Cargo.lock Cargo.lock
 cargo build
-python -I ../shaar-stack/.github/scripts/tests/notice_tests/sdk_consumer_lock.py --product-lock ../shaar-stack/Cargo.lock --consumer-lock Cargo.lock --root-package shaar-sdk-consumer
+python -I ../shaar-stack/.github/actions/prepare-sources/sdk-consumer/lock_check.py --product-lock ../shaar-stack/Cargo.lock --consumer-lock Cargo.lock --root-package shaar-sdk-consumer
 cargo build --locked
 cargo run --locked
 ```
 
-The first build is intentionally unlocked so Cargo can add the consumer root package to the copied product lock. The checker requires every non-root consumer package to match the product lock's name, version, source and checksum, and confirms the root depends on `shaar`; the consumer-only root is ignored. It accepts only this bare application: any other dependency fails it. **CI acceptance scope:** the program above covers only public-facade Direct loopback with an in-process handler and an exact byte exchange. It does not verify composed networking, discovery, external service forwarding, or publication/install from a registry; the composed example of the next paragraph is a separate case of the same fixture. The fixture's lockfile is CI-generated and is not checked in.
+The first build is intentionally unlocked so Cargo can add the consumer root package to the copied product lock. The checker requires every non-root consumer package to match the product lock's name, version, source and checksum, and confirms the root depends on `shaar`; the consumer-only root is ignored. **CI acceptance scope:** the program above covers only public-facade Direct loopback with an in-process handler and an exact byte exchange. It does not verify composed networking, discovery, external service forwarding, or publication/install from a registry; the composed example of the next paragraph is a separate case of the same fixture. The fixture's lockfile is CI-generated and is not checked in.
 
 The runnable example [`examples/composed.rs`](../../.github/actions/prepare-sources/sdk-consumer/examples/composed.rs) of the CI fixture, together with its product-side driver, is designed to verify composed discovery: that a detached application using the public facade can discover and reach its in-process handler through a controlled Mainline record. Evidence is claimed only for a candidate whose CI run prints the exact receipt `SDK_CONSUMER_COMPOSED_OK` on BOTH Ubuntu and Windows; CI run 51108188583 (source `d0a5beb3`) printed it on both. The same composed example also exercises `connect_with_path()` and, after a verified exact exchange, reports the payload path on the exact line `SDK_CONSUMER_COMPOSED_PATH=native` (this fixture's Client uses `Fallback::Signal`, so the only possible path is native). Raw `ServerRole`/`ClientRole` use from a third-party crate remains unverified.
 

@@ -236,8 +236,7 @@ class SdkSelectionTests(unittest.TestCase):
     def test_fixture_sources_select_the_sdk_consumer_lane(self):
         fixture = ".github/actions/prepare-sources/sdk-consumer/"
         for name in (
-            "run.sh", "src/main.rs", "integrate.py", "render_consumer_manifest.py",
-            "existing/Cargo.toml", "existing/main.rs", "existing/run.sh",
+            "run.sh", "src/main.rs", "lock_check.py", "render_consumer_manifest.py",
             "examples/composed.rs", "support/driver.rs", "support/dht.rs",
         ):
             with self.subTest(name=name):
@@ -246,13 +245,6 @@ class SdkSelectionTests(unittest.TestCase):
                 self.assertTrue(selected["selection"]["prepare"])
                 self.assertFalse(selected["selection"]["full"])
                 self.assertEqual(selected["targets"], [])
-
-    def test_the_checker_and_its_tests_select_the_sdk_consumer_lane(self):
-        for name in ("sdk_consumer_lock.py", "test_sdk_consumer_lock.py", "test_sdk_integrate.py"):
-            with self.subTest(name=name):
-                selected = POLICY.select([".github/scripts/tests/notice_tests/" + name])
-                self.assertTrue(selected["selection"]["sdk"])
-                self.assertFalse(selected["selection"]["full"])
 
     def test_facade_and_guide_sources_select_sdk_without_full_campaign(self):
         for path in (
