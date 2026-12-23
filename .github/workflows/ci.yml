@@ -309,8 +309,8 @@ jobs:
             grep -E '^test result: FAILED\. 0 passed; 1 failed;' "$log"
           done
       - name: Verify resolver locking with product identities and host feature unions
-        id: resolver_product
         if: fromJSON(needs.plan.outputs.selection).resolver && !cancelled() && steps.python.outcome == 'success' && steps.toolchain.outcome != 'failure' && steps.prepare_sources.outcome != 'failure'
+        id: resolver_product
         shell: bash
         run: |
           set -euo pipefail

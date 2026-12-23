@@ -20,7 +20,9 @@ PROCESS_CALL = "python -I .github/ci/run.py process-feedback"
 def step(name):
     return WORKFLOW.split("      - name: " + name + "\n", 1)[1].split("\n      - ", 1)[0]
 # Setup steps keep the default condition: nothing that verifies runs before them.
-SETUP = ("actions/checkout@", "actions/setup-python@", "rustup toolchain install", "actions/upload-artifact@")
+SETUP = ("uses: actions/checkout@", "uses: actions/setup-python@", "name: Install Rust ",
+         "uses: actions/upload-artifact@")
+PREREQUISITES = {"checkout", "python", "toolchain", "prepare_sources"}
 WITHOUT_SOURCES = ("Verify supplied timestamp encoder", "Verify mainline lifecycle archive",
                    "Verify selected-test runner", "actions/prepare-sources", "Verify ingress ownership",
                    "Record toolchain versions", "Structural limits", "Structural guard tests", "Page logic tests")
@@ -47,7 +49,8 @@ def check_step_conditions(workflow):
             required += ["steps.python.outcome == 'success'", "steps.toolchain.outcome != 'failure'"]
         if not any(marker in title for marker in WITHOUT_SOURCES):
             required.append("steps.prepare_sources.outcome != 'failure'")
-        if (any(term not in condition for term in required) or "continue-on-error:" in body
+        verdicts = set(re.findall(r"steps\.(\w+)\.(?:outcome|conclusion)", condition)) - PREREQUISITES
+        if (any(term not in condition for term in required) or verdicts or "continue-on-error:" in body
                 or re.search(r"\b(always|success|failure)\(\)", condition)):
             raise AssertionError(f"{title}: the step must run whatever other verification steps did")
 
@@ -58,7 +61,11 @@ class FullScopeTests(unittest.TestCase):
         check_step_conditions(WORKFLOW)
         added = "      - name: Added proof\n        run: cargo test\n"
         gate = " && !cancelled() && steps.python.outcome == 'success'"
-        for changed in (WORKFLOW + added,
+        condition = re.search(r"(?m)^        if: .+$", step("cargo test")).group()
+        waiting = added.replace("        run:", condition + " && steps.resolver_product.outcome == 'success'\n        run:")
+        installing = added.replace("cargo test", "rustup toolchain install stable && cargo test")
+        check_step_conditions(WORKFLOW + added.replace("        run:", condition + "\n        run:"))
+        for changed in (WORKFLOW + added, WORKFLOW + waiting, WORKFLOW + installing,
                         WORKFLOW.replace(gate, "", 1),
                         WORKFLOW.replace(gate, gate + " && always()", 1),
                         WORKFLOW.replace(" && steps.prepare_sources.outcome != 'failure'", "", 1),
