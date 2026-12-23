@@ -34,4 +34,11 @@ shaar-ygg = { path = "../../../shaar-ygg" }
 tokio = { version = "=1.54.1", features = ["test-util"] }
 
 [target.'cfg(windows)'.dependencies]
-shaar-platform = { path = "../../../shaar-platform" }
+shaar-platform = { path = "../../../shaar-platform", features = ["file-dialog"] }
+# The window. Windows only until another platform is built: the licence gate judges
+# the targets of .github/deny.toml, and these two link no refused licence on Windows.
+# tao: `rwh_06` gives wry the window handle; `x11` (Linux only) is dropped.
+tao = { version = "=0.38.0", default-features = false, features = ["rwh_06"] }
+# wry: `os-webview` is the system web view; custom protocols need no feature. `x11`
+# (Linux only) is dropped.
+wry = { version = "=0.58.2", default-features = false, features = ["os-webview"] }

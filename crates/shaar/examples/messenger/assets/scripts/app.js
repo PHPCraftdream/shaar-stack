@@ -17,6 +17,7 @@ import {
   t,
 } from './strings/index.js';
 import { announce, button, clear, el, setButtonLabel } from './dom.js';
+import { createGate } from './unlock.js';
 import { createAddressesScreen } from './screens/addresses.js';
 import { createAddContactScreen } from './screens/add_contact.js';
 import { createContactsScreen } from './screens/contacts.js';
@@ -65,6 +66,8 @@ let titleNode = null;
 let languageLabel = null;
 let languageSelect = null;
 let skipButton = null;
+let passwordButton = null;
+let gate = null;
 
 onPush((event) => {
   applyEvent(event);
@@ -79,7 +82,13 @@ buildNavigation();
 const initialLanguage = systemLanguage(typeof navigator !== 'undefined' ? navigator.language : 'en');
 setStringsLanguage(initialLanguage);
 setUiLanguage(initialLanguage);
-loadPage();
+// The core takes no command until the store is open.
+gate = createGate(document.getElementById('gate'), () => {
+  document.getElementById('gate').hidden = true;
+  document.getElementById('main').hidden = false;
+  addPasswordButton();
+  loadPage();
+}, document.getElementById('app'));
 
 function buildSkip() {
   skipButton = button(t('common.skip'), {
@@ -113,6 +122,16 @@ function buildShell() {
   ]));
 }
 
+// Offered only over an open store.
+function addPasswordButton() {
+  passwordButton = button(t('vault.change.title'), {
+    variant: 'ghost',
+    focus: 'password',
+    onClick: () => gate.changePassword(),
+  });
+  topbar.firstChild.appendChild(passwordButton);
+}
+
 function buildNavigation() {
   clear(nav);
   for (const item of NAV_ITEMS) {
@@ -133,6 +152,7 @@ function refreshShellTexts() {
   if (titleNode) titleNode.textContent = t('app.title');
   if (languageLabel) languageLabel.textContent = t('common.language');
   if (skipButton) setButtonLabel(skipButton, t('common.skip'));
+  if (passwordButton) setButtonLabel(passwordButton, t('vault.change.title'));
   nav.setAttribute('aria-label', t('nav.label'));
   for (const entry of navButtons.values()) {
     if (entry.label) entry.label.textContent = t(entry.key);
@@ -181,7 +201,10 @@ function renderShell(state) {
   const direction = directionFor(language);
   if (html.dir !== direction) html.dir = direction;
   if (languageSelect && languageSelect.value !== language) languageSelect.value = language;
-  if (languageChanged) refreshShellTexts();
+  if (languageChanged) {
+    refreshShellTexts();
+    if (gate) gate.redraw();
+  }
   for (const [route, entry] of navButtons) {
     if (state.route === route) entry.node.setAttribute('aria-current', 'page');
     else entry.node.removeAttribute('aria-current');

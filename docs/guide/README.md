@@ -12,6 +12,20 @@ Sha'ar forwards one local TCP port of a client to one fixed loopback TCP service
 
 Labels: **Verified** = exercised by tests that ran in GitHub CI; **Source** = read from the code only; **Unverified** = no evidence. Public run 43671098240 completed an exchange whose Yggdrasil-standby route was inferred by exclusion; run 43751396899 directly observed Yggdrasil standby. Later local runs observed sealed-record opening/native forwarding on one Windows/LTE-Android pair; controlled fixtures cover only their specified cone-NAT case. These are bounded observations, not general acceptance: they establish neither general NAT traversal nor reliable cold discovery.
 
+## The messenger example window
+
+**Unverified**: the window compiles and its parts that need no window are tested in CI (run 51264324376); the window itself has never been opened. It exists only for Windows and needs the Microsoft Edge WebView2 runtime; on other systems the binary says so and exits.
+
+`cargo run -p shaar-messenger` opens it. The page is embedded in the binary and served by a custom protocol under a strict content policy. Addresses, keys, contacts and message history are kept encrypted in `%LOCALAPPDATA%\shaar\messenger-state` (the web view keeps its profile folder in `%LOCALAPPDATA%\shaar\messenger-web`).
+
+- The first start asks for a password. Starting without one is a separate choice with a warning: anyone who copies the folder then reads it.
+- A lost password cannot be recovered. "I forgot the password" asks you to type `START OVER`, renames the state folder to `messenger-state.aside-<time>-<n>` beside it and begins an empty one; nothing is deleted.
+- "Change password" in the open window asks for the current password (left empty for data without one) and the new one twice; data without a password gets one the same way. A change does not replace the internal key: a copy of the folder made earlier still opens as before, with the old password or without one. The window cannot remove a password. A change that is stopped or fails leaves the old password or the new one.
+- A damaged journal or vault is refused and left as it is; the screen then offers the same start over. One instance uses the folder at a time.
+- Each wrong password, also at a change, delays the answer longer, up to 30 seconds. The password crosses the web view, whose copies of it cannot be wiped.
+
+Present limits: no key rotation in the window; a share code is imported from a PNG picture through the Windows open-file dialog, or pasted as text (the picture of a code cannot be saved to a file from the window); a contact is reached by its key over a direct path only.
+
 ## Choose a shape
 
 | | Direct-only | Composed |

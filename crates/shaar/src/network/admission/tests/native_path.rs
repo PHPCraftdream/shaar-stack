@@ -327,6 +327,36 @@ async fn reachable_native_finalization_publishes_session_and_holds_its_slot() {
     .expect("reachable native finalization lifecycle deadline");
 }
 
+/// The denial has arrived before the path setup starts, so no timing decides the order.
+#[tokio::test(flavor = "current_thread")]
+async fn a_denial_before_the_path_setup_is_the_answer_of_the_dial() {
+    tokio::time::timeout(Duration::from_secs(25), async {
+        let mut fixture = Fixture::start().await;
+        let (connection, inbound, admission) = fixture.handshake().await;
+        inbound.deny();
+        let _ = connection.closed().await;
+        let address = fixture.server.local_addr();
+        let refused = fixture
+            .client
+            .finish_connect(
+                connection,
+                admission,
+                fixture.server.id(),
+                IncomingAddr::Ip(address),
+            )
+            .await;
+        assert!(
+            matches!(refused, Err(NetworkError::AccessDenied)),
+            "{refused:?}"
+        );
+        assert_eq!(fixture.client.slots.available_permits(), 1);
+        fixture.control_is_open().await;
+        fixture.close().await;
+    })
+    .await
+    .expect("bounded denied finalization fixture");
+}
+
 /// cancel-safe: NO — the test explicitly drops an admitted public connect future.
 async fn early_handshake(cancel: bool) {
     tokio::time::timeout(Duration::from_secs(25), async {

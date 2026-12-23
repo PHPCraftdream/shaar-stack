@@ -10,6 +10,8 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import tomllib
+import re
 
 VERSION = "0.20.2"
 MAX_ARCHIVE_BYTES = 50 * 1024 * 1024
@@ -52,14 +54,37 @@ def install():
         destination.chmod(0o755)
 
 
+def target_policies(directory):
+    """One policy file per target of deny.toml.
+
+    cargo-deny judges every edge against the whole target list at once, so a
+    Windows-only library would drag in its Android and Linux crates. A policy that
+    names one target judges the graph that this target really builds.
+    """
+    text = (Path(__file__).resolve().parents[1] / "deny.toml").read_text(encoding="utf-8")
+    targets = tomllib.loads(text)["graph"]["targets"]
+    for target in targets:
+        single, count = re.subn(r"(?ms)^targets = \[.*?^\]$", f'targets = ["{target}"]', text)
+        if count != 1 or tomllib.loads(single)["graph"]["targets"] != [target]:
+            raise RuntimeError("cannot limit the licence policy to one target")
+        path = Path(directory) / f"deny-{target}.toml"
+        path.write_text(single, encoding="utf-8")
+        yield target, path
+
+
 def check():
     executable = Path(os.environ["RUNNER_TEMP"]) / ("cargo-deny-bin.exe" if os.environ["RUNNER_OS"] == "Windows" else "cargo-deny-bin")
-    result = subprocess.run([str(executable), "--locked", "--config", ".github/deny.toml", "check", "licenses"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=SUBPROCESS_TIMEOUT)
-    output = result.stdout.decode("utf-8", errors="replace")
+    reports, code = [], 0
+    with tempfile.TemporaryDirectory(prefix="deny-policy-") as directory:
+        for target, policy in target_policies(directory):
+            result = subprocess.run([str(executable), "--locked", "--config", str(policy), "check", "licenses"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=SUBPROCESS_TIMEOUT)
+            code = code or result.returncode
+            reports.append(f"== {target} (exit {result.returncode})\n" + result.stdout.decode("utf-8", errors="replace"))
+    output = "".join(reports)
     (Path(os.environ["RUNNER_TEMP"]) / "dependency-licenses.log").write_text(output, encoding="utf-8")
     printable = output.encode(sys.stdout.encoding or "utf-8", errors="backslashreplace").decode(sys.stdout.encoding or "utf-8")
     print(printable, end="", flush=True)
-    return result.returncode
+    return code
 
 
 def report():

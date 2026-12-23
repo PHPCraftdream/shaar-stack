@@ -27,6 +27,7 @@ const SCRIPTS: &[(&str, &str)] = assets![
     "scripts/strings/he.js",
     "scripts/strings/index.js",
     "scripts/strings/ru.js",
+    "scripts/unlock.js",
 ];
 const STYLES: &[(&str, &str)] = assets![
     "styles/base.css",

@@ -735,8 +735,8 @@ the key loses its place or is refused: it goes a second after the last one has
 closed. With a pinned relay, the carrier and its punch channels are built
 once, from the places at the start: a start key that held a place and is removed
 and allowed again in the same run keeps those; a key added while the Server runs
-gets none of them (the removed and added cases with a pinned relay: written, not
-yet run).
+gets none of them (the removed and added cases with a pinned relay ran in the full CI
+run 51240710016 on both systems).
 
 A key **without a place** connects over native QUIC only, so only when the
 Server's address is reachable directly (a public address or a router mapping); the
@@ -782,7 +782,7 @@ Server with a pinned relay, punching uses the channel built at the start, which 
 key of the start that held a place keeps. Standby bindings, and punching on a
 relay-less Server, go by the [places](#fallback-places) as they then stand, where
 a removed key comes back ranked last. (The relay carrier link and the allowing
-again on a pinned relay: written, not yet run.)
+again on a pinned relay ran in the full CI run 51240710016 on both systems.)
 
 A paused Server looks to a client like an unknown or removed key: it refuses new
 sessions with the same access-denied close code and adds no wire message, ALPN

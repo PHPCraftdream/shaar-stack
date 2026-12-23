@@ -135,7 +135,15 @@ let timerCount = 0;
 /* Every message the page posted to the core, decoded. */
 export const sent = [];
 
-const ipc = { postMessage: (text) => sent.push(JSON.parse(text)) };
+/* Every message to the password gate, as posted. */
+export const gateSent = [];
+
+const ipc = {
+  postMessage(text) {
+    if (text.startsWith('vault:')) gateSent.push(text);
+    else sent.push(JSON.parse(text));
+  },
+};
 
 globalThis.window = {
   ipc,

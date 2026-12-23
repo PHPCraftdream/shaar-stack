@@ -609,11 +609,7 @@ pub(in crate::network) async fn dial_reserved(
         if custom.is_some()
             && let Err(error) = connection.ensure_native_path(address).await
         {
-            return Err(if super::session::denied(&connection) {
-                NetworkError::AccessDenied
-            } else {
-                NetworkError::native_path(error)
-            });
+            return Err(path_failure(&connection, error));
         }
         // No await from here: the candidate that takes the slot is the answer of the dial.
         let admission = slot.take().ok_or(NetworkError::Capacity)?;
@@ -623,6 +619,15 @@ pub(in crate::network) async fn dial_reserved(
     tokio::time::timeout(HANDSHAKE_TIMEOUT, connect)
         .await
         .map_err(|_| NetworkError::Deadline)?
+}
+
+/// Why a dial got no native path: a denial that had arrived is the answer, not the path.
+fn path_failure(connection: &iroh::endpoint::Connection, error: std::io::Error) -> NetworkError {
+    if super::session::denied(connection) {
+        NetworkError::AccessDenied
+    } else {
+        NetworkError::native_path(error)
+    }
 }
 
 /// Refuses, and closes, a connection whose remote key or source is not the dialed one.
@@ -658,11 +663,9 @@ async fn finish_dial(
         && custom.is_some()
     {
         // Reused paths need the same pruning retention as newly admitted paths.
-        session
-            .connection
-            .ensure_native_path(address)
-            .await
-            .map_err(NetworkError::native_path)?;
+        if let Err(error) = session.connection.ensure_native_path(address).await {
+            return Err(path_failure(&session.connection, error));
+        }
     }
     Ok(session)
 }

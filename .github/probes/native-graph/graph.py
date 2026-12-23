@@ -515,6 +515,11 @@ def audit_consumer_lock(product_bytes: bytes, consumer_bytes: bytes, *, projecti
     if root_package.get("dependencies") != ["shaar"]:
         raise ValueError("consumer root must declare only the normal shaar edge")
     missing = set(product) - set(consumer)
+    lock_edges = _load_precise("lock_audit").lock_edges
+    product_names, consumer_names = {}, {}
+    for names, packages in ((product_names, product), (consumer_names, consumer)):
+        for key in packages:
+            names.setdefault(key[0], []).append(key)
     proven_edges = []
     for identity, package in consumer.items():
         if identity == root:
@@ -525,25 +530,16 @@ def audit_consumer_lock(product_bytes: bytes, consumer_bytes: bytes, *, projecti
         for field in ("name", "version", "source", "checksum"):
             if package.get(field) != original.get(field):
                 raise ValueError(f"consumer lock identity drift in {field}: {identity}")
-        old_dependencies = set(original.get("dependencies", []))
-        new_dependencies = set(package.get("dependencies", []))
-        if not new_dependencies <= old_dependencies:
+        old_text, new_text = set(original.get("dependencies", [])), set(package.get("dependencies", []))
+        # An unchanged string is the same edge; a changed one is resolved to its package.
+        old_edges = lock_edges(identity, old_text - new_text, product_names)
+        new_edges = lock_edges(identity, new_text - old_text, consumer_names)
+        if not new_edges.keys() <= old_edges.keys():
             raise ValueError(f"consumer lock adds dependency edges: {identity}")
-        removed_edges = old_dependencies - new_dependencies
-        for dependency in removed_edges:
-            fields = dependency.split()
-            target_name = fields[0]
-            candidates = [key for key in product if key[0] == target_name]
-            if len(fields) >= 2:
-                candidates = [key for key in candidates if key[1] == fields[1]]
-            if len(fields) >= 3:
-                source_text = " ".join(fields[2:]).strip("()")
-                candidates = [key for key in candidates if key[2] == source_text]
-            if len(candidates) != 1:
-                raise ValueError(f"consumer lock removed an edge not uniquely identified: {identity}: {dependency}")
+        for target in sorted(old_edges.keys() - new_edges.keys()):
             if projection_context is None:
-                raise ValueError(f"removed direct edge requires projection evidence: {identity}: {dependency}")
-            proven_edges.append(_prove_dev_projection(identity, candidates[0], projection_context, target_retained=candidates[0] not in missing))
+                raise ValueError(f"removed direct edge requires projection evidence: {identity}: {old_edges[target]}")
+            proven_edges.append(_prove_dev_projection(identity, target, projection_context, target_retained=target not in missing))
     return {"consumer_only": sorted(additions), "removed_projection_packages": sorted(missing),
             "proven_projection_edges": proven_edges,
             "metadata_sha256": projection_context.get("metadata_sha256", {}) if projection_context is not None else {}}

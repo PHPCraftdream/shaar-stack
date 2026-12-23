@@ -34,6 +34,22 @@ def pq_s1_lock_records(registry: str) -> dict:
             for name, version, checksum, deps in PQ_S1_RETAINED}
 
 
+def lock_edges(identity: tuple, dependencies, names: dict) -> dict:
+    """Map the package each dependency string names in its own lock to that string.
+
+    `names` indexes the identities of that lock by package name."""
+    edges = {}
+    for dependency in sorted(dependencies):
+        fields = dependency.split()
+        found = [key for key in names.get(fields[0] if fields else "", ())
+                 if (len(fields) < 2 or key[1] == fields[1])
+                 and (len(fields) < 3 or key[2] == " ".join(fields[2:]).strip("()"))]
+        if len(found) != 1 or found[0] in edges:
+            raise ValueError(f"lock edge not uniquely identified: {identity}: {dependency}")
+        edges[found[0]] = dependency
+    return edges
+
+
 def audit_reviewed_updates(updates, before: dict, after: dict, added: set, removed: set) -> tuple:
     """Fail closed unless the delta is exactly the reviewed U1 and/or U2 transition.
 

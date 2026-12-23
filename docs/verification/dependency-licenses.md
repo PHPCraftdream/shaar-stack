@@ -37,3 +37,18 @@ Full CI run `40738356646` passed the license action on Linux and Windows for com
 A separate diagnostic CI run `40766791321` on commit `dc24dc5` ran `cargo tree --locked --workspace --all-features --invert attohttpc@0.30.1` on both hosts. Each returned `warning: nothing to print`, without an inverse path in that selected Cargo tree. This observation does not establish that cargo-deny uses exactly the same graph, that other targets exclude the package, or that distribution obligations are satisfied. A release must identify the actual dependency graph and review included license texts and notices; unknown and unapproved licenses must not be silently allowed.
 
 The provenance receipts help identify selected upstream archive and patch inputs, but they are not a complete source-history record and do not prove cargo-deny checked those prepared source trees: their relationship to the configured graph is not established here. In particular, checks of modified/copied sources, retained third-party notices and license texts, and distribution obligations remain separate work. `--locked` prevents lockfile updates, but alone does not prove complete or reproducible dependency resolution; registry access may still be needed. No legal-compliance conclusion follows from the gate or its artifact.
+
+## Graph limited to built targets (2026-12-23)
+
+Owner decision of 2026-12-23: licences are judged by what each built target links, not
+by the whole lock. `[graph] targets` in `.github/deny.toml` lists the triples of the CI
+matrix, of `platform-build.yml` and of the Android emulator harness; this supersedes the
+earlier statement that complete target-triple coverage is not verified. No licence or
+exception was added. The window libraries `wry` and `tao` are declared under
+`cfg(windows)` only, so the MPL-2.0 and LLVM-exception crates that they bring into
+`Cargo.lock` for other platforms are outside the judged graph. Building the window for
+another platform requires a new licence decision. A crate that only an unlisted target
+links is not judged: add the target before building it. `.github/ci/ci_tests/test_lock.py`
+guards the target list, the allow list, the exceptions and the Windows-only declaration
+on every push. The advisory report still reads the whole lock. CI has not yet run this
+configuration.

@@ -1,7 +1,8 @@
 // The screens with the stand-in; the shell is one subscription that updates the screen.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { answer, body, lastSent, sentCount } from './standin.mjs';
+import { answer, body, gateSent, lastSent, sentCount } from './standin.mjs';
+import { createGate, RESET_WORD } from '../assets/scripts/unlock.js';
 import * as state from '../assets/scripts/state.js';
 import * as strings from '../assets/scripts/strings/index.js';
 import { createAddContactScreen } from '../assets/scripts/screens/add_contact.js';
@@ -196,4 +197,188 @@ test('a changed message does not move the later ones', async (context) => {
   assert.deepEqual(after.map((node, at) => node === before[at]), [true, false, true, true]);
   const moved = list.inserted.map((node) => after.indexOf(node));
   assert.deepEqual(moved, [1], 'only the changed message is put into the list');
+});
+
+function gate(context) {
+  gateSent.length = 0;
+  const root = globalThis.document.createElement('div');
+  body.appendChild(root);
+  context.after(() => body.removeChild(root));
+  let opened = 0;
+  createGate(root, () => { opened += 1; }, body);
+  const tell = (screen, error = '') => globalThis.window.shaarVault.receive({ screen, error });
+  const fill = (name, value) => { byFocus(root, 'vault:' + name).value = value; };
+  const press = (name) => byFocus(root, 'vault:' + name).click();
+  const problem = () => {
+    const node = byClass(root, 'field-error');
+    return node ? node.textContent : '';
+  };
+  return { root, tell, fill, press, problem, opened: () => opened };
+}
+
+test('a new store wants the password twice and empties the boxes', (context) => {
+  const { root, tell, fill, press, problem } = gate(context);
+  assert.deepEqual(gateSent, ['vault:status']);
+  tell('create');
+  press('create');
+  assert.equal(problem(), t('vault.error.empty'));
+  fill('password', 'one');
+  fill('repeat', 'two');
+  press('create');
+  assert.equal(problem(), t('vault.error.mismatch'));
+  assert.equal(gateSent.length, 1);
+  fill('password', 'secret words');
+  fill('repeat', 'secret words');
+  const box = byFocus(root, 'vault:password');
+  press('create');
+  assert.equal(box.value, '');
+  assert.equal(gateSent.at(-1), 'vault:create\nsecret words');
+  assert.ok(!byFocus(root, 'vault:password'));
+});
+
+test('a start without a password is a second, warned choice', (context) => {
+  const { root, tell, press } = gate(context);
+  tell('create');
+  press('without');
+  assert.equal(gateSent.length, 1);
+  assert.equal(byClass(root, 'warning-text').textContent, t('vault.open.warning'));
+  press('confirm-open');
+  assert.equal(gateSent.at(-1), 'vault:create_open');
+});
+
+test('a wrong password is told and the open answer ends the gate', (context) => {
+  const { root, tell, fill, press, problem, opened } = gate(context);
+  tell('unlock');
+  fill('password', 'bad');
+  press('unlock');
+  assert.equal(gateSent.at(-1), 'vault:unlock\nbad');
+  tell('unlock', 'wrong');
+  assert.equal(problem(), t('vault.error.wrong'));
+  assert.equal(byFocus(root, 'vault:password').value, '');
+  tell('open');
+  tell('open');
+  assert.equal(opened(), 1);
+  assert.equal(root.childNodes.length, 0);
+});
+
+test('starting over needs the typed word', (context) => {
+  const { tell, fill, press, problem } = gate(context);
+  tell('unlock');
+  press('forgot');
+  fill('word', 'start over');
+  press('reset');
+  assert.equal(problem(), t('vault.error.unconfirmed'));
+  assert.equal(gateSent.length, 1);
+  fill('word', RESET_WORD);
+  press('reset');
+  assert.equal(gateSent.at(-1), 'vault:reset\n' + RESET_WORD);
+});
+
+test('a refused store offers only to ask again', (context) => {
+  const { root, tell, press, problem } = gate(context);
+  tell('stopped', 'in_use');
+  assert.equal(problem(), t('vault.error.in_use'));
+  assert.ok(!byFocus(root, 'vault:password'));
+  press('retry');
+  assert.equal(gateSent.at(-1), 'vault:status');
+});
+
+test('damaged data can be set aside with the same typed word', (context) => {
+  const { root, tell, fill, press, problem } = gate(context);
+  tell('stopped', 'damaged');
+  press('start-over');
+  press('back');
+  assert.equal(problem(), t('vault.error.damaged'));
+  press('start-over');
+  fill('word', RESET_WORD);
+  press('reset');
+  assert.equal(gateSent.at(-1), 'vault:reset\n' + RESET_WORD);
+  tell('stopped', 'in_use');
+  assert.equal(problem(), t('vault.error.in_use'));
+  assert.ok(byFocus(root, 'vault:word'));
+  tell('create');
+  assert.ok(byFocus(root, 'vault:repeat'));
+});
+
+test('damaged data behind a password names the start over, also after back', (context) => {
+  const { root, tell, press, problem } = gate(context);
+  const offer = () => byFocus(root, 'vault:forgot').textContent;
+  tell('unlock');
+  assert.equal(offer(), t('vault.unlock.forgot'));
+  tell('unlock', 'damaged');
+  assert.equal(offer(), t('vault.reset.title'));
+  press('forgot');
+  press('back');
+  assert.equal(problem(), t('vault.error.damaged'));
+  assert.equal(offer(), t('vault.reset.title'));
+});
+
+test('the open window changes the password and keeps none of it', (context) => {
+  gateSent.length = 0;
+  const root = globalThis.document.createElement('div');
+  const host = globalThis.document.createElement('div');
+  body.appendChild(host);
+  context.after(() => body.removeChild(host));
+  const screen = createGate(root, () => {}, host);
+  // The number of the newest change the page posted.
+  const asked = () => Number((gateSent.at(-1) || '').split('\n')[1]);
+  const tell = (name, error = '', request = asked()) => globalThis.window.shaarVault
+    .receive({ screen: name, error, request });
+  const passwords = () => gateSent.at(-1).replace(/^vault:change\n\d+\n/, '');
+  const box = (name) => byFocus(host, 'vault:' + name);
+  const problem = () => {
+    const node = byClass(host, 'field-error');
+    return node ? node.textContent : '';
+  };
+  const submit = (old, next, repeated) => {
+    box('current').value = old;
+    box('new').value = next;
+    box('repeat').value = repeated;
+    const current = box('current');
+    box('change').click();
+    assert.equal(current.value, '');
+  };
+  tell('open');
+  screen.changePassword();
+  assert.equal(byClass(host, 'warning-text').textContent, t('vault.change.copies'));
+  submit('old', '', '');
+  assert.equal(problem(), t('vault.error.empty'));
+  submit('old', 'one', 'two');
+  assert.equal(problem(), t('vault.error.mismatch'));
+  assert.deepEqual(gateSent, ['vault:status']);
+
+  submit('bad', 'next', 'next');
+  assert.equal(passwords(), 'bad\nnext');
+  tell('changed', '', asked() + 1);
+  assert.ok(!box('close') && !box('current'), 'the answer to another request is ignored');
+  assert.ok(!box('current') && !box('cancel'), 'nothing to press while the core works');
+  tell('changed', 'wrong');
+  assert.equal(problem(), t('vault.error.wrong'));
+
+  // A store without a password: the current one stays empty.
+  submit('', 'next', 'next');
+  assert.equal(passwords(), '\nnext');
+  tell('changed');
+  assert.equal(problem(), '');
+  assert.equal(byClass(host, 'warning-text').textContent, t('vault.change.copies'));
+  box('close').click();
+  assert.equal(host.childNodes.length, 0);
+
+  // Cancel leaves no password behind in the boxes it drops.
+  screen.changePassword();
+  const typed = ['current', 'new', 'repeat'].map(box);
+  for (const input of typed) input.value = 'secret';
+  box('cancel').click();
+  assert.deepEqual(typed.map((input) => input.value), ['', '', '']);
+
+  // Not confirmed by the disk: told, and shown as made.
+  screen.changePassword();
+  submit('old', 'next', 'next');
+  tell('changed', 'unsynced');
+  assert.equal(problem(), t('vault.change.unsynced'));
+  assert.ok(box('close') && !box('current'));
+  box('close').click();
+  // A late answer finds no dialog.
+  tell('changed', 'failed');
+  assert.equal(host.childNodes.length, 0);
 });

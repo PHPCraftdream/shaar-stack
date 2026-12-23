@@ -1,0 +1,117 @@
+//! The native open-file dialog for one PNG picture.
+//!
+//! Windows with the `file-dialog` feature has it; everywhere else the answer is "not
+//! available".
+
+use std::io;
+use std::path::PathBuf;
+
+#[cfg(all(windows, any(test, feature = "file-dialog")))]
+#[allow(unsafe_code)]
+mod windows_ffi;
+
+/// Shows the dialog and waits until the user closes it, so call it on a thread that may block.
+/// `owner` is the handle of the window the dialog is modal to, or zero for none. `Ok(None)` is
+/// a cancel.
+///
+/// # Errors
+///
+/// [`io::ErrorKind::Unsupported`] where there is no dialog, [`io::ErrorKind::InvalidData`] for
+/// a path longer than any Windows path, [`io::ErrorKind::Other`] when the system refuses.
+pub fn open_picture(owner: isize) -> io::Result<Option<PathBuf>> {
+    #[cfg(all(windows, any(test, feature = "file-dialog")))]
+    {
+        windows_ffi::open_picture(owner)
+    }
+    #[cfg(not(all(windows, any(test, feature = "file-dialog"))))]
+    {
+        let _ = owner;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "the file dialog is not available",
+        ))
+    }
+}
+
+/// Pairs of a label and a pattern, each ended by a zero; one more zero ends the list.
+#[cfg(all(windows, any(test, feature = "file-dialog")))]
+const FILTER: &str = "PNG pictures (*.png)\0*.png\0All files (*.*)\0*.*\0\0";
+
+/// `FNERR_BUFFERTOOSMALL`.
+#[cfg(all(windows, any(test, feature = "file-dialog")))]
+const BUFFER_TOO_SMALL: u32 = 0x3003;
+
+/// The path the dialog wrote, up to its zero. Unpaired surrogates of a name are kept.
+#[cfg(all(windows, any(test, feature = "file-dialog")))]
+fn chosen_path(buffer: &[u16]) -> io::Result<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+
+    match buffer.iter().position(|&unit| unit == 0) {
+        Some(end) if end > 0 => Ok(std::ffi::OsString::from_wide(&buffer[..end]).into()),
+        _ => Err(io::ErrorKind::InvalidData.into()),
+    }
+}
+
+/// What a dialog that returned no file means, by its extended error code.
+#[cfg(all(windows, any(test, feature = "file-dialog")))]
+fn no_file(code: u32) -> io::Result<Option<PathBuf>> {
+    match code {
+        0 => Ok(None),
+        BUFFER_TOO_SMALL => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the chosen path is too long",
+        )),
+        code => Err(io::Error::other(format!("file dialog error {code:#06x}"))),
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use std::ffi::OsString;
+    use std::io::ErrorKind;
+    use std::os::windows::ffi::OsStringExt;
+
+    use super::{BUFFER_TOO_SMALL, FILTER, chosen_path, no_file};
+
+    #[test]
+    fn the_path_ends_at_the_first_zero_and_keeps_any_name() {
+        // An unpaired surrogate is not Unicode.
+        let name = [u16::from(b'a'), 0xD800, u16::from(b'b')];
+        let buffer = [name[0], name[1], name[2], 0, u16::from(b'x'), 0];
+        let path = chosen_path(&buffer).expect("path");
+        assert_eq!(path.into_os_string(), OsString::from_wide(&name));
+    }
+
+    #[test]
+    fn an_empty_or_unended_buffer_is_refused() {
+        for buffer in [&[][..], &[0, 0], &[u16::from(b'a')]] {
+            let error = chosen_path(buffer).expect_err("refused");
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+        }
+    }
+
+    #[test]
+    fn a_cancel_is_told_from_a_failure() {
+        assert!(no_file(0).expect("cancel").is_none());
+        let long = no_file(BUFFER_TOO_SMALL).expect_err("too long");
+        assert_eq!(long.kind(), ErrorKind::InvalidData);
+        let failed = no_file(0xFFFF).expect_err("dialog failure");
+        assert_eq!(failed.kind(), ErrorKind::Other);
+    }
+
+    #[test]
+    fn the_filter_is_pairs_ended_by_two_zeros() {
+        let parts = FILTER.strip_suffix("\0\0").expect("two zeros");
+        assert_eq!(parts.split('\0').count() % 2, 0);
+        assert!(parts.split('\0').all(|part| !part.is_empty()));
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod tests {
+    #[test]
+    fn there_is_no_dialog_here() {
+        let error = super::open_picture(0).expect_err("not available");
+        assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+    }
+}

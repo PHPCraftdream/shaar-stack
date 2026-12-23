@@ -6,11 +6,13 @@
 
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
+use std::process::{ExitStatus, Stdio};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use iroh_base::EndpointId;
 use n0_mainline::{Id, MutableItem};
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::time::{Instant, timeout_at};
 
@@ -203,44 +205,72 @@ pub(crate) fn canonical(ip: IpAddr) -> IpAddr {
     }
 }
 
+/// Runs the command into `stdout`, which keeps what arrived when the caller
+/// gives up. cancel-safe: NO — dropping it kills the child (`kill_on_drop`).
+async fn run_into(command: &mut Command, stdout: &mut Vec<u8>) -> std::io::Result<ExitStatus> {
+    let mut child = command.spawn()?;
+    if let Some(mut pipe) = child.stdout.take() {
+        while pipe.read_buf(stdout).await? != 0 {}
+    }
+    child.wait().await
+}
+
 /// Numeric local-interface inventory, taken once in driver setup and bounded
 /// by the scenario deadline: command failure, timeout or EMPTY inventory is
 /// `Err` — fail closed, no loopback seeding (the gate accepts loopback
 /// directly). Linux parses only the address immediately after an exact
 /// `inet`/`inet6` token per `ip -o addr show` line; Windows parses each
-/// nonempty whole line of expanded `Get-NetIPAddress` IPAddress values.
+/// nonempty whole line, one unicast address of the .NET `NetworkInterface`
+/// list. That reads IP Helper; the `Get-NetIPAddress` cmdlet goes through WMI
+/// and once took the whole scenario budget on a loaded runner. A missed
+/// deadline reports the bytes received: the Windows script prints a marker
+/// line first, so zero bytes means the shell itself never ran.
 pub(crate) async fn owned_addresses(deadline: Instant) -> Result<HashSet<IpAddr>, String> {
     let mut owned = HashSet::new();
     let mut command = Command::new(if cfg!(windows) { "powershell" } else { "ip" });
     command.kill_on_drop(true);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
     if cfg!(windows) {
-        // Cmdlet errors must fail the process: `ErrorActionPreference = 'Stop'`
-        // sends any Get-NetIPAddress/module failure to `exit 1`, which the
-        // status gate treats as failure; success = one address per line.
+        // Any failure must fail the process: `ErrorActionPreference = 'Stop'`
+        // sends it to `exit 1`, which the status gate treats as failure;
+        // success = one address per line.
         command.args([
             "-NoProfile",
             "-Command",
-            "$ErrorActionPreference = 'Stop'; try { Get-NetIPAddress | Select-Object -ExpandProperty IPAddress } catch { exit 1 }",
+            "$ErrorActionPreference = 'Stop'; try { \
+             [Console]::Out.WriteLine('inventory-shell-started'); \
+             [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() \
+             | ForEach-Object { $_.GetIPProperties().UnicastAddresses } \
+             | ForEach-Object { $_.Address.IPAddressToString } } catch { exit 1 }",
         ]);
     } else {
         command.args(["-o", "addr", "show"]);
     }
-    let output = match timeout_at(deadline, command.output()).await {
+    let mut stdout = Vec::new();
+    let started = Instant::now();
+    let finished = timeout_at(deadline, run_into(&mut command, &mut stdout)).await;
+    let status = match finished {
         Ok(result) => result.map_err(|error| format!("interface inventory failed: {error}"))?,
         Err(_) => {
-            return Err(
-                "interface inventory command missed its deadline; failing closed".to_owned(),
-            );
+            return Err(format!(
+                "interface inventory command missed its deadline after {} ms with {} bytes \
+                 of output; failing closed",
+                started.elapsed().as_millis(),
+                stdout.len()
+            ));
         }
     };
-    if !output.status.success() {
+    if !status.success() {
         return Err("interface inventory command failed; failing closed".to_owned());
     }
-    let text = String::from_utf8_lossy(&output.stdout);
+    let text = String::from_utf8_lossy(&stdout);
     if cfg!(windows) {
         for line in text.lines() {
             let line = line.trim();
-            if line.is_empty() {
+            if line.is_empty() || line == "inventory-shell-started" {
                 continue;
             }
             // A line is exactly one assigned address, optionally with an
