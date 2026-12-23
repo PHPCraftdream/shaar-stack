@@ -295,6 +295,7 @@ impl<E: Env> Owner<E> {
         let talk = self.sessions.talk(contact, address);
         talk.dial = Dial::Walking(Some(stop));
         talk.asked = false;
+        let begun = talk.forgotten;
         self.sessions.unqueue(contact);
         self.sessions.walk_began(contact, address);
         self.sessions.set_due(contact, None);
@@ -305,7 +306,7 @@ impl<E: Env> Owner<E> {
                 Some(outcome)
             },
             || None,
-            move |owner: &mut Self, outcome| owner.walked(contact, address, outcome),
+            move |owner: &mut Self, outcome| owner.walked(contact, address, begun, outcome),
         );
     }
 
@@ -313,11 +314,14 @@ impl<E: Env> Owner<E> {
         &mut self,
         contact: ContactId,
         address: AddressId,
+        begun: u32,
         outcome: Option<Result<Connected<StreamOf<E>>, WalkError>>,
     ) {
         self.sessions.walk_over(address);
+        let mut stale = false;
         if let Some(talk) = self.sessions.talks.get_mut(&contact) {
             talk.dial = Dial::Idle;
+            stale = talk.forgotten != begun;
         }
         match outcome {
             // Its lane stays with the stream.
@@ -353,9 +357,12 @@ impl<E: Env> Owner<E> {
             }
             Some(Err(WalkError::Cancelled { .. })) => self.sessions.free_lane(contact),
             Some(Err(error)) => {
-                self.failed(contact, walk_verdict(&error));
-                if matches!(error, WalkError::AllFailed(_)) {
-                    self.recover(contact);
+                // A failed walk of before a key change may not pause the dial that follows it.
+                if !stale {
+                    self.failed(contact, walk_verdict(&error));
+                    if matches!(error, WalkError::AllFailed(_)) {
+                        self.recover(contact);
+                    }
                 }
                 match error {
                     // The walk kept the lane of the key it halted at: nobody needs it.
@@ -366,7 +373,8 @@ impl<E: Env> Owner<E> {
                     } => {
                         // The far side took the stream and reset it before its answer was
                         // read: it opened and never greeted, so the offered key is tried.
-                        if matches!(cause, SdkError::Forward(ForwardError::StreamReset)) {
+                        let reset = matches!(cause, SdkError::Forward(ForwardError::StreamReset));
+                        if reset && !stale {
                             self.ungreeted(contact, at);
                         }
                         self.release(contact, address, vec![at]);

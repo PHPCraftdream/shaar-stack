@@ -89,7 +89,9 @@ impl<E: Env> Owner<E> {
         let conversation = Box::new(Conversation::new(identity, name, target));
         // As a release of the key: the contact is not walked and the key not dialed until
         // it is over.
-        self.sessions.talk(contact, address).dial = Dial::Releasing;
+        let talk = self.sessions.talk(contact, address);
+        talk.dial = Dial::Releasing;
+        let begun = talk.forgotten;
         self.sessions.releasing(address, &[target]);
         let walked = opened.is_some();
         let status = host.status();
@@ -116,7 +118,7 @@ impl<E: Env> Owner<E> {
             },
             || false,
             move |owner: &mut Self, greeted| {
-                owner.probed(contact, address, target, walked, greeted);
+                owner.probed(contact, address, target, (walked, begun), greeted);
             },
         );
     }
@@ -126,11 +128,13 @@ impl<E: Env> Owner<E> {
         contact: ContactId,
         address: AddressId,
         target: PeerKey,
-        walked: bool,
+        (walked, begun): (bool, u32),
         greeted: bool,
     ) {
+        let mut stale = false;
         if let Some(talk) = self.sessions.talks.get_mut(&contact) {
             talk.dial = Dial::Idle;
+            stale = talk.forgotten != begun;
         }
         self.sessions.free_lane(contact);
         for held in self.sessions.released(address, &[target]) {
@@ -138,7 +142,7 @@ impl<E: Env> Owner<E> {
         }
         if greeted {
             self.take_offered(contact, target);
-        } else {
+        } else if !stale {
             // A walk that brought no session is made again later, as any that failed.
             if walked {
                 self.failed(contact, Verdict::Retry);
