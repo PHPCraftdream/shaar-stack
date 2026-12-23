@@ -162,6 +162,7 @@ mod get_trace_tests {
             let done = OwnedQueryCompletion {
                 items: Arc::from(Vec::<crate::MutableItem>::new()),
                 network_completed: true,
+                partial: false,
                 result_lease: None,
             };
             trace.finish(&Ok(done));

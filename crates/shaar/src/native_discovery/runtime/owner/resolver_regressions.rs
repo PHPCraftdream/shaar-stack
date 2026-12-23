@@ -441,6 +441,10 @@ async fn fresh_lookup_bypasses_live_address_cache_but_preserves_replay_watermark
 }
 
 #[cfg(test)]
+#[path = "resolver/cut_walk_tests.rs"]
+mod cut_walk_tests;
+
+#[cfg(test)]
 mod window_line_tests {
     use super::super::RuntimeError;
     use super::super::resolver::{

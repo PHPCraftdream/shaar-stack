@@ -1288,7 +1288,35 @@ of each lane run from its own first open. A destination whose lookup waits for t
 stand by over Yggdrasil although a direct path exists; its later opens go native once its record has
 arrived and the direct path is up.
 
-That leg has no birthday trial or relay negotiation; its dial and open
+**The birthday trial.** When the direct candidates and the punch of an attempt have failed, an Answer
+having come back, the lane offers the destination the bounded birthday trial, with the sockets, probes,
+bytes and time of the Client's; the probes go to the destination's own public endpoint only. It needs
+this device and the destination to have told apart which of them is the hard and which the easy side.
+The attempt only exchanges the Offer and the Answer; the trial then runs on its own, and its session is
+taken by the lane's next attempt, so an open reports `StreamPath::Native`.
+
+- The probes go to the address that the destination's Answer names. Its range is checked, its ownership
+  cannot be: a hostile contact can aim one capped trial (at most 4096 sockets or 256 probes, 1 MiB,
+  20 s) at a third party's public address, at most once in 10 minutes per contact, one at a time.
+- One Offer or trial of its own runs per `Peer` at a time, all contacts together. A contact that
+  finds the slot taken offers at a later attempt.
+- A contact gets at most one trial in 10 minutes, whichever side offered it; `forget`, a rebuilt lane
+  and a new `connect` do not shorten that. After 4 Offers in a row without an answer (at least 15 s
+  apart) the next waits 10 minutes. The memory holds 256 contacts; when all of them are still within
+  their 10 minutes, no further Offer goes out.
+- When both sides offer at once, the Offer of the lower public key stands. Only that side's lane opens
+  streams on the session; the other side serves them as inbound streams, and its own lane keeps the
+  path it has and offers no trial to this contact for 10 minutes.
+- Known limit: when both offer at once and the Answer to the lower key's Offer is lost, the pair can be
+  left without a working trial for 10 minutes. No second one starts; the Yggdrasil standby, where the
+  lane has one, still carries the data.
+- `pause`, a stop, `forget`, and removing or refusing the destination's key end a running trial of the
+  lane, and none starts while the Server is paused or does not admit the key. A trial that this Server
+  runs in answer to another device's Offer is not ended by `pause`.
+
+These cases are written and not yet run.
+
+That leg has no relay negotiation; its dial and open
 failures stay `SdkError::Forward(..)`: a denial is `ForwardError::AccessDenied` and a full pool
 `Capacity`, both at once; a peer that does not answer is `PathUnavailable` when the attempts are
 spent, or `Deadline` when the 20 s end first (a key mismatch at the dialed address is one of

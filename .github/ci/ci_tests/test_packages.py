@@ -98,5 +98,13 @@ class PeerProbeTests(unittest.TestCase):
         self.assertIn("cargo test --workspace --locked --features shaar/peer-probe", workflow)
 
 
+class BackendProtocolCaseTests(unittest.TestCase):
+    def test_the_installed_protocol_cases_select_the_backend_step(self):
+        result = POLICY.select([".github/probes/iroh-paths/gate/bridge/support/native_retention.rs"])
+        selection = result["selection"]
+        self.assertEqual([key for key in POLICY.DOMAINS if selection[key]], ["backend"])
+        self.assertTrue(selection["prepare"])
+
+
 if __name__ == "__main__":
     unittest.main()

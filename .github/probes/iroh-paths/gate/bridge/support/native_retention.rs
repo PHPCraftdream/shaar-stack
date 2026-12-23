@@ -1,13 +1,15 @@
 #![forbid(unsafe_code)]
 
 // Installed as tests::native_retention in the prepared Noq-proto 1.3.0 copy.
+use std::time::Duration;
+
 use assert_matches::assert_matches;
 use testresult::TestResult;
 
 use super::util::{ConnPair, ManyToManyRouting, subscribe};
 use crate::{
-    ClosePathError, Event, FourTuple, PathAbandonReason, PathError, PathEvent, PathId, PathStatus,
-    Side, Side::*, TransportErrorCode, VarInt,
+    ClosePathError, Dir, Event, FourTuple, PathAbandonReason, PathError, PathEvent, PathId,
+    PathStatus, Side, Side::*, TransportErrorCode, VarInt,
 };
 
 fn routes(pair: &mut ConnPair) -> [FourTuple; 2] {
@@ -353,4 +355,138 @@ fn native_retention_missing_cids_reserves_neither_id_nor_retention() -> TestResu
     assert_eq!(ordinary, PathId::from(1u8));
     assert!(prune(&mut pair, ordinary)?);
     Ok(())
+}
+
+// Recovery of stream data written on a path that then goes silent.
+
+// The product's native transport timers.
+const PATH_IDLE: Duration = Duration::from_secs(4);
+const KEEPALIVE: Duration = Duration::from_secs(2);
+const CONNECTION_IDLE_MS: u32 = 5_000;
+/// The path idle timeout plus room for probe timeouts and the drain period.
+const RECOVERY: Duration = Duration::from_secs(9);
+/// Bounds the drive loop should virtual time stop advancing.
+const STEPS: usize = 10_000;
+const PAYLOAD: &[u8] = b"written on the path that went silent";
+
+fn every_path(_: FourTuple) -> bool {
+    true
+}
+
+fn totals(pair: &mut ConnPair) -> String {
+    [Client, Server]
+        .map(|side| {
+            let discarded = pair.path_stats(side, PathId::ZERO).is_none();
+            let stats = pair.stats(side);
+            format!(
+                "{side:?}: lost_packets={} stream_tx={} path_abandon_tx={} \
+                 path_abandon_rx={} primary_discarded={discarded}",
+                stats.lost_packets,
+                stats.frame_tx.stream,
+                stats.frame_tx.path_abandon,
+                stats.frame_rx.path_abandon,
+            )
+        })
+        .join("; ")
+}
+
+/// Loses every datagram of path 0 while data is written on it; the backup path
+/// must deliver it. `lose_abandon` also loses the server's first PATH_ABANDON.
+fn recover_on_backup(lose_abandon: bool) -> TestResult {
+    let _guard = subscribe();
+    let mut builder = ConnPair::builder().enable_multipath();
+    for config in [
+        &mut builder.client_transport_cfg,
+        &mut builder.server_transport_cfg,
+    ] {
+        config
+            .max_idle_timeout(Some(VarInt::from_u32(CONNECTION_IDLE_MS).into()))
+            .keep_alive_interval(Some(KEEPALIVE))
+            .default_path_max_idle_timeout(Some(PATH_IDLE))
+            .default_path_keep_alive_interval(Some(KEEPALIVE))
+            .application_data_filter(every_path);
+    }
+    let mut pair = builder.connect();
+    let mut clients = [pair.routes.as_basic().client_addr; 2];
+    let mut servers = [pair.routes.as_basic().server_addr; 2];
+    let [backup_route, _] = routes(&mut pair);
+    let (backup, _) = pair.open_path_ensure(Client, backup_route, PathStatus::Backup)?;
+    pair.drive();
+    for side in [Client, Server] {
+        assert_established(&events(&mut pair, side), backup);
+    }
+
+    // Both addresses of path 0 leave the routing table; the backup pair stays.
+    for addresses in [&mut clients, &mut servers] {
+        addresses[1].set_port(addresses[1].port() + 1);
+        addresses[0].set_port(addresses[0].port() + 10);
+    }
+    pair.routes = ManyToManyRouting::simple_symmetric(clients, servers).into();
+    let stream = pair.streams(Client).open(Dir::Uni).expect("stream credit");
+    pair.send_stream(Client, stream).write(PAYLOAD)?;
+    pair.send_stream(Client, stream).finish()?;
+    let deadline = pair.time + RECOVERY;
+    pair.drive_client();
+    let primary = pair
+        .path_stats(Client, PathId::ZERO)
+        .expect("path 0 is live");
+    assert_eq!(
+        primary.frame_tx.stream, 1,
+        "data must start on the lost path"
+    );
+
+    let mut lost_abandon = false;
+    for _ in 0..STEPS {
+        if pair.time >= deadline {
+            break;
+        }
+        pair.drive_client();
+        pair.drive_server();
+        if lose_abandon && !lost_abandon && pair.stats(Server).frame_tx.path_abandon > 0 {
+            pair.client.inbound.clear();
+            lost_abandon = true;
+        }
+        if !pair.advance_time() {
+            break;
+        }
+    }
+    let report = totals(&mut pair);
+    assert!(pair.time >= deadline, "virtual time stalled: {report}");
+    assert_eq!(lost_abandon, lose_abandon, "PATH_ABANDON control: {report}");
+    assert!(!pair.is_closed(Client), "client closed: {report}");
+    assert!(!pair.is_closed(Server), "server closed: {report}");
+    assert!(
+        events(&mut pair, Client).iter().any(|event| matches!(
+            event,
+            Event::Path(PathEvent::Abandoned {
+                id: PathId::ZERO,
+                ..
+            })
+        )),
+        "path 0 was not abandoned: {report}"
+    );
+    assert_eq!(
+        pair.streams(Server).accept(Dir::Uni),
+        Some(stream),
+        "stream never arrived: {report}"
+    );
+    let mut received = Vec::new();
+    let mut recv = pair.recv_stream(Server, stream);
+    let mut chunks = recv.read(true)?;
+    while let Ok(Some(chunk)) = chunks.next(usize::MAX) {
+        received.extend_from_slice(&chunk.bytes);
+    }
+    let _ = chunks.finalize();
+    assert_eq!(received, PAYLOAD, "{report}");
+    Ok(())
+}
+
+#[test]
+fn native_retention_data_of_a_silent_path_arrives_on_the_backup() -> TestResult {
+    recover_on_backup(false)
+}
+
+#[test]
+fn native_retention_data_survives_one_lost_path_abandon() -> TestResult {
+    recover_on_backup(true)
 }

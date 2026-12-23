@@ -9,6 +9,8 @@ use tokio::net::UdpSocket;
 
 #[path = "wire/empty_responder.rs"]
 mod empty_responder;
+#[path = "wire/referring_responder.rs"]
+mod referring_responder;
 
 pub(crate) const MAX_PACKET: usize = 2048;
 const NODE_ID: [u8; 20] = [0x41; 20];

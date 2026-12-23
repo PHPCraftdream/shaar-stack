@@ -276,6 +276,16 @@ of the review above:
    51143573814 (a port that the system handed out again) was committed from the Linux log alone; the
    Windows log showed the same port number, which refuted it. Before a repair is committed, its
    explanation must account for every number in the failure output.
+11. **A changed command, limit or name is searched for in every guard first.** On 2026-12-23 the lint of the
+    nested core changed in the workflow and one test, and a second test that held the old text turned the
+    `plan` job red. The search covers `.github`, the recipes and `docs`, by the exact old text.
+12. **A repair that changes logic is read again by someone else.** The first look at a leaf does not cover
+    the repair of its findings; one short reading of all repair commits of a train is enough.
+13. **What can be tried without the phone is tried before the owner is asked for it.** The scripts of the
+    series of 2026-12-23 had four defects of the computer's side (manifest reader, path conversion, random
+    source, series summary), all found with the phone already connected.
+14. **Decisions live in the repository, not in a task.** Before a task is rewritten or deleted, the
+    decisions, limits and gaps in its text go to a document or to another task.
 
 ### 6.4. Bounded delivery commitment after the second process review
 

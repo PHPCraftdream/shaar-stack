@@ -29,11 +29,13 @@ mod render;
 #[cfg(test)]
 mod tests;
 mod timeline;
+mod totals;
 
 use render::{
     render_accepts, render_checkpoint, render_events, render_legs, render_ms, render_strings,
 };
 pub(super) use timeline::FailureTimeline;
+use totals::Totals;
 
 /// Event records kept of a bounded history: the first and the last this many.
 const RING: usize = 4;
@@ -404,6 +406,8 @@ struct Checkpoint {
     client_close: Option<String>,
     server_close: Option<String>,
     initial_close: Option<String>,
+    client_totals: Option<Totals>,
+    server_totals: Option<Totals>,
 }
 
 /// One TCP or forward leg result and the instant it returned.
@@ -580,6 +584,8 @@ impl PartialTrace {
         let client_close = self.client.as_ref().and_then(Side::close_reason);
         let server_close = self.server.as_ref().and_then(Side::close_reason);
         let initial_close = self.initial.as_ref().and_then(Side::close_reason);
+        let client_totals = self.client.as_ref().map(Side::totals);
+        let server_totals = self.server.as_ref().map(Side::totals);
         self.checkpoints.push(Checkpoint {
             phase,
             at_ms: elapsed_ms(self.start, Instant::now()),
@@ -590,6 +596,8 @@ impl PartialTrace {
             client_close,
             server_close,
             initial_close,
+            client_totals,
+            server_totals,
         });
     }
 

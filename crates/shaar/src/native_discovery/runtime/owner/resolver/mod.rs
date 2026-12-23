@@ -204,6 +204,9 @@ impl ResolverState {
         // verification or scheduling delay can never admit an age-expired
         // immediate result or shift the cache deadline.
         let query = CompletedQuery::new(QuerySource::Network, policy_clock(sample), records);
+        let partial = completion
+            .as_ref()
+            .is_some_and(OwnedQueryCompletion::is_partial);
         // Preparation is transactional: neither the decode above nor the
         // policy preparation mutates winner or cache-deadline state.
         let prepared = self
@@ -239,11 +242,18 @@ impl ResolverState {
             return Err(ResolveError::DeadlineExceeded);
         }
         let addresses = match prepared {
-            PreparedQuery::Deliver(outcome) => self
-                .policy
-                .commit_query_deliver(outcome, policy_clock(sample).monotonic_us, use_wall_us)
+            PreparedQuery::Deliver(outcome) => {
+                let receipt = policy_clock(sample).monotonic_us;
+                if partial {
+                    self.policy
+                        .commit_query_partial(outcome, receipt, use_wall_us)
+                } else {
+                    self.policy
+                        .commit_query_deliver(outcome, receipt, use_wall_us)
+                }
                 .map_err(ResolveError::Policy)?
-                .to_vec(),
+                .to_vec()
+            }
             PreparedQuery::Conflict(outcome) => {
                 self.policy.commit_query_conflict(outcome);
                 return Err(ResolveError::Policy(RecordError::EqualSequenceConflict));
@@ -373,7 +383,10 @@ async fn reflexive_probe(
         _ = &mut *stop => return None,
         _ = tokio::time::sleep_until(bound) => Lookup::Bounded,
         done = handle.resolve_mutable(target) => match done {
-            Ok(completion) if completion.network_completed() => Lookup::Completed,
+            // A partial walk is not evidence that the lookup found no vote.
+            Ok(completion) if completion.network_completed() && !completion.is_partial() => {
+                Lookup::Completed
+            }
             Ok(_) => Lookup::Incomplete,
             Err(error) => Lookup::Failed(error),
         },

@@ -376,6 +376,24 @@ impl PolicyOwner {
             .as_slice())
     }
 
+    /// `commit_query_deliver` for a partial walk, which proves nothing about newer records:
+    /// the lease of an unchanged winner stays as it was and a new winner gets none.
+    pub(super) fn commit_query_partial(
+        &mut self,
+        outcome: DeliverCommit,
+        receipt_monotonic_us: u64,
+        use_wall_us: i64,
+    ) -> Result<&[SocketAddr], RecordError> {
+        let key = outcome.key;
+        let changed = outcome.winner.is_some();
+        let previous = self.peers.get(&key).and_then(|peer| peer.cache_deadline);
+        self.commit_query_deliver(outcome, receipt_monotonic_us, use_wall_us)?;
+        let peer = self.peers.get_mut(&key).ok_or(RecordError::Unauthorized)?;
+        peer.cache_deadline = if changed { None } else { previous };
+        let winner = peer.winner.as_ref().ok_or(RecordError::CacheMiss)?;
+        Ok(winner.addresses.as_slice())
+    }
+
     /// Applies a prepared equal-sequence conflict commit; the caller reports
     /// `EqualSequenceConflict` afterwards.
     pub(super) fn commit_query_conflict(&mut self, outcome: ConflictCommit) {

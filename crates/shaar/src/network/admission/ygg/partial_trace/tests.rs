@@ -5,6 +5,7 @@
 //! never printed.
 
 use super::render::render_checkpoint;
+use super::totals::Totals;
 use super::{Checkpoint, EventRecord, EventRing, PathRow, Phase, render_record};
 
 fn record(at_ms: u64) -> EventRecord {
@@ -137,6 +138,13 @@ fn checkpoint_renders_initial_paths_and_close_reasons() {
         client_close: None,
         server_close: Some("TimedOut".to_owned()),
         initial_close: Some("LocallyClosed".to_owned()),
+        client_totals: Some(Totals {
+            lost_packets: 1,
+            stream_tx: 2,
+            path_abandon_tx: 3,
+            path_abandon_rx: 4,
+        }),
+        server_totals: None,
     };
     let mut out = String::new();
     render_checkpoint(&checkpoint, &mut out);
@@ -145,7 +153,10 @@ fn checkpoint_renders_initial_paths_and_close_reasons() {
             "{{\"phase\":\"failure\",\"at_ms\":10106.250,\"gate\":null,",
             "\"client_paths\":[{}],\"server_paths\":[{}],\"initial_paths\":[{}],",
             "\"client_close_reason\":null,\"server_close_reason\":\"TimedOut\",",
-            "\"initial_close_reason\":\"LocallyClosed\"}}",
+            "\"initial_close_reason\":\"LocallyClosed\",",
+            "\"client_totals\":{{\"lost_packets\":1,\"stream_tx\":2,",
+            "\"path_abandon_tx\":3,\"path_abandon_rx\":4}},",
+            "\"server_totals\":null}}",
         ),
         row_json("PathId(1)", false),
         row_json("PathId(0)", true),
@@ -166,6 +177,8 @@ fn checkpoint_renders_absent_and_empty_initial_paths_distinctly() {
         client_close: Some("TimedOut".to_owned()),
         server_close: None,
         initial_close: None,
+        client_totals: None,
+        server_totals: None,
     };
     let mut out = String::new();
     render_checkpoint(&absent, &mut out);
@@ -173,7 +186,7 @@ fn checkpoint_renders_absent_and_empty_initial_paths_distinctly() {
         "{\"phase\":\"failure\",\"at_ms\":0.000,\"gate\":null,",
         "\"client_paths\":[],\"server_paths\":[],\"initial_paths\":null,",
         "\"client_close_reason\":\"TimedOut\",\"server_close_reason\":null,",
-        "\"initial_close_reason\":null}",
+        "\"initial_close_reason\":null,\"client_totals\":null,\"server_totals\":null}",
     );
     assert_eq!(out, expected);
     let empty = Checkpoint {
@@ -188,7 +201,8 @@ fn checkpoint_renders_absent_and_empty_initial_paths_distinctly() {
         "{\"phase\":\"failure\",\"at_ms\":0.000,\"gate\":null,",
         "\"client_paths\":[],\"server_paths\":[],\"initial_paths\":[],",
         "\"client_close_reason\":null,\"server_close_reason\":null,",
-        "\"initial_close_reason\":\"LocallyClosed\"}",
+        "\"initial_close_reason\":\"LocallyClosed\",",
+        "\"client_totals\":null,\"server_totals\":null}",
     );
     assert_eq!(out, expected);
 }

@@ -7,9 +7,9 @@
 
 use std::time::Duration;
 
-use crate::common::{ErrorSpecific, Id, Message, MessageType, Node};
-use crate::actor::owned_resources::reseed::paused_clock;
 use crate::OwnedDht;
+use crate::actor::owned_resources::reseed::paused_clock;
+use crate::common::{ErrorSpecific, Id, Message, MessageType, Node};
 
 use super::{
     admit_plain, admit_reseed, answer, assert_reseed_trace, captured_peer, decisions_of,
@@ -54,7 +54,10 @@ async fn protocol_error_walk_skips_the_reseed_with_protocol_error() {
     let charged = admit_reseed(&mut actor, 19);
     actor.socket.flush_owned().await;
     let request = wait_request(&bootstrap).await;
-    let error = ErrorSpecific { code: 201, description: "fixture error".to_owned() };
+    let error = ErrorSpecific {
+        code: 201,
+        description: "fixture error".to_owned(),
+    };
     let reply = Message {
         transaction_id: request.transaction_id,
         version: None,
@@ -63,10 +66,15 @@ async fn protocol_error_walk_skips_the_reseed_with_protocol_error() {
         message_type: MessageType::Error(error),
     };
     let bytes = reply.to_bytes().expect("encode error");
-    bootstrap.send_to(&bytes, actor.socket.local_addr()).await.expect("send error reply");
+    bootstrap
+        .send_to(&bytes, actor.socket.local_addr())
+        .await
+        .expect("send error reply");
     let (decoded, from) = actor.socket.recv_from().await.expect("error reply arrives");
     actor.process_owned_publication_message(decoded, from);
-    let operation = actor.owned_walk_operation(&target(19)).expect("the walk has an operation");
+    let operation = actor
+        .owned_walk_operation(&target(19))
+        .expect("the walk has an operation");
     assert!(
         actor.owned_reseed_trace_traced_for_test(operation),
         "the walk still carries trace metadata before it finishes"
@@ -78,7 +86,11 @@ async fn protocol_error_walk_skips_the_reseed_with_protocol_error() {
     assert!(wait_completion(charged).await.items().is_empty());
     // No shared PUT is active in this scenario: the walk ends alone, so this only
     // proves the ordinary walk-end retirement, not shared-PUT retention (finding 6).
-    assert_eq!(actor.owned_walk_operation(&target(19)), None, "the walk ends alone");
+    assert_eq!(
+        actor.owned_walk_operation(&target(19)),
+        None,
+        "the walk ends alone"
+    );
     assert!(
         !actor.owned_reseed_trace_traced_for_test(operation),
         "the walk finish retires the trace metadata with its operation"
@@ -105,8 +117,9 @@ async fn cap_exhausted_walk_skips_the_reseed_with_round_cap() {
         // The walk journal is buffered and printed at the finish: the walk stays open until
         // the tick that follows the sixth reply, which is the last of the loop.
         if round < 5 {
-            let operation =
-                actor.owned_walk_operation(&target(17)).expect("the walk is still working");
+            let operation = actor
+                .owned_walk_operation(&target(17))
+                .expect("the walk is still working");
             assert!(
                 actor.owned_reseed_trace_traced_for_test(operation),
                 "the walk still carries trace metadata before it finishes"
@@ -165,12 +178,20 @@ async fn put_join_release_without_an_offer_reports_already_used_at_the_finish() 
         .add_candidate(Node::new(Id::from([0x63; 20]), referred_address));
     pin_round_jitter(&mut actor, &walk_target);
     actor.tick_owned();
-    assert!(actor.owned_reseed_parked(&walk_target), "the working other query parks the walk");
-    let operation = actor.owned_walk_operation(&walk_target).expect("the walk has an operation");
+    assert!(
+        actor.owned_reseed_parked(&walk_target),
+        "the working other query parks the walk"
+    );
+    let operation = actor
+        .owned_walk_operation(&walk_target)
+        .expect("the walk has an operation");
     // The put-join release is the real production path that removes a park WITHOUT
     // offering the table: the spent marker stays while no prior offer is recorded.
     actor.release_owned_reseed(&walk_target);
-    assert!(!actor.owned_reseed_parked(&walk_target), "the release removes the park");
+    assert!(
+        !actor.owned_reseed_parked(&walk_target),
+        "the release removes the park"
+    );
     pin_round_jitter(&mut actor, &walk_target);
     // The journal is buffered and printed at the finish: it holds the park, the release
     // and the single `already-used` report, in that order.
@@ -207,11 +228,19 @@ async fn a_traced_offer_marker_is_reclaimed_when_its_walk_finishes() {
     let charged = admit_reseed(&mut actor, 29);
     actor.socket.flush_owned().await;
     let request = wait_request(&bootstrap).await;
-    answer(&bootstrap, &mut actor, empty_get_response(request.transaction_id)).await;
+    answer(
+        &bootstrap,
+        &mut actor,
+        empty_get_response(request.transaction_id),
+    )
+    .await;
     pin_round_jitter(&mut actor, &target(29));
     assert_reseed_trace(
         &decisions_of(|| actor.tick_owned()),
-        &[("offered", "none", 0), ("skipped:no-new-address", "no-new-address", 0)],
+        &[
+            ("offered", "none", 0),
+            ("skipped:no-new-address", "no-new-address", 0),
+        ],
     );
     assert!(wait_completion(charged).await.items().is_empty());
     assert_eq!(

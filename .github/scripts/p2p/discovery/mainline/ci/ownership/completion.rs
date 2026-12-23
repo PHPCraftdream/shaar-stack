@@ -511,12 +511,14 @@ impl Drop for ResultLease {
 pub struct OwnedQueryCompletion {
     pub(crate) items: Arc<[MutableItem]>,
     pub(crate) network_completed: bool,
+    pub(crate) partial: bool,
     pub(crate) result_lease: Option<Arc<ResultLease>>,
 }
 
 impl PartialEq for OwnedQueryCompletion {
     fn eq(&self, other: &Self) -> bool {
         self.items == other.items && self.network_completed == other.network_completed
+            && self.partial == other.partial
     }
 }
 
@@ -530,5 +532,11 @@ impl OwnedQueryCompletion {
     /// This does not imply that records were found or that every request succeeded.
     pub fn network_completed(&self) -> bool {
         self.network_completed
+    }
+
+    /// Whether the query was cut shortly before its deadline and hands over what it held.
+    /// Such records are not proven to be the newest ones the network has.
+    pub fn is_partial(&self) -> bool {
+        self.partial
     }
 }

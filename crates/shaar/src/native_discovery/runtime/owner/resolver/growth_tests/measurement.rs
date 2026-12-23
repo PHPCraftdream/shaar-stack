@@ -125,6 +125,8 @@ async fn resolve_until_classifies_growth_only_while_an_empty_responder_joins_mid
     )
     .await;
     assert!(contacted.is_ok(), "the prewarm referral reached C");
+    // The silent C was asked again: drop the queued repeats so later handshakes see live GETs.
+    peer_c.discard_queued(Duration::from_millis(200)).await;
     let handle = owner.dht_handle().expect("handle");
     let baseline = routing_size(&handle, Instant::now() + Duration::from_secs(2)).await;
     assert!(

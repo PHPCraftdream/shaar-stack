@@ -11,7 +11,7 @@
 //! rest between.
 //! The lane's path watch is told the path a new stream would take.
 //! The role builds no composition, endpoint, Mainline node, mapping keeper, registration of
-//! its own or relay reservation, and runs no birthday trial.
+//! its own or relay reservation. Its birthday trials end with it (PDN-4).
 
 #![forbid(unsafe_code)]
 
@@ -122,6 +122,7 @@ impl AttachedRole {
             standby,
         } = self;
         let peer = peer.to_iroh();
+        let trials = claim.as_ref().map(DeskClaim::trials);
         let (report, refusals) = watch::channel(None);
         let (known, lookups) = (addresses.clone(), resources.clone());
         let build = move || {
@@ -151,6 +152,9 @@ impl AttachedRole {
         tokio::select! {
             () = serve_opens(requests, stop, refusals, build, paths) => {}
             () = finding => {}
+        }
+        if let Some(trials) = trials {
+            trials.close().await;
         }
     }
 }

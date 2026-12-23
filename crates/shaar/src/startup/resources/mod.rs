@@ -19,6 +19,7 @@ use crate::native_discovery::runtime::owner::LOOKUP_BOUND;
 use crate::native_discovery::runtime::owner::{ResolvedAddresses, RuntimeError, RuntimeOwner};
 use crate::native_discovery::runtime::publisher::PublicationStatus;
 use crate::network::signaling::ports::mapping::State;
+use crate::network::signaling::spray::{self, Role};
 use crate::network::{FailureKind, NetworkError, SignaledEndpoint, YggEndpoint};
 
 use super::StartupError;
@@ -33,6 +34,8 @@ pub(crate) mod native;
 mod start;
 #[cfg(test)]
 mod test_access;
+#[cfg(test)]
+pub(crate) use test_access::TrialWorld;
 
 pub(crate) use maintain::held_lookup::HeldLookup;
 #[cfg(test)]
@@ -192,6 +195,8 @@ pub(crate) struct SharedState {
     pub(crate) cleanup_hold_observer_for_tests: std::sync::Mutex<Option<n0_mainline::Observer>>,
     #[cfg(test)]
     pub(crate) mainline_actor_id_for_tests: std::sync::Mutex<Option<n0_mainline::Id>>,
+    #[cfg(test)]
+    trial_world_for_tests: std::sync::OnceLock<Arc<TrialWorld>>,
 }
 
 impl SharedState {
@@ -363,6 +368,18 @@ impl SharedResources {
             .maintenance
             .as_ref()
             .map(|maintenance| PublicationControl::from_commands(maintenance.commands.clone()))
+    }
+
+    /// The NAT role that a birthday trial of this composition plays. A test build never reads
+    /// the process-wide observation: it has the role of the case's [`TrialWorld`], else none.
+    pub(crate) fn nat_role(&self) -> Option<Role> {
+        #[cfg(test)]
+        {
+            let _ = spray::local_role;
+            self.trial_world().map(|world| world.role)
+        }
+        #[cfg(not(test))]
+        spray::local_role()
     }
 
     /// The address punch candidates are built from (leaf HINT-1): the confirmed vote, else the

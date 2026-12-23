@@ -68,6 +68,8 @@ impl Actor {
             } else {
                 None
             };
+            // A PUT on the walk makes it a publication walk, which repeats no silent round.
+            query.set_owned_publication(self.core.put_queries.contains_key(id));
             query.visit_closest(&mut self.socket);
             if let Some((operation, rounds_before)) = deferred {
                 if self.socket.owned_get_rounds(operation) > rounds_before {
@@ -162,7 +164,10 @@ impl Actor {
                 }
                 if let Some(error) = reservation_error {
                     drop(leases);
-                    let tids = self.core.put_queries.remove(&target)
+                    let tids = self
+                        .core
+                        .put_queries
+                        .remove(&target)
                         .map(|put| put.transaction_ids().to_vec())
                         .unwrap_or_default();
                     self.socket.cancel_owned_transactions(&tids);
@@ -343,9 +348,10 @@ impl Actor {
                                 // of the already re-seeded walk finish silently; a marker
                                 // alone (a park that never offered) reports `already-used`
                                 // once, at the finish (finding 10).
-                                let attempted = self.owned_resources.as_ref().is_none_or(
-                                    |owner| owner.reseed_offer_attempted(operation),
-                                );
+                                let attempted = self
+                                    .owned_resources
+                                    .as_ref()
+                                    .is_none_or(|owner| owner.reseed_offer_attempted(operation));
                                 if !attempted {
                                     self.trace_owned_reseed(
                                         operation,
@@ -368,16 +374,18 @@ impl Actor {
                                 .reseed_parks
                                 .contains_key(id)
                         };
-                        let table_ready = self.core.routing_table.size()
-                            >= super::reseed::RESEED_TABLE_THRESHOLD;
+                        let table_ready =
+                            self.core.routing_table.size() >= super::reseed::RESEED_TABLE_THRESHOLD;
                         let cutoff = now >= entry_window;
                         // The `any` scan runs only when neither the table threshold
                         // nor the window cutoff has already released the walk.
                         let other_working = !table_ready
                             && !cutoff
-                            && self.core.iterative_queries.iter().any(|(id, other)| {
-                                !parked(id) && !other.is_done(&self.socket)
-                            });
+                            && self
+                                .core
+                                .iterative_queries
+                                .iter()
+                                .any(|(id, other)| !parked(id) && !other.is_done(&self.socket));
                         let ready_now = table_ready || !other_working;
                         let offer_now = ready_now || cutoff;
                         if offer_now {
@@ -476,24 +484,13 @@ impl Actor {
             if let Some(owner) = self.owned_resources.as_mut() {
                 owner.response_operations.remove(&operation);
                 if let Some(waiters) = owner.completions.remove(&target) {
-                    for waiter in waiters {
-                        let now = tokio::time::Instant::now();
-                        let result = if now < waiter.deadline
-                            && self
-                                .socket
-                                .owned_deadline(operation)
-                                .is_none_or(|deadline| now < deadline)
-                        {
-                            Ok(OwnedQueryCompletion {
-                                items: Arc::clone(&items),
-                                network_completed,
-                                result_lease: Some(Arc::clone(&waiter.lease)),
-                            })
-                        } else {
-                            Err(ResourceError::DeadlineExceeded)
-                        };
-                        let _ = waiter.sender.send(result);
-                    }
+                    super::maintenance::deliver_completion(
+                        waiters,
+                        self.socket.owned_deadline(operation),
+                        &items,
+                        network_completed,
+                        false,
+                    );
                 }
                 // The walk finished: retire the per-walk trace metadata unconditionally,
                 // whether or not a shared PUT keeps the operation live. The operation
@@ -537,6 +534,7 @@ impl Actor {
                 return;
             }
         }
+        self.hand_over_owned_walks_at(tokio::time::Instant::now());
         let now = tokio::time::Instant::now();
         let mut retry_deadline = false;
         let mut retry_errors: Vec<(Id, PutError)> = Vec::new();
@@ -560,7 +558,10 @@ impl Actor {
             self.expire_owned_operations_at(now);
         }
         for (target, error) in retry_errors {
-            let tids = self.core.put_queries.remove(&target)
+            let tids = self
+                .core
+                .put_queries
+                .remove(&target)
                 .map(|query| query.transaction_ids().to_vec())
                 .unwrap_or_default();
             self.socket.cancel_owned_transactions(&tids);
@@ -596,7 +597,10 @@ impl Actor {
             })
             .collect();
         for (target, result, tids) in done_put {
-            let tids = self.core.put_queries.remove(&target)
+            let tids = self
+                .core
+                .put_queries
+                .remove(&target)
                 .map(|query| query.transaction_ids().to_vec())
                 .unwrap_or(tids);
             self.socket.cancel_owned_transactions(&tids);

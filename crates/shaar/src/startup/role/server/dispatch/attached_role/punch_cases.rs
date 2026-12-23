@@ -4,17 +4,21 @@
 
 use iroh_base::PublicKey;
 use shaar_ygg::DatagramError;
+use tokio::sync::watch;
 use tokio::time::Instant;
 
 use crate::network::signaling::punch::PunchChannel;
+use crate::network::signaling::spray::Role;
 use crate::network::{
     DialSlot, NativeDial, NetworkError, ProbeHandle, RotationOffer, RotationPhase, Session,
     SignaledEndpoint,
 };
 use crate::path::{Dialer, Mode, PolicyConfig, Route, StandbyOwner};
 use crate::startup::facade::OpenedStream;
+use crate::startup::resources::TrialWorld;
 use crate::startup::role::dialers::{LaneDial, MissingYggDialer, NativeDialer, NativePort};
-use crate::startup::role::server_close::{DeskHandle, set_punch_candidates_for_tests};
+use crate::startup::role::server::dispatch::attached_role::AttachedRole;
+use crate::startup::role::server_close::{DeskClaim, DeskHandle, set_punch_candidates_for_tests};
 
 use super::lane_cases::{started, stopped};
 use super::*;
@@ -146,7 +150,10 @@ async fn two_lanes_that_allow_each_other_punch_at_once_and_echo_on_native() {
         lane,
         None,
     );
-    assert!(!dialer.has_trial(), "a lane runs no birthday trial");
+    assert!(
+        dialer.trial().is_none(),
+        "a lane without a punch link runs no birthday trial"
+    );
     drop(dialer);
     let mut to_b = started(stack_a, key_a, key_b, vec![silent_address]).await;
     let mut to_a = started(stack_b, key_b, key_a, vec![silent_address]).await;
@@ -169,6 +176,51 @@ async fn two_lanes_that_allow_each_other_punch_at_once_and_echo_on_native() {
     assert_eq!(hits_b.load(Ordering::SeqCst), 1, "B served A once");
     closed(a).await;
     closed(b).await;
+    transit_closed(transit).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lane_with_a_punch_link_has_a_trial_bound_by_its_server() {
+    let (key_b, key_c) = (key_of(0xb3), key_of(0xb5));
+    let (transit, port) = transit_listener(attach_seed(0xb2)).await;
+    let table = Allowlist::new(&[key_b]).expect("A's allowlist builds");
+    let mut a = punching_server(0xb1, port, table.clone(), &Arc::default()).await;
+    let stack = a.role.attached_stack().expect("A's attach stack");
+    let gate = a.role.admission.clone();
+    let desk = stack.desk.clone().expect("A's desk");
+    let (claim_b, claim_c) = (desk.claim(key_b), desk.claim(key_c));
+    {
+        let mut shutdown = std::pin::pin!(std::future::pending::<()>());
+        let mut run = std::pin::pin!(a.role.run(&mut shutdown));
+        let case = async {
+            // The responders start, and arm the desk, at the first poll of `run`.
+            tokio::task::yield_now().await;
+            let dialer = |peer: PeerKey, claim: &DeskClaim| {
+                NativeDialer::attached(
+                    stack.dial.clone(),
+                    peer.to_iroh(),
+                    stack.resources.clone(),
+                    public_lane(),
+                    Some(claim.link()),
+                )
+            };
+            let to_b = dialer(key_b, &claim_b);
+            let trial = to_b.trial().expect("an armed desk gives a lane its trial");
+            assert!(trial.admits(*key_b.as_bytes()));
+            gate.close();
+            assert!(!trial.admits(*key_b.as_bytes()), "paused");
+            gate.open();
+            assert!(trial.admits(*key_b.as_bytes()));
+            table.remove(key_b, false).expect("removed");
+            assert!(!trial.admits(*key_b.as_bytes()), "removed");
+            let to_c = dialer(key_c, &claim_c);
+            let trial = to_c.trial().expect("a trial");
+            assert!(!trial.admits(*key_c.as_bytes()), "never listed");
+        };
+        driving(run.as_mut(), case).await;
+    }
+    drop((claim_b, claim_c, desk, stack));
+    closed(a).await;
     transit_closed(transit).await;
 }
 
@@ -446,4 +498,182 @@ async fn a_failed_address_sits_out_one_attempt_and_only_under_a_punch_link() {
         .expect("A closes cleanly");
     assert_binds_released(&config_a);
     transit_closed(transit_a).await;
+}
+
+/// A port whose native dials all fail at once: a session can only come from a hit.
+#[derive(Clone)]
+struct Unreachable(NativeDial);
+
+impl NativePort for Unreachable {
+    type Slot = DialSlot;
+
+    fn reserve(&self) -> Result<DialSlot, NetworkError> {
+        self.0.reserve()
+    }
+
+    async fn dial_native(
+        &self,
+        _: &DialSlot,
+        _: PublicKey,
+        _: SocketAddr,
+    ) -> Result<Session, NetworkError> {
+        Err(NetworkError::Deadline)
+    }
+
+    fn probes(&self) -> ProbeHandle {
+        NativePort::probes(&self.0)
+    }
+
+    fn bound(&self) -> SocketAddr {
+        NativePort::bound(&self.0)
+    }
+
+    fn carrier(&self) -> Option<&Arc<SignaledEndpoint>> {
+        None
+    }
+}
+
+/// A loopback socket for one end of a scripted hit.
+async fn hit_socket() -> (tokio::net::UdpSocket, SocketAddrV4) {
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("the hit socket binds");
+    let Ok(SocketAddr::V4(address)) = socket.local_addr() else {
+        panic!("a loopback IPv4 address");
+    };
+    (socket, address)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_punch_runs_the_trial_whose_hit_becomes_the_session_of_both_servers() {
+    let (key_a, key_b) = (key_of(0xc1), key_of(0xc3));
+    let (transit, port) = transit_listener(attach_seed(0xc2)).await;
+    let (hits_a, hits_b) = (Arc::default(), Arc::default());
+    let of_a = Allowlist::new(&[key_b]).expect("A's allowlist builds");
+    let of_b = Allowlist::new(&[key_a]).expect("B's allowlist builds");
+    let mut a = punching_server(0xc1, port, of_a, &hits_a).await;
+    let mut b = punching_server(0xc3, port, of_b, &hits_b).await;
+    let stack_a = a.role.attached_stack().expect("A's attach stack");
+    let stack_b = b.role.attached_stack().expect("B's attach stack");
+    let ((socket_a, address_a), (socket_b, address_b)) = (hit_socket().await, hit_socket().await);
+    let world_a = TrialWorld::new(Role::Hard, socket_a, Some(address_b));
+    let world_b = TrialWorld::new(Role::Easy, socket_b, Some(address_a));
+    stack_a.resources.set_trial_world(Arc::clone(&world_a));
+    stack_b.resources.set_trial_world(Arc::clone(&world_b));
+    let desk_a = stack_a.desk.clone().expect("A's desk");
+    let desk_b = stack_b.desk.clone().expect("B's desk");
+    let claim = desk_a.claim(key_b);
+    let mut dialer = NativeDialer::attached(
+        Unreachable(stack_a.dial.clone()),
+        key_b.to_iroh(),
+        stack_a.resources.clone(),
+        public_lane(),
+        Some(claim.link()),
+    );
+    {
+        let mut shutdown_a = std::pin::pin!(std::future::pending::<()>());
+        let mut shutdown_b = std::pin::pin!(std::future::pending::<()>());
+        let mut run_a = std::pin::pin!(a.role.run(&mut shutdown_a));
+        let mut run_b = std::pin::pin!(b.role.run(&mut shutdown_b));
+        let case = async {
+            let found = async {
+                loop {
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    if let Ok(session) = dialer.dial(deadline).await {
+                        break session;
+                    }
+                    // The hit wakes this; the pause only paces a punch that got no Answer.
+                    let _ = timeout(Duration::from_secs(1), dialer.ready()).await;
+                }
+            };
+            let session = timeout(OPEN_BOUND, found)
+                .await
+                .expect("the trial's hit becomes a session");
+            let stream = timeout(WAIT, session.open_stream())
+                .await
+                .expect("the stream opens in time")
+                .expect("the stream opens");
+            exchanged(stream, key_a).await;
+            session.close();
+        };
+        driving(run_a.as_mut(), driving(run_b.as_mut(), case)).await;
+    }
+    assert!(world_a.spent() && world_b.spent(), "both halves ran");
+    assert_eq!(hits_b.load(Ordering::SeqCst), 1, "B served A once");
+    let now = Instant::now();
+    assert_eq!(
+        desk_a.book().offer(*key_b.as_bytes(), now).err(),
+        Some("cooldown"),
+        "A booked the trial it offered"
+    );
+    assert_eq!(
+        desk_b.book().offer(*key_a.as_bytes(), now).err(),
+        Some("cooldown"),
+        "B booked the trial it answered"
+    );
+    dialer.close().await.expect("the dialer closes");
+    drop((dialer, claim, desk_a, desk_b, stack_a, stack_b));
+    closed(a).await;
+    closed(b).await;
+    transit_closed(transit).await;
+}
+
+// One thread: a task that is aborted but not joined cannot be dropped before the check.
+#[tokio::test]
+async fn a_stopped_lane_leaves_no_trial_task_and_no_socket() {
+    let (key_a, key_b) = (key_of(0xc5), key_of(0xc7));
+    let (transit, port) = transit_listener(attach_seed(0xc6)).await;
+    let of_a = Allowlist::new(&[key_b]).expect("A's allowlist builds");
+    let of_b = Allowlist::new(&[key_a]).expect("B's allowlist builds");
+    let mut a = punching_server(0xc5, port, of_a, &Arc::default()).await;
+    let mut b = punching_server(0xc7, port, of_b, &Arc::default()).await;
+    // Link-local: the lane probes nothing, so its punch fails at once with time to offer.
+    let native_b = loopback_of(b.role.native_addr().expect("B's native address"));
+    set_punch_candidates_for_tests(
+        native_b.port(),
+        vec![SocketAddr::from((Ipv4Addr::new(169, 254, 1, 1), 9))],
+    );
+    let stack_a = a.role.attached_stack().expect("A's attach stack");
+    let stack_b = b.role.attached_stack().expect("B's attach stack");
+    let world_a = TrialWorld::new(Role::Hard, hit_socket().await.0, None);
+    let world_b = TrialWorld::new(Role::Easy, hit_socket().await.0, None);
+    stack_a.resources.set_trial_world(Arc::clone(&world_a));
+    stack_b.resources.set_trial_world(Arc::clone(&world_b));
+    let (_silent, silent_address) = silent_candidate();
+    let role = AttachedRole::new(stack_a, key_b, vec![silent_address].into());
+    let (requests, inbox) = tokio::sync::mpsc::channel(1);
+    let (reply, _answer) = tokio::sync::oneshot::channel();
+    assert!(requests.try_send(reply).is_ok(), "the open is queued");
+    let (stop, stopping) = tokio::sync::oneshot::channel::<()>();
+    let stopping = async {
+        let _ = stopping.await;
+    };
+    {
+        let mut shutdown_a = std::pin::pin!(std::future::pending::<()>());
+        let mut shutdown_b = std::pin::pin!(std::future::pending::<()>());
+        let mut run_a = std::pin::pin!(a.role.run(&mut shutdown_a));
+        let mut run_b = std::pin::pin!(b.role.run(&mut shutdown_b));
+        let mut lane = std::pin::pin!(role.run(inbox, stopping, watch::channel(None).0));
+        let case = async {
+            let running = async {
+                world_a.started.notified().await;
+                world_b.started.notified().await;
+            };
+            tokio::select! {
+                () = lane.as_mut() => panic!("the lane ended early"),
+                started = timeout(OPEN_BOUND, running) => started.expect("both trials run"),
+            }
+            // The case, the composition and the trial hold the world.
+            assert_eq!(Arc::strong_count(&world_a), 3);
+            stop.send(()).expect("the lane listens");
+            timeout(CLOSE_BUDGET, lane.as_mut())
+                .await
+                .expect("the lane stops within the budget");
+            assert_eq!(Arc::strong_count(&world_a), 2, "the trial is gone");
+        };
+        driving(run_a.as_mut(), driving(run_b.as_mut(), case)).await;
+    }
+    closed(a).await;
+    closed(b).await;
+    transit_closed(transit).await;
 }

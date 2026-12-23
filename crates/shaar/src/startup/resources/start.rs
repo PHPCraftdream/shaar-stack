@@ -187,6 +187,8 @@ impl SharedResourcesStart {
         let (completion_tx, _) = watch::channel(None);
         let (owner_commands, mut owner_requests) = mpsc::channel(1);
         let shared = Arc::new(SharedState {
+            #[cfg(test)]
+            trial_world_for_tests: std::sync::OnceLock::new(),
             configured_relay,
             slot: std::sync::Mutex::new(super::CompositionSlot {
                 resources: None,
