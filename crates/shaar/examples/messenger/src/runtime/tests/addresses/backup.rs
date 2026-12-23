@@ -267,8 +267,7 @@ async fn exported(keys: &Arc<TestKeys>, model: &Model) -> Vec<u8> {
     save(&journal, model);
     let installation = Installation::over(Arc::clone(keys), journal).await;
     assert_eq!(installation.export("pw").await, Ok(()));
-    let file = lock(&installation.picker.saved)[0].clone();
-    file
+    lock(&installation.picker.saved)[0].clone()
 }
 
 #[tokio::test(start_paused = true)]
