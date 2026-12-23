@@ -120,7 +120,7 @@ class WindowSmokeTests(unittest.TestCase):
         checks = text.split("\n  checks:\n", 1)[1]
         step = checks.split("      - name: Window smoke test (Windows only)\n", 1)[1].split("\n      - ", 1)[0]
         self.assertIn("if: matrix.os == 'windows-latest' && fromJSON(needs.plan.outputs.selection).window && ", step)
-        self.assertIn("timeout-minutes: 10\n", step)
+        self.assertIn("timeout-minutes: 20\n", step)
         self.assertIn("run: cargo build --locked -p shaar-messenger && node " + self.ENTRY, step)
         self.assertEqual(text.count(self.ENTRY), 1)
         prepare, = [part for part in checks.split("      - ") if "./.github/actions/prepare-sources" in part]

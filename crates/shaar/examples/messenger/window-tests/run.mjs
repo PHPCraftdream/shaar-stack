@@ -61,8 +61,9 @@ async function until(label, bound, probe, { alive = true } = {}) {
   }
 }
 
-async function command(file, args) {
+async function command(file, args, env = process.env) {
   const { stdout } = await run(file, args, {
+    env,
     timeout: remaining(Date.now() + STEP_MS),
     windowsHide: true,
     maxBuffer: 16 * 1024 * 1024,
@@ -70,7 +71,12 @@ async function command(file, args) {
   return stdout;
 }
 
-const powershell = (script) => command('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script]);
+/* Windows PowerShell started under a `pwsh` step would load the modules of PowerShell 7. */
+function powershell(script) {
+  const env = Object.fromEntries(
+    Object.entries(process.env).filter(([name]) => name.toUpperCase() !== 'PSMODULEPATH'));
+  return command('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], env);
+}
 
 async function webViewVersion() {
   const keys = [
@@ -189,7 +195,11 @@ async function descendants(root) {
 }
 
 async function checkEndpoints() {
-  const browser = await descendants(app.pid);
+  // The browser's endpoints are only logged, so their list may be missing.
+  const browser = await descendants(app.pid).catch((error) => {
+    console.log('browser endpoints not listed: ' + error.message);
+    return new Set();
+  });
   const all = await endpoints();
   for (const entry of all) {
     if (browser.has(entry.pid)) console.log('browser endpoint: ' + entry.text);
@@ -209,7 +219,7 @@ async function close(local) {
   // A browser child may hold the pipe: the wait for its end is bounded.
   const drained = Date.now() + 2000;
   while (!stderrEnded && Date.now() < drained) await pause();
-  if (stderr.split('\n').some((line) => line.startsWith('shaar-messenger:'))) {
+  if (stderr.split('\n').some((line) => line.startsWith('shaar-messenger:') || line.includes('panicked'))) {
     throw new Error('the application reported a problem');
   }
   if (readdirSync(join(local, 'shaar', 'messenger-state')).length === 0) {
