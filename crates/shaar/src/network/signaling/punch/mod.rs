@@ -21,7 +21,7 @@ use std::{
     time::Duration,
 };
 
-use crate::network::observe;
+use crate::network::observe::{self, SignalLog, Via};
 use iroh_base::PublicKey;
 use tokio::time::{Instant, timeout_at};
 
@@ -302,12 +302,22 @@ pub(crate) trait PunchLink {
 
 /// The send half of a punch channel; clones send over the same registration.
 #[derive(Clone)]
-pub(crate) struct ChannelSender(shaar_ygg::DatagramSender);
+pub(crate) struct ChannelSender {
+    datagrams: shaar_ygg::DatagramSender,
+    log: SignalLog,
+}
 
 impl ChannelSender {
+    /// The log of this registration, for the reader of its receive half.
+    pub(crate) fn log(&self) -> SignalLog {
+        self.log.clone()
+    }
+
     /// Sends already encoded control bytes.
     pub(crate) async fn send(&self, bytes: &[u8], budget: Duration) -> Result<(), SendError> {
-        self.0
+        let sending = self.log.sending(bytes);
+        let sent = self
+            .datagrams
             .send(bytes, budget)
             .await
             .map_err(|error| match error {
@@ -315,7 +325,13 @@ impl ChannelSender {
                     SendError::Refused
                 }
                 _ => SendError::Closed,
-            })
+            });
+        sending.done(match sent {
+            Ok(()) => "sent",
+            Err(SendError::Refused) => "refused",
+            Err(SendError::Closed) => "closed",
+        });
+        sent
     }
 }
 
@@ -333,7 +349,10 @@ impl PunchChannel {
     ) -> Result<Self, shaar_ygg::DatagramError> {
         let datagrams = bridge.open_control_datagrams(peer, OPEN_BUDGET).await?;
         Ok(Self {
-            sender: ChannelSender(datagrams.sender()),
+            sender: ChannelSender {
+                datagrams: datagrams.sender(),
+                log: SignalLog::new(Via::Ygg),
+            },
             receiver: datagrams,
         })
     }
@@ -356,7 +375,9 @@ impl PunchLink for PunchChannel {
     }
 
     async fn recv_raw(&mut self) -> Option<Vec<u8>> {
-        self.receiver.recv().await.ok()
+        let raw = self.receiver.recv().await.ok()?;
+        self.sender.log.received(&raw);
+        Some(raw)
     }
 }
 

@@ -3,6 +3,7 @@
 
 use shaar_p2p::HitSilence;
 
+pub(crate) mod signal;
 pub(crate) mod work;
 
 use std::{

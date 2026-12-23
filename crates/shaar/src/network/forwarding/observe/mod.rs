@@ -22,6 +22,7 @@ pub use nat_filter::{
     catch as nat_filter_catch, listen as nat_filter_listen, probe as nat_filter_probe,
 };
 pub use nat_ports::{ANSWER_WAIT, DEFAULT_SOCKETS, MAX_SOCKETS, nat_ports};
+pub(crate) use trace::signal::{SignalLog, Via};
 pub use trace::{
     PortMapping, client_direct, client_lookup, forward_lost_line, native_resume_line,
     server_publication, server_publication_queued,
