@@ -122,6 +122,8 @@ pub enum ProvisionError {
     Config(ConfigError),
     /// An encrypted key file was asked for, and a plain one already exists; it was not changed.
     PlainKeyExists,
+    /// The password of the key file to create was not obtained.
+    NewKeyPassword(IdentityError),
 }
 
 impl fmt::Display for ProvisionError {
@@ -144,6 +146,7 @@ impl fmt::Display for ProvisionError {
             Self::PlainKeyExists => f.write_str(
                 "the key file already exists and is not encrypted; it was not changed (encrypt it with `key encrypt`)",
             ),
+            Self::NewKeyPassword(e) => write!(f, "password: {e}"),
         }
     }
 }
@@ -152,7 +155,7 @@ impl std::error::Error for ProvisionError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io { source, .. } => Some(source),
-            Self::Key(e) => Some(e),
+            Self::Key(e) | Self::NewKeyPassword(e) => Some(e),
             Self::Config(e) => Some(e),
             _ => None,
         }
@@ -437,7 +440,8 @@ async fn password_for_new_key(
         Ok(true) => Ok(None),
         Ok(false) => Err(ProvisionError::PlainKeyExists),
         Err(IdentityError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-            Ok(Some(key::new_key_password(sources).await?))
+            let password = key::new_key_password(sources).await;
+            password.map(Some).map_err(ProvisionError::NewKeyPassword)
         }
         Err(error) => Err(error.into()),
     }

@@ -40,7 +40,7 @@ pub(crate) struct PasswordArgs {
 }
 
 impl PasswordArgs {
-    fn sources(&self) -> PasswordSources {
+    pub(super) fn sources(&self) -> PasswordSources {
         PasswordSources::new(self.password.clone(), self.file.clone())
     }
 }
@@ -364,6 +364,32 @@ pub(super) fn secret_operand_command<T: AsRef<std::ffi::OsStr>>(
         };
     }
     None
+}
+
+/// Whether `--encrypt`, with or without a value, is among the arguments.
+pub(super) fn names_encrypt<T: AsRef<std::ffi::OsStr>>(args: &[T]) -> bool {
+    args.iter()
+        .any(|arg| value_flag(arg.as_ref(), b"--encrypt").is_some())
+}
+
+// A password typed beside `--encrypt` must not come back in clap's rendered error. Only the
+// errors that quote no argument value are kept.
+pub(super) fn redact_encrypt_error(named: bool, error: clap::Error) -> clap::Error {
+    use clap::error::ErrorKind;
+    let quotes_nothing = matches!(
+        error.kind(),
+        ErrorKind::DisplayHelp
+            | ErrorKind::DisplayVersion
+            | ErrorKind::MissingRequiredArgument
+            | ErrorKind::ArgumentConflict
+    );
+    if !named || quotes_nothing {
+        return error;
+    }
+    clap::Error::raw(
+        error.kind(),
+        "the arguments are not shown: --encrypt takes no value and the password is never taken from an argument (see --help)\n",
+    )
 }
 
 // Keep a rejected key-text operand out of clap's rendered error.

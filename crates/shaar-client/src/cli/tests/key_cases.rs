@@ -411,10 +411,16 @@ async fn key_import_encrypt_creates_an_encrypted_key_and_never_overwrites() {
 
 #[tokio::test]
 async fn a_refused_encrypt_creates_nothing() {
+    // The variable precedes the password file, and a test cannot unset it without unsafe code.
+    assert!(
+        std::env::var_os(shaar::identity::PASSWORD_ENV).is_none(),
+        "unset SHAAR_KEY_PASSWORD to run this case"
+    );
     let fixture = Fixture::new();
     let init = [INIT, &["--encrypt", "--dir", fixture.dir()]].concat();
     let missing = [&init[..], &["--password-file", "absent"]].concat();
-    run(&missing).await.unwrap_err();
+    let error = run(&missing).await.unwrap_err();
+    assert!(error.starts_with("init: password: "), "{error}");
     assert!(!fixture.client_dir().exists());
     let from = fixture.0.join("key.txt");
     let text = shaar::identity::Identity::generate().export_text().unwrap();
@@ -429,9 +435,10 @@ async fn a_refused_encrypt_creates_nothing() {
         "--dir",
         fixture.dir(),
     ];
-    run(&[&import[..], &["--password-file", "absent"]].concat())
+    let error = run(&[&import[..], &["--password-file", "absent"]].concat())
         .await
         .unwrap_err();
+    assert!(error.starts_with("password: "), "{error}");
     assert!(!fixture.client_dir().exists());
     for command in [&init[..], &import[..]] {
         let argument = [command, &["--password", "hunter2"]].concat();
@@ -441,6 +448,29 @@ async fn a_refused_encrypt_creates_nothing() {
                 assert!(!message.contains("hunter2"), "{message}");
             }
             other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_password_typed_after_encrypt_is_not_echoed() {
+    for parts in [
+        &["init", SERVER, "--encrypt", "hunter2"][..],
+        &["init", SERVER, "--encrypt=hunter2"],
+        &["key", "import", "--encrypt", "hunter2"],
+        &["key", "import", "--encrypt=hunter2"],
+    ] {
+        match refused(parts) {
+            ParseError::Clap(error) => {
+                assert_eq!(error.exit_code(), 2, "{parts:?}");
+                let rendered = error.to_string();
+                assert!(!rendered.contains("hunter2"), "{parts:?}: {rendered}");
+                assert!(
+                    rendered.contains("never taken from an argument"),
+                    "{rendered}"
+                );
+            }
+            other => panic!("{parts:?}: {other:?}"),
         }
     }
 }
