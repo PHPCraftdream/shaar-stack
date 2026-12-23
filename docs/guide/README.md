@@ -24,7 +24,7 @@ Labels: **Verified** = exercised by tests that ran in GitHub CI; **Source** = re
 - A damaged journal or vault is refused and left as it is; the screen then offers the same start over. One instance uses the folder at a time.
 - Each wrong password, also at a change, delays the answer longer, up to 30 seconds. The password crosses the web view, whose copies of it cannot be wiped.
 
-Present limits: no key rotation in the window; a share code is imported from a PNG picture through the Windows open-file dialog, or pasted as text (the picture of a code cannot be saved to a file from the window); a contact is reached by its key over a direct path only.
+Present limits: the window does not export or import the secret keys of the addresses; a share code is imported from a PNG picture through the Windows open-file dialog, or pasted as text; a contact is reached by its key over a direct path only.
 
 ## Choose a shape
 

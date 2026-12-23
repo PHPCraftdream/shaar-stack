@@ -1764,7 +1764,7 @@ The first-run layer of the binaries; much of it is re-exported at `shaar::identi
 - `FileState`: `Created` or `Kept` (an existing file or directory was left untouched).
 - `ProvisionReport`: per-file `FileState` values plus `ProvisionPaths`.
 - `Provisioned`: the loaded or created `Identity` and its `ProvisionReport`.
-- `ProvisionError`: `Io { context, source }`, `PathNotUtf8`, `PathControlChars`, `MissingEnv(&'static str)`, `Key(IdentityError)` and `Config(ConfigError)`; no variant ever carries key material.
+- `ProvisionError`: `Io { context, source }`, `PathNotUtf8`, `PathControlChars`, `MissingEnv(&'static str)`, `Key(IdentityError)`, `Config(ConfigError)`, `PlainKeyExists` and `NewKeyPassword(IdentityError)`; no variant ever carries key material.
 - `role_dir(base, role)`: `<base>/server/` or `<base>/client/`.
 - `resolve_data_dir(env)`: resolves the per-user data directory from an **injected** environment accessor, so it is testable without the process environment; Windows uses `LOCALAPPDATA`, Unix uses `XDG_DATA_HOME` (only when non-empty and absolute) or `HOME`. `default_data_dir()` is the convenience wrapper over the real process environment. Errors on no usable variable.
 - `path_as_config_value(path)`: validates that a path can be embedded in a ktav config as a `::` literal-string value.
