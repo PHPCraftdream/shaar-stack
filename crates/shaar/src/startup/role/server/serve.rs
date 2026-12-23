@@ -12,7 +12,7 @@ use crate::network::{
 use crate::path::{AdapterError, PathKind};
 use crate::startup::StartupError;
 use crate::startup::facade::{SdkError, attach_config_budget, attach_sdk_config_budget};
-use crate::startup::role::server::dispatch::{Dispatcher, admit_bounded};
+use crate::startup::role::server::dispatch::{Dispatcher, Rejection, admit_bounded};
 #[cfg(test)]
 use crate::startup::role::{RoleEvent, emit};
 
@@ -164,11 +164,13 @@ pub(super) async fn drive_loop(
                 }
                 // No carrier handshake, no authenticated Session, no recorded
                 // provenance: the bearer was dropped before any handler or
-                // target, exactly like an ingress refusal. `_id` is only the
+                // target, exactly like an ingress refusal, and its one line is
+                // printed here, under the loop's bound. `_id` is only the
                 // refusal event's label under test; the production refusal
                 // line carries no adapter id, so the binding is intentionally
                 // unused outside `cfg(test)`.
                 Some(super::overlay::AcceptorMessage::Refused(_id)) => {
+                    parts.refusals.refused(Rejection::NoProvenance.line());
                     #[cfg(test)]
                     emit(
                         parts.events.as_ref(),
@@ -185,7 +187,6 @@ pub(super) async fn drive_loop(
                 .expect("server holds the native endpoint while live")
                 .accept_any() => match accepted {
                 Ok(Accepted::Data(session)) => {
-                    observe::emit(observe::server_route(observe::RoutePath::Native));
                     #[cfg(test)]
                     if let Some(events) = &parts.events {
                         events.capture_native(&session);
@@ -193,6 +194,7 @@ pub(super) async fn drive_loop(
                     if let Some(admitted) =
                         admit_bounded(dispatcher, session, &mut parts.refusals)
                     {
+                        observe::emit(observe::server_route(observe::RoutePath::Native));
                         #[cfg(test)]
                         emit(
                             parts.events.as_ref(),
@@ -243,10 +245,10 @@ pub(super) async fn drive_loop(
                     .await
             }, if ygg_endpoint.is_some() && !parts.ygg_down => match accepted {
                 Ok(Accepted::Data(session)) => {
-                    observe::emit(observe::server_route(observe::RoutePath::YggStandby));
                     if let Some(admitted) =
                         admit_bounded(dispatcher, session, &mut parts.refusals)
                     {
+                        observe::emit(observe::server_route(observe::RoutePath::YggStandby));
                         #[cfg(test)]
                         emit(
                             parts.events.as_ref(),
@@ -289,10 +291,10 @@ pub(super) async fn drive_loop(
                 && live_sessions < limits.sessions =>
             match hit {
                 Some(session) => {
-                    observe::emit(observe::server_route(observe::RoutePath::Native));
                     if let Some(admitted) =
                         admit_bounded(dispatcher, session, &mut parts.refusals)
                     {
+                        observe::emit(observe::server_route(observe::RoutePath::Native));
                         // Exactly one admitted event after ingress, as on the
                         // native and Yggdrasil arms: the hit session counts
                         // as a Native-path session.

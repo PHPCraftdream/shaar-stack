@@ -188,7 +188,7 @@ Client route line — printed once when a dial establishes or adopts a link:
 shaar-client: route path=<P> candidates=record:<R>,hint:<H> resolve=<X> elapsed_ms=<MS>
 ```
 
-The listed lines are product observations: a Client route line describes the link established or adopted for that dial, not a path/policy selection for later traffic. A Server route line reports the path of a session that an endpoint accepted and handed to the Server's single ingress; it is emitted before role-level admission, so a session that the dispatcher then refuses still has its route line (followed by the rejection line) and the route line alone does not show that the session was admitted. A Server `session result=ok` reports the serving task's outcome, not success of every stream; handler bytes are not measured.
+The listed lines are product observations: a Client route line describes the link established or adopted for that dial, not a path/policy selection for later traffic. A composed Server route line reports the path of a session that passed the Server's single ingress; a refused session has no route line, only its bounded rejection line. The command-line direct-only Server prints its route line before its per-key session limit, so there the line alone does not show that the session was admitted. A Server `session result=ok` reports the serving task's outcome, not success of every stream; handler bytes are not measured.
 
 ```text
 shaar-server: route path=<P>
@@ -270,7 +270,7 @@ Ingress rejections are reported by lines such as
 `shaar: ingress rejected a session over the live-session limit of its key`. The Ygg core `phase=` lines go to
 stderr directly.
 
-The refused-session lines of one SDK Server accept loop (`rejected/failed session` and `ingress rejected`)
+The refused-session lines of one SDK Server accept loop (`rejected/failed session`, `ingress rejected` and `ingress refused`)
 share one bound: at most 8 in a window of 10 seconds, which opens at the first refusal after the previous
 window ended. The rest are only counted, and `shaar: refused-session lines suppressed=<N>` reports the count
 when the window ends or the Server closes. The command-line direct-only Server is not bounded this way.
