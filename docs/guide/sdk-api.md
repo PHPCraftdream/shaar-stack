@@ -6,13 +6,12 @@ The crate is `publish = false` and lives in this workspace. Add it as a path dep
 
 ## Step 0: set up the build
 
-Do this before you write code: first [prepare the sources](#prepare-the-sources), then set up your crate with the [consumer recipe](#appendix-detached-direct-consumer-checkout). Know what that recipe changes before you use it on an application you already have:
+Do this before you write code: first [prepare the sources](#prepare-the-sources). Then either [add the SDK to an application you already have](#add-the-sdk-to-an-existing-application), or start a new one with the [consumer recipe](#appendix-detached-direct-consumer-checkout). Both change the build of the whole application:
 
-- **It overwrites your lock.** `cp ../shaar-stack/Cargo.lock Cargo.lock` replaces the application's `Cargo.lock`.
-- **It pins `tokio` and patches your whole workspace.** `shaar` requires `tokio` exactly `=1.54.1`, so every crate built together with it must accept that version. The `[patch.crates-io]` table redirects those crates for every member of your workspace, not only for the crate that uses `shaar`.
-- **Its lock check accepts only the bare fixture.** `lock_check.py` rejects every package that is not in the product lock, including your other dependencies and your own workspace crates. It does not check a real application.
-
-No procedure for merging into an existing application is tested. If you keep your own lock, the versions Cargo resolves may differ from the reviewed set.
+- **The patches apply to the whole application.** The `[patch.crates-io]` table redirects those crates for every member of your workspace and every dependency of theirs, not only for the crate that uses `shaar`.
+- **Some patches fail silently.** Without the patch, `hickory-resolver`, `multibase` and `n0-future` still compile and the protection of the patched copy is lost, so run the [check](#add-the-sdk-to-an-existing-application) after every dependency change. The `libp2p-swarm` patch matters for wasm only.
+- **It pins `tokio`.** `shaar` requires `tokio` exactly `=1.54.1`, so every crate built together with it must accept that version.
+- **The new-application recipe overwrites the lock.** `cp ../shaar-stack/Cargo.lock Cargo.lock` replaces `Cargo.lock`; do not use it on an application that has its own.
 
 ### Prepare the sources
 
@@ -20,7 +19,7 @@ Some dependencies are patched copies that are built under `target/` from pinned 
 
 - A Git clone of this repository (the script below reads `.git`). On Windows set `git config --global core.longpaths true` before cloning: some tracked paths are long.
 - Python 3.11.4 or newer (`tomllib` and safe archive extraction); CI uses 3.11. Use `python3` where `python` is another version.
-- Rust 1.99.1, the toolchain CI uses; the repository has no `rust-toolchain` file, and other versions are not tested: `rustup toolchain install 1.99.1 --profile minimal --component rustfmt,clippy`.
+- Rust 1.99.1, the toolchain CI uses; the repository has no `rust-toolchain` file, and other versions are not tested: `rustup toolchain install 1.99.1 --profile minimal --component rustfmt,clippy`. Installing does not select it: run `rustup override set 1.99.1` in the directory of the workspace you build (for the new consumer, after the recipe has created it), or name it in each command, as in `cargo +1.99.1 build`.
 - A C compiler and linker for your target (some dependencies compile C code). The consumer recipe is tested on the GitHub Ubuntu and Windows runner images.
 - The 16 archives below, downloaded by you into one directory outside the checkout. The script downloads nothing. It finds each file by its pinned SHA-256, but the name must end in `.crate` or `.tar.gz`, so save the two GitHub archives under the names given.
 
@@ -53,6 +52,42 @@ python -I .github/actions/prepare-sources/local_prepare.py --archives ../shaar-a
 
 It exits nonzero and names each missing or mismatched archive with its expected SHA-256. It never overwrites a prepared tree: if it reports a stale one, remove or move that tree yourself and run it again. The other registry dependencies are fetched by Cargo as usual.
 
+### Add the SDK to an existing application
+
+For an application with its own `Cargo.lock` and dependencies. The script only reads; you edit the manifests and run Cargo. It needs the checkout at a path the application can keep, with its sources prepared. Run these from the workspace root of the application (commit its manifests and lock first):
+
+1. Print the lines to add:
+
+   ```sh
+   python -I ../shaar-stack/.github/actions/prepare-sources/sdk-consumer/integrate.py fragment --app Cargo.toml
+   ```
+
+   Put the `shaar` line under `[dependencies]` of the crate that uses the SDK, and the `[patch.crates-io]` entries into the workspace root manifest. If another crate than the root uses the SDK, add `--member path/to/its/Cargo.toml` so that the path is relative to it. If the application already has a `[patch.crates-io]` table, merge the entries into it; if it patches one of the same crates itself, the two cannot both apply.
+
+   `fragment` does not print a `tokio` line. The examples of this guide need these features in the crate that uses the SDK (keep the ones you already have; `signal` is for the Server program that stops on Ctrl-C):
+
+   ```toml
+   tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread", "time", "io-util", "signal"] }
+   ```
+2. Move the shared crates to the tested versions:
+
+   ```sh
+   python -I ../shaar-stack/.github/actions/prepare-sources/sdk-consumer/integrate.py align --app-lock Cargo.lock
+   ```
+
+   Run each `cargo update` command that it prints, then run `align` again until it prints none. If it printed none the first time, run `cargo metadata --format-version 1` once so that the lock contains `shaar`, then run `align` again. Each `warning: untested version` names a package of the SDK graph at a version the product was not tested with. That is not a failure: Cargo resolves new packages to the newest version, which may also be very recently published, so prefer the tested one (`cargo update -p name@version --precise tested`, the versions are in the `Cargo.lock` of the checkout). Run all of them even when Cargo refuses one: a package that another one pins exactly, such as `thiserror-impl`, moves with that other one, and the next `align` no longer prints it. A command that is still printed and refused then means that your own requirements exclude the tested version; you keep yours, untested.
+3. Check what Cargo resolved, then build:
+
+   ```sh
+   cargo metadata --format-version 1 > metadata.json
+   python -I ../shaar-stack/.github/actions/prepare-sources/sdk-consumer/integrate.py check --metadata metadata.json
+   cargo build
+   ```
+
+   `check` prints `SDK_CHECK_OK`, or fails naming each problem: a patched crate that `shaar` uses and that is not the prepared copy, any other copy at the patched version, `shaar` missing, or the test-only `iroh` feature `shaar-native-gate`. A copy at the patched version comes with the `cargo update` command that removes it. It reads the graph of all platforms and features that Cargo resolved; run it again after every change of dependencies.
+
+CI runs these steps on Ubuntu and Windows on the fixture [`existing/`](../../.github/actions/prepare-sources/sdk-consumer/existing/run.sh), an application with a registry `multibase` and an older `tokio`: the check fails before the steps and passes after them, and the application builds. CI resolves offline among already downloaded crates, so an online resolution with untested versions, a merge into an existing patch table and a multi-crate workspace are not covered there.
+
 ## A program with its own key and contacts
 
 [`examples/contacts.rs`](../../crates/shaar/examples/contacts.rs) is a whole program on the public API: an owner with the contacts Bob and Carol moves Bob, and only Bob, to a new key, then every program stops and comes back from its state directory. It uses the Direct shape on loopback. The snippets below are excerpts of it; the small helpers they call (`blocking`, `save`, `load`, `check`, `lock` and the `Directory` table) are in the same file. CI has run it on Linux and Windows, both as a library test and with `cargo run --example contacts -- contacts-state` (a directory that does not exist yet) from the detached consumer workspace.
@@ -71,7 +106,35 @@ async fn new_program(dir: PathBuf) -> Result<String, Failure> {
 }
 ```
 
-`Identity::load_or_create` creates the key file on the first start; later starts use `Identity::load`, which never creates one. The key files of the example are **not** encrypted: `shaar::identity::provision::encrypt_key` encrypts one and `Identity::load_with_password` opens it.
+`Identity::load_or_create` creates the key file on the first start; later starts use `Identity::load`, which never creates one. The key files of the example are **not** encrypted: `shaar::identity::provision::encrypt_key` encrypts one and `Identity::load_with_password` opens it. `load` and `load_or_create` on an encrypted file fail with `IdentityError::PasswordRequired` and leave it as it is.
+
+To create or open an encrypted identity key, so that the plain seed is never written to disk (an excerpt, not part of the example). `password` must not be empty: with an empty one the first start takes the password from `SHAAR_KEY_PASSWORD`, the standard input or the terminal instead.
+
+```rust
+use std::error::Error;
+use std::io::ErrorKind;
+use std::path::Path;
+
+use shaar::identity::provision::{PasswordSources, import_key_encrypted};
+use shaar::identity::{Identity, IdentityError};
+
+async fn open_encrypted(path: &Path, password: &str) -> Result<Identity, Box<dyn Error>> {
+    match Identity::is_encrypted(path).await {
+        Ok(true) => {}
+        Ok(false) => return Err("the key file is not encrypted".into()),
+        // The first start: the new key reaches the file only sealed.
+        Err(IdentityError::Io(error)) if error.kind() == ErrorKind::NotFound => {
+            let text = Identity::generate().export_text()?;
+            let sources = PasswordSources::new(Some(password.to_owned()), None);
+            import_key_encrypted(path, &text, sources).await?;
+        }
+        Err(error) => return Err(error.into()),
+    }
+    Ok(Identity::load_with_password(path, password).await?)
+}
+```
+
+The rotation keys `<label>.key` of [step 5](#5-rotate-chosen-contacts) need the same: the example makes them with `load_or_create`, so they are plain. Use this function where `request.expected` is `None`, and `Identity::load_with_password` where it is `Some`, which must never make a key.
 
 ### 2. Share codes and contacts
 
@@ -392,7 +455,9 @@ refused(&bob, directory.target(old)?).await?;
 
 The example shows the Direct shape; the composed shape below has not been run with it.
 
-- Build each Server with `.network(Network::Public)` or `Network::Custom(..)`, without `bind`. It publishes its record under its own key, and a contact dials `PeerTarget::by_key(key)` with no address table (see [Messenger](#messenger-peer)).
+- Build each Server with `.network(Network::Public)` or `Network::Custom(..)`, without `bind`. It publishes its record under its own key, and a contact dials `PeerTarget::by_key(key)` with no address table (see [Messenger](#messenger-peer), which has the whole program shape).
+- Set `.publish_address(..)`: it is `Off` by default, and the record then lacks the NAT-observed public address that a contact on another network dials.
+- `Peer::start` returns before the record is published. `peer.server_control().resume().await?` returns once it is, so call it before you tell a contact to dial.
 - A first dial by key takes a record lookup (at most 30 s) and then waits at most 20 s for a route; set your own timeout for one total bound.
 - Only 16 contacts of an address have a [fallback place](#fallback-places) (hole punching, Yggdrasil standby, relay carrier). Name them with `fallback_priority`, also on every Server built for a new key; the others connect only where the Server is directly reachable.
 - The publish gate of `Rotator::advance` waits until the record of the new key is published, at most 60 s.
@@ -409,7 +474,7 @@ Three things differ from the Direct shape:
 - **`publish_address` is `Off` by default.** The record then lacks the NAT-observed public address, so a Client on another network has no public address to dial directly. `Plain` adds it, readable by anyone who knows the Server's key; `Encrypted` seals the record with an [address key](#encrypted-address-publication-with-an-in-memory-key).
 - **The record is not published yet when `start()` returns.** On a serving Server `control().resume()` returns `Ok` once it is. The first publication may still lack the public address if the DHT has not voted it yet; it is added by the next one.
 
-CI does not compile these two programs, and no CI run executes them on the public network. They need the `tokio` features `macros`, `rt-multi-thread`, `time` and `io-util`, which the [consumer manifest](#appendix-detached-direct-consumer-checkout) enables; put them in `src/bin/server.rs` and `src/bin/client.rs` and start each with `cargo run --bin server` or `cargo run --bin client`. Run the Client once without an argument to get its key, start the Server with that key, then run the Client with the Server's key.
+CI does not compile these two programs, and no CI run executes them on the public network. They need the `tokio` features `macros`, `rt-multi-thread`, `time` and `io-util`, which the [consumer manifest](#appendix-detached-direct-consumer-checkout) enables; the Server program also needs `signal`, which that manifest does not enable, so add it to the `tokio` line. Put the programs in `src/bin/server.rs` and `src/bin/client.rs` and start each with `cargo run --bin server` or `cargo run --bin client`. Run the Client once without an argument to get its key, start the Server with that key, then run the Client with the Server's key.
 
 ```rust
 use std::error::Error;
@@ -441,6 +506,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mut server = server.start().await?;
     server.control().resume().await?; // waits for the record
     println!("published");
+    tokio::signal::ctrl_c().await?; // the `tokio` feature `signal`
+    server.request_stop();
     server.wait().await?;
     Ok(())
 }
@@ -1548,15 +1615,27 @@ it through `Peer::start`, and dial destinations by key alone:
 
 ```rust
 // Excerpt: real signatures; not a compiled example.
+// `bob` and `carol` are the `PeerKey`s of the contacts.
 let server = Server::builder(identity)
-    .allow(AllowList::new([peer_key])?)
+    .allow(AllowList::new([bob, carol])?)
     .network(Network::Public)
+    .publish_address(PublishAddress::Plain) // `Off` by default
     .handler(|peer: PeerKey, stream: ServiceStream| async move { /* serve */ })
     .build()?;
 let mut peer = Peer::start(server).await?;
-let opened = peer.connect(PeerTarget::by_key(peer_key)).await?; // an `OpenedStream`
-let mut stream = opened.into_stream(); // AsyncRead + AsyncWrite
+peer.server_control().resume().await?; // waits for the record
+for contact in [bob, carol] {
+    let limit = Duration::from_secs(60);
+    let opened = tokio::time::timeout(limit, peer.connect(PeerTarget::by_key(contact))).await??;
+    let stream = opened.into_stream(); // AsyncRead + AsyncWrite
+    // use the stream
+}
+tokio::signal::ctrl_c().await?; // the `tokio` feature `signal`
+peer.request_stop();
+peer.wait().await?;
 ```
+
+To share a `Peer` between tasks, put it in an `Arc` (`connect` takes `&self`, `request_stop` and `wait` take `&mut self`): take `peer.server_control()` first, and to stop call `request_stop()` on it, join your tasks, then get the `Peer` back with `Arc::into_inner` and call `wait()`.
 
 Network defaults: bootstrap entries of `network.mainline.bootstrap` may be `host:port`; the composed
 roles resolve host names concurrently at start (at most four at once); the encrypted stage has a
@@ -1735,7 +1814,7 @@ The first-run layer of the binaries; much of it is re-exported at `shaar::identi
 - `FileState`: `Created` or `Kept` (an existing file or directory was left untouched).
 - `ProvisionReport`: per-file `FileState` values plus `ProvisionPaths`.
 - `Provisioned`: the loaded or created `Identity` and its `ProvisionReport`.
-- `ProvisionError`: `Io { context, source }`, `PathNotUtf8`, `PathControlChars`, `MissingEnv(&'static str)`, `Key(IdentityError)` and `Config(ConfigError)`; no variant ever carries key material.
+- `ProvisionError`: `Io { context, source }`, `PathNotUtf8`, `PathControlChars`, `MissingEnv(&'static str)`, `Key(IdentityError)`, `Config(ConfigError)`, `PlainKeyExists` and `NewKeyPassword(IdentityError)`; no variant ever carries key material.
 - `role_dir(base, role)`: `<base>/server/` or `<base>/client/`.
 - `resolve_data_dir(env)`: resolves the per-user data directory from an **injected** environment accessor, so it is testable without the process environment; Windows uses `LOCALAPPDATA`, Unix uses `XDG_DATA_HOME` (only when non-empty and absolute) or `HOME`. `default_data_dir()` is the convenience wrapper over the real process environment. Errors on no usable variable.
 - `path_as_config_value(path)`: validates that a path can be embedded in a ktav config as a `::` literal-string value.
@@ -1838,17 +1917,17 @@ Read [step 0](#step-0-set-up-the-build) first: it names what this recipe changes
 python -I .github/actions/prepare-sources/sdk-consumer/render_consumer_manifest.py Cargo.toml ../shaar-sdk-consumer/Cargo.toml
 ```
 
-The helper reads the product root manifest and writes the consumer `Cargo.toml` with every `[patch.crates-io]` entry rebased to a forward-slash path. It fails with a nonzero status, and writes nothing, when the table is missing or empty, when an entry or another patch source carries more than a plain `path` (the helper cannot copy it faithfully), or when a patch target is absent: the message names the missing path and says that the product sources must be prepared first. It never falls back to the crates.io registry. It also never overwrites: when the output file already exists it fails and leaves that file byte-for-byte unchanged, so for an existing application render to a fresh file name beside the host workspace manifest and merge its patch table and two dependencies into the host manifest by hand. CI runs this recipe on every change of the fixture, in a consumer directory whose name contains a space and which is not the checked-in fixture directory. Use a binary root beginning with `#![forbid(unsafe_code)]`. To demonstrate the bounded public API path, copy `../shaar-stack/.github/actions/prepare-sources/sdk-consumer/src/main.rs` to `src/main.rs`. It starts an in-process handler Server and a Client explicitly configured for `Network::Direct`, exchanges and compares 300,000 exact binary bytes, reports a nonzero mismatch error, then shuts down Client before Server. With the product sources prepared, from the consumer application directory generate and verify its lock without hand-writing it:
+The helper reads the product root manifest and writes the consumer `Cargo.toml` with every `[patch.crates-io]` entry rebased to a forward-slash path. It fails with a nonzero status, and writes nothing, when the table is missing or empty, when an entry or another patch source carries more than a plain `path` (the helper cannot copy it faithfully), or when a patch target is absent: the message names the missing path and says that the product sources must be prepared first. It never falls back to the crates.io registry. It also never overwrites: when the output file already exists it fails and leaves that file byte-for-byte unchanged, so for an existing application use [the steps for it](#add-the-sdk-to-an-existing-application) instead. CI runs this recipe on every change of the fixture, in a consumer directory whose name contains a space and which is not the checked-in fixture directory. Use a binary root beginning with `#![forbid(unsafe_code)]`. To demonstrate the bounded public API path, copy `../shaar-stack/.github/actions/prepare-sources/sdk-consumer/src/main.rs` to `src/main.rs`. It starts an in-process handler Server and a Client explicitly configured for `Network::Direct`, exchanges and compares 300,000 exact binary bytes, reports a nonzero mismatch error, then shuts down Client before Server. With the product sources prepared, from the consumer application directory generate and verify its lock without hand-writing it:
 
 ```sh
 cp ../shaar-stack/Cargo.lock Cargo.lock
 cargo build
-python -I ../shaar-stack/.github/actions/prepare-sources/sdk-consumer/lock_check.py --product-lock ../shaar-stack/Cargo.lock --consumer-lock Cargo.lock --root-package shaar-sdk-consumer
+python -I ../shaar-stack/.github/scripts/tests/notice_tests/sdk_consumer_lock.py --product-lock ../shaar-stack/Cargo.lock --consumer-lock Cargo.lock --root-package shaar-sdk-consumer
 cargo build --locked
 cargo run --locked
 ```
 
-The first build is intentionally unlocked so Cargo can add the consumer root package to the copied product lock. The checker requires every non-root consumer package to match the product lock's name, version, source and checksum, and confirms the root depends on `shaar`; the consumer-only root is ignored. **CI acceptance scope:** the program above covers only public-facade Direct loopback with an in-process handler and an exact byte exchange. It does not verify composed networking, discovery, external service forwarding, or publication/install from a registry; the composed example of the next paragraph is a separate case of the same fixture. The fixture's lockfile is CI-generated and is not checked in.
+The first build is intentionally unlocked so Cargo can add the consumer root package to the copied product lock. The checker requires every non-root consumer package to match the product lock's name, version, source and checksum, and confirms the root depends on `shaar`; the consumer-only root is ignored. It accepts only this bare application: any other dependency fails it. **CI acceptance scope:** the program above covers only public-facade Direct loopback with an in-process handler and an exact byte exchange. It does not verify composed networking, discovery, external service forwarding, or publication/install from a registry; the composed example of the next paragraph is a separate case of the same fixture. The fixture's lockfile is CI-generated and is not checked in.
 
 The runnable example [`examples/composed.rs`](../../.github/actions/prepare-sources/sdk-consumer/examples/composed.rs) of the CI fixture, together with its product-side driver, is designed to verify composed discovery: that a detached application using the public facade can discover and reach its in-process handler through a controlled Mainline record. Evidence is claimed only for a candidate whose CI run prints the exact receipt `SDK_CONSUMER_COMPOSED_OK` on BOTH Ubuntu and Windows; CI run 51108188583 (source `d0a5beb3`) printed it on both. The same composed example also exercises `connect_with_path()` and, after a verified exact exchange, reports the payload path on the exact line `SDK_CONSUMER_COMPOSED_PATH=native` (this fixture's Client uses `Fallback::Signal`, so the only possible path is native). Raw `ServerRole`/`ClientRole` use from a third-party crate remains unverified.
 

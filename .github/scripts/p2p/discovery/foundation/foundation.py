@@ -11,7 +11,7 @@ import tomllib
 # the SHA-256 hex digest of the UTF-8 Cargo.lock bytes (CRLF normalized to LF)
 # with ONLY the owned-DNS "hickory-resolver" entry removed from the shaar-p2p
 # dependency list; the shaar-platform -> libc and windows-sys edges stay.
-BASELINE_LOCK = "ed23729d4f7870cd86f954516513af9bb37143ea9b2c671be1154144e98f89ea"
+BASELINE_LOCK = "127bdb264d46369c475a317a4b58c242ed1a9a651653ddbfb0cffb2b975cac1b"
 DEPENDENCY = 'hickory-resolver = { version = "=0.26.3", default-features = false, features = ["tokio"] }\n'
 ANCHOR = 'name = "shaar-p2p"\nversion = "0.1.0"\ndependencies = [\n "asynchronous-codec",\n "futures",\n'
 FORBIDDEN = {"__tls", "__https", "__quic", "__h3", "toml", "recursor"}

@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { answer, body, gateSent, lastSent, sentCount } from './standin.mjs';
-import { createGate, RESET_WORD } from '../assets/scripts/unlock.js';
+import { createGate, RESET_WORD } from '../assets/scripts/vault/unlock.js';
 import * as state from '../assets/scripts/state.js';
 import * as strings from '../assets/scripts/strings/index.js';
 import { createAddContactScreen } from '../assets/scripts/screens/add_contact.js';
@@ -578,4 +578,106 @@ test('the router setting is off until the core says on, and a change is asked of
   await answer(lastSent('router_mapping_set'), refusal('internal'));
   assert.equal(box().checked, true);
   assert.ok(byClass(root, 'panel-error'));
+});
+
+function keysDialog(context) {
+  state.applyEvent({ type: 'rotations', items: [] });
+  gateSent.length = 0;
+  const root = globalThis.document.createElement('div');
+  const host = globalThis.document.createElement('div');
+  body.appendChild(host);
+  context.after(() => body.removeChild(host));
+  const screen = createGate(root, () => {}, host);
+  globalThis.window.shaarVault.receive({ screen: 'open', error: '' });
+  screen.keysBackup();
+  const box = (name) => byFocus(host, 'vault:' + name);
+  const asked = () => Number(gateSent.at(-1).split('\n')[1]);
+  const tell = (error, counts = {}, request = asked()) => globalThis.window.shaarVault
+    .receive({ screen: 'keys', error, request, ...counts });
+  const submit = (...values) => {
+    const boxes = ['keys-password', 'keys-repeat'].slice(0, values.length).map(box);
+    boxes.forEach((input, at) => { input.value = values[at]; });
+    box('keys-run').click();
+    assert.deepEqual(boxes.map((input) => input.value), values.map(() => ''));
+  };
+  const problem = () => {
+    const node = byClass(host, 'field-error');
+    return node ? node.textContent : '';
+  };
+  return { host, box, tell, submit, problem };
+}
+
+test('the keys are exported under a password typed twice', (context) => {
+  const { host, box, tell, submit, problem } = keysDialog(context);
+  const notes = ['history', 'forgotten', 'guess', 'one_device', 'stopped'];
+  for (const name of notes) assert.ok(host.textContent.includes(t('keys.note.' + name)), name);
+  box('keys-export').click();
+  assert.ok(!host.textContent.includes(t('keys.note.unfinished')));
+  submit('', '');
+  assert.equal(problem(), t('vault.error.empty'));
+  submit('one', 'two');
+  assert.equal(problem(), t('vault.error.mismatch'));
+  assert.deepEqual(gateSent, ['vault:status']);
+
+  submit('hush', 'hush');
+  assert.match(gateSent.at(-1), /^vault:keys_export\n\d+\nhush$/);
+  assert.ok(!box('keys-run') && !box('keys-back'), 'nothing to press while the core works');
+  tell('', {}, -1);
+  assert.ok(!box('keys-close'), 'the answer to another request is ignored');
+  tell('cancelled');
+  assert.equal(problem(), '');
+  assert.equal(box('keys-password').value, '');
+  submit('hush', 'hush');
+  tell('');
+  assert.ok(host.textContent.includes(t('keys.exported')));
+  assert.ok(!host.textContent.includes('hush'));
+  box('keys-close').click();
+  assert.equal(host.childNodes.length, 0);
+});
+
+test('an import asks for the password once and shows the counts', (context) => {
+  const { host, box, tell, submit, problem } = keysDialog(context);
+  box('keys-import').click();
+  assert.ok(!box('keys-repeat'));
+  submit('');
+  assert.equal(problem(), t('vault.error.empty'));
+  submit('hush');
+  assert.match(gateSent.at(-1), /^vault:keys_import\n\d+\nhush$/);
+  tell('', { addresses: 4, contacts: 5, skipped: 6 });
+  const counts = { addresses: 4, contacts: 5, skipped: 6 };
+  assert.ok(host.textContent.includes(t('keys.imported', counts)));
+});
+
+test('every refusal of the keys has its text in every language', (context) => {
+  const { box, tell, submit, problem } = keysDialog(context);
+  context.after(() => strings.setLanguage('en'));
+  box('keys-import').click();
+  const codes = ['busy', 'wrong', 'newer', 'too_large', 'limit', 'unavailable', 'failed'];
+  for (const language of ['en', 'ru', 'he']) {
+    strings.setLanguage(language);
+    for (const code of codes) {
+      submit('hush');
+      tell(code);
+      assert.equal(problem(), t('keys.error.' + code), language + ' ' + code);
+      assert.notEqual(problem(), 'keys.error.' + code);
+    }
+  }
+  // Closing drops what was typed.
+  const typed = box('keys-password');
+  typed.value = 'hush';
+  box('keys-back').click();
+  assert.equal(typed.value, '');
+});
+
+test('an unfinished key change is told before an export', (context) => {
+  const contacts = [{ contact_id: '1', name: 'Ada', progress: 'offered' }];
+  // The dialog helper starts from no rotations, so the change is told after it.
+  const { host, box } = keysDialog(context);
+  state.applyEvent({
+    type: 'rotations',
+    items: [{ rotation_id: '0a', address_id: '1', groups: [{ address_id: '2', contacts }] }],
+  });
+  context.after(() => state.applyEvent({ type: 'rotations', items: [] }));
+  box('keys-export').click();
+  assert.ok(host.textContent.includes(t('keys.note.unfinished')));
 });

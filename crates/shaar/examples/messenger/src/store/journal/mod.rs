@@ -8,7 +8,7 @@
 //! On disk each text is one sealed frame of one of two slot files. [`FileJournal`] writes
 //! them.
 
-mod codec;
+pub(in crate::store) mod codec;
 mod delta;
 pub(in crate::store) mod frame;
 pub(in crate::store) mod slots;

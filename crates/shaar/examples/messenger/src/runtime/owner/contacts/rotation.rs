@@ -95,7 +95,7 @@ impl KeyChanges {
     }
 
     /// Whom the hosts admit, by the model and the journal as last read.
-    pub(super) fn admission<'a>(&'a self, model: &'a Model) -> Admission<'a> {
+    pub(in crate::runtime::owner) fn admission<'a>(&'a self, model: &'a Model) -> Admission<'a> {
         if self.lost {
             Admission::without_view(model)
         } else {
@@ -156,7 +156,7 @@ impl KeyChanges {
     }
 
     /// Whether the contact of `key` accepted a move away from the key `source`.
-    pub(super) fn moved_from(&self, source: PeerKey, key: PeerKey) -> bool {
+    pub(in crate::runtime::owner) fn moved_from(&self, source: PeerKey, key: PeerKey) -> bool {
         self.entries(has_moved).any(|entry| entry == (source, key))
     }
 

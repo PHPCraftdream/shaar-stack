@@ -553,6 +553,44 @@ async fn the_config_command_reports_a_missing_file_a_missing_key_and_an_oversize
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[tokio::test]
+async fn the_config_check_accepts_an_encrypted_key_unopened_and_refuses_a_damaged_one() {
+    let dir = fixture("encrypted");
+    let key = dir.join("server.key");
+    let text = crate::identity::Identity::from_seed([9; 32])
+        .export_text()
+        .unwrap();
+    let sources = PasswordSources::new(Some("pw".to_owned()), None);
+    import_key_encrypted(&key, &text, sources).await.unwrap();
+    let allowed = dir.join("allowed.txt");
+    std::fs::write(&allowed, "# nobody yet\n").unwrap();
+    let path = dir.join("server.ktav");
+    let config = format!(
+        "target: 127.0.0.1:8080\nkey_file:: {}\nallowlist_path:: {}\n",
+        key.display(),
+        allowed.display()
+    );
+    std::fs::write(&path, config).unwrap();
+
+    let checked = config_command(Role::Server, &path, ConfigAction::Check)
+        .await
+        .unwrap();
+    assert_eq!(
+        checked,
+        [
+            format!("ok: {}", path.display()),
+            "key file is encrypted: not opened".to_owned(),
+        ]
+    );
+    let sealed = std::fs::read(&key).unwrap();
+    std::fs::write(&key, &sealed[..sealed.len() - 1]).unwrap();
+    let damaged = config_command(Role::Server, &path, ConfigAction::Check)
+        .await
+        .unwrap_err();
+    assert_eq!(damaged, "could not load configured identity key");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The five comment lines `init` writes above the generated `network` object.
 fn generated_header_text() -> &'static str {
     let template = super::network::public_network_text();

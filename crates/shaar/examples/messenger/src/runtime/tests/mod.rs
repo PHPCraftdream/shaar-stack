@@ -9,7 +9,7 @@ mod scripted;
 mod sessions;
 
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -21,13 +21,12 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
 
+use self::scripted::TestKeys;
 use crate::bridge::{Action, Command, Event, RequestId, decode_event, encode_command};
-use crate::core::contacts::KeyLabel;
 use crate::core::proto::Dialer;
 use crate::core::state::AddressId;
 use crate::runtime::data::{
-    Journal, KeyStore, MemoryClock, MemoryJournal, MemoryKeys, MemoryPicker, Record, Revision,
-    Saved, StoreError,
+    Journal, MemoryClock, MemoryJournal, MemoryPicker, Record, Revision, Saved, StoreError,
 };
 use crate::runtime::net::{Directory, Host, Inbound, Inbox, Net, SdkNet, Wire};
 use crate::runtime::{Runtime, RuntimeHandle};
@@ -66,66 +65,6 @@ async fn settle() {
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// The key store of the owner cases: a gate on creation, faults and a record of calls.
-struct TestKeys {
-    memory: MemoryKeys,
-    /// Creations wait while this is false.
-    open: watch::Sender<bool>,
-    failing: AtomicBool,
-    /// Every later key repeats the first one, under a new label.
-    repeating: AtomicBool,
-    first: Mutex<Option<Identity>>,
-    created: AtomicUsize,
-    deleted: Mutex<Vec<String>>,
-}
-
-impl Default for TestKeys {
-    fn default() -> Self {
-        Self {
-            memory: MemoryKeys::default(),
-            open: watch::Sender::new(true),
-            failing: AtomicBool::new(false),
-            repeating: AtomicBool::new(false),
-            first: Mutex::default(),
-            created: AtomicUsize::new(0),
-            deleted: Mutex::default(),
-        }
-    }
-}
-
-impl KeyStore for Arc<TestKeys> {
-    async fn create(&self) -> Result<(KeyLabel, Identity), StoreError> {
-        let number = self.created.fetch_add(1, SeqCst);
-        let mut open = self.open.subscribe();
-        open.wait_for(|open| *open)
-            .await
-            .map(drop)
-            .map_err(|_| StoreError::Failed)?;
-        if self.failing.load(SeqCst) {
-            return Err(StoreError::Failed);
-        }
-        let first = lock(&self.first).clone();
-        if let Some(identity) = first
-            && self.repeating.load(SeqCst)
-        {
-            let label = KeyLabel::new(&format!("repeat-{number}")).expect("the label is valid");
-            return Ok((label, identity));
-        }
-        let (label, identity) = self.memory.create().await?;
-        lock(&self.first).get_or_insert_with(|| identity.clone());
-        Ok((label, identity))
-    }
-
-    async fn load(&self, label: &KeyLabel) -> Result<Identity, StoreError> {
-        self.memory.load(label).await
-    }
-
-    async fn delete(&self, label: &KeyLabel) -> Result<(), StoreError> {
-        lock(&self.deleted).push(label.as_str().to_owned());
-        self.memory.delete(label).await
-    }
 }
 
 /// The journal of the owner cases: durability can be held back or lost.

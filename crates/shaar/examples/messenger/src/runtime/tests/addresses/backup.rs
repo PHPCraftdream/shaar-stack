@@ -1,0 +1,303 @@
+//! Export and import of the keys through the runtime: from one installation to another, what
+//! refuses, and that a refusal or a failed save leaves the installation as it was.
+
+use std::collections::VecDeque;
+use std::io::{Cursor, Read};
+use std::sync::atomic::Ordering::SeqCst;
+use std::sync::{Arc, Mutex};
+
+use shaar::PeerKey;
+use tokio::sync::watch;
+use zeroize::Zeroizing;
+
+use super::{named, save, saved_addresses};
+use crate::bridge::Action;
+use crate::core::contacts::{ContactId, ConversationId, TrustState};
+use crate::core::state::{self, Command, Model, RunState};
+use crate::runtime::data::{KeyStore, MemoryClock, PicturePicker, SaveError};
+use crate::runtime::tests::scripted::ScriptNet;
+use crate::runtime::tests::{App, TestJournal, TestKeys, lock, settle, within};
+use crate::runtime::{ImportReport, KeysError, KeysSender, Runtime};
+
+/// The file dialogs: what was saved, and what the next open dialogs choose.
+struct KeyPicker {
+    saved: Mutex<Vec<Vec<u8>>>,
+    choices: Mutex<VecDeque<Vec<u8>>>,
+    /// Open dialogs wait while this is false.
+    open: watch::Sender<bool>,
+}
+
+impl Default for KeyPicker {
+    fn default() -> Self {
+        Self {
+            saved: Mutex::default(),
+            choices: Mutex::default(),
+            open: watch::Sender::new(true),
+        }
+    }
+}
+
+impl PicturePicker for Arc<KeyPicker> {
+    async fn pick(&self) -> Option<Box<dyn Read + Send>> {
+        None
+    }
+
+    async fn pick_keys(&self) -> Option<Box<dyn Read + Send>> {
+        let mut open = self.open.subscribe();
+        open.wait_for(|open| *open).await.map(drop).ok()?;
+        let file = lock(&self.choices).pop_front()?;
+        Some(Box::new(Cursor::new(file)))
+    }
+
+    async fn save_keys(&self, file: Vec<u8>) -> Result<(), SaveError> {
+        lock(&self.saved).push(file);
+        Ok(())
+    }
+}
+
+struct Installation {
+    app: App,
+    picker: Arc<KeyPicker>,
+}
+
+impl Installation {
+    async fn over(keys: Arc<TestKeys>, journal: Arc<TestJournal>) -> Self {
+        let picker = Arc::<KeyPicker>::default();
+        let handle = Runtime::start(
+            ScriptNet::default(),
+            Arc::clone(&keys),
+            Arc::clone(&journal),
+            Arc::clone(&picker),
+            MemoryClock::default(),
+        );
+        let mut app = App {
+            handle,
+            keys,
+            journal,
+            sent: 0,
+        };
+        app.ask(Action::PageReady).await;
+        Self { app, picker }
+    }
+
+    async fn empty() -> Self {
+        Self::over(Arc::default(), Arc::default()).await
+    }
+
+    fn keys(&self) -> KeysSender {
+        self.app.handle.keys()
+    }
+
+    async fn export(&self, password: &str) -> Result<(), KeysError> {
+        within(self.keys().export(secret(password))).await
+    }
+
+    async fn import(&self, file: &[u8], password: &str) -> Result<ImportReport, KeysError> {
+        lock(&self.picker.choices).push_back(file.to_vec());
+        within(self.keys().import(secret(password))).await
+    }
+
+    async fn model(&self) -> Model {
+        let saved = self.app.journal.saved().await.model;
+        saved.map_or_else(Model::empty, |snapshot| {
+            Model::from_snapshot(snapshot).expect("a valid model")
+        })
+    }
+}
+
+fn secret(password: &str) -> Zeroizing<String> {
+    Zeroizing::new(password.to_owned())
+}
+
+/// One address with an accepted contact, and the file it exports under `pw`.
+async fn source() -> (Installation, Vec<u8>, PeerKey) {
+    let keys = Arc::<TestKeys>::default();
+    let journal = Arc::<TestJournal>::default();
+    let mut model = saved_addresses(&keys, &[(1, "Home", RunState::Stopped)]).await;
+    let (_, friend) = keys.memory.create().await.expect("the key is made");
+    let friend = PeerKey::of(&friend);
+    let contact = ContactId::new(1);
+    for command in [
+        Command::AddContact {
+            id: contact,
+            address: state::AddressId::new(1),
+            conversation: ConversationId::new(1),
+            name: named("Bob"),
+            key: friend,
+        },
+        Command::SetTrust {
+            contact,
+            trust: TrustState::Accepted,
+        },
+    ] {
+        model.apply(command).expect("the command is taken");
+    }
+    save(&journal, &model);
+    let installation = Installation::over(keys, journal).await;
+    assert_eq!(installation.export("pw").await, Ok(()));
+    let file = lock(&installation.picker.saved)[0].clone();
+    (installation, file, friend)
+}
+
+const ADDED: ImportReport = ImportReport {
+    addresses: 1,
+    contacts: 1,
+    skipped: 0,
+};
+
+#[tokio::test(start_paused = true)]
+async fn keys_and_contacts_move_to_another_installation_and_a_second_import_adds_nothing() {
+    let (first, file, friend) = source().await;
+    let mut second = Installation::empty().await;
+    assert_eq!(second.import(&file, "pw").await, Ok(ADDED));
+    assert!(!second.app.quiet().await.is_empty(), "the page is told");
+
+    let (sent, got) = (first.model().await, second.model().await);
+    let own = |model: &Model| model.addresses().map(|a| a.key()).collect::<Vec<_>>();
+    assert_eq!(own(&got), own(&sent));
+    let address = got.addresses().next().expect("an address");
+    assert_eq!(address.label().as_str(), "Home");
+    assert_eq!(address.wanted(), RunState::Stopped);
+    let contact = got.contacts_of(address.id()).next().expect("a contact");
+    assert_eq!(contact.name().as_str(), "Bob");
+    assert_eq!(contact.keys().current(), friend);
+    assert_eq!(contact.trust(), TrustState::Accepted);
+    let stored = second.app.keys.load(address.key_label()).await;
+    let stored = stored.expect("the secret key is stored");
+    assert_eq!(PeerKey::of(&stored), address.key());
+
+    let revision = second.app.journal.revision();
+    let nothing = ImportReport {
+        addresses: 0,
+        contacts: 0,
+        skipped: 1,
+    };
+    assert_eq!(second.import(&file, "pw").await, Ok(nothing));
+    assert_eq!(second.app.journal.revision(), revision, "nothing changed");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_wrong_password_a_damaged_file_and_an_empty_password_change_nothing() {
+    let (first, file, _) = source().await;
+    assert_eq!(first.export("").await, Err(KeysError::EmptyPassword));
+    assert_eq!(lock(&first.picker.saved).len(), 1);
+
+    let second = Installation::empty().await;
+    let refused = Err(KeysError::WrongOrDamaged);
+    assert_eq!(second.import(&file, "other").await, refused);
+    assert_eq!(second.import(&file[..100], "pw").await, refused);
+    lock(&second.picker.choices).clear();
+    let empty = within(second.keys().import(secret(""))).await;
+    assert_eq!(empty, Err(KeysError::EmptyPassword));
+    let closed = within(second.keys().import(secret("pw"))).await;
+    assert_eq!(closed, Err(KeysError::Cancelled));
+    assert_eq!(second.app.journal.revision(), 0);
+    assert_eq!(second.app.keys.created.load(SeqCst), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_dialog_at_a_time_and_the_shutdown_ends_a_waiting_one() {
+    let second = Installation::empty().await;
+    second.picker.open.send_replace(false);
+    let keys = second.keys();
+    let waiting = tokio::spawn(async move { keys.import(secret("pw")).await });
+    settle().await;
+    let busy = within(second.keys().export(secret("pw"))).await;
+    assert_eq!(busy, Err(KeysError::Busy));
+    let keys = second.keys();
+    within(second.app.handle.shutdown()).await;
+    let ended = within(waiting).await.expect("the task ends");
+    assert_eq!(ended, Err(KeysError::Cancelled));
+    let gone = within(keys.export(secret("pw"))).await;
+    assert_eq!(gone, Err(KeysError::Unavailable));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failing_key_store_and_a_passed_bound_leave_no_key_and_no_address() {
+    let (_, file, _) = source().await;
+    let second = Installation::empty().await;
+    second.app.keys.failing.store(true, SeqCst);
+    assert_eq!(second.import(&file, "pw").await, Err(KeysError::Failed));
+    assert_eq!(second.app.journal.revision(), 0);
+
+    let keys = Arc::<TestKeys>::default();
+    let journal = Arc::<TestJournal>::default();
+    let held: Vec<_> = (1..=state::MAX_ADDRESSES as u64)
+        .map(|id| (id, "Held", RunState::Stopped))
+        .collect();
+    let model = saved_addresses(&keys, &held).await;
+    save(&journal, &model);
+    let full = Installation::over(keys, journal).await;
+    let revision = full.app.journal.revision();
+    assert_eq!(full.import(&file, "pw").await, Err(KeysError::Limit));
+    assert_eq!(full.app.journal.revision(), revision);
+    settle().await;
+    assert_eq!(lock(&full.app.keys.deleted).len(), 1, "the new key is gone");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_import_is_answered_only_once_it_is_saved() {
+    let (_, file, _) = source().await;
+    let second = Installation::empty().await;
+    second.app.journal.held.store(true, SeqCst);
+    lock(&second.picker.choices).push_back(file.clone());
+    let keys = second.keys();
+    let waiting = tokio::spawn(async move { keys.import(secret("pw")).await });
+    settle().await;
+    assert!(!waiting.is_finished());
+    second.app.journal.release();
+    let done = within(waiting).await.expect("the task ends");
+    assert_eq!(done, Ok(ADDED));
+
+    let third = Installation::empty().await;
+    third.app.journal.held.store(true, SeqCst);
+    lock(&third.picker.choices).push_back(file);
+    let keys = third.keys();
+    let waiting = tokio::spawn(async move { keys.import(secret("pw")).await });
+    settle().await;
+    third.app.journal.lose();
+    let done = within(waiting).await.expect("the task ends");
+    assert_eq!(done, Err(KeysError::Failed));
+    assert!(lock(&third.app.keys.deleted).is_empty(), "it may be saved");
+}
+
+/// The file that an installation over `keys` and `model` exports under `pw`.
+async fn exported(keys: &Arc<TestKeys>, model: &Model) -> Vec<u8> {
+    let journal = Arc::<TestJournal>::default();
+    save(&journal, model);
+    let installation = Installation::over(Arc::clone(keys), journal).await;
+    assert_eq!(installation.export("pw").await, Ok(()));
+    lock(&installation.picker.saved)[0].clone()
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_import_that_only_adds_a_cut_mark_is_saved() {
+    let keys = Arc::<TestKeys>::default();
+    let mut model = saved_addresses(&keys, &[(1, "Home", RunState::Stopped)]).await;
+    let plain = exported(&keys, &model).await;
+    let (_, gone) = keys.memory.create().await.expect("the key is made");
+    let gone = PeerKey::of(&gone);
+    let cut = Command::CutKey {
+        address: state::AddressId::new(1),
+        key: gone,
+    };
+    model.apply(cut).expect("the command is taken");
+    let marked = exported(&keys, &model).await;
+
+    let second = Installation::empty().await;
+    let one_address = ImportReport {
+        addresses: 1,
+        contacts: 0,
+        skipped: 0,
+    };
+    assert_eq!(second.import(&plain, "pw").await, Ok(one_address));
+    let nothing_new = ImportReport {
+        addresses: 0,
+        contacts: 0,
+        skipped: 0,
+    };
+    assert_eq!(second.import(&marked, "pw").await, Ok(nothing_new));
+    let got = second.model().await;
+    let address = got.addresses().next().expect("an address").id();
+    assert!(got.cut_state(address, gone).is_some(), "the mark is saved");
+}

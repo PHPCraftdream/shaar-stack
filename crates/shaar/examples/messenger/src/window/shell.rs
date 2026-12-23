@@ -19,11 +19,12 @@ use zeroize::Zeroizing;
 use super::assets::{self, Reply};
 use super::guard::{self, Route, SCHEME, START_URL};
 use super::pump::{RuntimeThread, SHUTDOWN_BOUND, pump, shut_down};
+use super::unlock::keys;
 use super::unlock::{
     self, Gate, Parts, Problem as VaultProblem, Reply as VaultReply, Screen as VaultScreen,
 };
 use super::{DialogPicker, SystemClock, state_folder, web_profile};
-use crate::runtime::{CommandSender, Pictures, Runtime};
+use crate::runtime::{CommandSender, KeysError, Pictures, Runtime};
 
 /// Set once, when the store is open and the runtime runs.
 type Opened = Arc<OnceLock<(CommandSender, Pictures)>>;
@@ -36,6 +37,12 @@ enum Signal {
     Vault(String),
     /// The runtime thread has ended.
     Ended,
+}
+
+/// What the page asks of the runtime thread beside the commands.
+struct Asked {
+    vault: mpsc::Receiver<Zeroizing<String>>,
+    keys: mpsc::Receiver<Zeroizing<String>>,
 }
 
 /// Tells the event loop that the runtime thread ended, also by a panic.
@@ -77,6 +84,11 @@ pub fn run() -> Result<(), &'static str> {
     let (done, delivered) = mpsc::channel(1);
     // The page waits for each answer of a password screen, so one place is enough.
     let (ask, asked) = mpsc::channel(1);
+    let (ask_keys, asked_keys) = mpsc::channel(1);
+    let asked = Asked {
+        vault: asked,
+        keys: asked_keys,
+    };
     let opened = Opened::default();
     let gate = Gate::new(state, DEFAULT_KEY_COST);
     let proxy = events.create_proxy();
@@ -99,7 +111,7 @@ pub fn run() -> Result<(), &'static str> {
             answer(&request, &pictured)
         })
         .with_ipc_handler(move |request: Request<String>| {
-            receive(request, &opened, &ask, &echo);
+            receive(request, &opened, &ask, &ask_keys, &echo);
         })
         .with_navigation_handler(|url| guard::is_page(&url))
         .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
@@ -165,7 +177,7 @@ fn serve(
     proxy: EventLoopProxy<Signal>,
     gate: Gate,
     opened: &Opened,
-    mut asked: mpsc::Receiver<Zeroizing<String>>,
+    asked: Asked,
     delivered: mpsc::Receiver<()>,
     mut stop: oneshot::Receiver<()>,
 ) {
@@ -177,6 +189,10 @@ fn serve(
         return;
     };
     tokio.block_on(async move {
+        let Asked {
+            vault: mut asked,
+            keys: asked_keys,
+        } = asked;
         let tell = |reply: VaultReply| proxy.send_event(Signal::Vault(reply.script())).is_ok();
         let Some(parts) = unlock::open(gate, &mut asked, &mut stop, tell).await else {
             return;
@@ -200,9 +216,15 @@ fn serve(
         // Beside the pump: a change neither holds back events nor is held back by them.
         let (closing, closed) = oneshot::channel();
         let changes = tokio::spawn(unlock::changes(vault, asked, closed, answer));
+        let answers = proxy.clone();
+        let answer =
+            move |reply: keys::Answer| answers.send_event(Signal::Vault(reply.script())).is_ok();
+        let backups = tokio::spawn(keys::serve(runtime.keys(), asked_keys, answer));
         let send = move |text| proxy.send_event(Signal::Deliver(text)).is_ok();
         pump(runtime, send, delivered, stop).await;
         drop(closing);
+        // The runtime is gone: an export or import has its answer already.
+        backups.abort();
         // A change left running is safe to cut: the old password or the new one stays.
         if tokio::time::timeout(SHUTDOWN_BOUND, changes).await.is_err() {
             eprintln!("shaar-messenger: the password change did not end in time");
@@ -227,6 +249,7 @@ fn receive(
     request: Request<String>,
     opened: &Opened,
     ask: &mpsc::Sender<Zeroizing<String>>,
+    ask_keys: &mpsc::Sender<Zeroizing<String>>,
     proxy: &EventLoopProxy<Signal>,
 ) {
     let source = request.uri().to_string();
@@ -250,6 +273,19 @@ fn receive(
                     let refused = VaultReply {
                         screen: VaultScreen::Changed(request),
                         problem: Some(VaultProblem::Failed),
+                    };
+                    // Refused only when the loop is gone.
+                    let _ = proxy.send_event(Signal::Vault(refused.script()));
+                }
+            }
+        }
+        (Route::Keys, _) => {
+            if let Err(error) = ask_keys.try_send(text) {
+                eprintln!("shaar-messenger: a keys request was dropped");
+                if let Some(request) = keys::request_id(&error.into_inner()) {
+                    let refused = keys::Answer {
+                        request,
+                        outcome: Err(KeysError::Busy),
                     };
                     // Refused only when the loop is gone.
                     let _ = proxy.send_event(Signal::Vault(refused.script()));

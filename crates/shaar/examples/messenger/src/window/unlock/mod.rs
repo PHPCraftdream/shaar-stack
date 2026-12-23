@@ -3,6 +3,8 @@
 //! bridge: `vault:<verb>`, then a newline and the argument. A password is never copied out of
 //! the message, which its owner wipes.
 
+pub mod keys;
+
 use std::fs;
 use std::io;
 use std::path::PathBuf;

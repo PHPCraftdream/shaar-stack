@@ -34,14 +34,14 @@ use crate::runtime::net::Host;
 /// What the owner keeps about contacts beside the model.
 pub(super) struct ContactsState {
     /// Most keys one host admits.
-    key_capacity: usize,
+    pub(super) key_capacity: usize,
     /// The id of the next new contact, above every id used in this run.
-    next_contact: u64,
+    pub(super) next_contact: u64,
     /// Likewise for its conversation.
-    next_conversation: u64,
+    pub(super) next_conversation: u64,
     /// The revision of each accept in force that is not yet saved. A block or a removal
     /// takes it away, so what waits for it admits nothing.
-    unsaved: HashMap<ContactId, Revision>,
+    pub(super) unsaved: HashMap<ContactId, Revision>,
 }
 
 impl ContactsState {
@@ -292,7 +292,7 @@ impl<E: Env> Owner<E> {
 
     /// Admits a contact whose accept is saved, and has it dialed. It is taken where it is
     /// now: a key change may have moved it since the accept.
-    fn admit_contact(&mut self, contact: ContactId) {
+    pub(super) fn admit_contact(&mut self, contact: ContactId) {
         let Some(address) = self.model.contact(contact).map(Contact::address) else {
             return;
         };

@@ -8,7 +8,7 @@
 #![doc = "platform-specific modules which expose only safe functions operating on"]
 #![doc = "[`std::fs::File`](std::fs::File) and [`std::path::Path`](std::path::Path) — raw handles and pointers are"]
 #![doc = "never part of the public API, with one exception:"]
-#![doc = "[`filedialog::open_picture`] and [`filedialog::save_picture`] take the owner"]
+#![doc = "the dialogs of [`filedialog`] take the owner"]
 #![doc = "window's handle as a bare `isize`,"]
 #![doc = "which the system validates and this process never dereferences."]
 #![doc = ""]

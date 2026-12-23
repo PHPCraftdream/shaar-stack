@@ -9,6 +9,7 @@ import tempfile
 import unittest
 
 import graph
+from baseline import backend_sources
 
 ROOT = Path(__file__).resolve().parents[5]
 
@@ -286,3 +287,41 @@ class FeatureGatedProjectionTests(unittest.TestCase):
                 self.assertIn("('loader', '1.0.0', ", str(raised.exception))
                 self.assertIn("-> [('loader'" if label == "added edge" else "-> ('helper', '1.0.0', ",
                               str(raised.exception))
+
+
+class SerdeMoveInputTests(unittest.TestCase):
+    def inputs(self, mutate=None):
+        parsed, units = {}, {}
+        for role, side in (("approved_route", 0), ("candidate", 1)):
+            keys = {name: backend_sources.serde_key(name, side) for name in backend_sources.SERDE_MOVE}
+            packages = {name: {"name": name, "version": key[1]} for name, key in keys.items()}
+            parsed[role] = (None, packages, {}, None, {key: ("std",) for key in keys.values()}, {}, {}, "")
+            units[role] = [{"package": keys["serde"],
+                            "dependencies": [{"unit": {"package": keys["serde_core"]}}]}]
+        if mutate:
+            mutate(parsed)
+        return backend_sources.serde_inputs(parsed, units)
+
+    def test_the_reviewed_move_compares_as_the_control_identity(self):
+        parsed, units = self.inputs()
+        control, candidate = parsed["approved_route"], parsed["candidate"]
+        self.assertEqual(candidate[1], control[1])
+        self.assertEqual(candidate[4], control[4])
+        self.assertEqual(units["candidate"], units["approved_route"])
+
+    def test_foreign_partial_or_mixed_moves_fail(self):
+        from features import AuditError
+        new = backend_sources.serde_key("serde_core", 1)
+        old = backend_sources.serde_key("serde_core", 0)
+
+        def forged(parsed):
+            parsed["candidate"][4].pop(new)
+            parsed["candidate"][4][new[:2] + ("forged",)] = ("std",)
+
+        for label, mutate in (
+                ("checksum", forged),
+                ("partial", lambda p: p["candidate"][4].pop(new)),
+                ("both versions", lambda p: p["candidate"][4].update({old: ("std",)})),
+                ("control", lambda p: p["approved_route"][4].pop(old))):
+            with self.subTest(label), self.assertRaisesRegex(AuditError, "unapproved serde"):
+                self.inputs(mutate)

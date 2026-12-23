@@ -79,7 +79,7 @@ The comparison requires exactly three distinct normal-consumer proofs: `baseline
 
 This is authored verification machinery, not completed evidence: no tests, builds, or CI were executed during authoring, and no actual receipts establish success. Verification retains product build/metadata, nonzero witness inventory, isolated normal-consumer lock projection, and locked metadata/tree/build before acceptance. Source/API or package-projection limitations must be reported if observed in executed receipts; none are asserted here. These graph proofs do not establish license compliance or runtime behavior. The parent CI owns execution and acceptance.
 
-Keep existing product pins unchanged: Tokio 1.54.1, serde 1.0.229, iroh/base/dns/noq/noq-proto/noq-udp 1.3.0, libp2p 0.57.1, Rust 1.99.1, and edition 2024.
+Keep existing product pins unchanged: Tokio 1.54.1, serde 1.0.230, iroh/base/dns/noq/noq-proto/noq-udp 1.3.0, libp2p 0.57.1, Rust 1.99.1, and edition 2024.
 
 The adapter runtime source remains unchanged; its prepared manifest adds only `package.workspace = ".."` to retain the upstream workspace and lint inheritance under the product tree. This exact difference is recorded and reversed by source verification. Lifecycle/runtime hardening is a separate sibling responsibility and is not supplied by this graph witness.
 

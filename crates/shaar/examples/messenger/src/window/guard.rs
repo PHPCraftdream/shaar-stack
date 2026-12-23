@@ -1,6 +1,7 @@
 //! What the window lets the web view do: where it may navigate and which messages of the page
 //! reach the runtime.
 
+use super::unlock::keys::is_request;
 use super::unlock::{CHANGE, PREFIX, STATUS};
 use crate::bridge::MAX_MESSAGE_BYTES;
 
@@ -45,7 +46,10 @@ pub enum Route {
     Reopened,
     /// A change of the password of the open store.
     Change,
-    /// A late message of the gate, or a change before the store is open: nothing to do.
+    /// An export or import of the keys of the open store.
+    Keys,
+    /// A late message of the gate, or a change or keys request before the store is open:
+    /// nothing to do.
     Ignored,
     /// To the runtime.
     Command,
@@ -58,10 +62,11 @@ pub fn route(source: &str, text: &str, open: bool) -> Route {
     if text.starts_with(PREFIX) {
         match (accepts_vault_message(source, text), open) {
             (false, _) => Route::Refused,
-            (true, false) if text.starts_with(CHANGE) => Route::Ignored,
+            (true, false) if text.starts_with(CHANGE) || is_request(text) => Route::Ignored,
             (true, false) => Route::Gate,
             (true, true) if text == STATUS => Route::Reopened,
             (true, true) if text.starts_with(CHANGE) => Route::Change,
+            (true, true) if is_request(text) => Route::Keys,
             (true, true) => Route::Ignored,
         }
     } else if open && accepts_message(source, text) {

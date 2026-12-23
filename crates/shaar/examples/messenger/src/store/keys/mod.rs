@@ -8,6 +8,8 @@
 //! A label is `addr-` and 32 random hex digits, not taken from the key: a listing of the folder
 //! does not tell which published addresses the device owns.
 
+pub mod bundle;
+
 use std::collections::BTreeSet;
 use std::fmt;
 use std::io;
@@ -102,6 +104,12 @@ impl<D: Disk> KeyStore for FileKeys<D> {
         blocking(move || create_key(&opened, random)).await
     }
 
+    async fn put(&self, identity: Identity) -> Result<KeyLabel, StoreError> {
+        let opened = Arc::clone(&self.opened);
+        let random = self.random;
+        blocking(move || store_key(&opened, random, &identity)).await
+    }
+
     async fn load(&self, label: &KeyLabel) -> Result<Identity, StoreError> {
         let name = KeyName::parse(label.as_str()).ok_or(StoreError::Missing)?;
         let opened = Arc::clone(&self.opened);
@@ -185,11 +193,21 @@ fn create_key<D: Disk>(
     opened: &Opened<D>,
     random: Random,
 ) -> Result<(KeyLabel, Identity), StoreError> {
+    let identity = Identity::generate();
+    let label = store_key(opened, random, &identity)?;
+    Ok((label, identity))
+}
+
+/// Writes the file of a key under a new label; it is durable when this returns.
+fn store_key<D: Disk>(
+    opened: &Opened<D>,
+    random: Random,
+    identity: &Identity,
+) -> Result<KeyLabel, StoreError> {
     let mut drawn = [0_u8; 16];
     random(&mut drawn).map_err(failed)?;
     let name = KeyName::new(drawn);
     let label = KeyLabel::new(&name.label()).map_err(failed)?;
-    let identity = Identity::generate();
 
     let text = identity.export_text().map_err(failed)?;
     let mut sealed = Zeroizing::new([b' '; TEXT_LEN]);
@@ -216,7 +234,7 @@ fn create_key<D: Disk>(
         let _ = opened.disk.remove(file);
         return Err(StoreError::Failed);
     }
-    Ok((label, identity))
+    Ok(label)
 }
 
 fn load_key<D: Disk>(opened: &Opened<D>, name: KeyName) -> Result<Identity, StoreError> {

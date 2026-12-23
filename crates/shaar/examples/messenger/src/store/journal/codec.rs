@@ -34,11 +34,17 @@ const TAIL: &[u8] = b"]}}";
 const BATCH_HEAD: &str = r#"{"batch":{"ops":["#;
 
 /// A string of at most `MAX` bytes, borrowed from the text when it has no escape.
-pub(super) struct Text<'a, const MAX: usize>(Cow<'a, str>);
+pub(in crate::store) struct Text<'a, const MAX: usize>(Cow<'a, str>);
 
 impl<'a, const MAX: usize> Text<'a, MAX> {
-    fn of(value: &'a str) -> Self {
+    pub(in crate::store) fn of(value: &'a str) -> Self {
         Self(Cow::Borrowed(value))
+    }
+}
+
+impl<const MAX: usize> Text<'_, MAX> {
+    pub(in crate::store) fn as_str(&self) -> &str {
+        &self.0
     }
 }
 
@@ -79,7 +85,7 @@ impl<'de: 'a, 'a, const MAX: usize> Deserialize<'de> for Text<'a, MAX> {
 }
 
 /// A list of at most `MAX` items.
-pub(super) struct Seq<T, const MAX: usize>(pub(super) Vec<T>);
+pub(in crate::store) struct Seq<T, const MAX: usize>(pub(in crate::store) Vec<T>);
 
 impl<T, const MAX: usize> Default for Seq<T, MAX> {
     fn default() -> Self {
@@ -127,7 +133,7 @@ impl<'de, T: Deserialize<'de>, const MAX: usize> Deserialize<'de> for Seq<T, MAX
 }
 
 /// A public key as 64 hex digits.
-pub(super) struct Key(PeerKey);
+pub(in crate::store) struct Key(pub(in crate::store) PeerKey);
 
 impl Serialize for Key {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -164,7 +170,7 @@ macro_rules! disk_enum {
     ($name:ident for $domain:ident { $($variant:ident),+ }) => {
         #[derive(Clone, Copy, Serialize, Deserialize)]
         #[serde(rename_all = "snake_case")]
-        pub(super) enum $name {
+        pub(in crate::store) enum $name {
             $($variant),+
         }
 
@@ -437,7 +443,9 @@ impl<'a> From<&'a Change> for Op<'a> {
                     state: (*state).into(),
                 }),
                 Record::Dropped(conversation) => Self::Dropped(conversation.get()),
-                Record::Model(_) => unreachable!("a model is written as its difference"),
+                Record::Model(_) | Record::Import(_) => {
+                    unreachable!("a model is written as its difference")
+                }
             },
         }
     }
@@ -532,10 +540,10 @@ pub(super) fn decode(plain: &[u8]) -> Result<Plain<'_>, CodecError> {
 /// A plaintext being written: wiped when it is dropped, and no copy stays behind when it
 /// grows.
 #[derive(Default)]
-pub(super) struct Wiped(Zeroizing<Vec<u8>>);
+pub(in crate::store) struct Wiped(Zeroizing<Vec<u8>>);
 
 impl Wiped {
-    pub(super) fn extend(&mut self, bytes: &[u8]) {
+    pub(in crate::store) fn extend(&mut self, bytes: &[u8]) {
         let needed = self.0.len() + bytes.len();
         if needed > self.0.capacity() {
             let mut larger = Zeroizing::new(Vec::with_capacity(needed.next_power_of_two()));
@@ -545,7 +553,7 @@ impl Wiped {
         self.0.extend_from_slice(bytes);
     }
 
-    pub(super) fn bytes(&self) -> &[u8] {
+    pub(in crate::store) fn bytes(&self) -> &[u8] {
         &self.0
     }
 

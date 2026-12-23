@@ -10,14 +10,14 @@ stderr_file=$(mktemp)
 artifact_file=$(mktemp)
 trap 'rm -f "$stderr_file" "$artifact_file"' EXIT
 
-python -I -m unittest discover -s .github/scripts/tests/notice_tests -p test_sdk_consumer_lock.py
+python -I -m unittest discover -s .github/scripts/tests/notice_tests -p 'test_sdk_*.py'
 rm -rf -- "$consumer"
 mkdir -p -- "$consumer/src"
 cp "$fixture/src/main.rs" "$consumer/src/main.rs"
 python -I "$fixture/render_consumer_manifest.py" Cargo.toml "$consumer/Cargo.toml"
 cp Cargo.lock "$consumer/Cargo.lock"
 (cd "$consumer" && cargo build)
-python -I "$fixture/lock_check.py" --product-lock Cargo.lock --consumer-lock "$consumer/Cargo.lock" --root-package shaar-sdk-consumer
+python -I .github/scripts/tests/notice_tests/sdk_consumer_lock.py --product-lock Cargo.lock --consumer-lock "$consumer/Cargo.lock" --root-package shaar-sdk-consumer
 (cd "$consumer" && cargo build --locked)
 if ! (cd "$consumer" && cargo run --locked) 2>"$stderr_file"; then
     cat "$stderr_file" >&2
@@ -107,3 +107,6 @@ if [ "$paths" != "1" ]; then
     echo "expected exactly one SDK_CONSUMER_COMPOSED_PATH=native line, found $paths" >&2
     exit 1
 fi
+
+# An application with its own lock and dependencies adds the SDK by the documented steps.
+bash "$fixture/existing/run.sh"

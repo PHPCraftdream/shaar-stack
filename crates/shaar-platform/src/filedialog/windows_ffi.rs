@@ -16,7 +16,7 @@ use windows_sys::Win32::UI::Controls::Dialogs::{
     OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 
-use super::{FILTER, SAVE_FILTER, SUGGESTED_NAME, chosen_path, no_file};
+use super::{KEYS, Kind, PICTURE, chosen_path, no_file};
 
 /// The longest path of Windows in UTF-16 units, with its zero.
 const PATH_UNITS: u32 = 32_768;
@@ -55,8 +55,16 @@ impl Drop for Apartment {
 }
 
 pub(super) fn open_picture(owner: isize) -> io::Result<Option<PathBuf>> {
+    open(owner, &PICTURE)
+}
+
+pub(super) fn open_keys(owner: isize) -> io::Result<Option<PathBuf>> {
+    open(owner, &KEYS)
+}
+
+fn open(owner: isize, kind: &Kind) -> io::Result<Option<PathBuf>> {
     let _apartment = Apartment::enter()?;
-    let filter: Vec<u16> = FILTER.encode_utf16().collect();
+    let filter: Vec<u16> = kind.open_filter.encode_utf16().collect();
     let mut file = vec![0_u16; PATH_UNITS as usize];
     let mut request = OPENFILENAMEW {
         lStructSize: size_of::<OPENFILENAMEW>() as u32,
@@ -83,18 +91,26 @@ pub(super) fn open_picture(owner: isize) -> io::Result<Option<PathBuf>> {
 }
 
 /// The buffer of the save dialog: the suggested name, then zeros up to `PATH_UNITS`.
-fn suggested_file() -> Vec<u16> {
-    let mut file: Vec<u16> = SUGGESTED_NAME.encode_utf16().collect();
+fn suggested_file(name: &str) -> Vec<u16> {
+    let mut file: Vec<u16> = name.encode_utf16().collect();
     file.resize(PATH_UNITS as usize, 0);
     file
 }
 
 pub(super) fn save_picture(owner: isize) -> io::Result<Option<PathBuf>> {
+    save(owner, &PICTURE)
+}
+
+pub(super) fn save_keys(owner: isize) -> io::Result<Option<PathBuf>> {
+    save(owner, &KEYS)
+}
+
+fn save(owner: isize, kind: &Kind) -> io::Result<Option<PathBuf>> {
     let _apartment = Apartment::enter()?;
-    let filter: Vec<u16> = SAVE_FILTER.encode_utf16().collect();
+    let filter: Vec<u16> = kind.save_filter.encode_utf16().collect();
     // Added to a name typed without one, before the dialog asks about an existing file.
-    let extension: Vec<u16> = "png\0".encode_utf16().collect();
-    let mut file = suggested_file();
+    let extension: Vec<u16> = kind.extension.encode_utf16().collect();
+    let mut file = suggested_file(kind.name);
     let mut request = OPENFILENAMEW {
         lStructSize: size_of::<OPENFILENAMEW>() as u32,
         // Only a number here: the system checks it and dereferences nothing of ours.
@@ -125,16 +141,18 @@ mod tests {
     use windows_sys::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 
     use super::{
-        Apartment, OFN_OVERWRITEPROMPT, PATH_UNITS, SAVE_FLAGS, SUGGESTED_NAME, chosen_path,
+        Apartment, KEYS, OFN_OVERWRITEPROMPT, PATH_UNITS, PICTURE, SAVE_FLAGS, chosen_path,
         suggested_file,
     };
 
     #[test]
     fn the_save_buffer_holds_the_suggested_name_and_has_the_full_size() {
-        let file = suggested_file();
-        assert_eq!(file.len(), PATH_UNITS as usize);
-        let name = chosen_path(&file).expect("a zero-ended name");
-        assert_eq!(name.as_os_str(), SUGGESTED_NAME);
+        for kind in [PICTURE, KEYS] {
+            let file = suggested_file(kind.name);
+            assert_eq!(file.len(), PATH_UNITS as usize);
+            let name = chosen_path(&file).expect("a zero-ended name");
+            assert_eq!(name.as_os_str(), kind.name);
+        }
         assert_ne!(SAVE_FLAGS & OFN_OVERWRITEPROMPT, 0);
     }
 

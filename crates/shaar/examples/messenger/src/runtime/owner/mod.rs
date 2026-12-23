@@ -37,7 +37,7 @@ use super::data::{
 };
 use super::link::Note;
 use super::net::{Inbound, Net, ViewChanges};
-use super::{INBOUND_QUEUE, MAX_GATED_EFFECTS, MAX_UNSAVED, NOTES_QUEUE, QrKeys};
+use super::{INBOUND_QUEUE, KeysRequest, MAX_GATED_EFFECTS, MAX_UNSAVED, NOTES_QUEUE, QrKeys};
 use crate::bridge::{Action, ErrorCode, decode_command};
 use crate::core::state::Model;
 
@@ -98,6 +98,7 @@ pub(super) async fn run<N: Net, K: KeyStore, J: Journal, P: PicturePicker, C: Cl
     mut input: mpsc::Receiver<String>,
     sink: mpsc::Sender<String>,
     qr: watch::Sender<QrKeys>,
+    mut keys_requests: mpsc::Receiver<KeysRequest>,
 ) {
     let (inbound_sender, mut inbound) = mpsc::channel(INBOUND_QUEUE);
     let (note_sender, mut notes) = mpsc::channel(NOTES_QUEUE);
@@ -148,6 +149,7 @@ pub(super) async fn run<N: Net, K: KeyStore, J: Journal, P: PicturePicker, C: Cl
             }
             Some(arrived) = inbound.recv() => owner.admit(arrived),
             Some(note) = notes.recv() => owner.on_note(note),
+            Some(request) = keys_requests.recv() => owner.on_keys(request),
             changed = next_view(&mut views), if views.is_some() => {
                 if changed {
                     owner.rotations_changed();
@@ -169,6 +171,7 @@ pub(super) async fn run<N: Net, K: KeyStore, J: Journal, P: PicturePicker, C: Cl
     drop(sink);
     drop(input);
     drop(inbound);
+    drop(keys_requests);
     // The rest of the owner, its key store among it, is gone by now.
     let journal = owner.close(durable, notes).await;
     journal.finish().await;

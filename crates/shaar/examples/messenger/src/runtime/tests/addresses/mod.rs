@@ -1,6 +1,7 @@
 //! The owner as the page sees it: the first load, the addresses and the failures of the
 //! stores. `bounds` covers the queues and the shutdown, `lifecycle` the hosts.
 
+mod backup;
 mod bounds;
 mod lifecycle;
 

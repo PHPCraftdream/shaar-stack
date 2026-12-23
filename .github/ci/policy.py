@@ -276,6 +276,8 @@ PROOFS = (
     (".github/workflows/noq-gate.yml", "ci_policy"),
     (".github/actions/dependency-advisories/", "ci_policy"),
     (".github/actions/prepare-sources/", "ci_policy"),
+    (".github/actions/lifecycle-diagnostics/", "ci_policy"),
+    (".github/actions/native-graph-proof/", "ci_policy"),
     (".github/scripts/tests/", "ci_policy"),
     # The Android harness is built and run locally on a device; CI only checks the structure.
     ("crates/shaar-platform/android/", "ci_policy"),
@@ -360,6 +362,7 @@ def select(paths, *, full=False):
         elif path in {
             ".github/scripts/tests/notice_tests/sdk_consumer_lock.py",
             ".github/scripts/tests/notice_tests/test_sdk_consumer_lock.py",
+            ".github/scripts/tests/notice_tests/test_sdk_integrate.py",
         }:
             flags["sdk"] = True
             owned = ["sdk-consumer"]

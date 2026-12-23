@@ -14,7 +14,7 @@ Labels: **Verified** = exercised by tests that ran in GitHub CI; **Source** = re
 
 ## The messenger example window
 
-**Unverified**: the window compiles and its parts that need no window are tested in CI (run 51264324376); the window itself has never been opened. It exists only for Windows and needs the Microsoft Edge WebView2 runtime; on other systems the binary says so and exits.
+The window compiles and its parts that need no window are tested in CI (run 51264324376). CI also has a Windows [smoke test](../../crates/shaar/examples/messenger/window-tests/run.mjs), run when a change selects it: it starts the debug window with a fresh state folder, starts without a password, creates one address and waits for its QR picture, checks that the application process owns no TCP or UDP endpoint, closes the window and checks a zero exit code, no reported error or panic, and a non-empty state folder (that step passed in run 51353652204). **Unverified**: everything else in the window. It exists only for Windows and needs the Microsoft Edge WebView2 runtime; on other systems the binary says so and exits.
 
 `cargo run -p shaar-messenger` opens it. The page is embedded in the binary and served by a custom protocol under a strict content policy. Addresses, keys, contacts and message history are kept encrypted in `%LOCALAPPDATA%\shaar\messenger-state` (the web view keeps its profile folder in `%LOCALAPPDATA%\shaar\messenger-web`).
 
@@ -24,7 +24,9 @@ Labels: **Verified** = exercised by tests that ran in GitHub CI; **Source** = re
 - A damaged journal or vault is refused and left as it is; the screen then offers the same start over. One instance uses the folder at a time.
 - Each wrong password, also at a change, delays the answer longer, up to 30 seconds. The password crosses the web view, whose copies of it cannot be wiped.
 
-Present limits: no key rotation in the window; a share code is imported from a PNG picture through the Windows open-file dialog, or pasted as text (the picture of a code cannot be saved to a file from the window); a contact is reached by its key over a direct path only.
+"Keys backup" in the open window writes the secret keys of the addresses with their contacts into one file under a password of its own, and imports such a file without changing what is there. Message history is not in it, and imported addresses arrive stopped.
+
+Present limits: a share code is imported from a PNG picture through the Windows open-file dialog, or pasted as text; a contact is reached by its key over a direct path only.
 
 ## Choose a shape
 

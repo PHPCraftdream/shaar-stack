@@ -551,7 +551,7 @@ class CaptureCollectorTests(unittest.TestCase):
 
 class VerifyOnceTests(unittest.TestCase):
     def test_ci_uploads_compiler_capture_evidence_not_targets(self):
-        workflow = (HERE.parents[3] / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        workflow = (HERE.parents[3] / ".github" / "actions" / "native-graph-proof" / "action.yml").read_text(encoding="utf-8")
         lines = workflow.splitlines()
         upload_blocks = []
         for index, line in enumerate(lines):
@@ -559,7 +559,7 @@ class VerifyOnceTests(unittest.TestCase):
                 continue
             block = []
             for candidate in lines[index:index + 16]:
-                if block and candidate.startswith("      - "):
+                if block and candidate.startswith("    - "):
                     break
                 block.append(candidate)
             upload_blocks.append("\\n".join(block))

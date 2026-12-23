@@ -192,10 +192,24 @@ impl Mirror {
                         self.take(change, &mut changes)?;
                     }
                 }
+                // [`Mirror::import`] takes it: it has no batch.
+                Record::Import(_) => return Err(CodecError::Order),
                 record => self.take(Change::History(record), &mut changes)?,
             }
         }
         Ok(changes)
+    }
+
+    /// Applies the model of an import without encoding it, so that no frame bounds it; only
+    /// a snapshot then saves it. One that would remove anything is refused.
+    pub fn import(&mut self, snapshot: Snapshot) -> Result<(), CodecError> {
+        for change in self.difference(snapshot)? {
+            if change.removes() {
+                return Err(CodecError::Refused);
+            }
+            self.apply(change)?;
+        }
+        Ok(())
     }
 
     fn take(&mut self, change: Change, changes: &mut Changes) -> Result<(), CodecError> {

@@ -17,7 +17,7 @@ import {
   t,
 } from './strings/index.js';
 import { announce, button, clear, el, setButtonLabel } from './dom.js';
-import { createGate } from './unlock.js';
+import { createGate } from './vault/unlock.js';
 import { createAddressesScreen } from './screens/addresses.js';
 import { createAddContactScreen } from './screens/add_contact.js';
 import { createContactsScreen } from './screens/contacts.js';
@@ -67,6 +67,7 @@ let languageLabel = null;
 let languageSelect = null;
 let skipButton = null;
 let passwordButton = null;
+let keysButton = null;
 let gate = null;
 
 onPush((event) => {
@@ -86,7 +87,7 @@ setUiLanguage(initialLanguage);
 gate = createGate(document.getElementById('gate'), () => {
   document.getElementById('gate').hidden = true;
   document.getElementById('main').hidden = false;
-  addPasswordButton();
+  addVaultButtons();
   loadPage();
 }, document.getElementById('app'));
 
@@ -123,13 +124,19 @@ function buildShell() {
 }
 
 // Offered only over an open store.
-function addPasswordButton() {
+function addVaultButtons() {
   passwordButton = button(t('vault.change.title'), {
     variant: 'ghost',
     focus: 'password',
     onClick: () => gate.changePassword(),
   });
   topbar.firstChild.appendChild(passwordButton);
+  keysButton = button(t('keys.title'), {
+    variant: 'ghost',
+    focus: 'keys',
+    onClick: () => gate.keysBackup(),
+  });
+  topbar.firstChild.appendChild(keysButton);
 }
 
 function buildNavigation() {
@@ -153,6 +160,7 @@ function refreshShellTexts() {
   if (languageLabel) languageLabel.textContent = t('common.language');
   if (skipButton) setButtonLabel(skipButton, t('common.skip'));
   if (passwordButton) setButtonLabel(passwordButton, t('vault.change.title'));
+  if (keysButton) setButtonLabel(keysButton, t('keys.title'));
   nav.setAttribute('aria-label', t('nav.label'));
   for (const entry of navButtons.values()) {
     if (entry.label) entry.label.textContent = t(entry.key);
