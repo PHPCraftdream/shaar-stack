@@ -120,7 +120,7 @@ pub(crate) struct NativeDialer<P: NativePort = Arc<SignaledEndpoint>> {
     hint_count: usize,
     /// Set only for the attached role.
     lane: Option<LaneDial>,
-    /// A denial that a candidate, punch, relay or resume dial or a link received.
+    /// A denial that a dial of any phase, a trial's handover or a link received.
     denial: Denial,
     #[cfg(test)]
     events: Option<super::RoleEventLog>,
@@ -187,6 +187,19 @@ impl<P: NativePort> NativeDialer<P> {
         &self,
     ) -> Option<&super::client::spray::SprayDial<super::client::spray::Real>> {
         self.spray.as_ref()
+    }
+
+    /// Says that a session was adopted with no search: the native route.
+    fn adopted_route(&self) {
+        let line = || {
+            let observed = ResolveObservation::from_answer(None);
+            client_route(RoutePath::Native, observed, 0)
+        };
+        emit(line());
+        #[cfg(test)]
+        if let Some(events) = &self.events {
+            events.record_trace("route", Some(line()));
+        }
     }
 
     /// A dialer with no candidate and no phase beyond the direct one.
@@ -345,7 +358,12 @@ impl<P: NativePort> Dialer for NativeDialer<P> {
         }
         // A session that a birthday-trial hit made (leaf BDAY-2c-3) is the answer of this attempt:
         // a direct path that exists is taken before any new search for one.
-        if let Some(session) = self.spray.as_mut().and_then(|spray| spray.take_session()) {
+        let hit = self.spray.as_mut().and_then(|spray| spray.take_session());
+        // A hit that the peer had denied leaves nothing else to search for.
+        if hit.is_none() && self.denied() {
+            return Err(DialError);
+        }
+        if let Some(session) = hit {
             #[cfg(test)]
             if let Some(events) = &self.events {
                 events.capture_native(&session);
@@ -357,22 +375,7 @@ impl<P: NativePort> Dialer for NativeDialer<P> {
                     age.as_millis()
                 ));
             }
-            emit(client_route(
-                RoutePath::Native,
-                ResolveObservation::from_answer(None),
-                0,
-            ));
-            #[cfg(test)]
-            if let Some(events) = &self.events {
-                events.record_trace(
-                    "route",
-                    Some(client_route(
-                        RoutePath::Native,
-                        ResolveObservation::from_answer(None),
-                        0,
-                    )),
-                );
-            }
+            self.adopted_route();
             // A lane's peer is reached: the lookup its failed attempts asked for is not due.
             if let Some(lane) = &self.lane {
                 lane.phase().ended(true);
@@ -412,22 +415,7 @@ impl<P: NativePort> Dialer for NativeDialer<P> {
                         return Err(DialError);
                     }
                     if let Ok(session) = opened {
-                        emit(client_route(
-                            RoutePath::Native,
-                            ResolveObservation::from_answer(None),
-                            0,
-                        ));
-                        #[cfg(test)]
-                        if let Some(events) = &self.events {
-                            events.record_trace(
-                                "route",
-                                Some(client_route(
-                                    RoutePath::Native,
-                                    ResolveObservation::from_answer(None),
-                                    0,
-                                )),
-                            );
-                        }
+                        self.adopted_route();
                         return Ok(session);
                     }
                 }
@@ -570,7 +558,7 @@ impl<P: NativePort> Dialer for NativeDialer<P> {
                 return Ok(session);
             }
             // A denied key is offered no trial and no relay.
-            if self.denial.is_set() {
+            if self.denial.settled(self.spray.as_ref(), self.lane.as_ref()) {
                 return Err(DialError);
             }
             // The honest rounds opened no path: offer the birthday trial (leaf BDAY-1b) when the
@@ -626,7 +614,7 @@ impl<P: NativePort> Dialer for NativeDialer<P> {
     }
 
     fn denied(&self) -> bool {
-        self.denial.is_set() || self.lane.as_ref().is_some_and(|lane| lane.denied)
+        self.denial.settled(self.spray.as_ref(), self.lane.as_ref())
     }
 
     fn informed(&self) -> bool {

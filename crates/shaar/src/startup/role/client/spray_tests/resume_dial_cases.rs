@@ -24,6 +24,7 @@ use tokio::{net::UdpSocket, sync::watch};
 use super::*;
 use crate::identity::{Identity, PeerKey};
 use crate::network::{Handover, HitDirection as Direction, HitResume, HitSink};
+use crate::path::{Mode, PathKind, StandbyError, StandbyOwner};
 use crate::startup::resources::SharedResources;
 use crate::startup::role::{RoleEventLog, RoleTrace};
 
@@ -239,6 +240,68 @@ async fn non_hit_session(endpoint: &Arc<SignaledEndpoint>) -> (Session, Session,
         accepted.expect("plain accept completes"),
         server,
     )
+}
+
+/// The Server admits another key than the Client's: the handover of the hit is denied, and the
+/// owner ends as denied, whether the close arrives inside the connect or after it.
+#[tokio::test]
+async fn a_key_denied_at_the_handover_of_a_hit_ends_the_owner_as_denied() {
+    let log = RoleEventLog::new();
+    let dialer = detached_dialer(key(SERVER), &log)
+        .await
+        .with_hit_handover(handover_of(CLIENT, SERVER));
+    let sink = dialer
+        .spray
+        .as_ref()
+        .and_then(|spray| spray.hit_sink())
+        .expect("the handover gave the dial a sink");
+    let refusing = handover_of(SERVER, PLAIN_SERVER);
+    let (client_socket, client_address) = socket().await;
+    let (server_socket, server_address) = socket().await;
+    let (_, accepted) = tokio::join!(
+        sink.deliver(client_socket, server_address, Direction::Dial(key(SERVER))),
+        refusing.open(server_socket, client_address, Direction::Accept, WINDOW),
+    );
+    assert!(matches!(accepted, Err(NetworkError::AccessDenied)));
+    let mut owner = StandbyOwner::new(dialer, MissingYggDialer, Mode::Signal, Default::default())
+        .expect("the default path policy is valid");
+    let outcome = tokio::time::timeout(WINDOW, async {
+        match owner.follow().await {
+            // The session was taken before its close arrived: the link's end says the same.
+            Ok(PathKind::Native) => owner.follow().await,
+            outcome => outcome,
+        }
+    })
+    .await
+    .expect("the denial ends the owner");
+    assert_eq!(outcome, Err(StandbyError::Denied));
+    owner.close().await.expect("the owner closes");
+}
+
+/// A session that the peer ended with its denial while it waited in the mailbox denies the
+/// dialer: it makes the dial ready and nothing is searched.
+#[tokio::test]
+async fn a_denial_of_a_session_that_waits_in_the_mailbox_is_the_answer_of_the_dial() {
+    let log = RoleEventLog::new();
+    let mut dialer = detached_dialer(key(SERVER), &log).await;
+    let (server_side_session, mut mailbox) = mailboxed_session().await;
+    let session = mailbox.try_recv().expect("the delivered session");
+    server_side_session.deny();
+    let ended = tokio::time::timeout(Duration::from_secs(10), session.closed())
+        .await
+        .expect("the denial is observed");
+    assert_eq!(ended, NetworkError::AccessDenied);
+    let (sender, mailbox) = tokio::sync::mpsc::channel(1);
+    assert!(sender.send(session).await.is_ok(), "the mailbox is open");
+    dialer.spray = dialer.spray.map(|spray| spray.with_mailbox(mailbox));
+    tokio::time::timeout(Duration::from_secs(5), dialer.ready())
+        .await
+        .expect("a denial makes the dial ready");
+    let deadline = tokio::time::Instant::now() + WINDOW;
+    assert!(dialer.dial(deadline).await.is_err());
+    assert!(dialer.denied());
+    assert_eq!(trace_count(&log, "route"), 0);
+    assert_eq!(trace_count(&log, "candidate"), 0);
 }
 
 #[tokio::test]

@@ -24,7 +24,7 @@ use crate::network::signaling::spray::{
     self, Admit, Agreement, Cooldown, DEFAULT_PROBES, DEFAULT_SOCKETS, MIN_EXCHANGE, OverPunch,
     Rng, Role, Side, UdpOpener,
 };
-use crate::network::{Handover, HitDirection, HitSink, Session};
+use crate::network::{Handover, HitDenial, HitDirection, HitSink, Session};
 use crate::startup::resources::SharedResources;
 use crate::startup::role::client::route_link::LaneOffers;
 
@@ -166,6 +166,8 @@ pub(in crate::startup::role) struct SprayDial<G: Ground> {
     mailbox: Option<tokio::sync::mpsc::Receiver<Session>>,
     /// A session that [`Self::ready`] took off the mailbox and the next dial has not taken yet.
     held: Option<Session>,
+    /// Where the Client's own trial says that the peer denied it; a lane's is with its bounds.
+    denial: HitDenial,
     noted: Option<&'static str>,
 }
 
@@ -187,10 +189,17 @@ pub(in crate::startup::role) fn offer_line(
 }
 
 impl SprayDial<Real> {
+    /// The sink that a hit of this dial delivers to, for the cases.
+    #[cfg(test)]
+    pub(in crate::startup::role) fn hit_sink(&self) -> Option<HitSink> {
+        self.ground.sink.as_ref().map(|(sink, _)| sink.clone())
+    }
+
     /// Gives the dial the handover of a hit: the sink goes into the ground with the key of the
     /// Server to dial, the receiver becomes the mailbox that [`Self::take_session`] reads.
     pub(in crate::startup::role) fn set_handover(&mut self, handover: Handover, peer: PublicKey) {
         let (sink, mailbox) = HitSink::channel(handover);
+        let sink = sink.reporting(self.denial.clone());
         self.ground.sink = Some((sink, peer));
         self.mailbox = Some(mailbox);
     }
@@ -217,6 +226,7 @@ impl<G: Ground> SprayDial<G> {
             bounds,
             mailbox: None,
             held: None,
+            denial: HitDenial::default(),
             noted: None,
         }
     }
@@ -256,10 +266,19 @@ impl<G: Ground> SprayDial<G> {
         self
     }
 
+    /// Where a hit of this dial says that the peer denied the key.
+    pub(in crate::startup::role) fn denial(&self) -> HitDenial {
+        match &self.bounds {
+            Bounds::Own { .. } => self.denial.clone(),
+            Bounds::Lane(lane) => lane.trials.denial(),
+        }
+    }
+
     /// The session of a hit that is still open, taken from the mailbox (leaf BDAY-2c-3). A session
     /// that closed while it waited is dropped; at most one is held, and none is a normal answer.
     pub(in crate::startup::role) fn take_session(&mut self) -> Option<Session> {
-        if let Some(session) = self.held.take().filter(Session::is_open) {
+        let denial = self.denial();
+        if let Some(session) = self.held.take().and_then(|held| denial.usable(held)) {
             return Some(session);
         }
         if let Bounds::Lane(lane) = &self.bounds {
@@ -267,33 +286,41 @@ impl<G: Ground> SprayDial<G> {
         }
         let mailbox = self.mailbox.as_mut()?;
         while let Ok(session) = mailbox.try_recv() {
-            if session.is_open() {
+            if let Some(session) = denial.usable(session) {
                 return Some(session);
             }
         }
         None
     }
 
-    /// Resolves once a session of a hit waits for the next dial (leaf BDAY-6b); it is kept in the
-    /// dial for [`Self::take_session`]. Never resolves without a mailbox or after it closed.
+    /// Resolves once a session of a hit waits for the next dial (leaf BDAY-6b), which is kept in
+    /// the dial for [`Self::take_session`], or while a denial of a hit is not taken. Without
+    /// either it never resolves.
     /// cancel-safe: yes — a received session is stored in the same poll, nothing is awaited between.
     pub(in crate::startup::role) async fn ready(&mut self) {
         if self.held.as_ref().is_some_and(Session::is_open) {
             return;
         }
+        let denial = self.denial();
         loop {
-            let next = match (&self.bounds, self.mailbox.as_mut()) {
-                (Bounds::Lane(lane), _) => lane.trials.recv().await,
-                (_, Some(mailbox)) => mailbox.recv().await,
-                (_, None) => None,
-            };
-            match next {
-                Some(session) if session.is_open() => {
-                    self.held = Some(session);
-                    return;
+            let received = async {
+                match (&self.bounds, self.mailbox.as_mut()) {
+                    (Bounds::Lane(lane), _) => lane.trials.recv().await,
+                    (_, Some(mailbox)) => mailbox.recv().await,
+                    (_, None) => None,
                 }
-                Some(_) => {}
-                None => return std::future::pending().await,
+            };
+            let next = tokio::select! {
+                biased;
+                () = denial.reported() => return,
+                next = received => next,
+            };
+            let Some(session) = next else {
+                return denial.reported().await;
+            };
+            if let Some(session) = denial.usable(session) {
+                self.held = Some(session);
+                return;
             }
         }
     }

@@ -12,7 +12,7 @@ use tokio::task::JoinSet;
 use crate::identity::Identity;
 use crate::network::signaling::spray::KnownNodes;
 use crate::network::{
-    AdmissionGate, AdmissionSlots, Allowlist, Handover, HitSink, Limits, Session,
+    AdmissionGate, AdmissionSlots, Allowlist, Handover, HitDenial, HitSink, Limits, Session,
 };
 use crate::startup::resources::SharedResources;
 use crate::startup::role::client::spray::{Real, SprayDial};
@@ -61,7 +61,10 @@ impl TrialKit {
         let ground = Real {
             nodes: self.nodes.clone(),
             resources: self.resources.clone(),
-            sink: Some((HitSink::over(handover, trials.sender()), peer)),
+            sink: Some((
+                HitSink::over(handover, trials.sender()).reporting(trials.denial()),
+                peer,
+            )),
         };
         let offers = LaneOffers::new(book, self.members.clone(), self.gate.clone(), trials);
         SprayDial::for_lane(ground, offers)
@@ -132,6 +135,7 @@ struct Inner {
     sender: mpsc::Sender<Session>,
     mailbox: mpsc::Receiver<Session>,
     tasks: JoinSet<()>,
+    denial: HitDenial,
     ended: bool,
 }
 
@@ -147,6 +151,7 @@ impl LaneTrials {
             sender,
             mailbox,
             tasks: JoinSet::new(),
+            denial: HitDenial::default(),
             ended: false,
         })))
     }
@@ -157,6 +162,11 @@ impl LaneTrials {
 
     pub(in crate::startup::role) fn sender(&self) -> mpsc::Sender<Session> {
         self.inner().sender.clone()
+    }
+
+    /// Where a trial of this claim says that the peer denied the key.
+    pub(in crate::startup::role) fn denial(&self) -> HitDenial {
+        self.inner().denial.clone()
     }
 
     /// Runs one trial; `false` after [`Self::abort`], which drops it unrun.
@@ -176,7 +186,7 @@ impl LaneTrials {
     pub(in crate::startup::role) fn take(&self) -> Option<Session> {
         let mut inner = self.inner();
         while let Ok(session) = inner.mailbox.try_recv() {
-            if session.is_open() {
+            if let Some(session) = inner.denial.usable(session) {
                 return Some(session);
             }
         }

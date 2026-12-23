@@ -109,8 +109,8 @@ pub(crate) use admission::budget::{
 };
 pub(crate) use admission::hit::HitResume;
 pub(crate) use admission::hit::handover::{
-    Direction as HitDirection, Handover, HitSink, RESUME_WINDOW, ResumeReport, keep_resume,
-    may_resume, resume_window,
+    Direction as HitDirection, Handover, HitDenial, HitSink, RESUME_WINDOW, ResumeReport,
+    keep_resume, may_resume, resume_window,
 };
 pub use error::{FailureKind, NetworkError};
 pub(crate) use forwarding::LocalForward;
