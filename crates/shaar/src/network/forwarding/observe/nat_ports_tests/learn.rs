@@ -7,9 +7,11 @@ use std::time::Duration;
 use tokio::net::UdpSocket;
 
 use super::super::{
-    LEARNED, find_node_packet, learn_nodes, plausible, reply_nodes, top_level_bytes,
+    LEARNED, find_node_packet, learn_external, learn_nodes, measure, plausible, reply_nodes,
+    top_level_bytes,
 };
 use super::{WAIT, host, reply};
+use crate::network::ports::recv_past_reset;
 
 /// One compact node entry of a `find_node` reply: an id, an address and a port.
 fn node(ip: [u8; 4], port: u16) -> Vec<u8> {
@@ -172,4 +174,49 @@ async fn a_silent_host_or_no_host_teaches_nothing_within_the_wait() {
     );
     assert!(started.elapsed() < WAIT + Duration::from_secs(2));
     one.abort();
+}
+
+/// Fails on Windows if the report of a closed port ends a collection; elsewhere an unconnected
+/// socket gets no report.
+#[tokio::test]
+async fn a_closed_port_does_not_end_the_wait_for_a_later_answer() {
+    let slow = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("slow host");
+    let SocketAddr::V4(address) = slow.local_addr().expect("slow address") else {
+        panic!("an IPv4 socket");
+    };
+    let closed = {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("closed host");
+        let SocketAddr::V4(address) = socket.local_addr().expect("closed address") else {
+            panic!("an IPv4 socket");
+        };
+        address
+    };
+    // The pause lets the report of the closed port arrive before the answer.
+    let serve = tokio::spawn(async move {
+        let mut buffer = [0_u8; 1500];
+        while let Ok((length, from)) = recv_past_reset(&slow, &mut buffer).await {
+            let Some(transaction) = top_level_bytes(&buffer[..length], b"t") else {
+                continue;
+            };
+            let transaction = [transaction[0], transaction[1]];
+            let reply = nodes_reply(transaction, &node([192, 0, 2, 1], 6881), true);
+            tokio::time::sleep(WAIT / 4).await;
+            let _ = slow.send_to(&reply, from).await;
+        }
+    });
+    let hosts = [closed, address];
+    let named = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 6881);
+    assert_eq!(learn_nodes(&hosts, WAIT).await, vec![named]);
+    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("socket");
+    let external = SocketAddrV4::new(Ipv4Addr::new(1, 2, 3, 4), 9653);
+    assert_eq!(learn_external(&socket, &hosts, WAIT).await, Some(external));
+    let lines = measure(&hosts, 1, WAIT, false).await.expect("measured");
+    assert!(lines[1].ends_with("host=2 external_port=9653"), "{lines:?}");
+    serve.abort();
 }

@@ -25,6 +25,7 @@ use crate::network::ports::PORTS;
 use crate::network::ports::mapping::{
     Gateway, MEASURE_BUDGET, MEASURE_LIFETIME, Mapping, home_gateway, map_any, release,
 };
+use crate::network::ports::recv_past_reset;
 
 /// Sockets measured when the operator names no number.
 pub const DEFAULT_SOCKETS: u8 = 6;
@@ -292,7 +293,8 @@ async fn ask(
     let deadline = Instant::now() + wait;
     let mut buffer = [0_u8; MAX_PACKET];
     while answers.iter().any(Option::is_none) {
-        let Ok(Ok((length, from))) = timeout_at(deadline, socket.recv_from(&mut buffer)).await
+        let Ok(Ok((length, from))) =
+            timeout_at(deadline, recv_past_reset(socket, &mut buffer)).await
         else {
             break;
         };
@@ -324,7 +326,8 @@ pub(crate) async fn learn_external(
                 .await;
         }
         let deadline = Instant::now() + wait;
-        while let Ok(Ok((length, from))) = timeout_at(deadline, socket.recv_from(&mut buffer)).await
+        while let Ok(Ok((length, from))) =
+            timeout_at(deadline, recv_past_reset(socket, &mut buffer)).await
         {
             let SocketAddr::V4(from) = from else {
                 continue;
@@ -363,7 +366,8 @@ async fn learn_nodes(hosts: &[SocketAddrV4], wait: Duration) -> Vec<SocketAddrV4
     let deadline = Instant::now() + wait;
     let mut buffer = [0_u8; MAX_PACKET];
     while learned.len() < LEARNED && answered.contains(&false) {
-        let Ok(Ok((length, from))) = timeout_at(deadline, socket.recv_from(&mut buffer)).await
+        let Ok(Ok((length, from))) =
+            timeout_at(deadline, recv_past_reset(&socket, &mut buffer)).await
         else {
             break;
         };
