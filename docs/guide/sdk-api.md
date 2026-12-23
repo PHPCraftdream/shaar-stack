@@ -1295,6 +1295,9 @@ this device and the destination to have told apart which of them is the hard and
 The attempt only exchanges the Offer and the Answer; the trial then runs on its own, and its session is
 taken by the lane's next attempt, so an open reports `StreamPath::Native`.
 
+- The probes go to the address that the destination's Answer names. Its range is checked, its ownership
+  cannot be: a hostile contact can aim one capped trial (at most 4096 sockets or 256 probes, 1 MiB,
+  20 s) at a third party's public address, at most once in 10 minutes per contact, one at a time.
 - One Offer or trial of its own runs per `Peer` at a time, all contacts together. A contact that
   finds the slot taken offers at a later attempt.
 - A contact gets at most one trial in 10 minutes, whichever side offered it; `forget`, a rebuilt lane

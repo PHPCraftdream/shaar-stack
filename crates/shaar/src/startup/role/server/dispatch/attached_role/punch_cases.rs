@@ -14,7 +14,7 @@ use crate::network::{
 use crate::path::{Dialer, Mode, PolicyConfig, Route, StandbyOwner};
 use crate::startup::facade::OpenedStream;
 use crate::startup::role::dialers::{LaneDial, MissingYggDialer, NativeDialer, NativePort};
-use crate::startup::role::server_close::{DeskHandle, set_punch_candidates_for_tests};
+use crate::startup::role::server_close::{DeskClaim, DeskHandle, set_punch_candidates_for_tests};
 
 use super::lane_cases::{started, stopped};
 use super::*;
@@ -147,7 +147,7 @@ async fn two_lanes_that_allow_each_other_punch_at_once_and_echo_on_native() {
         None,
     );
     assert!(
-        !dialer.has_trial(),
+        dialer.trial().is_none(),
         "a lane without a punch link runs no birthday trial"
     );
     drop(dialer);
@@ -172,6 +172,51 @@ async fn two_lanes_that_allow_each_other_punch_at_once_and_echo_on_native() {
     assert_eq!(hits_b.load(Ordering::SeqCst), 1, "B served A once");
     closed(a).await;
     closed(b).await;
+    transit_closed(transit).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lane_with_a_punch_link_has_a_trial_bound_by_its_server() {
+    let (key_b, key_c) = (key_of(0xb3), key_of(0xb5));
+    let (transit, port) = transit_listener(attach_seed(0xb2)).await;
+    let table = Allowlist::new(&[key_b]).expect("A's allowlist builds");
+    let mut a = punching_server(0xb1, port, table.clone(), &Arc::default()).await;
+    let stack = a.role.attached_stack().expect("A's attach stack");
+    let gate = a.role.admission.clone();
+    let desk = stack.desk.clone().expect("A's desk");
+    let (claim_b, claim_c) = (desk.claim(key_b), desk.claim(key_c));
+    {
+        let mut shutdown = std::pin::pin!(std::future::pending::<()>());
+        let mut run = std::pin::pin!(a.role.run(&mut shutdown));
+        let case = async {
+            // The responders start, and arm the desk, at the first poll of `run`.
+            tokio::task::yield_now().await;
+            let dialer = |peer: PeerKey, claim: &DeskClaim| {
+                NativeDialer::attached(
+                    stack.dial.clone(),
+                    peer.to_iroh(),
+                    stack.resources.clone(),
+                    public_lane(),
+                    Some(claim.link()),
+                )
+            };
+            let to_b = dialer(key_b, &claim_b);
+            let trial = to_b.trial().expect("an armed desk gives a lane its trial");
+            assert!(trial.admits(*key_b.as_bytes()));
+            gate.close();
+            assert!(!trial.admits(*key_b.as_bytes()), "paused");
+            gate.open();
+            assert!(trial.admits(*key_b.as_bytes()));
+            table.remove(key_b, false).expect("removed");
+            assert!(!trial.admits(*key_b.as_bytes()), "removed");
+            let to_c = dialer(key_c, &claim_c);
+            let trial = to_c.trial().expect("a trial");
+            assert!(!trial.admits(*key_c.as_bytes()), "never listed");
+        };
+        driving(run.as_mut(), case).await;
+    }
+    drop((claim_b, claim_c, desk, stack));
+    closed(a).await;
     transit_closed(transit).await;
 }
 

@@ -219,6 +219,12 @@ impl<G: Ground> SprayDial<G> {
         ))
     }
 
+    /// Whether a lane's bounds would let an Offer to `peer` go out now; books nothing.
+    #[cfg(test)]
+    pub(in crate::startup::role) fn admits(&self, peer: [u8; 32]) -> bool {
+        matches!(&self.bounds, Bounds::Lane(lane) if lane.begin(peer).is_ok())
+    }
+
     /// The mailbox of the dial, for the cases that put a session into it.
     #[cfg(test)]
     pub(in crate::startup::role) fn with_mailbox(
@@ -428,7 +434,10 @@ impl<G: Ground> SprayDial<G> {
             // The lane's task: it holds the slot and ends with the lane, the pause or
             // the removal of the key.
             Bounds::Lane(lane) => {
-                let slot = offer.and_then(|offer| offer.answered());
+                // The pair may have had its trial while this Offer was out.
+                let Some(slot) = offer.and_then(|offer| offer.answered()) else {
+                    return false;
+                };
                 let revoked = lane.revoked(peer);
                 let trial = async move {
                     let _slot = slot;

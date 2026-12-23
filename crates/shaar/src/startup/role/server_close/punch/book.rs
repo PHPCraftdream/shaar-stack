@@ -155,9 +155,15 @@ pub(in crate::startup) struct Offer {
 
 impl Offer {
     /// Books the pair's trial; the returned slot is held for as long as the trial runs.
+    /// `None` when the pair has had its trial while this Offer was out: none may start.
     pub(in crate::startup::role) fn answered(mut self) -> Option<OwnedSemaphorePermit> {
         let now = Instant::now();
-        if let Some(pair) = entry(&mut self.book.pairs(), self.peer, now) {
+        {
+            let mut pairs = self.book.pairs();
+            let pair = entry(&mut pairs, self.peer, now)?;
+            if pair.trial(now).is_some() {
+                return None;
+            }
             pair.trial = Some((now, Began::Offered));
             pair.silent = 0;
             pair.hold = None;

@@ -176,8 +176,10 @@ impl<P: NativePort> NativeDialer<P> {
     }
 
     #[cfg(test)]
-    pub(in crate::startup::role) fn has_trial(&self) -> bool {
-        self.spray.is_some()
+    pub(in crate::startup::role) fn trial(
+        &self,
+    ) -> Option<&super::client::spray::SprayDial<super::client::spray::Real>> {
+        self.spray.as_ref()
     }
 
     /// A dialer with no candidate and no phase beyond the direct one.

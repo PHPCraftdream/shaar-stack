@@ -251,12 +251,14 @@ fn instant_trial() -> Script {
 }
 
 async fn until(mut done: impl FnMut() -> bool) {
-    let waiting = async {
-        while !done() {
-            tokio::task::yield_now().await;
+    // Counted, not timed: a yielding loop keeps a paused clock from advancing.
+    for _ in 0..100_000 {
+        if done() {
+            return;
         }
-    };
-    timeout(WAIT, waiting).await.expect("the condition holds");
+        tokio::task::yield_now().await;
+    }
+    panic!("the condition never held");
 }
 
 /// The dialer of one lane of a composition with `book`; each call is a rebuilt lane.
@@ -432,6 +434,63 @@ async fn offers_at_once(lower_role: Role, loser_reads_first: bool) {
 async fn two_peers_that_offer_at_once_run_one_trial_that_reaches_the_offering_lane() {
     offers_at_once(Role::Hard, true).await;
     offers_at_once(Role::Easy, false).await;
+}
+
+/// The contact sends its own Offer to our responder, and then answers ours.
+struct OfferingAnswerer {
+    responder: Spray<Scripted>,
+    contact: [u8; 32],
+    model: Model,
+    replies: Link,
+}
+
+impl PunchLink for OfferingAnswerer {
+    async fn send(&self, _: &PunchMessage, _: Duration) -> Result<(), SendError> {
+        Err(SendError::Closed)
+    }
+
+    async fn send_raw(&self, bytes: &[u8], budget: Duration) -> Result<(), SendError> {
+        self.model.send_raw(bytes, budget).await
+    }
+
+    async fn recv_raw(&mut self) -> Option<Vec<u8>> {
+        let offer = client_offer(1);
+        self.responder
+            .handle(&offer, self.contact, &mut self.replies)
+            .await;
+        self.model.recv_raw().await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_contact_that_offers_and_answers_gets_one_trial() {
+    // The contact's key is the lower one, so its Offer is answered beside our own.
+    let (own, contact) = ([0xff; 32], *public(&identity(1)).as_bytes());
+    let book = TrialBook::default();
+    let allowed = members(&[contact]);
+    let gate = AdmissionGate::new();
+    let started = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&started);
+    let script: Script = Arc::new(move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async {})
+    });
+    let mut dial = lane(&book, &allowed, &gate, LaneTrials::new(), script);
+    let mut answers = Scripted::new(Role::Easy, instant_trial());
+    answers.pairs = Some((book.clone(), own));
+    let mut link = OfferingAnswerer {
+        responder: Spray::new(answers.clone()),
+        contact,
+        model: Model::new(true),
+        replies: Link {
+            out: mpsc::unbounded_channel().0,
+            inbound: mpsc::unbounded_channel().1,
+        },
+    };
+    assert!(!attempt(&mut dial, &mut link, contact, 1).await);
+    until(|| book.is_free()).await;
+    assert_eq!(answers.starts(), 1, "the responder's half runs");
+    assert_eq!(started.load(Ordering::SeqCst), 0, "no second trial");
 }
 
 #[tokio::test(start_paused = true)]
