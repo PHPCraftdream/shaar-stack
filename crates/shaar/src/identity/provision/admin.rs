@@ -506,10 +506,19 @@ async fn check_command(role: Role, path: &Path, text: &str) -> Result<Vec<String
             config.key_file().to_path_buf()
         }
     };
+    const UNLOADABLE: &str = "could not load configured identity key";
+    let mut lines = vec![format!("ok: {}", path.display())];
+    // No password is asked here: an encrypted key is checked for its form and access only.
+    if crate::identity::Identity::is_encrypted(&key_file)
+        .await
+        .map_err(|_| UNLOADABLE.to_owned())?
+    {
+        lines.push("key file is encrypted: not opened".to_owned());
+        return Ok(lines);
+    }
     let identity = crate::identity::Identity::load(key_file)
         .await
-        .map_err(|_| "could not load configured identity key".to_owned())?;
-    let mut lines = vec![format!("ok: {}", path.display())];
+        .map_err(|_| UNLOADABLE.to_owned())?;
     if role == Role::Server {
         lines.push(format!(
             "public_key={}",
