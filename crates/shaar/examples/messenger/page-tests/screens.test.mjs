@@ -5,7 +5,7 @@ import { answer, body, gateSent, lastSent, sentCount } from './standin.mjs';
 import { createGate, RESET_WORD } from '../assets/scripts/vault/unlock.js';
 import * as state from '../assets/scripts/state.js';
 import * as strings from '../assets/scripts/strings/index.js';
-import { createAddContactScreen } from '../assets/scripts/screens/add_contact.js';
+import { createAddContactScreen } from '../assets/scripts/screens/add_contact/screen.js';
 import { createAddressesScreen } from '../assets/scripts/screens/addresses.js';
 import { createContactsScreen } from '../assets/scripts/screens/contacts.js';
 import { isolate } from '../assets/scripts/dom.js';

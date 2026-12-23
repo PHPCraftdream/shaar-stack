@@ -1,5 +1,5 @@
-//! Share codes and pictures: what is exported, what a text or a picked file gives, and the
-//! one dialog at a time.
+//! Share codes and pictures: what is exported, what a text, a picked file or a camera frame
+//! gives, and the one dialog at a time.
 
 use std::collections::VecDeque;
 use std::io::{Cursor, Read};
@@ -14,7 +14,10 @@ use tokio::sync::watch;
 use super::super::scripted::ScriptNet;
 use super::super::{App, TestJournal, TestKeys, lock, settle, within};
 use super::{app_on, code, contacts_body, fingerprint_of, page_address, peer, refused, saved};
-use crate::bridge::{Action, ErrorCode, Event, EventBody, ShareCodeView, ShareImportedView};
+use crate::bridge::{
+    Action, ErrorCode, Event, EventBody, FRAME_PIXELS, FRAME_SIDE, ScanFrame, ShareCodeView,
+    ShareImportedView,
+};
 use crate::core::share::to_picture;
 use crate::runtime::data::{PicturePicker, SaveError};
 
@@ -364,4 +367,71 @@ async fn shutdown_does_not_wait_for_a_read_that_hangs() {
     within(app.handle.shutdown()).await;
     // Lets the blocking thread end, so that the runtime of the case can end too.
     drop(release);
+}
+
+/// A camera frame with `picture`, a PNG no larger than a frame, at its top left on white.
+fn frame(picture: &[u8]) -> ScanFrame {
+    let mut reader = png::Decoder::new(Cursor::new(picture))
+        .read_info()
+        .expect("our picture opens");
+    let mut gray = vec![0; reader.output_buffer_size().expect("a small picture")];
+    reader.next_frame(&mut gray).expect("our picture decodes");
+    let side = reader.info().width as usize;
+    // Every second pixel of a drawn picture keeps four pixels of each module.
+    let half = side / 2;
+    let mut pixels = vec![255; FRAME_PIXELS];
+    for y in 0..half {
+        for x in 0..half {
+            pixels[y * FRAME_SIDE + x] = gray[2 * y * side + 2 * x];
+        }
+    }
+    ScanFrame::from_gray(&pixels).expect("a whole frame")
+}
+
+/// The clock runs: the decoding is a blocking call.
+#[tokio::test]
+async fn every_camera_frame_has_its_answer_and_changes_nothing() {
+    let (mut app, _, own) = app_with_picker().await;
+    let revision = app.journal.revision();
+    let blank = ScanFrame::from_gray(&vec![255; FRAME_PIXELS]).expect("a whole frame");
+    let cases = [
+        (
+            frame(&to_picture(peer(1)).expect("drawn")),
+            imported(peer(1)),
+        ),
+        (frame(&to_picture(own[0]).expect("drawn")), imported(own[0])),
+        (blank, EventBody::Error(ErrorCode::NoQrCode)),
+        (
+            frame(&drawn("https://example.invalid/")),
+            EventBody::Error(ErrorCode::InvalidShareCode),
+        ),
+    ];
+    for (frame, body) in cases {
+        let (request, events) = app.ask(Action::ShareScanFrame { frame }).await;
+        assert_eq!(events, [Event::answer(request, body)]);
+    }
+    assert_eq!(app.journal.revision(), revision);
+}
+
+#[tokio::test]
+async fn one_camera_frame_is_read_at_a_time() {
+    let (mut app, _, _) = app_with_picker().await;
+    let picture = to_picture(peer(1)).expect("the picture is drawn");
+    let scan = || Action::ShareScanFrame {
+        frame: frame(&picture),
+    };
+    let (first_scan, second_scan) = (scan(), scan());
+    // Both are queued before the owner runs.
+    let first = app.send(first_scan);
+    let second = app.send(second_scan);
+    let events = app.quiet().await;
+    assert_eq!(
+        events,
+        [
+            refused(second, ErrorCode::LimitExceeded),
+            Event::answer(first, imported(peer(1))),
+        ]
+    );
+    let (third, events) = app.ask(scan()).await;
+    assert_eq!(events, [Event::answer(third, imported(peer(1)))]);
 }

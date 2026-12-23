@@ -1,9 +1,12 @@
 //! The page of the window, read as text: it keeps the security rules, speaks only the
 //! bridge's vocabulary and has every string in every language.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::bridge::{ErrorCode, MessageState, decode_command, decode_event};
+use crate::bridge::{
+    ErrorCode, FRAME_PIXELS, MessageState, ScanFrame, decode_command, decode_event,
+};
 
 macro_rules! assets {
     ($($path:literal),+ $(,)?) => {
@@ -16,7 +19,8 @@ const SCRIPTS: &[(&str, &str)] = assets![
     "scripts/bridge.js",
     "scripts/dom.js",
     "scripts/state.js",
-    "scripts/screens/add_contact.js",
+    "scripts/screens/add_contact/scanner.js",
+    "scripts/screens/add_contact/screen.js",
     "scripts/screens/addresses.js",
     "scripts/screens/contacts.js",
     "scripts/screens/conversation.js",
@@ -201,8 +205,8 @@ fn is_name(text: &str) -> bool {
 }
 
 /// A value of each field a command of the page may carry.
-fn sample(field: &str) -> &'static str {
-    match field {
+fn sample(field: &str) -> Cow<'static, str> {
+    Cow::Borrowed(match field {
         "address_id" | "contact_id" => r#""1""#,
         "rotation_id" => r#""0a""#,
         "contact_ids" => r#"["1"]"#,
@@ -214,8 +218,12 @@ fn sample(field: &str) -> &'static str {
         "grouping" => r#"{"kind":"per_contact"}"#,
         "groups" => r#"[["1"]]"#,
         "enabled" => "true",
+        "pixels" => {
+            let frame = ScanFrame::from_gray(&[0; FRAME_PIXELS]).expect("a whole frame");
+            return Cow::Owned(format!(r#""{}""#, frame.as_str()));
+        }
         other => panic!("no command has a field {other}"),
-    }
+    })
 }
 
 /// The JSON members of `fields`, each after a comma.
@@ -254,7 +262,7 @@ fn the_page_sends_exactly_the_fields_of_the_bridge_commands() {
             added.extend(assigned.filter(|field| is_name(field)));
         }
     }
-    assert_eq!(sent.len(), 26, "{sent:?}");
+    assert_eq!(sent.len(), 27, "{sent:?}");
     assert_eq!(groupings.len(), 3, "{groupings:?}");
     // The one field a script adds after the literal.
     assert_eq!(added, ["before"]);

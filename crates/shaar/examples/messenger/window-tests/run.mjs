@@ -5,6 +5,7 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSyn
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
+import { scanWithCamera } from './camera.mjs';
 import { attach, pageTarget } from './devtools.mjs';
 
 const run = promisify(execFile);
@@ -18,6 +19,8 @@ const BROWSER_ARGUMENTS = [
   '--disable-background-networking',
   '--disable-component-update',
   '--disable-sync',
+  // A camera that needs no device; the permission is still asked of the window.
+  '--use-fake-device-for-media-stream',
   // Nothing but the loopback names resolves.
   '--host-resolver-rules="MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE shaar.localhost"',
 ].join(' ');
@@ -161,6 +164,7 @@ async function drive() {
     const picture = document.querySelector('img.qr-image');
     return Boolean(picture && !picture.hidden && picture.naturalWidth > 0);
   })()`);
+  await scanWithCamera({ click, waitFor });
 }
 
 /* The TCP and UDP endpoints of `netstat -ano`, each with its owner. */

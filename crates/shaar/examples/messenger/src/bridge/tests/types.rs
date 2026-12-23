@@ -7,7 +7,7 @@ use crate::bridge::{
     Grouping, MessageDirection, MessageId, MessageState, MessageStateView, MessageText,
     MessageView, RequestId, RotationGroupStateView, RotationGroupView, RotationId,
     RotationMemberView, RotationPreviewView, RotationProgress, RotationStateView,
-    RotationTargetCode, RotationWarning, RotationsView, ShareCodeText, ShareCodeView,
+    RotationTargetCode, RotationWarning, RotationsView, ScanFrame, ShareCodeText, ShareCodeView,
     ShareImportedView, decode_event, encode_command, encode_event,
 };
 
@@ -63,6 +63,7 @@ const ALLOWED_FIELDS: &[&str] = &[
     "path",
     "router_mapping",
     "enabled",
+    "pixels",
 ];
 
 fn check_keys(value: &serde_json::Value) {
@@ -192,6 +193,7 @@ fn touch_action(action: &Action) -> &'static str {
         | Action::RouterMappingSet { .. }
         | Action::ShareExport { .. }
         | Action::ShareImport { .. }
+        | Action::ShareScanFrame { .. }
         | Action::ShareSavePicture { .. }
         | Action::ContactAdd { .. }
         | Action::ContactRename { .. }
@@ -231,7 +233,9 @@ fn bridge_sources_never_name_sdk_secret_types() {
     let sources = [
         ("mod.rs", include_str!("../mod.rs")),
         ("codec.rs", include_str!("../codec.rs")),
-        ("commands.rs", include_str!("../commands.rs")),
+        ("commands/mod.rs", include_str!("../commands/mod.rs")),
+        ("commands/frame.rs", include_str!("../commands/frame.rs")),
+        ("commands/parse.rs", include_str!("../commands/parse.rs")),
         ("events.rs", include_str!("../events.rs")),
         ("view.rs", include_str!("../view.rs")),
     ];
@@ -404,6 +408,9 @@ fn public_types_have_no_secret_fields_by_construction() {
         },
         Action::ShareImport {
             code: share_code.clone(),
+        },
+        Action::ShareScanFrame {
+            frame: ScanFrame::from_gray(&[0; crate::bridge::FRAME_PIXELS]).unwrap(),
         },
         Action::ShareSavePicture {
             address_id: address_id.clone(),

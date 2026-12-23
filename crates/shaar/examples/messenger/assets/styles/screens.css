@@ -29,6 +29,15 @@
   text-align: center;
 }
 .qr-image { inline-size: 100%; block-size: auto; }
+/* The square shown is the square that is read. */
+.scan-view {
+  inline-size: min(100%, 18rem);
+  aspect-ratio: 1 / 1;
+  object-fit: cover;
+  align-self: center;
+  border-radius: var(--radius);
+  background: var(--bg-muted);
+}
 .qr-placeholder { color: var(--text-muted); font-size: 0.88rem; }
 .contact-list { display: flex; flex-direction: column; gap: 0.65rem; }
 /* Beside the name; the state badge stays at the far end. */
