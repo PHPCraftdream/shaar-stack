@@ -134,12 +134,17 @@ async fn served_by(peer: &Peer, to: PeerTarget) -> ServiceStream {
 }
 
 async fn refused_by(peer: &Peer, to: PeerTarget) {
-    let refused = within(peer.connect(to)).await;
-    assert!(matches!(
-        refused,
-        Err(SdkError::Network(NetworkError::AccessDenied)
-            | SdkError::Forward(ForwardError::AccessDenied))
-    ));
+    let refused = within(peer.connect(to))
+        .await
+        .map(|_| "a stream was opened");
+    assert!(
+        matches!(
+            refused,
+            Err(SdkError::Network(NetworkError::AccessDenied)
+                | SdkError::Forward(ForwardError::AccessDenied))
+        ),
+        "not refused: {refused:?}"
+    );
 }
 
 /// The contact accepts the move that `source` offers it; gives the new key.
