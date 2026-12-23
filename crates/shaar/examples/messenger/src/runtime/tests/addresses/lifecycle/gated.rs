@@ -209,6 +209,10 @@ impl KeyStore for GatedKeys {
         self.inner.create().await
     }
 
+    async fn put(&self, identity: Identity) -> Result<KeyLabel, StoreError> {
+        self.inner.put(identity).await
+    }
+
     async fn load(&self, label: &KeyLabel) -> Result<Identity, StoreError> {
         self.loads.pass().await;
         self.inner.load(label).await

@@ -1,4 +1,4 @@
-//! The native open-file and save-file dialogs for one PNG picture.
+//! The native open-file and save-file dialogs for one PNG picture or one keys file.
 //!
 //! Windows with the `file-dialog` feature has it; everywhere else the answer is "not
 //! available".
@@ -55,6 +55,47 @@ pub fn save_picture(owner: isize) -> io::Result<Option<PathBuf>> {
     }
 }
 
+/// [`open_picture`] for a keys file (`*.shaarkeys`).
+///
+/// # Errors
+///
+/// As for [`open_picture`].
+pub fn open_keys(owner: isize) -> io::Result<Option<PathBuf>> {
+    #[cfg(all(windows, any(test, feature = "file-dialog")))]
+    {
+        windows_ffi::open_keys(owner)
+    }
+    #[cfg(not(all(windows, any(test, feature = "file-dialog"))))]
+    {
+        let _ = owner;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "the file dialog is not available",
+        ))
+    }
+}
+
+/// [`save_picture`] for a keys file: the suggested name and the added extension are those of
+/// `*.shaarkeys`.
+///
+/// # Errors
+///
+/// As for [`open_picture`].
+pub fn save_keys(owner: isize) -> io::Result<Option<PathBuf>> {
+    #[cfg(all(windows, any(test, feature = "file-dialog")))]
+    {
+        windows_ffi::save_keys(owner)
+    }
+    #[cfg(not(all(windows, any(test, feature = "file-dialog"))))]
+    {
+        let _ = owner;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "the file dialog is not available",
+        ))
+    }
+}
+
 /// Pairs of a label and a pattern, each ended by a zero; one more zero ends the list.
 #[cfg(all(windows, any(test, feature = "file-dialog")))]
 const FILTER: &str = "PNG pictures (*.png)\0*.png\0All files (*.*)\0*.*\0\0";
@@ -70,6 +111,34 @@ const SUGGESTED_NAME: &str = "shaar-code.png";
 /// `FNERR_BUFFERTOOSMALL`.
 #[cfg(all(windows, any(test, feature = "file-dialog")))]
 const BUFFER_TOO_SMALL: u32 = 0x3003;
+
+/// What one dialog shows.
+#[cfg(all(windows, any(test, feature = "file-dialog")))]
+struct Kind {
+    open_filter: &'static str,
+    /// The only kind of file that is saved.
+    save_filter: &'static str,
+    /// Added to a name typed without one; ends with a zero.
+    extension: &'static str,
+    /// The name the save dialog starts with.
+    name: &'static str,
+}
+
+#[cfg(all(windows, any(test, feature = "file-dialog")))]
+const PICTURE: Kind = Kind {
+    open_filter: FILTER,
+    save_filter: SAVE_FILTER,
+    extension: "png\0",
+    name: SUGGESTED_NAME,
+};
+
+#[cfg(all(windows, any(test, feature = "file-dialog")))]
+const KEYS: Kind = Kind {
+    open_filter: "Shaar keys (*.shaarkeys)\0*.shaarkeys\0All files (*.*)\0*.*\0\0",
+    save_filter: "Shaar keys (*.shaarkeys)\0*.shaarkeys\0\0",
+    extension: "shaarkeys\0",
+    name: "shaar-keys.shaarkeys",
+};
 
 /// The path the dialog wrote, up to its zero. Unpaired surrogates of a name are kept.
 #[cfg(all(windows, any(test, feature = "file-dialog")))]
@@ -101,7 +170,7 @@ mod tests {
     use std::io::ErrorKind;
     use std::os::windows::ffi::OsStringExt;
 
-    use super::{BUFFER_TOO_SMALL, FILTER, SAVE_FILTER, chosen_path, no_file};
+    use super::{BUFFER_TOO_SMALL, KEYS, PICTURE, chosen_path, no_file};
 
     #[test]
     fn the_path_ends_at_the_first_zero_and_keeps_any_name() {
@@ -131,7 +200,18 @@ mod tests {
 
     #[test]
     fn each_filter_is_pairs_ended_by_two_zeros() {
-        for filter in [FILTER, SAVE_FILTER] {
+        for kind in [PICTURE, KEYS] {
+            let extension = kind.extension.strip_suffix('\0').expect("a zero");
+            assert!(kind.name.ends_with(&format!(".{extension}")));
+            assert!(kind.save_filter.contains(&format!("*.{extension}\0")));
+        }
+        let filters = [
+            PICTURE.open_filter,
+            PICTURE.save_filter,
+            KEYS.open_filter,
+            KEYS.save_filter,
+        ];
+        for filter in filters {
             let parts = filter.strip_suffix("\0\0").expect("two zeros");
             assert_eq!(parts.split('\0').count() % 2, 0);
             assert!(parts.split('\0').all(|part| !part.is_empty()));
@@ -143,7 +223,12 @@ mod tests {
 mod tests {
     #[test]
     fn there_is_no_dialog_here() {
-        for dialog in [super::open_picture, super::save_picture] {
+        for dialog in [
+            super::open_picture,
+            super::save_picture,
+            super::open_keys,
+            super::save_keys,
+        ] {
             let error = dialog(0).expect_err("not available");
             assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
         }

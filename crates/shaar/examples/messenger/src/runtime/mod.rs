@@ -17,8 +17,9 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use shaar::PeerKey;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
+use zeroize::Zeroizing;
 
 use self::data::{Clock, Journal, KeyStore, PicturePicker, Revision};
 use self::net::Net;
@@ -66,12 +67,15 @@ impl Runtime {
         let (input, commands) = mpsc::channel(INPUT_QUEUE);
         let (events, output) = mpsc::channel(OUTPUT_QUEUE);
         let (qr, qr_keys) = watch::channel(QrKeys::new());
+        // One export or import at a time: the owner refuses a second one.
+        let (keys_sender, keys_requests) = mpsc::channel(1);
         let seams = (net, keys, journal, picker, clock);
         RuntimeHandle {
             input: CommandSender(input),
             output,
             pictures: Pictures(qr_keys),
-            owner: tokio::spawn(owner::run(seams, commands, events, qr)),
+            keys: KeysSender(keys_sender),
+            owner: tokio::spawn(owner::run(seams, commands, events, qr, keys_requests)),
         }
     }
 }
@@ -113,11 +117,101 @@ impl Pictures {
     }
 }
 
+/// What an import added, and how much of the file a conflict kept out.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ImportReport {
+    pub addresses: usize,
+    pub contacts: usize,
+    pub skipped: usize,
+}
+
+/// Why keys were not exported or imported; nothing changed then.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum KeysError {
+    /// The user closed the file dialog.
+    Cancelled,
+    /// Another dialog, export or import is under way.
+    Busy,
+    EmptyPassword,
+    /// A wrong password, or a damaged or foreign file.
+    WrongOrDamaged,
+    /// A newer version of the program wrote the file.
+    Newer,
+    TooLarge,
+    /// The import would pass a bound of addresses, contacts or admitted keys.
+    Limit,
+    /// There is no file dialog here, or the runtime has ended.
+    Unavailable,
+    Failed,
+}
+
+impl fmt::Display for KeysError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Cancelled => "cancelled",
+            Self::Busy => "another dialog is open",
+            Self::EmptyPassword => "the password is empty",
+            Self::WrongOrDamaged => "wrong password or damaged keys file",
+            Self::Newer => "the keys file is from a newer version",
+            Self::TooLarge => "the keys file is too large",
+            Self::Limit => "the import is above a bound",
+            Self::Unavailable => "keys cannot be exported or imported here",
+            Self::Failed => "the keys were not exported or imported",
+        })
+    }
+}
+
+impl std::error::Error for KeysError {}
+
+/// Where the answer to a keys request goes.
+type KeysReply<T> = oneshot::Sender<Result<T, KeysError>>;
+
+/// One request to the owner.
+enum KeysRequest {
+    Export(Zeroizing<String>, KeysReply<()>),
+    Import(Zeroizing<String>, KeysReply<ImportReport>),
+}
+
+/// Asks the runtime to export or import the keys. It does not keep the runtime alive.
+#[derive(Clone, Debug)]
+pub struct KeysSender(mpsc::Sender<KeysRequest>);
+
+impl KeysSender {
+    /// Seals every own key and contact under `password` and lets the user choose where to
+    /// save the file.
+    ///
+    /// cancel-safe: NO: the export goes on and its outcome is lost.
+    pub async fn export(&self, password: Zeroizing<String>) -> Result<(), KeysError> {
+        let (reply, answer) = oneshot::channel();
+        self.ask(KeysRequest::Export(password, reply), answer).await
+    }
+
+    /// Lets the user choose a keys file and adds what it holds. Nothing that is there is
+    /// changed; the new addresses are stopped. All of it is saved, or nothing.
+    ///
+    /// cancel-safe: NO: the import goes on and its outcome is lost.
+    pub async fn import(&self, password: Zeroizing<String>) -> Result<ImportReport, KeysError> {
+        let (reply, answer) = oneshot::channel();
+        self.ask(KeysRequest::Import(password, reply), answer).await
+    }
+
+    async fn ask<T>(
+        &self,
+        request: KeysRequest,
+        answer: oneshot::Receiver<Result<T, KeysError>>,
+    ) -> Result<T, KeysError> {
+        let sent = self.0.send(request).await;
+        sent.map_err(|_| KeysError::Unavailable)?;
+        answer.await.unwrap_or(Err(KeysError::Unavailable))
+    }
+}
+
 /// The window's side of a runtime. Dropping it shuts the runtime down without waiting.
 pub struct RuntimeHandle {
     input: CommandSender,
     output: mpsc::Receiver<String>,
     pictures: Pictures,
+    keys: KeysSender,
     owner: JoinHandle<()>,
 }
 
@@ -136,6 +230,12 @@ impl RuntimeHandle {
     /// The pictures for another thread.
     pub fn pictures(&self) -> Pictures {
         self.pictures.clone()
+    }
+
+    /// Exports and imports the keys, for another thread. The passwords go this way and
+    /// never through a command text.
+    pub fn keys(&self) -> KeysSender {
+        self.keys.clone()
     }
 
     /// The next event text, escaped for a script context; `None` when the owner is gone.

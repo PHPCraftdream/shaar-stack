@@ -2,6 +2,7 @@
 //! scripted outcomes and a status the test drives.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use shaar::identity::Identity;
@@ -15,9 +16,11 @@ use tokio::io::{DuplexStream, copy_bidirectional, duplex};
 use tokio::sync::{mpsc, watch};
 use tokio::task::AbortHandle;
 
-use super::{ended, exchange, identity, key, start, within};
+use super::{ended, exchange, identity, key, lock, start, within};
+use crate::core::contacts::KeyLabel;
 use crate::core::proto::Dialer;
 use crate::core::state::AddressId;
+use crate::runtime::data::{KeyStore, MemoryKeys, StoreError};
 use crate::runtime::net::{Host, Inbox, Net};
 
 /// Bytes one scripted stream buffers in each direction.
@@ -536,4 +539,71 @@ async fn a_start_list_above_the_capacity_is_refused_as_the_composed_shape_does()
             count: 17
         }))
     ));
+}
+
+/// The key store of the owner cases: a gate on creation, faults and a record of calls.
+pub(super) struct TestKeys {
+    pub(super) memory: MemoryKeys,
+    /// Creations wait while this is false.
+    pub(super) open: watch::Sender<bool>,
+    pub(super) failing: AtomicBool,
+    /// Every later key repeats the first one, under a new label.
+    pub(super) repeating: AtomicBool,
+    pub(super) first: Mutex<Option<Identity>>,
+    pub(super) created: AtomicUsize,
+    pub(super) deleted: Mutex<Vec<String>>,
+}
+
+impl Default for TestKeys {
+    fn default() -> Self {
+        Self {
+            memory: MemoryKeys::default(),
+            open: watch::Sender::new(true),
+            failing: AtomicBool::new(false),
+            repeating: AtomicBool::new(false),
+            first: Mutex::default(),
+            created: AtomicUsize::new(0),
+            deleted: Mutex::default(),
+        }
+    }
+}
+
+impl KeyStore for Arc<TestKeys> {
+    async fn create(&self) -> Result<(KeyLabel, Identity), StoreError> {
+        let number = self.created.fetch_add(1, SeqCst);
+        let mut open = self.open.subscribe();
+        open.wait_for(|open| *open)
+            .await
+            .map(drop)
+            .map_err(|_| StoreError::Failed)?;
+        if self.failing.load(SeqCst) {
+            return Err(StoreError::Failed);
+        }
+        let first = lock(&self.first).clone();
+        if let Some(identity) = first
+            && self.repeating.load(SeqCst)
+        {
+            let label = KeyLabel::new(&format!("repeat-{number}")).expect("the label is valid");
+            return Ok((label, identity));
+        }
+        let (label, identity) = self.memory.create().await?;
+        lock(&self.first).get_or_insert_with(|| identity.clone());
+        Ok((label, identity))
+    }
+
+    async fn put(&self, identity: Identity) -> Result<KeyLabel, StoreError> {
+        if self.failing.load(SeqCst) {
+            return Err(StoreError::Failed);
+        }
+        self.memory.put(identity).await
+    }
+
+    async fn load(&self, label: &KeyLabel) -> Result<Identity, StoreError> {
+        self.memory.load(label).await
+    }
+
+    async fn delete(&self, label: &KeyLabel) -> Result<(), StoreError> {
+        lock(&self.deleted).push(label.as_str().to_owned());
+        self.memory.delete(label).await
+    }
 }

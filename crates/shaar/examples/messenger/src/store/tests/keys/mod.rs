@@ -1,6 +1,8 @@
 //! The key files: the `KeyStore` contract across a reopen, what a file is bound to, every stop
 //! and failed call of create and delete, and that nothing secret is shown.
 
+mod bundle;
+
 use std::io::ErrorKind;
 
 use shaar::identity::Identity;

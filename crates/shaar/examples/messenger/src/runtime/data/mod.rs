@@ -65,6 +65,9 @@ pub enum Record {
     State(ConversationId, MessageId, DeliveryState),
     /// The history of a conversation was removed.
     Dropped(ConversationId),
+    /// The whole model after an import, which only adds. It is saved all or nothing whatever
+    /// its size, and it is the only record of its append.
+    Import(Snapshot),
 }
 
 impl fmt::Debug for Record {
@@ -88,6 +91,11 @@ impl fmt::Debug for Record {
                 .field(state)
                 .finish(),
             Self::Dropped(conversation) => f.debug_tuple("Dropped").field(conversation).finish(),
+            Self::Import(snapshot) => f
+                .debug_struct("Import")
+                .field("addresses", &snapshot.addresses.len())
+                .field("contacts", &snapshot.contacts.len())
+                .finish(),
         }
     }
 }
@@ -105,7 +113,7 @@ impl Saved {
     /// Applies one record; applying it again at once changes nothing.
     pub fn apply(&mut self, record: Record) -> Result<(), HistoryError> {
         match record {
-            Record::Model(snapshot) => {
+            Record::Model(snapshot) | Record::Import(snapshot) => {
                 self.model = Some(snapshot);
                 Ok(())
             }
@@ -128,6 +136,9 @@ impl fmt::Debug for Saved {
 pub trait KeyStore: Send + Sync + 'static {
     /// Generates and stores a new key under a new label.
     fn create(&self) -> impl Future<Output = Result<(KeyLabel, Identity), StoreError>> + Send;
+
+    /// Stores an existing key under a new label.
+    fn put(&self, identity: Identity) -> impl Future<Output = Result<KeyLabel, StoreError>> + Send;
 
     /// The key stored under `label`.
     fn load(&self, label: &KeyLabel) -> impl Future<Output = Result<Identity, StoreError>> + Send;
@@ -176,6 +187,19 @@ pub trait PicturePicker: Send + Sync + 'static {
     /// The chosen file, or `None` when the user closes the dialog.
     fn pick(&self) -> impl Future<Output = Option<Box<dyn Read + Send>>> + Send;
 
+    /// The chosen keys file, or `None` when the user closes the dialog. A picker without
+    /// such a dialog answers as a closed one.
+    fn pick_keys(&self) -> impl Future<Output = Option<Box<dyn Read + Send>>> + Send {
+        std::future::ready(None)
+    }
+
+    /// Writes the sealed keys file where the user chooses; a picker without a save dialog
+    /// refuses.
+    fn save_keys(&self, file: Vec<u8>) -> impl Future<Output = Result<(), SaveError>> + Send {
+        drop(file);
+        std::future::ready(Err(SaveError::Unavailable))
+    }
+
     /// Writes `picture` where the user chooses; a picker without a save dialog refuses.
     fn save(&self, picture: Vec<u8>) -> impl Future<Output = Result<(), SaveError>> + Send {
         drop(picture);
@@ -205,11 +229,16 @@ pub struct MemoryKeys {
 impl KeyStore for MemoryKeys {
     async fn create(&self) -> Result<(KeyLabel, Identity), StoreError> {
         let identity = Identity::generate();
+        let label = self.put(identity.clone()).await?;
+        Ok((label, identity))
+    }
+
+    async fn put(&self, identity: Identity) -> Result<KeyLabel, StoreError> {
         let public = PeerKey::of(&identity).to_string();
         let label = KeyLabel::new(&format!("addr-{}", &public[..LABEL_KEY_CHARS]))
             .map_err(|_| StoreError::Failed)?;
-        lock(&self.keys).insert(label.as_str().to_owned(), identity.clone());
-        Ok((label, identity))
+        lock(&self.keys).insert(label.as_str().to_owned(), identity);
+        Ok(label)
     }
 
     async fn load(&self, label: &KeyLabel) -> Result<Identity, StoreError> {
@@ -312,6 +341,10 @@ impl PicturePicker for MemoryPicker {
     async fn pick(&self) -> Option<Box<dyn Read + Send>> {
         let file = lock(&self.next).take()?;
         Some(Box::new(Cursor::new(file)))
+    }
+
+    async fn pick_keys(&self) -> Option<Box<dyn Read + Send>> {
+        self.pick().await
     }
 }
 

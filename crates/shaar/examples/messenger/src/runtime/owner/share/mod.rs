@@ -1,5 +1,8 @@
 //! Handing an address over: its share code, and reading the code of another one, from a text
-//! or a picture, and saving that picture. Nothing here changes the model.
+//! or a picture, and saving that picture; none of it changes the model. `backup` moves every
+//! key and contact to another device and back.
+
+mod backup;
 
 use std::future::poll_fn;
 use std::io::Read;

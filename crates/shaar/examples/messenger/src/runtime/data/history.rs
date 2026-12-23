@@ -444,7 +444,7 @@ impl History {
     /// the same history; applying one again at once changes nothing.
     pub fn apply(&mut self, record: Record) -> Result<(), HistoryError> {
         match record {
-            Record::Model(_) => {}
+            Record::Model(_) | Record::Import(_) => {}
             Record::Appended(conversation, entry) => {
                 self.insert(conversation, entry)?;
             }

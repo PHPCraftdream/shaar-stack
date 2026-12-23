@@ -6,6 +6,8 @@
 //! outgrows a frame is split between appends. Any failure ends the journal for the run: the
 //! queued records are dropped, nothing is tried again and the watch closes.
 //!
+//! An import is saved as a compaction of its own, all or nothing and of any size.
+//!
 //! A compaction follows a batch that removed an address, a contact, a conversation or a key
 //! label, and one after which the appended bytes exceed the snapshot and [`COMPACT_FLOOR`].
 //! Before it the files of removed keys go, and only labels whose files are gone are forgotten.
@@ -292,7 +294,18 @@ impl<D: Disk> Writer<D> {
         let before = newest - taken.len() as Revision;
         let mut batch = Batch::default();
         let mut removed = false;
-        for (revision, records) in (before..).zip(taken.drain(..)) {
+        for (revision, mut records) in (before..).zip(taken.drain(..)) {
+            if let [Record::Import(_)] = records.as_slice()
+                && let Some(Record::Import(snapshot)) = records.pop()
+            {
+                // What came before is saved first; then the import as a whole new slot.
+                self.flush(mem::take(&mut batch))?;
+                self.durable.send_replace(revision);
+                self.mirror.import(snapshot)?;
+                self.compact()?;
+                self.durable.send_replace(revision + 1);
+                continue;
+            }
             let changes = self.mirror.append(records)?;
             if !batch.push(&changes) {
                 self.flush(mem::take(&mut batch))?;

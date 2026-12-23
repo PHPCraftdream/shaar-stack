@@ -10,12 +10,16 @@
 mod command;
 mod cuts;
 mod error;
+mod import;
 mod keys;
 
 pub use command::{Change, Command};
 pub use cuts::{CutMark, CutState, MAX_CUT_MARKS};
 pub use error::ModelError;
 pub(crate) use error::ensure;
+pub use import::{
+    Bundle, BundleAddress, BundleContact, ImportError, Merged, NextIds, bundle_of, merge,
+};
 pub use keys::{ContactKeys, ContactKeysError, Offered};
 
 use std::collections::BTreeMap;
