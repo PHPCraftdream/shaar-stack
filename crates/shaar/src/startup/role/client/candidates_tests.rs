@@ -66,6 +66,7 @@ async fn the_first_session_wins_and_a_silent_candidate_is_dropped() {
         &mut candidates,
         &mut failed,
         begin + Duration::from_secs(3),
+        false,
         connect,
     )
     .await;
@@ -103,6 +104,7 @@ async fn an_answering_first_candidate_starts_no_other_dial() {
         &mut candidates,
         &mut failed,
         begin + Duration::from_secs(3),
+        false,
         connect,
     )
     .await;
@@ -137,6 +139,7 @@ async fn silent_public_candidates_start_a_stagger_apart_and_end_at_one_deadline(
         &mut candidates,
         &mut failed,
         begin + Duration::from_secs(3),
+        false,
         connect,
     )
     .await;
@@ -181,6 +184,7 @@ async fn a_fast_refusal_starts_the_next_candidate_at_once() {
         &mut candidates,
         &mut failed,
         begin + Duration::from_secs(3),
+        false,
         connect,
     )
     .await;
@@ -215,6 +219,7 @@ async fn a_deadline_before_the_stagger_keeps_the_candidates_that_never_started()
         &mut candidates,
         &mut failed,
         begin + Duration::from_millis(100),
+        false,
         connect,
     )
     .await;
@@ -249,6 +254,7 @@ async fn a_denial_from_a_later_candidate_ends_the_attempt_and_keeps_the_list() {
         &mut candidates,
         &mut failed,
         begin + Duration::from_secs(3),
+        false,
         connect,
     )
     .await;
@@ -275,4 +281,92 @@ fn a_failed_address_is_not_listed_again_for_the_same_record() {
         record.is_empty(),
         "a record of failed addresses lists nothing"
     );
+}
+
+/// With a punch channel four silent public candidates leave the punch part of the attempt: each
+/// is given a second or what is left above the punch share, so the last one, started at 750 ms,
+/// ends the phase at 1.75 s. Turns red if they hold the attempt to its deadline.
+#[tokio::test(start_paused = true)]
+async fn silent_public_candidates_end_before_the_deadline_under_a_punch_channel() {
+    let addresses = dialed(&[
+        SocketAddr::from(([8, 8, 8, 8], 4242)),
+        SocketAddr::from(([8, 8, 4, 4], 4243)),
+        SocketAddr::from(([9, 9, 9, 9], 4244)),
+        SocketAddr::from(([1, 1, 1, 1], 4245)),
+    ]);
+    let begin = Instant::now();
+    let flag = Arc::new(AtomicBool::new(false));
+    let connect = move |_: SocketAddr| -> ValueFuture { Box::pin(Silent(Arc::clone(&flag))) };
+    let (mut candidates, mut failed) = (addresses.clone(), Vec::new());
+    let outcome = dial_candidate_list(
+        &mut candidates,
+        &mut failed,
+        begin + Duration::from_secs(3),
+        true,
+        connect,
+    )
+    .await;
+    assert!(matches!(outcome, Ok(None)));
+    assert_eq!(begin.elapsed(), Duration::from_millis(1_750));
+    assert_eq!(failed, addresses);
+}
+
+/// A public candidate that answers inside its limit still wins under a punch channel. Turns red
+/// if the limit is shorter than 900 ms of a 3 s attempt.
+#[tokio::test(start_paused = true)]
+async fn a_public_candidate_answering_inside_its_limit_wins_under_a_punch_channel() {
+    let public = SocketAddr::from(([8, 8, 8, 8], 4242));
+    let answer_after = Duration::from_millis(900);
+    let begin = Instant::now();
+    let connect = move |_: SocketAddr| -> ValueFuture {
+        Box::pin(async move {
+            tokio::time::sleep(answer_after).await;
+            Ok(5)
+        })
+    };
+    let (mut candidates, mut failed) = (dialed(&[public]), Vec::new());
+    let outcome = dial_candidate_list(
+        &mut candidates,
+        &mut failed,
+        begin + Duration::from_secs(3),
+        true,
+        connect,
+    )
+    .await;
+    assert!(matches!(outcome, Ok(Some(5))));
+    assert_eq!(begin.elapsed(), answer_after);
+    assert!(failed.is_empty());
+}
+
+/// With less than the floor left the public candidate ends at the deadline, not after it. Turns
+/// red if the one second floor outruns the attempt.
+#[tokio::test(start_paused = true)]
+async fn a_public_candidate_never_outlasts_a_short_deadline() {
+    let public = SocketAddr::from(([8, 8, 8, 8], 4242));
+    let begin = Instant::now();
+    let flag = Arc::new(AtomicBool::new(false));
+    let connect = move |_: SocketAddr| -> ValueFuture { Box::pin(Silent(Arc::clone(&flag))) };
+    let (mut candidates, mut failed) = (dialed(&[public]), Vec::new());
+    let outcome = dial_candidate_list(
+        &mut candidates,
+        &mut failed,
+        begin + Duration::from_millis(400),
+        true,
+        connect,
+    )
+    .await;
+    assert!(matches!(outcome, Ok(None)));
+    assert_eq!(begin.elapsed(), Duration::from_millis(400));
+    assert_eq!(failed, dialed(&[public]));
+}
+
+/// The limit leaves the punch at least two seconds of a default attempt for a candidate started
+/// with it; without a punch channel it is the deadline.
+#[tokio::test(start_paused = true)]
+async fn the_public_limit_leaves_the_punch_its_share_of_a_default_attempt() {
+    let now = Instant::now();
+    let attempt = Duration::from_millis(crate::path::PolicyConfig::default().attempt_timeout);
+    let deadline = now + attempt;
+    assert!(deadline - public_limit(now, deadline, true) >= Duration::from_secs(2));
+    assert_eq!(public_limit(now, deadline, false), deadline);
 }

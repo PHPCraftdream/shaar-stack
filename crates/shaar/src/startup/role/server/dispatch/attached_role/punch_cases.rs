@@ -332,8 +332,8 @@ async fn a_punched_dial_that_the_peer_refuses_answers_access_denied() {
 /// A public address by scope; it is never dialed for real.
 const PUBLIC: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)), 40_000);
 
-/// A port whose [`PUBLIC`] address stays silent: its dial ends only with the attempt, and no
-/// packet goes to it. Every other address is dialed for real.
+/// A port whose [`PUBLIC`] address stays silent: its dial ends only when the attempt cuts it,
+/// and no packet goes to it. Every other address is dialed for real.
 #[derive(Clone)]
 struct SilentPublic {
     dial: NativeDial,
@@ -384,7 +384,7 @@ fn public_lane() -> LaneDial {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_lane_whose_public_address_stays_silent_punches_in_its_next_attempt() {
+async fn a_lane_whose_public_address_stays_silent_still_punches() {
     let (key_a, key_b) = (key_of(0xa1), key_of(0xa3));
     let (transit, port) = transit_listener(attach_seed(0xa2)).await;
     let (hits_a, hits_b) = (Arc::default(), Arc::default());

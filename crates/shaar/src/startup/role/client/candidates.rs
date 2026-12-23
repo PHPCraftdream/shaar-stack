@@ -3,9 +3,15 @@
 //! Candidates are ordered public-first and started one after another with a short stagger, as in
 //! RFC 8305 section 5: the next one starts when the previous has finished without a session, or
 //! when [`CANDIDATE_STAGGER`] has passed and it is still silent. The first session wins and the
-//! rest are dropped. A silent public candidate keeps the whole attempt deadline and a silent
-//! private or local one a fixed slice, so a record of N silent candidates costs one attempt and not
-//! N of them (runs 36 to 55 of item 62 spent 7 to 14 s on that before the first punch round).
+//! rest are dropped. A silent private or local candidate keeps a fixed slice. A silent public one
+//! keeps the whole attempt deadline without a punch channel; with one it is cut earlier
+//! ([`public_limit`]), so that the punch runs in the same attempt. So a record of N silent
+//! candidates costs at most one attempt and not N of them (runs 36 to 55 of item 62 spent 7 to
+//! 14 s on that before the first punch round).
+//!
+//! Trade-off: a real public handshake slower than that limit is cut, and only the punch then
+//! reaches that address. A configured server address hint is a candidate like any other and gets
+//! the limit of its scope.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
@@ -17,11 +23,29 @@ use crate::network::NetworkError;
 use crate::path::DialError;
 
 /// Fixed connect slice for one private/local-scope candidate (R1): a silent candidate must not
-/// consume the whole attempt deadline. Public-scope candidates keep the full remaining deadline.
+/// consume the whole attempt deadline. Public-scope candidates are bounded by [`public_limit`].
 pub(in crate::startup::role) const LOCAL_CANDIDATE_SLICE: Duration = Duration::from_secs(1);
 
 /// How long a silent candidate is given before the next one starts beside it.
 pub(in crate::startup::role) const CANDIDATE_STAGGER: Duration = Duration::from_millis(250);
+
+/// What a silent public candidate leaves of an attempt to the punch.
+const PUNCH_SHARE: Duration = Duration::from_secs(2);
+
+/// The least a public candidate is given, as far as the deadline allows.
+const PUBLIC_CANDIDATE_FLOOR: Duration = Duration::from_secs(1);
+
+/// The instant by which a public candidate started at `now` must have answered. With a punch
+/// channel: [`PUNCH_SHARE`] before the deadline, but [`PUBLIC_CANDIDATE_FLOOR`] after `now` at
+/// the earliest, and never past the deadline.
+fn public_limit(now: Instant, deadline: Instant, punching: bool) -> Instant {
+    if !punching {
+        return deadline;
+    }
+    let left = deadline.saturating_duration_since(now);
+    let share = left.saturating_sub(PUNCH_SHARE).max(PUBLIC_CANDIDATE_FLOOR);
+    deadline.min(now + share)
+}
 
 /// A denied or mismatched key is infrastructure-level rejection: retrying
 /// the same key through another transport must not evade admission.
@@ -38,7 +62,7 @@ fn fatal_peer_error(error: &NetworkError) -> bool {
 /// IPv6 loopback and link-local (IPv4-mapped forms count as their embedded
 /// IPv4 range). Custom/fabric addresses never arrive as candidates: the
 /// record publisher admits bare `TransportAddr::Ip` entries only. Everything
-/// else is treated as public/reflexive scope and keeps the full deadline.
+/// else is treated as public/reflexive scope.
 pub(in crate::startup::role) fn candidate_is_local(address: SocketAddr) -> bool {
     match address.ip() {
         IpAddr::V4(ip) => ipv4_is_local(ip),
@@ -96,6 +120,7 @@ pub(in crate::startup::role) async fn dial_candidate_list<T, C, Fut>(
     candidates: &mut Vec<SocketAddr>,
     failed: &mut Vec<SocketAddr>,
     deadline: Instant,
+    punching: bool,
     mut connect: C,
 ) -> Result<Option<T>, DialError>
 where
@@ -113,10 +138,11 @@ where
         if can_start && (pending.is_empty() || stagger_due) {
             let address = list[next];
             next += 1;
+            let now = Instant::now();
             let limit = if candidate_is_local(address) {
-                deadline.min(Instant::now() + LOCAL_CANDIDATE_SLICE)
+                deadline.min(now + LOCAL_CANDIDATE_SLICE)
             } else {
-                deadline
+                public_limit(now, deadline, punching)
             };
             let attempt = connect(address);
             pending.push(async move { (address, timeout_at(limit, attempt).await) });

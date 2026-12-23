@@ -274,8 +274,8 @@ impl<P: NativePort> NativeDialer<P> {
         let listed = self.candidates.len();
         let observation = if let Some(lane) = &mut self.lane {
             // The list is the lane's: nothing here shrinks it for good or looks the record up,
-            // the role does. A silent public address takes a whole attempt, so with a punch
-            // link the next attempt leaves it out and punches; the one after dials it again.
+            // the role does. With a punch link the attempt after a failed public address leaves
+            // it out, so the punch has the whole of it; the one after dials it again.
             self.candidates.clear();
             let by = resolve_budget(Instant::now(), deadline, self.punch.is_some());
             lane.informed = lane.addresses.list(&mut self.candidates, by).await;
@@ -461,6 +461,7 @@ impl<P: NativePort> Dialer for NativeDialer<P> {
             .filter(|a| candidate_is_local(**a))
             .count();
         let direct_started = std::time::Instant::now();
+        let punching = self.punch.is_some() || self.carrier_punch.is_some();
         #[cfg(test)]
         if let Some(events) = &self.events {
             events.record(super::RoleEvent::BirthdayDirect);
@@ -472,6 +473,7 @@ impl<P: NativePort> Dialer for NativeDialer<P> {
             &mut self.candidates,
             &mut self.failed,
             deadline,
+            punching,
             move |address| {
                 #[cfg(test)]
                 if let Some(events) = &events {
