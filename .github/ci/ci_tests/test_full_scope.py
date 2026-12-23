@@ -133,5 +133,73 @@ class FullScopeTests(unittest.TestCase):
                 self.assertTrue((Path(directory) / "nested").is_file(), "a red workspace still tests the core")
 
 
+ACTIONS = {name: (ROOT / f".github/actions/{name}/action.yml").read_text(encoding="utf-8")
+           for name in ("lifecycle-diagnostics", "native-graph-proof")}
+GATE = ("    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.native_graph_resolve) "
+        "&& fromJSON(needs.plan.outputs.selection).")
+MOVED = {
+    "lifecycle-diagnostics": ("lifecycle", "full", ("    runs-on: windows-latest\n",), (
+        "Diagnose native-after-signaling path lifecycle (Windows only)",
+        "Diagnose unreachable native lifecycle under SDK parallelism (Windows only)")),
+    "native-graph-proof": ("native_graph", "native_graph", (
+        "        os: [ubuntu-latest, windows-latest]\n", "      fail-fast: false\n",
+        "    runs-on: ${{ matrix.os }}\n", "          system: ${{ matrix.os }}\n"), (
+        "Verify locked native graph candidate", "Preserve native graph verification receipt")),
+}
+
+
+def check_moved_jobs(workflow, actions):
+    """A moved group runs beside checks, under its own selection, with its own preparation."""
+    for action, (job, key, own, names) in MOVED.items():
+        body = re.split(r"(?m)^  (?=\w+:$)", workflow.split(f"\n  {job}:\n", 1)[1])[0]
+        required = (GATE + key + " }}\n", "    needs: plan\n", '      RUSTUP_TOOLCHAIN: "1.99.1"\n',
+                    "    timeout-minutes: 90\n", "          fetch-depth: 0\n",
+                    f"      - uses: ./.github/actions/{action}\n",
+                    "          selection: ${{ needs.plan.outputs.selection }}\n", *own)
+        if any(line not in body for line in required) or "continue-on-error:" in body:
+            raise AssertionError(job + ": job wiring differs")
+        text = actions[action]
+        for name in names:
+            if text.count(f"    - name: {name}\n") != 1 or name in workflow:
+                raise AssertionError(name + ": the step must live in its action only")
+            title = text.split(f"    - name: {name}\n", 1)[1].split("\n    - ", 1)[0]
+            if f"fromJSON(inputs.selection).{key}" not in title:
+                raise AssertionError(name + ": selection condition differs")
+        steps = text.split("  steps:\n", 1)[1]
+        check_step_conditions("\n  checks:\n" + textwrap.indent(steps, "  "))
+        for step_body in re.split(r"(?m)^(?=    - )", steps):
+            if "      run:" in step_body and "      shell:" not in step_body:
+                raise AssertionError(action + ": a composite run step needs a shell")
+    names = re.findall(r"(?m)^ +name: ([\w-]+-\$\{\{ (?:matrix\.os|inputs\.system) \}\}|source-preparation-\S+)$",
+                       workflow + "".join(actions.values()))
+    if len(names) != len(set(names)):
+        raise AssertionError("artifact names must stay unique")
+
+
+class MovedJobTests(unittest.TestCase):
+
+    def test_the_moved_groups_keep_their_gates_and_preparation(self):
+        check_moved_jobs(WORKFLOW, ACTIONS)
+
+    def test_a_weakened_moved_job_or_action_is_rejected(self):
+        for old, new in ((GATE + "full }}", GATE + "rust }}"), (GATE + "native_graph }}", GATE + "full }}"),
+                         ("      - uses: ./.github/actions/native-graph-proof\n", ""),
+                         ("    runs-on: windows-latest\n", "    runs-on: ubuntu-latest\n")):
+            with self.subTest(workflow=old):
+                self.assertIn(old, WORKFLOW)
+                with self.assertRaises(AssertionError):
+                    check_moved_jobs(WORKFLOW.replace(old, new, 1), ACTIONS)
+        for action, text in ACTIONS.items():
+            for old, new in (("!cancelled()", "success()"), (" && steps.prepare_sources.outcome != 'failure'", ""),
+                             ("      shell: bash\n      run: bash", "      run: bash"),
+                             ("      id: prepare_sources\n", "")):
+                if old not in text:
+                    continue
+                with self.subTest(action=action, mutation=old):
+                    changed = text.replace(old, new) if "shell" in old else text.replace(old, new, 1)
+                    with self.assertRaises(AssertionError):
+                        check_moved_jobs(WORKFLOW, {**ACTIONS, action: changed})
+
+
 if __name__ == "__main__":
     unittest.main()

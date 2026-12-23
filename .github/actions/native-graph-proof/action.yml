@@ -1,0 +1,55 @@
+# Locked native graph proof and its receipt; the caller job checks out first.
+name: Native graph proof
+inputs:
+  selection:
+    description: Validated CI domain flags
+    required: true
+  system:
+    description: Runner label that keeps artifact names unique
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+      id: python
+      with:
+        python-version: "3.11"
+    - name: Install Rust 1.99.1
+      id: toolchain
+      if: fromJSON(inputs.selection).prepare || fromJSON(inputs.selection).ci_policy
+      shell: bash
+      run: rustup toolchain install 1.99.1 --profile minimal --component rustfmt,clippy
+    - uses: ./.github/actions/prepare-sources
+      id: prepare_sources
+      if: fromJSON(inputs.selection).prepare && !cancelled() && steps.python.outcome == 'success' && steps.toolchain.outcome != 'failure'
+      with:
+        selection: ${{ inputs.selection }}
+    - name: Preserve source preparation diagnostics
+      if: always() && steps.prepare_sources.outcome != 'skipped' && steps.prepare_sources.outcome != ''
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: source-preparation-native-graph-${{ inputs.system }}
+        path: target/native-graph-preparation-logs/
+        if-no-files-found: error
+    - name: Verify locked native graph candidate
+      if: fromJSON(inputs.selection).native_graph && !cancelled() && steps.python.outcome == 'success' && steps.toolchain.outcome != 'failure' && steps.prepare_sources.outcome != 'failure'
+      shell: ${{ runner.os == 'Windows' && 'pwsh' || 'bash' }}
+      run: python -I .github/probes/native-graph/fixture/verify_once.py
+    - name: Preserve native graph verification receipt
+      if: always() && fromJSON(inputs.selection).native_graph
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: native-graph-verification-${{ inputs.system }}
+        path: |
+          target/native-graph/
+          target/native-graph-evidence/evidence.json
+          target/native-graph-evidence/commands/
+          target/native-graph-evidence/*-consumer/Cargo.toml
+          target/native-graph-evidence/*-consumer/Cargo.lock
+          target/native-graph-evidence/*-consumer/compiler-capture/
+          target/native-graph-evidence/compiler-wrapper/wrapper.rs
+          target/native-graph-consumer/Cargo.toml
+          target/native-graph-consumer/Cargo.lock
+          target/native-graph-future-dev/Cargo.toml
+          target/native-graph-future-dev/Cargo.lock
+        if-no-files-found: error

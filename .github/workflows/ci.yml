@@ -107,6 +107,41 @@ jobs:
           name: native-graph-preparation-diagnostics
           path: target/native-graph-preparation-logs/
           if-no-files-found: error
+  lifecycle:
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.native_graph_resolve) && fromJSON(needs.plan.outputs.selection).full }}
+    needs: plan
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      RUSTUP_TOOLCHAIN: "1.99.1"
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/lifecycle-diagnostics
+        with:
+          selection: ${{ needs.plan.outputs.selection }}
+  native_graph:
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.native_graph_resolve) && fromJSON(needs.plan.outputs.selection).native_graph }}
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    env:
+      RUSTUP_TOOLCHAIN: "1.99.1"
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/native-graph-proof
+        with:
+          selection: ${{ needs.plan.outputs.selection }}
+          system: ${{ matrix.os }}
   checks:
     if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.native_graph_resolve) }}
     needs: plan
@@ -549,20 +584,6 @@ jobs:
           PY
           log="$RUNNER_TEMP/shaar-native-retention.log"
           bash .github/scripts/p2p/discovery/owned_dns/cargo.sh tests::native_retention:: native-retention "$log" noq_proto target/native-retention/noq-proto-1.3.0/src/lib.rs target/native-retention/noq-proto-1.3.0/target normal --locked --manifest-path target/native-retention/noq-proto-1.3.0/Cargo.toml --lib
-      - name: Diagnose native-after-signaling path lifecycle (Windows only)
-        if: matrix.os == 'windows-latest' && fromJSON(needs.plan.outputs.selection).full && !cancelled() && steps.python.outcome == 'success' && steps.toolchain.outcome != 'failure' && steps.prepare_sources.outcome != 'failure'
-        shell: bash
-        run: bash .github/probes/iroh-paths/ci/windows_native_lifecycle.sh
-      - name: Diagnose unreachable native lifecycle under SDK parallelism (Windows only)
-        if: matrix.os == 'windows-latest' && fromJSON(needs.plan.outputs.selection).full && !cancelled() && steps.python.outcome == 'success' && steps.toolchain.outcome != 'failure' && steps.prepare_sources.outcome != 'failure'
-        shell: bash
-        run: |
-          set -euo pipefail
-          for trial in {1..3}; do
-            printf 'Parallel SDK lifecycle trial %s/3\n' "$trial"
-            log="$RUNNER_TEMP/shaar-sdk-lifecycle-$trial.log"; cargo test -p shaar --lib --locked -- --color never >"$log" 2>&1 || { grep -a -E -A15 '^(---- |thread .* panicked|error)' "$log" | head -n 200 || true; tail -n 40 "$log"; exit 1; }
-            python -I -X utf8 .github/scripts/scan_identity_output.py "$log"
-          done
       - name: cargo test
         if: fromJSON(needs.plan.outputs.selection).full && !cancelled() && steps.python.outcome == 'success' && steps.toolchain.outcome != 'failure' && steps.prepare_sources.outcome != 'failure'
         shell: bash
@@ -576,27 +597,6 @@ jobs:
           cat "$log"
           if [[ "$status" -ne 0 ]]; then exit "$status"; fi
           python -I .github/ci/run.py process-feedback
-      - name: Verify locked native graph candidate
-        if: fromJSON(needs.plan.outputs.selection).native_graph && !cancelled() && steps.python.outcome == 'success' && steps.toolchain.outcome != 'failure' && steps.prepare_sources.outcome != 'failure'
-        run: python -I .github/probes/native-graph/fixture/verify_once.py
-      - name: Preserve native graph verification receipt
-        if: always() && fromJSON(needs.plan.outputs.selection).native_graph
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: native-graph-verification-${{ matrix.os }}
-          path: |
-            target/native-graph/
-            target/native-graph-evidence/evidence.json
-            target/native-graph-evidence/commands/
-            target/native-graph-evidence/*-consumer/Cargo.toml
-            target/native-graph-evidence/*-consumer/Cargo.lock
-            target/native-graph-evidence/*-consumer/compiler-capture/
-            target/native-graph-evidence/compiler-wrapper/wrapper.rs
-            target/native-graph-consumer/Cargo.toml
-            target/native-graph-consumer/Cargo.lock
-            target/native-graph-future-dev/Cargo.toml
-            target/native-graph-future-dev/Cargo.lock
-          if-no-files-found: error
       - name: Targeted project test cases
         if: fromJSON(needs.plan.outputs.selection).product && !fromJSON(needs.plan.outputs.selection).full && !cancelled() && steps.python.outcome == 'success' && steps.toolchain.outcome != 'failure' && steps.prepare_sources.outcome != 'failure'
         shell: bash

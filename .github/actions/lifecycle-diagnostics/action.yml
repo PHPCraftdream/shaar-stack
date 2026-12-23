@@ -1,0 +1,44 @@
+# Windows-only lifecycle diagnostics of a full run; the caller job checks out first.
+name: Lifecycle diagnostics
+inputs:
+  selection:
+    description: Validated CI domain flags
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+      id: python
+      with:
+        python-version: "3.11"
+    - name: Install Rust 1.99.1
+      id: toolchain
+      if: fromJSON(inputs.selection).prepare || fromJSON(inputs.selection).ci_policy
+      shell: bash
+      run: rustup toolchain install 1.99.1 --profile minimal --component rustfmt,clippy
+    - uses: ./.github/actions/prepare-sources
+      id: prepare_sources
+      if: fromJSON(inputs.selection).prepare && !cancelled() && steps.python.outcome == 'success' && steps.toolchain.outcome != 'failure'
+      with:
+        selection: ${{ inputs.selection }}
+    - name: Preserve source preparation diagnostics
+      if: always() && steps.prepare_sources.outcome != 'skipped' && steps.prepare_sources.outcome != ''
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: source-preparation-lifecycle-windows-latest
+        path: target/native-graph-preparation-logs/
+        if-no-files-found: error
+    - name: Diagnose native-after-signaling path lifecycle (Windows only)
+      if: runner.os == 'Windows' && fromJSON(inputs.selection).full && !cancelled() && steps.python.outcome == 'success' && steps.toolchain.outcome != 'failure' && steps.prepare_sources.outcome != 'failure'
+      shell: bash
+      run: bash .github/probes/iroh-paths/ci/windows_native_lifecycle.sh
+    - name: Diagnose unreachable native lifecycle under SDK parallelism (Windows only)
+      if: runner.os == 'Windows' && fromJSON(inputs.selection).full && !cancelled() && steps.python.outcome == 'success' && steps.toolchain.outcome != 'failure' && steps.prepare_sources.outcome != 'failure'
+      shell: bash
+      run: |
+        set -euo pipefail
+        for trial in {1..3}; do
+          printf 'Parallel SDK lifecycle trial %s/3\n' "$trial"
+          log="$RUNNER_TEMP/shaar-sdk-lifecycle-$trial.log"; cargo test -p shaar --lib --locked -- --color never >"$log" 2>&1 || { grep -a -E -A15 '^(---- |thread .* panicked|error)' "$log" | head -n 200 || true; tail -n 40 "$log"; exit 1; }
+          python -I -X utf8 .github/scripts/scan_identity_output.py "$log"
+        done
