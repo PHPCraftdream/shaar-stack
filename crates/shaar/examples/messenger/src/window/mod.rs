@@ -2,8 +2,8 @@
 //! [`Runtime`](crate::runtime::Runtime). Only `shell` touches the window libraries and it is
 //! built for Windows only; the rules it applies are here and are tested without a window.
 //!
-//! Nothing is kept on disk yet: the page has no way to ask for the password of the store, so
-//! addresses, keys and history are in memory and are gone when the window closes.
+//! The runtime starts only after `unlock` has opened the encrypted store: addresses, keys,
+//! contacts and history are kept in the state folder.
 
 pub mod assets;
 pub mod guard;
@@ -12,6 +12,7 @@ pub mod pump;
 mod shell;
 #[cfg(test)]
 mod tests;
+pub mod unlock;
 
 #[cfg(windows)]
 pub use shell::run;
@@ -27,10 +28,17 @@ use crate::runtime::data::{Clock, PicturePicker};
 /// Where the web view keeps its profile: under `local`, the local application data folder of
 /// the user. `None` when that is not an absolute path, so that no profile is made elsewhere.
 pub fn web_profile(local: Option<OsString>) -> Option<PathBuf> {
+    own_folder(local, "messenger-web")
+}
+
+/// Where the store keeps its files: under `local`, with the rule of [`web_profile`].
+pub fn state_folder(local: Option<OsString>) -> Option<PathBuf> {
+    own_folder(local, "messenger-state")
+}
+
+fn own_folder(local: Option<OsString>, name: &str) -> Option<PathBuf> {
     let local = PathBuf::from(local?);
-    local
-        .is_absolute()
-        .then(|| local.join("shaar").join("messenger-web"))
+    local.is_absolute().then(|| local.join("shaar").join(name))
 }
 
 /// The wall clock of the machine.

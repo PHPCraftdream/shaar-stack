@@ -16,7 +16,14 @@ Labels: **Verified** = exercised by tests that ran in GitHub CI; **Source** = re
 
 **Unverified**: the window is written and has not been built or run. It exists only for Windows and needs the Microsoft Edge WebView2 runtime; on other systems the binary says so and exits.
 
-`cargo run -p shaar-messenger` opens it. The page is embedded in the binary and served by a custom protocol under a strict content policy. Present limits: the messenger keeps nothing on disk, so addresses, keys, contacts and messages are lost when the window closes (the web view alone keeps its profile folder in `%LOCALAPPDATA%\shaar\messenger-web`); no key rotation in the window; a share code is imported from a PNG picture through the Windows open-file dialog, or pasted as text (the picture of a code cannot be saved to a file from the window); a contact is reached by its key over a direct path only.
+`cargo run -p shaar-messenger` opens it. The page is embedded in the binary and served by a custom protocol under a strict content policy. Addresses, keys, contacts and message history are kept encrypted in `%LOCALAPPDATA%\shaar\messenger-state` (the web view keeps its profile folder in `%LOCALAPPDATA%\shaar\messenger-web`).
+
+- The first start asks for a password. Starting without one is a separate choice with a warning: anyone who copies the folder then reads it.
+- A lost password cannot be recovered. "I forgot the password" asks you to type `START OVER`, renames the state folder to `messenger-state.aside-<time>-<n>` beside it and begins an empty one; nothing is deleted.
+- A damaged journal or vault is refused and left as it is; the screen then offers the same start over. One instance uses the folder at a time.
+- Each wrong password delays the answer longer, up to 30 seconds. The password crosses the web view, whose copies of it cannot be wiped.
+
+Present limits: the window cannot change the password; no key rotation in the window; a share code is imported from a PNG picture through the Windows open-file dialog, or pasted as text (the picture of a code cannot be saved to a file from the window); a contact is reached by its key over a direct path only.
 
 ## Choose a shape
 

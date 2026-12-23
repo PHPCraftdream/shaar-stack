@@ -50,6 +50,7 @@ const ASSETS: &[(&str, &str, &[u8])] = &[
     asset!("scripts/strings/he.js", SCRIPT),
     asset!("scripts/strings/index.js", SCRIPT),
     asset!("scripts/strings/ru.js", SCRIPT),
+    asset!("scripts/unlock.js", SCRIPT),
     asset!("styles/base.css", CSS),
     asset!("styles/components.css", CSS),
     asset!("styles/layout.css", CSS),

@@ -2,15 +2,20 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
+use shaar::identity::KeyCost;
 use tokio::sync::{mpsc, oneshot, watch};
+use zeroize::Zeroizing;
 
 use super::assets::{CONTENT_SECURITY_POLICY, HEADERS, respond};
-use super::guard::{START_URL, accepts_message, is_page};
+use super::guard::{MAX_VAULT_BYTES, START_URL, accepts_message, accepts_vault_message, is_page};
 use super::pump::{Ended, RuntimeThread, SHUTDOWN_BOUND, pump};
-use super::{NoPicker, SystemClock, picked, web_profile};
+use super::unlock::{
+    self, Gate, MAX_DELAY, Parts, Problem, RESET_WORD, Reply as VaultReply, Screen, Step,
+};
+use super::{NoPicker, SystemClock, picked, state_folder, web_profile};
 use crate::bridge::MAX_MESSAGE_BYTES;
 use crate::runtime::data::{
     Journal, MemoryJournal, MemoryKeys, Record, Revision, Saved, StoreError,
@@ -340,4 +345,256 @@ fn a_device_or_a_pipe_is_refused_before_it_is_opened() {
             "{name}"
         );
     }
+}
+
+/// The lowest cost the bounds allow.
+const CHEAP: KeyCost = KeyCost {
+    memory_kib: 8,
+    passes: 1,
+    lanes: 1,
+};
+const UNLOCK: &str = "vault:unlock\nright";
+
+/// A folder of its own, removed on drop; `state` in it does not exist yet.
+struct Folder(PathBuf);
+
+impl Folder {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
+        let name = format!("shaar-gate-{}-{number}", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        fs::create_dir(&path).expect("a new folder");
+        Self(path)
+    }
+
+    fn gate(&self) -> Gate {
+        Gate::new(self.0.join("state"), CHEAP)
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        self.0.join("state").join(name)
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Lets the store go: the journal thread is waited for.
+fn close(parts: Parts) {
+    let Parts { keys, journal, net } = parts;
+    drop((keys, net));
+    journal.close().expect("closed");
+}
+
+fn shows(step: &Step, screen: Screen, problem: Option<Problem>) {
+    assert_eq!(step.reply, VaultReply { screen, problem });
+    assert_eq!(step.parts.is_some(), screen == Screen::Opened);
+}
+
+/// A store behind the password `right`, closed again.
+fn protected() -> Folder {
+    let folder = Folder::new();
+    let step = folder.gate().handle("vault:create\nright");
+    close(step.parts.expect("opened"));
+    folder
+}
+
+#[test]
+fn a_new_store_is_made_behind_its_password_and_opens_again() {
+    let folder = Folder::new();
+    let mut gate = folder.gate();
+    shows(&gate.handle(unlock::STATUS), Screen::Create, None);
+    let empty = gate.handle("vault:create\n");
+    shows(&empty, Screen::Create, Some(Problem::Empty));
+    let step = gate.handle("vault:create\nright");
+    shows(&step, Screen::Opened, None);
+    close(step.parts.expect("opened"));
+
+    let mut gate = folder.gate();
+    shows(&gate.handle(unlock::STATUS), Screen::Unlock, None);
+    let empty = gate.handle("vault:unlock\n");
+    shows(&empty, Screen::Unlock, Some(Problem::Empty));
+    let step = gate.handle(UNLOCK);
+    shows(&step, Screen::Opened, None);
+    close(step.parts.expect("opened"));
+}
+
+#[test]
+fn a_store_without_a_password_opens_at_once() {
+    let folder = Folder::new();
+    let step = folder.gate().handle("vault:create_open");
+    close(step.parts.expect("opened"));
+    let step = folder.gate().handle(unlock::STATUS);
+    shows(&step, Screen::Opened, None);
+    close(step.parts.expect("opened"));
+}
+
+#[test]
+fn each_wrong_password_waits_longer_up_to_a_bound() {
+    let folder = protected();
+    let mut gate = folder.gate();
+    for seconds in [1, 2, 4, 8, 16, 30, 30] {
+        let step = gate.handle("vault:unlock\nwrong");
+        shows(&step, Screen::Unlock, Some(Problem::Wrong));
+        assert_eq!(step.delay, Duration::from_secs(seconds));
+    }
+    assert_eq!(MAX_DELAY, Duration::from_secs(30));
+}
+
+#[test]
+fn a_second_holder_is_refused_and_moves_nothing() {
+    let folder = protected();
+    let parts = folder.gate().handle(UNLOCK).parts.expect("opened");
+    let mut second = folder.gate();
+    let step = second.handle(UNLOCK);
+    shows(&step, Screen::Unlock, Some(Problem::InUse));
+    let step = second.handle(&format!("vault:reset\n{RESET_WORD}"));
+    shows(&step, Screen::Unlock, Some(Problem::InUse));
+    assert!(folder.file("vault").exists());
+    close(parts);
+}
+
+#[test]
+fn starting_over_sets_the_old_files_aside() {
+    let folder = protected();
+    let vault = fs::read(folder.file("vault")).expect("vault");
+    let mut gate = folder.gate();
+    let step = gate.handle("vault:reset\nstart over");
+    shows(&step, Screen::Unlock, Some(Problem::Unconfirmed));
+    assert_eq!(fs::read_dir(&folder.0).expect("folder").count(), 1);
+
+    let step = gate.handle(&format!("vault:reset\n{RESET_WORD}"));
+    shows(&step, Screen::Create, None);
+    assert!(!folder.file("vault").exists());
+    let aside: Vec<PathBuf> = fs::read_dir(&folder.0)
+        .expect("folder")
+        .map(|entry| entry.expect("entry").path())
+        .collect();
+    assert_eq!(aside.len(), 1);
+    assert_eq!(fs::read(aside[0].join("vault")).expect("kept"), vault);
+    // With no store there is nothing to set aside.
+    let step = gate.handle(&format!("vault:reset\n{RESET_WORD}"));
+    shows(&step, Screen::Create, None);
+}
+
+#[test]
+fn a_damaged_journal_is_refused_and_left_as_it_is() {
+    let folder = protected();
+    fs::write(folder.file("journal.a"), b"not a journal").expect("write");
+    fs::write(folder.file("journal.b"), b"").expect("write");
+    let step = folder.gate().handle(UNLOCK);
+    shows(&step, Screen::Unlock, Some(Problem::Damaged));
+    assert_eq!(
+        fs::read(folder.file("journal.a")).expect("read"),
+        b"not a journal"
+    );
+    assert_eq!(fs::read(folder.file("journal.b")).expect("read"), b"");
+}
+
+/// The damaged store is set aside only for the typed word, and its `file` is kept.
+fn given_up(folder: &Folder, file: &str) {
+    let kept = fs::read(folder.file(file)).expect("read");
+    let mut gate = folder.gate();
+    let step = gate.handle("vault:reset\nyes");
+    shows(&step, Screen::Stopped, Some(Problem::Unconfirmed));
+    assert!(folder.file(file).exists());
+
+    let step = gate.handle(&format!("vault:reset\n{RESET_WORD}"));
+    shows(&step, Screen::Create, None);
+    let aside = fs::read_dir(&folder.0)
+        .expect("folder")
+        .next()
+        .expect("set aside")
+        .expect("entry")
+        .path();
+    assert_ne!(aside, folder.0.join("state"));
+    assert_eq!(fs::read(aside.join(file)).expect("kept"), kept);
+}
+
+#[test]
+fn a_damaged_vault_stops_the_gate_and_can_be_set_aside() {
+    let folder = protected();
+    fs::write(folder.file("vault"), b"not a vault").expect("write");
+    let step = folder.gate().handle(unlock::STATUS);
+    shows(&step, Screen::Stopped, Some(Problem::Damaged));
+    given_up(&folder, "vault");
+}
+
+#[test]
+fn a_damaged_store_without_a_password_can_be_set_aside() {
+    let folder = Folder::new();
+    let step = folder.gate().handle("vault:create_open");
+    close(step.parts.expect("opened"));
+    // A healthy one is not given up: it just opens.
+    let step = folder.gate().handle(&format!("vault:reset\n{RESET_WORD}"));
+    shows(&step, Screen::Opened, None);
+    close(step.parts.expect("opened"));
+
+    fs::write(folder.file("journal.a"), b"not a journal").expect("write");
+    fs::write(folder.file("journal.b"), b"").expect("write");
+    let step = folder.gate().handle(unlock::STATUS);
+    shows(&step, Screen::Stopped, Some(Problem::Damaged));
+    given_up(&folder, "journal.a");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_wrong_password_is_answered_late_and_a_stop_ends_the_gate() {
+    let folder = protected();
+    let gate = folder.gate();
+    let (ask, mut asked) = mpsc::channel(1);
+    let (stop, mut stopped) = oneshot::channel();
+    let (replies, mut told) = mpsc::unbounded_channel();
+    let waiting = tokio::spawn(async move {
+        let send = move |reply| replies.send(reply).is_ok();
+        unlock::open(gate, &mut asked, &mut stopped, send)
+            .await
+            .is_some()
+    });
+    let began = tokio::time::Instant::now();
+    let wrong = Zeroizing::new("vault:unlock\nwrong".to_owned());
+    ask.send(wrong).await.expect("gate");
+    let reply = told.recv().await.expect("a reply");
+    assert_eq!(reply.problem, Some(Problem::Wrong));
+    assert!(began.elapsed() >= Duration::from_secs(1));
+    drop(stop);
+    assert!(!waiting.await.expect("gate"));
+}
+
+#[test]
+fn a_reply_is_a_script_of_fixed_words() {
+    let reply = VaultReply {
+        screen: Screen::Unlock,
+        problem: Some(Problem::InUse),
+    };
+    assert_eq!(
+        reply.script(),
+        r#"window.shaarVault&&window.shaarVault.receive({"screen":"unlock","error":"in_use"})"#
+    );
+    let opened = VaultReply::OPENED.script();
+    assert!(opened.contains(r#""screen":"open","error":"""#));
+}
+
+#[test]
+fn a_gate_message_is_bounded_and_comes_from_the_page() {
+    assert!(accepts_vault_message(START_URL, UNLOCK));
+    assert!(!accepts_vault_message("https://example.org/", UNLOCK));
+    assert!(!accepts_vault_message(START_URL, PAGE_READY));
+    let mut longest = format!("{:x<MAX_VAULT_BYTES$}", unlock::PREFIX);
+    assert!(accepts_vault_message(START_URL, &longest));
+    longest.push('x');
+    assert!(!accepts_vault_message(START_URL, &longest));
+}
+
+#[test]
+fn the_state_folder_is_beside_the_web_profile_or_nowhere() {
+    let local = std::env::temp_dir().into_os_string();
+    let state = state_folder(Some(local.clone())).expect("a folder");
+    let profile = web_profile(Some(local)).expect("a profile");
+    assert_eq!(state.parent(), profile.parent());
+    assert_ne!(state, profile);
+    assert_eq!(state_folder(Some("relative".into())), None);
 }

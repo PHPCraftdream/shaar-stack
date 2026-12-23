@@ -1,7 +1,9 @@
 //! The window itself: `tao` for the window and its event loop, `wry` for the system web view.
 
 use std::borrow::Cow;
+use std::sync::{Arc, OnceLock};
 
+use shaar::identity::DEFAULT_KEY_COST;
 use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
@@ -12,19 +14,24 @@ use tokio::sync::{mpsc, oneshot};
 use wry::http::header::{CONTENT_TYPE, HeaderName, HeaderValue};
 use wry::http::{Request, Response, StatusCode};
 use wry::{NewWindowResponse, WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows};
+use zeroize::Zeroizing;
 
 use super::assets::{self, Reply};
 use super::guard::{self, SCHEME, START_URL};
 use super::pump::{RuntimeThread, pump, shut_down};
-use super::{DialogPicker, SystemClock, web_profile};
-use crate::runtime::data::{MemoryJournal, MemoryKeys};
-use crate::runtime::net::SdkNet;
+use super::unlock::{self, Gate, Parts, Reply as VaultReply};
+use super::{DialogPicker, SystemClock, state_folder, web_profile};
 use crate::runtime::{CommandSender, Pictures, Runtime};
+
+/// Set once, when the store is open and the runtime runs.
+type Opened = Arc<OnceLock<(CommandSender, Pictures)>>;
 
 /// What the runtime thread tells the event loop.
 enum Signal {
     /// One event text, escaped for a script context.
     Deliver(String),
+    /// One script of the password gate; it takes no part in the pacing of events.
+    Vault(String),
     /// The runtime thread has ended.
     Ended,
 }
@@ -44,6 +51,8 @@ pub fn run() -> Result<(), &'static str> {
     // Without it WebView2 would make its profile beside the executable.
     let profile = web_profile(std::env::var_os("LOCALAPPDATA"))
         .ok_or("no local application data folder: set LOCALAPPDATA")?;
+    let state = state_folder(std::env::var_os("LOCALAPPDATA"))
+        .ok_or("no local application data folder: set LOCALAPPDATA")?;
     let mut events = EventLoopBuilder::<Signal>::with_user_event().build();
     let window = WindowBuilder::new()
         .with_title("Shaar Messenger")
@@ -54,23 +63,31 @@ pub fn run() -> Result<(), &'static str> {
 
     // One event is in flight at a time, so one place is enough.
     let (done, delivered) = mpsc::channel(1);
-    let (ready, started) = std::sync::mpsc::sync_channel(1);
+    // The page waits for each answer of the gate, so one place is enough.
+    let (ask, asked) = mpsc::channel(1);
+    let opened = Opened::default();
+    let gate = Gate::new(state, DEFAULT_KEY_COST);
     let proxy = events.create_proxy();
+    let echo = events.create_proxy();
+    let shared = Arc::clone(&opened);
     // Declared before the web view: the view goes first, then the runtime is waited for.
     let picker = DialogPicker {
         owner: window.hwnd(),
     };
-    let runtime = RuntimeThread::spawn(move |stop| serve(picker, proxy, ready, delivered, stop))
-        .map_err(|_| "the runtime thread could not be started")?;
-    let (commands, pictures) = started.recv().map_err(|_| "the runtime did not start")?;
+    let runtime =
+        RuntimeThread::spawn(move |stop| serve(picker, proxy, gate, &shared, asked, delivered, stop))
+            .map_err(|_| "the runtime thread could not be started")?;
+    let pictured = Arc::clone(&opened);
 
     // Outlives the web view.
     let mut context = WebContext::new(Some(profile));
     let view = WebViewBuilder::new_with_web_context(&mut context)
         .with_custom_protocol(SCHEME.to_owned(), move |_, request| {
-            answer(&request, &pictures)
+            answer(&request, &pictured)
         })
-        .with_ipc_handler(move |request: Request<String>| receive(request, &commands))
+        .with_ipc_handler(move |request: Request<String>| {
+            receive(request, &opened, &ask, &echo);
+        })
         .with_navigation_handler(|url| guard::is_page(&url))
         .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
         .with_devtools(cfg!(debug_assertions))
@@ -101,6 +118,13 @@ pub fn run() -> Result<(), &'static str> {
                     *flow = ControlFlow::Exit;
                 }
             }
+            Event::UserEvent(Signal::Vault(script)) => {
+                if view.evaluate_script(&script).is_err() {
+                    failure = Some("the web view stopped working");
+                    window.set_visible(false);
+                    *flow = ControlFlow::Exit;
+                }
+            }
             Event::UserEvent(Signal::Ended) => {
                 failure = Some("the runtime ended unexpectedly");
                 *flow = ControlFlow::Exit;
@@ -117,9 +141,11 @@ pub fn run() -> Result<(), &'static str> {
 fn serve(
     picker: DialogPicker,
     proxy: EventLoopProxy<Signal>,
-    ready: std::sync::mpsc::SyncSender<(CommandSender, Pictures)>,
+    gate: Gate,
+    opened: &Opened,
+    mut asked: mpsc::Receiver<Zeroizing<String>>,
     delivered: mpsc::Receiver<()>,
-    stop: oneshot::Receiver<()>,
+    mut stop: oneshot::Receiver<()>,
 ) {
     let _ended = EndNotice(proxy.clone());
     let Ok(tokio) = tokio::runtime::Builder::new_current_thread()
@@ -129,17 +155,16 @@ fn serve(
         return;
     };
     tokio.block_on(async move {
-        let runtime = Runtime::start(
-            SdkNet::public(),
-            MemoryKeys::default(),
-            MemoryJournal::default(),
-            picker,
-            SystemClock,
-        );
-        if ready
-            .send((runtime.commands(), runtime.pictures()))
-            .is_err()
-        {
+        let tell = |reply: VaultReply| proxy.send_event(Signal::Vault(reply.script())).is_ok();
+        let Some(parts) = unlock::open(gate, &mut asked, &mut stop, tell).await else {
+            return;
+        };
+        drop(asked);
+        let Parts { keys, journal, net } = parts;
+        let runtime = Runtime::start(net, keys, journal, picker, SystemClock);
+        // Set here alone, so never refused.
+        let _ = opened.set((runtime.commands(), runtime.pictures()));
+        if !tell(VaultReply::OPENED) {
             shut_down(runtime).await;
             return;
         }
@@ -161,24 +186,47 @@ fn deliver(view: &WebView, text: &str, done: &mpsc::Sender<()>) -> bool {
     .is_ok()
 }
 
-fn receive(request: Request<String>, commands: &CommandSender) {
+fn receive(
+    request: Request<String>,
+    opened: &Opened,
+    ask: &mpsc::Sender<Zeroizing<String>>,
+    proxy: &EventLoopProxy<Signal>,
+) {
     let source = request.uri().to_string();
-    let text = request.into_body();
-    // Neither message names the text: it is the user's.
-    if !guard::accepts_message(&source, &text) {
-        eprintln!("shaar-messenger: a message of the web view was refused");
-    } else if commands.submit(text).is_err() {
-        eprintln!("shaar-messenger: a command was dropped, the runtime takes no more");
+    // May hold the password: wiped on drop. No message here names it.
+    let text = Zeroizing::new(request.into_body());
+    let open = opened.get();
+    if text.starts_with(unlock::PREFIX) {
+        if !guard::accepts_vault_message(&source, &text) {
+            eprintln!("shaar-messenger: a message of the web view was refused");
+        } else if open.is_none() {
+            if ask.try_send(text).is_err() {
+                eprintln!("shaar-messenger: a request to open the store was dropped");
+            }
+        } else if text.as_str() == unlock::STATUS {
+            // A reloaded page asks again. Refused only when the loop is gone.
+            let _ = proxy.send_event(Signal::Vault(VaultReply::OPENED.script()));
+        }
+        return;
+    }
+    match open {
+        Some((commands, _)) if guard::accepts_message(&source, &text) => {
+            // A command holds no password: the runtime takes its own copy.
+            if commands.submit(text.as_str().to_owned()).is_err() {
+                eprintln!("shaar-messenger: a command was dropped, the runtime takes no more");
+            }
+        }
+        _ => eprintln!("shaar-messenger: a message of the web view was refused"),
     }
 }
 
-fn answer(request: &Request<Vec<u8>>, pictures: &Pictures) -> Response<Cow<'static, [u8]>> {
+fn answer(request: &Request<Vec<u8>>, opened: &Opened) -> Response<Cow<'static, [u8]>> {
     let Reply {
         status,
         content_type,
         body,
     } = assets::respond(request.method().as_str(), request.uri().path(), |path| {
-        pictures.png(path)
+        opened.get().and_then(|(_, pictures)| pictures.png(path))
     });
     let mut response = Response::new(body);
     *response.status_mut() =
