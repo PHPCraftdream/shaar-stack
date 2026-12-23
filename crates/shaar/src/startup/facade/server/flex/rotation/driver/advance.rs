@@ -171,12 +171,13 @@ impl Rotator {
             return Err(GroupFailure::WrongKey);
         }
         for &contact in &wanted.admit {
-            server
+            // The statuses were read before this: a key removed since must stay out.
+            let admitted = server
                 .control
-                .allow_key(contact)
+                .allow_unremoved_key(contact)
                 .map_err(GroupFailure::Access)?;
             // Admitting a key that the program refused does not reopen it.
-            if !table.contains(&contact) {
+            if !admitted || !table.contains(&contact) {
                 return Err(GroupFailure::Refused);
             }
         }

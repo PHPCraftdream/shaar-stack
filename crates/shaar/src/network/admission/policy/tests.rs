@@ -92,6 +92,28 @@ fn remove_is_idempotent_and_capacity_refuses_a_new_key() {
 }
 
 #[test]
+fn a_removed_key_stays_out_of_an_admission_the_program_did_not_call_for() {
+    let (a, b, c) = (key(1), key(2), key(3));
+    let table = Allowlist::new(&[a]).expect("list builds");
+    table.remove(a, false).expect("removed");
+    assert_eq!(table.allow_unless_removed(a), Ok(false));
+    assert!(!table.contains(&a));
+    assert_eq!(table.allow_unless_removed(b), Ok(true), "never removed");
+    assert_eq!(table.allow(a), Ok(()), "the program calls for it");
+    assert_eq!(table.allow_unless_removed(a), Ok(true));
+    table.remove(c, false).expect("an absent key");
+    assert_eq!(table.allow_unless_removed(c), Ok(false));
+    // A table of two keys keeps the two latest removals.
+    let small = Allowlist::live(&[], 2, key(9), None).expect("list builds");
+    for gone in [a, b, a, c] {
+        small.remove(gone, false).expect("removed");
+    }
+    assert_eq!(small.allow_unless_removed(a), Ok(false));
+    assert_eq!(small.allow_unless_removed(c), Ok(false));
+    assert_eq!(small.allow_unless_removed(b), Ok(true), "the oldest went");
+}
+
+#[test]
 fn set_access_on_an_absent_key_is_typed() {
     let table = Allowlist::new(&[key(1)]).expect("list builds");
     assert_eq!(

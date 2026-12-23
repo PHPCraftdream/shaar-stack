@@ -446,7 +446,7 @@ impl<E: Env> Owner<E> {
             .copied()
             .filter(|&key| !self.model.is_cut(source, key))
             .collect();
-        self.shut_out(source, &lifted);
+        self.shut_everywhere(source, &lifted);
     }
 
     /// The journal's attach left the keys it records as cut out of the start of the host of

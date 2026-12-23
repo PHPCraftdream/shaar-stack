@@ -10,7 +10,7 @@ use super::super::{GroupFailure, RotationStage, RotatorError};
 use super::*;
 use crate::startup::resources::maintain::MaintenanceCommand;
 use crate::startup::resources::{PublicationControl, PublicationControlError};
-use crate::{ControlError, PublicationFailure, ServingState};
+use crate::{ControlError, PublicationFailure, ServingState, SessionClose};
 
 const WINDOW: Duration = Duration::from_secs(600);
 
@@ -276,6 +276,37 @@ async fn a_pause_after_the_hosts_answer_is_not_undone_by_the_gate() {
     assert_eq!(target.control.state(), ServingState::Paused);
     assert!(!target.cell.admission_open());
     assert_eq!(bench.source.offer_to(A), None);
+    rotator.close().await;
+}
+
+#[tokio::test]
+async fn a_contact_removed_while_an_advance_runs_is_not_admitted_again() {
+    let bench = Bench::new();
+    let target = Fake::new(T0, &[]);
+    bench.script.answer(0, target.server());
+    let rotator = bench.open().await;
+    let id = rotator.begin(fresh(&[A]), WINDOW).await.expect("begun");
+    let (entered, mut calls) = mpsc::unbounded_channel();
+    let release = Arc::new(Semaphore::new(0));
+    *bench.script.held.lock().expect("held") = Some((entered, Arc::clone(&release)));
+
+    let (done, ()) = tokio::join!(rotator.advance(id), async {
+        calls.recv().await.expect("the host is asked");
+        // The advance has read the contact as planned and not admitted it yet.
+        let removed = target.control.remove_key(key(A), SessionClose::CloseLive);
+        removed.expect("removed");
+        release.add_permits(1);
+    });
+    assert_eq!(done, Err(RotatorError::Targets));
+    let failure = status(&rotator, id).groups[0].failure;
+    assert_eq!(failure, Some(GroupFailure::Refused));
+    assert!(!target.table.contains(&key(A)));
+    assert_eq!(bench.source.offer_to(A), None);
+
+    // The program's own call admits the contact again.
+    target.control.allow_key(key(A)).expect("allowed");
+    assert_eq!(rotator.advance(id).await, Ok(()));
+    assert!(target.table.contains(&key(A)));
     rotator.close().await;
 }
 

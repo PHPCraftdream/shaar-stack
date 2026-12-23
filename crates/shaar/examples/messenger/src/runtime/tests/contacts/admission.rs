@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering::SeqCst;
 use shaar::identity::Identity;
 use shaar::{PeerKey, ServingState};
 
-use super::super::scripted::ScriptNet;
+use super::super::scripted::{Call, ScriptNet};
 use super::super::{App, TestJournal, TestKeys};
 use super::{
     HOME, Stage, accept, add, app_on, app_with, block, decoded, host_of, listed, page_address,
@@ -345,4 +345,33 @@ async fn an_accept_and_a_block_reach_their_own_address_only() {
     app.ask(accept(1, 1)).await;
     app.ask(block(2, 2)).await;
     assert_eq!(admitted(), (one, Vec::new()));
+}
+
+/// Without it a change of keys that still runs would admit the contact on another address.
+#[tokio::test(start_paused = true)]
+async fn a_block_and_a_removal_reach_every_host_that_does_not_admit_the_contact() {
+    let net = ScriptNet::default();
+    let (mut app, own) = serving(&net, 2, |model| {
+        put(model, 1, peer(1), TrustState::Accepted);
+        put(model, 2, peer(2), TrustState::Accepted);
+        put(model, 3, peer(3), TrustState::Accepted);
+    })
+    .await;
+    // The third key is a contact of the other address too: that one keeps it.
+    app.ask(add(2, peer(3), "Cat")).await;
+    app.ask(accept(2, 4)).await;
+    app.ask(block(1, 1)).await;
+    app.ask(remove(1, 2)).await;
+    app.ask(block(1, 3)).await;
+    let (home, other) = (PeerKey::of(&own[0]), PeerKey::of(&own[1]));
+    let calls = net.calls();
+    let removed = |host, key| calls.contains(&Call::Remove { host, key });
+    for gone in [peer(1), peer(2)] {
+        assert!(removed(home, gone) && removed(other, gone));
+    }
+    assert!(removed(home, peer(3)));
+    assert!(
+        !removed(other, peer(3)),
+        "admitted there by its own contact"
+    );
 }

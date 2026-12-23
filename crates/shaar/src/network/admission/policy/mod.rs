@@ -74,6 +74,9 @@ pub(in crate::network) struct Table {
     /// The rank of the next added entry.
     next_rank: u64,
     capacity: usize,
+    /// The keys that a removal took out and no `allow` brought back, oldest first and at
+    /// most `capacity`.
+    removed: Vec<PeerKey>,
     pub(in crate::network) own: Option<PeerKey>,
     reserved: Option<PeerId>,
     pub(in crate::network) rotations: Rotations,
@@ -152,6 +155,7 @@ impl Default for Allowlist {
                 entries: Vec::new(),
                 next_rank: 0,
                 capacity: MAX_KEYS,
+                removed: Vec::new(),
                 own: None,
                 reserved: None,
                 rotations: Rotations::default(),
@@ -209,6 +213,7 @@ impl Allowlist {
                 next_rank: entries.len() as u64,
                 entries,
                 capacity,
+                removed: Vec::new(),
                 own,
                 reserved,
                 rotations: Rotations::default(),
@@ -276,33 +281,38 @@ impl Allowlist {
     /// key and the pinned relay peer are refused; a full table is
     /// [`AccessError::Full`] with the limit.
     pub(crate) fn allow(&self, key: PeerKey) -> Result<(), AccessError> {
+        self.insert(key, true).map(|_| ())
+    }
+
+    /// [`Self::allow`] for an admission that the program did not call for itself: a key that
+    /// [`Self::remove`] took out and no `allow` brought back stays out, and is `false`.
+    pub(crate) fn allow_unless_removed(&self, key: PeerKey) -> Result<bool, AccessError> {
+        self.insert(key, false)
+    }
+
+    fn insert(&self, key: PeerKey, asked: bool) -> Result<bool, AccessError> {
         let mut table = self
             .table
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard(&table, &key)?;
-        match table.entries.binary_search_by(|entry| entry.key.cmp(&key)) {
-            Ok(_) => Ok(()),
-            Err(at) => {
-                if table.entries.len() >= table.capacity {
-                    return Err(AccessError::Full {
-                        limit: table.capacity,
-                    });
-                }
-                let rank = table.next_rank;
-                table.next_rank += 1;
-                table.entries.insert(
-                    at,
-                    Entry {
-                        key,
-                        access: KeyAccess::Active,
-                        rank,
-                    },
-                );
-                table.changed();
-                Ok(())
-            }
+        if !asked && table.removed.contains(&key) {
+            return Ok(false);
         }
+        if let Err(at) = table.entries.binary_search_by(|entry| entry.key.cmp(&key)) {
+            if table.entries.len() >= table.capacity {
+                return Err(AccessError::Full {
+                    limit: table.capacity,
+                });
+            }
+            let rank = table.next_rank;
+            table.next_rank += 1;
+            let access = KeyAccess::Active;
+            table.entries.insert(at, Entry { key, access, rank });
+            table.changed();
+        }
+        table.removed.retain(|removed| *removed != key);
+        Ok(true)
     }
 
     /// Crate-private live mutation: removes `key` (Active or Refused) and its rotation state,
@@ -323,6 +333,11 @@ impl Allowlist {
                 table.changed();
             }
             table.rotations.remove(&key);
+            table.removed.retain(|removed| *removed != key);
+            if table.removed.len() >= table.capacity.max(1) {
+                table.removed.remove(0);
+            }
+            table.removed.push(key);
             if close_live {
                 let mut live = table.sessions.take_of(&key);
                 live.extend(table.dialed.take_of(&key));

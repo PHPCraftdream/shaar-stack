@@ -115,7 +115,7 @@ pub enum GroupFailure {
     WrongKey,
     /// The Server did not take a contact into its allow list.
     Access(AccessError),
-    /// The Server holds a contact as refused.
+    /// The Server holds a contact as refused, or the program removed it there.
     Refused,
     /// The publish gate failed: the Server could not be resumed or its record was
     /// not published. `State(Paused)`: a call of `pause` holds the Server.

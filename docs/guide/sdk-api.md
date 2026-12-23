@@ -817,7 +817,11 @@ and all three work while the Server is `Paused`:
   closes every live session of that key at once with the same access-denied
   close code and empty reason an unknown key gets; `SessionClose::KeepLive`
   leaves the live sessions running and only refuses new ones; a later call with
-  `CloseLive` for the same key still closes them.
+  `CloseLive` for the same key still closes them. A key rotation never brings a
+  removed key back by itself: a target that the program removed a contact from
+  fails its group with `GroupFailure::Refused` until `allow_key` or a
+  cancellation of that contact (each table keeps its latest removed keys, as
+  many as it holds keys).
 - `set_access(key, KeyAccess::Active | KeyAccess::Refused) -> Result<(), AccessError>`
   flips the state of a key the table holds (`UnknownKey` when absent).
   `KeyAccess::Refused` keeps the live sessions of the key running: the hard cut

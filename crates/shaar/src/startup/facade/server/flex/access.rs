@@ -100,6 +100,15 @@ impl ServerControl {
         self.cell.allowlist().allow(key).map_err(AccessError::from)
     }
 
+    /// [`Self::allow_key`] for the rotation driver, which admits from a record that it read
+    /// earlier: a key that [`Self::remove_key`] took out and no `allow_key` brought back
+    /// stays out, and is `false`.
+    pub(crate) fn allow_unremoved_key(&self, key: PeerKey) -> Result<bool, AccessError> {
+        self.open_table()?;
+        let table = self.cell.allowlist();
+        table.allow_unless_removed(key).map_err(AccessError::from)
+    }
+
     /// Removes `key` from the live table (Active or Refused), idempotently:
     /// removing an absent key returns `Ok`. Every path refuses the key for
     /// new sessions afterwards. [`SessionClose::CloseLive`] closes every live
@@ -113,7 +122,10 @@ impl ServerControl {
     /// `CloseLive` ends the transport: a handler that is still running sees its
     /// streams fail, but code of the application that touches no stream is not
     /// interrupted. A later [`Self::allow_key`] admits the key again, also for
-    /// a handshake that began before the removal. A relay-less Server drops the
+    /// a handshake that began before the removal. A key rotation never brings a
+    /// removed key back by itself: its group fails with `GroupFailure::Refused`
+    /// until the program allows the key or cancels the contact (a table keeps
+    /// the latest removed keys, as many as it holds keys). A relay-less Server drops the
     /// key's punch worker, and with it a running trial, shortly after the call.
     /// A session kept with `KeepLive` goes on over Yggdrasil too: the key's
     /// payload binding stays until its last connection has closed, then goes
