@@ -1,6 +1,7 @@
 /* The camera of the Add contact screen: one frame at a time goes to the core until a frame
    shows an address. Every way out stops the camera. */
 import { request } from '../../bridge.js';
+import { onModal } from '../../dom.js';
 
 /* Pixels per side of a frame, as the core takes it. */
 export const FRAME_SIDE = 200;
@@ -67,6 +68,7 @@ export function createScanner({ video, grab, onChange, onFound, media = () => na
     window.clearTimeout(attempt.pause);
     window.clearTimeout(attempt.limit);
     attempt.wait.abort();
+    attempt.unwatch();
     stopTracks(attempt.stream);
     video.srcObject = null;
     document.removeEventListener('visibilitychange', hidden);
@@ -138,6 +140,7 @@ export function createScanner({ video, grab, onChange, onFound, media = () => na
     current = attempt;
     attempt.limit = window.setTimeout(() => end('timeout'), LIMIT_MS);
     document.addEventListener('visibilitychange', hidden);
+    attempt.unwatch = onModal(stop);
     set('starting');
     let opening;
     try {

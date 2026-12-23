@@ -13,8 +13,15 @@ impl<E: Env> Owner<E> {
             return self.output.fail(ticket, ErrorCode::LimitExceeded);
         }
         self.share.scanning = true;
+        #[cfg(test)]
+        let hold = crate::runtime::data::PicturePicker::scan_hold(self.share.picker.as_ref());
         // Decoding blocks, so it runs aside.
         let read = spawn_blocking(move || {
+            #[cfg(test)]
+            if let Some(held) = hold {
+                // A dropped sender releases too.
+                let _ = held.recv();
+            }
             from_gray(FRAME_SIDE, FRAME_SIDE, &frame.gray())
                 .map_err(|error| ErrorCode::from(&error))
         });

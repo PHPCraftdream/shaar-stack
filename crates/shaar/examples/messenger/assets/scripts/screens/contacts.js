@@ -133,7 +133,10 @@ export function createContactsScreen() {
       }),
     ]));
     const reached = pathMark(contact.path);
-    if (reached) card.appendChild(reached);
+    // Nothing connects to a retired contact, whatever its last session said.
+    if (contact.state === 'retired') {
+      card.appendChild(el('p', { class: 'hint-text contact-retired', text: t('chat.retired') }));
+    } else if (reached) card.appendChild(reached);
     // Nothing connects until the other person has added this side too.
     else if (contact.state === 'active') {
       card.appendChild(el('p', { class: 'hint-text contact-reminder', text: t('chat.both_add') }));
@@ -154,7 +157,7 @@ export function createContactsScreen() {
     if (contact.state === 'pending') {
       actions.appendChild(make('accept', t('contacts.action.accept'), 'check', 'secondary', () => runContact(addressId, contact.id, 'accept')));
       actions.appendChild(make('block', t('contacts.action.block'), 'stop', 'danger', () => runContact(addressId, contact.id, 'block')));
-    } else if (contact.state === 'active') {
+    } else if (contact.state === 'active' || contact.state === 'retired') {
       actions.appendChild(make('block', t('contacts.action.block'), 'stop', 'danger', () => runContact(addressId, contact.id, 'block')));
     } else if (contact.state === 'blocked') {
       actions.appendChild(make('unblock', t('contacts.action.unblock'), 'check', 'secondary', () => runContact(addressId, contact.id, 'accept')));

@@ -304,4 +304,5 @@ export const en = {
   'chat.both_add': 'The other person must add your code too, and their address must be started.',
   'chat.not_accepted': 'Nothing is sent until you accept this contact on the Contacts screen.',
   'chat.blocked': 'Nothing is sent: this contact is blocked.',
+  'chat.retired': 'You removed this contact from this address: no connection is made until you let them back on the Address change screen.',
 };

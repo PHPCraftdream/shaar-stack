@@ -14,6 +14,7 @@ import { createAddContactScreen } from '../assets/scripts/screens/add_contact/sc
 import * as strings from '../assets/scripts/strings/index.js';
 import { createContactsScreen } from '../assets/scripts/screens/contacts.js';
 import { createConversationScreen } from '../assets/scripts/screens/conversation.js';
+import { createGate } from '../assets/scripts/vault/unlock.js';
 
 const message = (id, status = 'queued') => ({ id, state: status, direction: 'outgoing', text: id });
 
@@ -465,4 +466,36 @@ test('an accepted contact without a session is reminded to add this side', (cont
   chat('remind', 'serving', { state: 'pending' });
   assert.ok(!reminder());
   assert.ok(root.find((node) => node.getAttribute('data-focus') === 'contact:c:accept'));
+});
+
+test('a contact removed from the address says so and gets no hint to wait', (context) => {
+  context.after(() => strings.setLanguage('en'));
+  state.setSelectedAddress('cut');
+  chat('cut', 'serving', { state: 'retired' });
+  state.openConversation('cut', 'c');
+  const list = mount(context, createContactsScreen);
+  const talk = mount(context, createConversationScreen);
+  const note = () => list.find((node) => node.classList.contains('contact-retired'));
+  for (const language of ['en', 'ru', 'he']) {
+    strings.setLanguage(language);
+    state.setUiLanguage(language);
+    chat('cut', 'serving', { state: 'retired' });
+    assert.equal(note().textContent, t('chat.retired'));
+    assert.equal(linkText(talk), t('chat.retired'));
+    assert.ok(!t('chat.retired').includes('chat.'), language + ' lacks a text');
+    assert.ok(!list.textContent.includes(t('chat.both_add')));
+  }
+  chat('cut', 'serving');
+  assert.ok(!note());
+  assert.ok(!linkText(talk).includes(t('chat.retired')));
+  assert.ok(linkText(talk).includes(t('chat.both_add')));
+});
+
+test('a modal dialog of the vault stops the camera', async (context) => {
+  const gate = createGate(document.createElement('div'), () => {}, document.createElement('div'));
+  for (const open of [gate.changePassword, gate.keysBackup]) {
+    const { scanner, track } = await scanning(context);
+    open();
+    assert.deepEqual([scanner.status, track.stopped], ['idle', true]);
+  }
 });

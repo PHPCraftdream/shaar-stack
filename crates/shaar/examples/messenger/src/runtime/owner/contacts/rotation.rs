@@ -397,6 +397,7 @@ impl<E: Env> Owner<E> {
     /// Ends what runs towards the contacts that are cut from `address`.
     fn hush_cut(&mut self, address: AddressId) {
         self.output.rotations = true;
+        self.output.contacts.insert(address);
         let cut: Vec<ContactId> = self
             .model
             .contacts_of(address)
@@ -436,7 +437,10 @@ impl<E: Env> Owner<E> {
         let mut changed = false;
         for (address, key) in left {
             match self.model.apply(Command::CutKey { address, key }) {
-                Ok(changes) => changed |= !changes.is_empty(),
+                Ok(changes) => {
+                    changed |= !changes.is_empty();
+                    self.output.contacts.insert(address);
+                }
                 // The block or removal still works; the old address is not cut.
                 Err(error) => self.output.error((&error).into()),
             }

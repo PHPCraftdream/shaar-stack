@@ -145,6 +145,7 @@ impl<E: Env> Owner<E> {
         }
         if changed {
             self.commit();
+            self.output.contacts.insert(address);
         }
         self.output.rotations = true;
         self.rotations_changed();
@@ -257,6 +258,7 @@ impl<E: Env> Owner<E> {
         }
         if changed {
             self.commit();
+            self.output.contacts.insert(address);
         }
         Ok(contact)
     }

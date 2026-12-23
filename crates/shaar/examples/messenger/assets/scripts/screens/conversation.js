@@ -135,6 +135,7 @@ export function createConversationScreen() {
     if (!contact || !address) return [];
     if (contact.state === 'pending') return ['chat.not_accepted'];
     if (contact.state === 'blocked') return ['chat.blocked'];
+    if (contact.state === 'retired') return ['chat.retired'];
     if (LINK_KEYS[contact.path]) {
       return [LINK_KEYS[contact.path], address.state === 'serving' ? 'chat.may_pause' : null,
         address.state === 'paused' ? 'chat.paused_open' : null].filter(Boolean);

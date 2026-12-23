@@ -17,8 +17,8 @@ use super::{
     running, served_by, until,
 };
 use crate::bridge::{
-    Action, Command, ContactId, ErrorCode, EventBody, Grouping, MessageText, RequestId, RotationId,
-    RotationProgress, decode_event, encode_command,
+    Action, Command, ContactId, ContactState, ErrorCode, EventBody, Grouping, MessageText,
+    RequestId, RotationId, RotationProgress, decode_event, encode_command,
 };
 use crate::core::contacts::{self, ConversationId, KeyLabel, TrustState};
 use crate::core::proto::MessageId;
@@ -293,6 +293,20 @@ async fn a_contact_let_back_before_the_journal_is_asked_keeps_its_offer() {
     drop(served_by(&one.peer, old).await);
     // The offer is put back by a call of its own.
     once_offered(&one.peer, &one.directory, one.source).await;
+    one.end().await;
+}
+
+#[tokio::test]
+async fn a_retire_and_a_let_back_each_push_the_contact_as_it_is_now() {
+    fn pushed(body: &EventBody, retired: bool) -> bool {
+        matches!(body, EventBody::Contacts(view)
+            if view.contacts.iter().any(|found| (found.state == ContactState::Retired) == retired))
+    }
+    let mut one = One::offered(152, Plain).await;
+    one.app.send(retire(&one.change, 1));
+    until(&mut one.app, |body| pushed(body, true)).await;
+    one.app.send(let_back(1));
+    until(&mut one.app, |body| pushed(body, false)).await;
     one.end().await;
 }
 

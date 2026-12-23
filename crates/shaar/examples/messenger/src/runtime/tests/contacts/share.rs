@@ -65,6 +65,8 @@ struct TestPicker {
     save_ends: Mutex<VecDeque<Result<(), SaveError>>>,
     /// The pictures handed to a save dialog.
     saves: Mutex<Vec<Vec<u8>>>,
+    /// Holds the decoding of the next camera frame.
+    scan_hold: Mutex<Option<mpsc::Receiver<()>>>,
 }
 
 impl Default for TestPicker {
@@ -75,6 +77,7 @@ impl Default for TestPicker {
             picks: AtomicUsize::new(0),
             save_ends: Mutex::default(),
             saves: Mutex::default(),
+            scan_hold: Mutex::default(),
         }
     }
 }
@@ -86,6 +89,10 @@ impl TestPicker {
 }
 
 impl PicturePicker for Arc<TestPicker> {
+    fn scan_hold(&self) -> Option<mpsc::Receiver<()>> {
+        lock(&self.scan_hold).take()
+    }
+
     async fn save(&self, picture: Vec<u8>) -> Result<(), SaveError> {
         lock(&self.saves).push(picture);
         let mut open = self.open.subscribe();
@@ -415,23 +422,18 @@ async fn every_camera_frame_has_its_answer_and_changes_nothing() {
 
 #[tokio::test]
 async fn one_camera_frame_is_read_at_a_time() {
-    let (mut app, _, _) = app_with_picker().await;
+    let (mut app, picker, _) = app_with_picker().await;
     let picture = to_picture(peer(1)).expect("the picture is drawn");
     let scan = || Action::ShareScanFrame {
         frame: frame(&picture),
     };
-    let (first_scan, second_scan) = (scan(), scan());
-    // Both are queued before the owner runs.
-    let first = app.send(first_scan);
-    let second = app.send(second_scan);
-    let events = app.quiet().await;
-    assert_eq!(
-        events,
-        [
-            refused(second, ErrorCode::LimitExceeded),
-            Event::answer(first, imported(peer(1))),
-        ]
-    );
+    let (release, held) = mpsc::channel();
+    *lock(&picker.scan_hold) = Some(held);
+    let first = app.send(scan());
+    let (second, events) = app.ask(scan()).await;
+    assert_eq!(events, [refused(second, ErrorCode::LimitExceeded)]);
+    drop(release);
+    assert_eq!(app.quiet().await, [Event::answer(first, imported(peer(1)))]);
     let (third, events) = app.ask(scan()).await;
     assert_eq!(events, [Event::answer(third, imported(peer(1)))]);
 }

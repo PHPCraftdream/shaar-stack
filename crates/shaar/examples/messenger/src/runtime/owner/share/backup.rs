@@ -209,6 +209,17 @@ impl<E: Env> Owner<E> {
         };
         // Cut marks alone change the model too, and must be saved.
         let changed = self.model != merged.model;
+        // A new cut mark changes how the contacts of its address are shown.
+        let marked = merged.model.cuts().map(|mark| mark.address);
+        self.output.contacts.extend(marked.filter(|&address| {
+            let mut contacts = merged.model.contacts_of(address);
+            contacts.any(|contact| {
+                let mut keys = contact.keys().keys().iter();
+                keys.any(|&key| {
+                    merged.model.is_cut(address, key) && !self.model.is_cut(address, key)
+                })
+            })
+        }));
         self.model = merged.model;
         // A key that no address took, such as one of a skipped address.
         for label in labels.iter().flatten() {

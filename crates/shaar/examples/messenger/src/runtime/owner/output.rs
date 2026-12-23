@@ -396,7 +396,7 @@ fn contacts_body(
                 id: contact.id().into(),
                 name: contact.name().clone(),
                 fingerprint: fingerprint(contact.keys().current())?,
-                state: contact_state(contact),
+                state: contact_state(model, contact),
                 unread: history.unread(contact.conversation()) as u64,
                 path: paths.get(&contact.id()).copied(),
             })
@@ -408,10 +408,14 @@ fn contacts_body(
     })
 }
 
-fn contact_state(contact: &Contact) -> ContactState {
+/// An accepted contact with a key cut from its address is retired: nothing connects.
+fn contact_state(model: &Model, contact: &Contact) -> ContactState {
+    let mut keys = contact.keys().keys().iter();
+    let cut = keys.any(|&key| model.is_cut(contact.address(), key));
     match (contact.trust(), contact.phase()) {
         (TrustState::Pending, _) => ContactState::Pending,
         (TrustState::Blocked, _) => ContactState::Blocked,
+        (TrustState::Accepted, _) if cut => ContactState::Retired,
         (TrustState::Accepted, ContactPhase::Active) => ContactState::Active,
         (TrustState::Accepted, ContactPhase::Redirecting) => ContactState::Redirecting,
     }

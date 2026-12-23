@@ -1,6 +1,7 @@
 //! When a host is told: an admission waits for the accept in force to be saved, a block or a
 //! removal cuts at once and is answered once saved.
 
+use std::sync::Arc;
 use std::sync::atomic::Ordering::SeqCst;
 
 use shaar::identity::Identity;
@@ -9,8 +10,8 @@ use shaar::{PeerKey, ServingState};
 use super::super::scripted::{Call, ScriptNet};
 use super::super::{App, TestJournal, TestKeys};
 use super::{
-    HOME, Stage, accept, add, app_on, app_with, block, decoded, host_of, listed, page_address,
-    peer, preview_of, put, refused, remove, rename, saved, sorted, view,
+    HOME, Stage, accept, add, app_on, app_with, block, contacts_body, decoded, host_of, listed,
+    page_address, peer, preview_of, put, refused, remove, rename, saved, sorted, view,
 };
 use crate::bridge::{Action, ContactState, ErrorCode, Event, Grouping};
 use crate::core::contacts::{self, ContactPhase, TrustState};
@@ -90,6 +91,34 @@ async fn an_added_contact_is_active_at_once_and_admitted_once_saved() {
     stage.journal.release();
     stage.bench.settle();
     assert_eq!(stage.allowed(), [peer(1)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cut_contact_is_shown_retired_also_when_added_again() {
+    let keys = Arc::<TestKeys>::default();
+    let journal = Arc::<TestJournal>::default();
+    saved(&keys, &journal, 1, |model| {
+        put(model, 1, peer(1), TrustState::Accepted);
+        put(model, 2, peer(2), TrustState::Accepted);
+        let cut = state::Command::CutKey {
+            address: HOME,
+            key: peer(1),
+        };
+        model.apply(cut).expect("the key is cut");
+    })
+    .await;
+    let mut app = app_on(ScriptNet::default(), MemoryPicker::default(), keys, journal);
+    let kept = view(2, "Bob", peer(2), ContactState::Active);
+    let (_, events) = app.ask(Action::PageReady).await;
+    let gone = view(1, "Bob", peer(1), ContactState::Retired);
+    let both = contacts_body(1, vec![gone, kept.clone()]);
+    assert!(events.contains(&Event::push(both)), "{events:?}");
+
+    app.ask(remove(1, 1)).await;
+    let (request, events) = app.ask(add(1, peer(1), "Bob")).await;
+    let again = view(3, "Bob", peer(1), ContactState::Retired);
+    let answer = listed(request, 1, vec![kept, again]);
+    assert!(events.contains(&answer), "{events:?}");
 }
 
 #[tokio::test]

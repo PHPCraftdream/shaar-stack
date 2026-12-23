@@ -2,7 +2,7 @@
 // to the core outside the typed bridge: `vault:<verb>`, then a newline and the argument. A
 // password goes only into that message and is kept nowhere.
 import { t } from '../strings/index.js';
-import { clear, el, loadingPanel, warningPanel } from '../dom.js';
+import { clear, el, loadingPanel, showModal, warningPanel } from '../dom.js';
 import { action, onEnter, passwordBox } from './fields.js';
 import { createKeysBackup } from './keys.js';
 
@@ -143,7 +143,7 @@ function createPasswordChange(host) {
     });
     host.appendChild(dialog);
     draw();
-    dialog.showModal();
+    showModal(dialog);
   }
 
   function receive(code, answered) {
