@@ -138,6 +138,21 @@ An existing key file is never overwritten. `init --encrypt` keeps an existing en
 
 Evidence for this section is stated in [limits-and-evidence.md](limits-and-evidence.md#sdk-and-command-line).
 
+## Moving an identity to another device
+
+The identity is the key in `shaar.key`: whoever holds it is that Client or Server. A move keeps the public key, so a Server's allowlist and the key its Clients pin stay valid. Import the key on the new device **before** its first run and before `init`: both create a new `shaar.key`, and `key import` never overwrites one. If that already happened, the new file is a different identity; delete it only if nobody admits it yet.
+
+1. On the old device: `key export --out <file>` (with `shaar-server` or `shaar-client`). The file holds the key itself in plain text, also when `shaar.key` is encrypted. Carry it over a channel you trust and delete it after the import.
+2. On the new device: `key import --from <file>`; add `--encrypt` to keep the key encrypted on disk.
+3. Then, on the new device:
+   - **Client**: `shaar-client init <server-key> [--address ip:port]`. The Server's allowlist needs no change. If the Server publishes its address encrypted, bring the address key too: `shaar-server address-key export` on the Server's device (or copy the file), `shaar-client address-key import <path>` here, then `config set address_key_file <absolute path>`.
+   - **Server**: `shaar-server init`, then `config set target <host:port>`, and bring `allowed.txt` (copy the file, or repeat `allow add`). For an encrypted publication bring the address key: `shaar-server` has no `address-key import`, so make the file from the exported text with `shaar-client address-key import <path>` or copy it, then `config set address_key_file <absolute path>` and `config set publish_address encrypted`.
+4. `init` writes a fresh configuration: repeat the other settings you had changed (paths in an old configuration file belong to the old device).
+
+A key file copied by hand is refused when others can read it (see [Keys](#keys)); the import commands create their files with the required permissions. Do not run one Server identity on two devices at the same time: both publish the address record under the same key.
+
+The reference messenger has no command for this: see its limits in the [guide index](README.md).
+
 ## Startup
 
 With no arguments, both binaries now bootstrap themselves ([First run](#first-run)); the forms below still work unchanged. Prepare keys and configs ([configuration.md](configuration.md)), start the fixed target service, then the server, then the client.
