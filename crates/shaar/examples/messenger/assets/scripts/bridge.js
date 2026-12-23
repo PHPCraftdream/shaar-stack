@@ -1,6 +1,6 @@
 const REQUEST_TIMEOUT_MS = 15000;
 // These answers wait for the user, not for the core: they have no time limit.
-const UNTIMED_COMMANDS = new Set(['share_pick_picture']);
+const UNTIMED_COMMANDS = new Set(['share_pick_picture', 'share_save_picture']);
 const pending = new Map();
 const listeners = new Set();
 let counter = 0;

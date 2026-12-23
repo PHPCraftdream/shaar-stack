@@ -1,4 +1,4 @@
-//! The native open-file dialog for one PNG picture.
+//! The native open-file and save-file dialogs for one PNG picture.
 //!
 //! Windows with the `file-dialog` feature has it; everywhere else the answer is "not
 //! available".
@@ -33,9 +33,39 @@ pub fn open_picture(owner: isize) -> io::Result<Option<PathBuf>> {
     }
 }
 
+/// Shows the save dialog, with a suggested name, and waits until the user closes it, so call
+/// it on a thread that may block. `owner` is as for [`open_picture`]. The dialog itself asks
+/// before an existing file is chosen. Nothing is written here. `Ok(None)` is a cancel.
+///
+/// # Errors
+///
+/// As for [`open_picture`].
+pub fn save_picture(owner: isize) -> io::Result<Option<PathBuf>> {
+    #[cfg(all(windows, any(test, feature = "file-dialog")))]
+    {
+        windows_ffi::save_picture(owner)
+    }
+    #[cfg(not(all(windows, any(test, feature = "file-dialog"))))]
+    {
+        let _ = owner;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "the file dialog is not available",
+        ))
+    }
+}
+
 /// Pairs of a label and a pattern, each ended by a zero; one more zero ends the list.
 #[cfg(all(windows, any(test, feature = "file-dialog")))]
 const FILTER: &str = "PNG pictures (*.png)\0*.png\0All files (*.*)\0*.*\0\0";
+
+/// The only kind of file that is saved.
+#[cfg(all(windows, any(test, feature = "file-dialog")))]
+const SAVE_FILTER: &str = "PNG pictures (*.png)\0*.png\0\0";
+
+/// The name the save dialog starts with.
+#[cfg(all(windows, any(test, feature = "file-dialog")))]
+const SUGGESTED_NAME: &str = "shaar-code.png";
 
 /// `FNERR_BUFFERTOOSMALL`.
 #[cfg(all(windows, any(test, feature = "file-dialog")))]
@@ -71,7 +101,7 @@ mod tests {
     use std::io::ErrorKind;
     use std::os::windows::ffi::OsStringExt;
 
-    use super::{BUFFER_TOO_SMALL, FILTER, chosen_path, no_file};
+    use super::{BUFFER_TOO_SMALL, FILTER, SAVE_FILTER, chosen_path, no_file};
 
     #[test]
     fn the_path_ends_at_the_first_zero_and_keeps_any_name() {
@@ -100,10 +130,12 @@ mod tests {
     }
 
     #[test]
-    fn the_filter_is_pairs_ended_by_two_zeros() {
-        let parts = FILTER.strip_suffix("\0\0").expect("two zeros");
-        assert_eq!(parts.split('\0').count() % 2, 0);
-        assert!(parts.split('\0').all(|part| !part.is_empty()));
+    fn each_filter_is_pairs_ended_by_two_zeros() {
+        for filter in [FILTER, SAVE_FILTER] {
+            let parts = filter.strip_suffix("\0\0").expect("two zeros");
+            assert_eq!(parts.split('\0').count() % 2, 0);
+            assert!(parts.split('\0').all(|part| !part.is_empty()));
+        }
     }
 }
 
@@ -111,7 +143,9 @@ mod tests {
 mod tests {
     #[test]
     fn there_is_no_dialog_here() {
-        let error = super::open_picture(0).expect_err("not available");
-        assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+        for dialog in [super::open_picture, super::save_picture] {
+            let error = dialog(0).expect_err("not available");
+            assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+        }
     }
 }

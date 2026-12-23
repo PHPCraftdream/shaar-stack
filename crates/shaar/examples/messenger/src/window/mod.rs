@@ -23,7 +23,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::runtime::data::{Clock, PicturePicker};
+use crate::runtime::data::{Clock, PicturePicker, SaveError};
 
 /// Where the web view keeps its profile: under `local`, the local application data folder of
 /// the user. `None` when that is not an absolute path, so that no profile is made elsewhere.
@@ -64,7 +64,7 @@ impl PicturePicker for NoPicker {
     }
 }
 
-/// The native open-file dialog, modal to the window `owner`.
+/// The native file dialogs, modal to the window `owner`.
 #[cfg(windows)]
 #[derive(Clone, Copy, Debug)]
 pub struct DialogPicker {
@@ -74,25 +74,65 @@ pub struct DialogPicker {
 #[cfg(windows)]
 impl PicturePicker for DialogPicker {
     async fn pick(&self) -> Option<Box<dyn Read + Send>> {
-        let (answer, chosen) = tokio::sync::oneshot::channel();
         let owner = self.owner;
-        // The dialog blocks until the user closes it, so it has a thread of its own. A given-up
-        // wait leaves the dialog open; it ends with the process at the latest.
-        let spawned = std::thread::Builder::new()
-            .name("shaar-file-dialog".to_owned())
-            .spawn(move || {
-                let choice = shaar_platform::filedialog::open_picture(owner);
-                // Refused only when nobody waits any more.
-                let _ = answer.send(picked(choice));
-            });
-        match spawned {
-            // A thread that ends without an answer has panicked.
-            Ok(_) => chosen
-                .await
-                .unwrap_or_else(|_| picked(Err(io::ErrorKind::Other.into()))),
-            Err(error) => picked(Err(error)),
-        }
+        on_dialog_thread(move || picked(shaar_platform::filedialog::open_picture(owner)))
+            .await
+            .unwrap_or_else(|error| picked(Err(error)))
     }
+
+    async fn save(&self, picture: Vec<u8>) -> Result<(), SaveError> {
+        let owner = self.owner;
+        on_dialog_thread(move || written(shaar_platform::filedialog::save_picture(owner), &picture))
+            .await
+            .unwrap_or_else(|error| written(Err(error), &[]))
+    }
+}
+
+/// A dialog blocks until the user closes it, so it has a thread of its own. A given-up wait
+/// leaves the dialog open; it ends with the process at the latest.
+#[cfg(windows)]
+async fn on_dialog_thread<T: Send + 'static>(
+    call: impl FnOnce() -> T + Send + 'static,
+) -> io::Result<T> {
+    let (answer, done) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("shaar-file-dialog".to_owned())
+        .spawn(move || {
+            // Refused only when nobody waits any more.
+            let _ = answer.send(call());
+        })?;
+    // A thread that ends without an answer has panicked.
+    done.await.map_err(|_| io::ErrorKind::Other.into())
+}
+
+/// Writes `picture` to the file of a save dialog's answer; a cancel writes nothing. The
+/// dialog has already asked about an existing file.
+pub fn written(choice: io::Result<Option<PathBuf>>, picture: &[u8]) -> Result<(), SaveError> {
+    let wrote = match choice {
+        Ok(None) => return Err(SaveError::Cancelled),
+        Ok(Some(path)) => write_file(&path, picture),
+        Err(error) if error.kind() == io::ErrorKind::Unsupported => {
+            return Err(SaveError::Unavailable);
+        }
+        Err(error) => Err(error),
+    };
+    wrote.map_err(|error| {
+        // The kind only: a path is the user's.
+        eprintln!(
+            "shaar-messenger: the picture could not be saved: {}",
+            error.kind()
+        );
+        SaveError::Failed
+    })
+}
+
+/// The dialog also takes the name of a device or a pipe: nothing is written to one.
+fn write_file(path: &Path, picture: &[u8]) -> io::Result<()> {
+    #[cfg(windows)]
+    if names_a_device(path)? {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    std::fs::write(path, picture)
 }
 
 /// What a dialog's answer hands to the runtime: nothing for a cancel, else the chosen file.
@@ -145,6 +185,46 @@ fn names_a_device(path: &Path) -> io::Result<bool> {
         }
         _ => false,
     })
+}
+
+#[cfg(test)]
+mod save_tests {
+    use std::fs;
+    use std::io;
+    use std::path::PathBuf;
+
+    use super::written;
+    use crate::runtime::data::SaveError;
+
+    #[test]
+    fn a_save_writes_the_chosen_file_and_nothing_otherwise() {
+        let name = format!("shaar-save-{}", std::process::id());
+        let folder = std::env::temp_dir().join(name);
+        fs::create_dir(&folder).expect("a new folder");
+        let file = folder.join("code.png");
+        let entries = || fs::read_dir(&folder).expect("the folder").count();
+
+        assert_eq!(written(Ok(None), b"new"), Err(SaveError::Cancelled));
+        let none = Err(io::ErrorKind::Unsupported.into());
+        assert_eq!(written(none, b"new"), Err(SaveError::Unavailable));
+        let refused = Err(io::ErrorKind::Other.into());
+        assert_eq!(written(refused, b"new"), Err(SaveError::Failed));
+        assert_eq!(entries(), 0);
+
+        for picture in [&b"a longer first one"[..], b"second"] {
+            assert_eq!(written(Ok(Some(file.clone())), picture), Ok(()));
+            assert_eq!(fs::read(&file).expect("written"), picture);
+        }
+        let mut unwritable = vec![folder.clone(), folder.join("missing").join("code.png")];
+        if cfg!(windows) {
+            unwritable.push(PathBuf::from("NUL"));
+        }
+        for path in unwritable {
+            assert_eq!(written(Ok(Some(path)), b"new"), Err(SaveError::Failed));
+        }
+        assert_eq!(entries(), 1);
+        fs::remove_dir_all(&folder).expect("removed");
+    }
 }
 
 struct Unreadable;

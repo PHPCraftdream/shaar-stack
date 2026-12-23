@@ -294,6 +294,9 @@ impl<E: Env> Owner<E> {
             Action::ShareExport { address_id } => self.export_share(ticket, &address_id),
             Action::ShareImport { code } => self.import_share(ticket, code),
             Action::SharePickPicture => self.pick_share_picture(ticket),
+            Action::ShareSavePicture { address_id } => {
+                self.save_share_picture(ticket, &address_id);
+            }
             Action::ContactAdd {
                 address_id,
                 code,

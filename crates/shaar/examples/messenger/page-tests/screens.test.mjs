@@ -8,6 +8,7 @@ import * as strings from '../assets/scripts/strings/index.js';
 import { createAddContactScreen } from '../assets/scripts/screens/add_contact.js';
 import { createConversationScreen } from '../assets/scripts/screens/conversation.js';
 import { createRotationScreen } from '../assets/scripts/screens/rotation.js';
+import { createShareScreen } from '../assets/scripts/screens/share.js';
 
 const { t } = strings;
 
@@ -113,6 +114,53 @@ test('retry after a failed code check checks the code again', async (context) =>
   retryButton(root).click();
   assert.equal(sentCount('share_import'), checks + 1);
   assert.equal(lastSent('share_import').code, 'shaar-one');
+});
+
+async function shareScreen(context, address) {
+  state.setRoute('share', { addressId: address });
+  const screen = mount(context, createShareScreen);
+  await answer(lastSent('share_export'), { type: 'share_code', address_id: address, code: 'shaar-own' });
+  return screen;
+}
+
+const save = (root) => byFocus(root, 'share:save').click();
+const shows = (root, key) => root.textContent.includes(t(key));
+
+test('Save picture names the address and no path, one dialog at a time', async (context) => {
+  const { root } = await shareScreen(context, 'saved');
+  const before = sentCount('share_save_picture');
+  save(root);
+  save(root);
+  assert.equal(sentCount('share_save_picture'), before + 1);
+  const asked = lastSent('share_save_picture');
+  assert.deepEqual(Object.keys(asked).sort(), ['address_id', 'cmd', 'id']);
+  assert.equal(asked.address_id, 'saved');
+  assert.ok(!shows(root, 'share.saved'));
+  await answer(asked, { type: 'share_picture_saved', address_id: 'saved' });
+  assert.ok(shows(root, 'share.saved'));
+  assert.equal(byFocus(root, 'share:save').getAttribute('aria-disabled'), null);
+});
+
+test('a cancelled save says nothing and a failed one says why', async (context) => {
+  const { root } = await shareScreen(context, 'refused');
+  save(root);
+  await answer(lastSent('share_save_picture'), refusal('dialog_cancelled'));
+  assert.ok(!byClass(root, 'field-error'));
+  assert.ok(!shows(root, 'share.saved'));
+  for (const code of ['picture_not_saved', 'unsupported']) {
+    save(root);
+    await answer(lastSent('share_save_picture'), refusal(code));
+    assert.equal(byClass(root, 'field-error').textContent, t('error.' + code));
+  }
+});
+
+test('the save wait ends with the screen', async (context) => {
+  const screen = await shareScreen(context, 'left');
+  save(screen.root);
+  const asked = lastSent('share_save_picture');
+  screen.close();
+  await answer(asked, { type: 'share_picture_saved', address_id: 'left' });
+  assert.ok(!shows(screen.root, 'share.saved'));
 });
 
 const contact = (id, status = 'active') => ({ id, name: id, state: status, fingerprint: id });

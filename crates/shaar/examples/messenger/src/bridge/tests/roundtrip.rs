@@ -157,6 +157,15 @@ fn round_trips_every_command_byte_exact() {
         (
             Command {
                 request_id: request_id(),
+                action: Action::ShareSavePicture {
+                    address_id: address_id(),
+                },
+            },
+            r#"{"id":"r1","cmd":"share_save_picture","address_id":"a1"}"#,
+        ),
+        (
+            Command {
+                request_id: request_id(),
                 action: Action::ContactAdd {
                     address_id: address_id(),
                     code: share_code(),
@@ -415,6 +424,10 @@ fn round_trips_every_event_byte_exact() {
                 }),
             ),
             r#"{"id":"r1","type":"share_imported","code":"shaar-3vQB7B6MrGQZaxCuFg4oh","fingerprint":"AB CD EF"}"#,
+        ),
+        (
+            Event::answer(request_id(), EventBody::SharePictureSaved(address_id())),
+            r#"{"id":"r1","type":"share_picture_saved","address_id":"a1"}"#,
         ),
         (
             Event::answer_error(request_id(), ErrorCode::UnknownAddress),
