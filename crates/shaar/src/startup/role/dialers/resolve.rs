@@ -5,8 +5,9 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use iroh_base::EndpointId;
-use tokio::time::Instant;
+use tokio::time::{Instant, timeout_at};
 
+use crate::native_discovery::runtime::owner::ResolvedAddresses;
 use crate::network::observe::ResolveObservation;
 use crate::path::DialError;
 use crate::startup::resources::HeldLookup;
@@ -24,6 +25,8 @@ const RESOLVE_BUDGET: Duration = Duration::from_secs(5);
 /// Longest an attempt waits for the record lookup while a punch channel exists. A live lookup
 /// takes 6 to 10 s against a 3 s attempt, so waiting it out ended every attempt before its
 /// punch phase began (live smoke 43784413811: nine attempts, `reason=deadline` after 0 ms).
+/// Only the attempt that starts a lookup waits before its phases; a later one takes a ready
+/// answer and, where a punch leaves nothing to do after it, waits this long at its end.
 const RESOLVE_BUDGET_WITH_PUNCH: Duration = Duration::from_secs(1);
 
 /// The instant by which the record lookup of this attempt must have answered.
@@ -34,6 +37,35 @@ pub(super) fn resolve_budget(now: Instant, deadline: Instant, punch_present: boo
         RESOLVE_BUDGET
     };
     deadline.min(now + ceiling)
+}
+
+/// Resolves once `lookup` holds a record with an address that has not failed. A failed or empty
+/// one never resolves it: that waits for the schedule. cancel-safe: yes — nothing is taken.
+pub(super) async fn record_found(
+    lookup: Option<&HeldLookup<ResolvedAddresses>>,
+    failed: &[SocketAddr],
+) {
+    let Some(lookup) = lookup else {
+        return std::future::pending().await;
+    };
+    lookup
+        .ready(|record| {
+            let mut listed = record.addresses().iter().take(MAX_CANDIDATES);
+            listed.any(|address| !failed.contains(address))
+        })
+        .await;
+}
+
+/// The wait that a punching attempt did not spend on a pending lookup, after its phases:
+/// without it such attempts are shorter and spend the attempt budget before the record
+/// arrives. A found record ends it. cancel-safe: yes.
+pub(super) async fn await_record(
+    lookup: &HeldLookup<ResolvedAddresses>,
+    failed: &[SocketAddr],
+    deadline: Instant,
+) {
+    let until = deadline.min(Instant::now() + RESOLVE_BUDGET_WITH_PUNCH);
+    let _ = timeout_at(until, record_found(Some(lookup), failed)).await;
 }
 
 impl<P: NativePort> NativeDialer<P> {
@@ -75,7 +107,13 @@ impl<P: NativePort> NativeDialer<P> {
         } else {
             let key = EndpointId::from_bytes(self.peer.as_bytes()).map_err(|_| DialError)?;
             let punching = self.punch.is_some() || self.carrier_punch.is_some();
-            let budget = resolve_budget(Instant::now(), deadline, punching);
+            // The punch needs no record: a lookup that an earlier attempt left pending is not
+            // waited for again, and its end wakes the owner.
+            let budget = if punching && self.pending_resolve.is_some() {
+                Instant::now()
+            } else {
+                resolve_budget(Instant::now(), deadline, punching)
+            };
             // A lookup an earlier attempt stopped waiting for finishes "late" (FIX-2 trace): its
             // own task reports the existing-format line when it finishes, even without another
             // dial, and this attempt only collects the answer (leaf LOOKUP-LATE-1).

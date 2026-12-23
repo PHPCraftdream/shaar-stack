@@ -5,8 +5,10 @@
 use std::net::SocketAddrV4;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 
 use super::super::spray::SprayDial;
 use super::{EASY, Fake, HARD, Link, PEER, Peer, later, settle};
@@ -27,6 +29,7 @@ fn easy_dial(
         role: Some(Role::Easy),
         ip: None,
         endpoint,
+        slow: Duration::ZERO,
         opened: Arc::clone(&opened),
         started,
     };
@@ -114,4 +117,28 @@ async fn an_easy_client_that_cannot_learn_its_endpoint_offers_nothing_and_books_
     );
     settle().await;
     assert!(started.try_recv().is_err());
+}
+
+/// The timeline of a 3 s attempt: the punch exchange of 1.5 s, then a socket that is slow to
+/// open. A second spent on the record before the punch leaves too little for the Offer.
+#[tokio::test(start_paused = true)]
+async fn the_offer_fits_an_attempt_only_without_a_wait_for_the_record() {
+    for (waited, offered) in [(Duration::ZERO, true), (Duration::from_secs(1), false)] {
+        let (started, _receiver) = mpsc::unbounded_channel();
+        let mut dial = SprayDial::new(Fake {
+            role: Some(Role::Easy),
+            ip: None,
+            endpoint: Some(EASY),
+            slow: Duration::from_millis(400),
+            opened: Arc::new(AtomicUsize::new(0)),
+            started,
+        });
+        let mut link = Link::new(Peer::Hard);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        tokio::time::advance(waited + Duration::from_millis(1500)).await;
+        let began = dial
+            .attempt(&mut link, PEER, 1, deadline, EndReason::Probe)
+            .await;
+        assert_eq!((began, !link.offers().is_empty()), (offered, offered));
+    }
 }

@@ -114,6 +114,8 @@ struct Fake {
     ip: Option<Ipv4Addr>,
     /// The endpoint a fresh spray socket would learn, if any.
     endpoint: Option<SocketAddrV4>,
+    /// How long opening a spray socket takes.
+    slow: Duration,
     /// How many spray sockets were opened.
     opened: Arc<AtomicUsize>,
     started: mpsc::UnboundedSender<Agreement>,
@@ -128,6 +130,7 @@ impl Ground for Fake {
 
     async fn open(&mut self) -> Option<((), SocketAddrV4)> {
         self.opened.fetch_add(1, Ordering::SeqCst);
+        tokio::time::sleep(self.slow).await;
         self.endpoint.map(|endpoint| ((), endpoint))
     }
 
@@ -160,6 +163,7 @@ fn dial(
         role,
         ip,
         endpoint: None,
+        slow: Duration::ZERO,
         opened: Arc::new(AtomicUsize::new(0)),
         started,
     };

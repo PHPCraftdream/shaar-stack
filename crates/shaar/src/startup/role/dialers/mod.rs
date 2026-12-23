@@ -74,6 +74,9 @@ mod denial_tests;
 #[path = "../../tests/lease_tests.rs"]
 mod lease_tests;
 #[cfg(test)]
+#[path = "../client/spray_tests/pending_lookup_cases.rs"]
+mod pending_lookup_cases;
+#[cfg(test)]
 #[path = "../client/spray_tests/resume_dial_cases.rs"]
 mod resume_dial_cases;
 

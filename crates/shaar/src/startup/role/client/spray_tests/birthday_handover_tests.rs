@@ -14,7 +14,7 @@ use crate::network::signaling::punch::PunchChannel;
 use crate::network::{Handover, HitDirection, HitSink, Limits, Session};
 use crate::path::Dialer;
 use crate::startup::preflight::preflight_client;
-use crate::startup::resources::SharedResourcesStart;
+use crate::startup::resources::{HeldLookup, SharedResourcesStart};
 use crate::startup::role::dialers::NativeDialer;
 
 use super::DialLink;
@@ -254,4 +254,39 @@ async fn empty_closed_and_closed_session_mailboxes_enter_ordinary_resolution_and
         start.shutdown().await.unwrap();
         _ygg_listener.close().await.unwrap();
     }
+}
+
+/// A lookup left pending by an earlier attempt costs nothing before the punch: its second of
+/// waiting runs after the phases, so the attempt is not shorter.
+#[tokio::test]
+async fn a_pending_lookup_is_waited_for_after_the_punch_and_not_before_it() {
+    let (session, peer_session, handover, peer) = hit_pair(0xA4, 0xE7).await;
+    drop((session, peer_session));
+    let events = RoleEventLog::new();
+    let (mut start, mut dialer, endpoint, ygg_listener) =
+        dialer(0x3E, peer, handover, None, events.clone()).await;
+    dialer.pending_resolve = Some(HeldLookup::spawn(std::future::pending(), |_| {
+        (String::new(), 0)
+    }));
+    tokio::time::pause();
+    let begin = Instant::now();
+    assert!(dialer.dial(begin + Duration::from_secs(3)).await.is_err());
+    let elapsed = begin.elapsed();
+    tokio::time::resume();
+    let traces = events.trace_snapshot();
+    let punch = traces.iter().find(|trace| trace.kind == "punch-entry");
+    assert_eq!(punch.expect("the punch was reached").at, begin);
+    assert!(elapsed >= Duration::from_secs(1), "{elapsed:?}");
+    assert!(elapsed <= Duration::from_millis(2510), "{elapsed:?}");
+    assert!(dialer.pending_resolve.is_some(), "the lookup is kept");
+    dialer.close().await.unwrap();
+    drop(dialer);
+    Arc::try_unwrap(endpoint)
+        .ok()
+        .unwrap()
+        .close()
+        .await
+        .unwrap();
+    start.shutdown().await.unwrap();
+    ygg_listener.close().await.unwrap();
 }

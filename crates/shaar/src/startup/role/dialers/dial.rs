@@ -15,6 +15,7 @@ use crate::startup::role::client::route_link::{
     negotiated, negotiation_target, punch_round, reserve_once, woken,
 };
 
+use super::resolve::{await_record, record_found};
 use super::{LaneDial, NativeDialer, NativePort};
 
 impl<P: NativePort> Dialer for NativeDialer<P> {
@@ -114,6 +115,7 @@ impl<P: NativePort> Dialer for NativeDialer<P> {
         if let Some(events) = &self.events {
             events.record(super::super::RoleEvent::BirthdayResolve);
         }
+        let pending = self.pending_resolve.is_some();
         let observation = match self.resolve_candidates(deadline).await {
             Ok(observation) => observation,
             Err(_) => {
@@ -209,12 +211,14 @@ impl<P: NativePort> Dialer for NativeDialer<P> {
         // remaining attempt deadline; every failure falls through to the
         // unchanged typed end of the attempt, so the fallback budget is intact.
         // A lane without time left takes no epoch: each one walks its own slice of the ports.
+        let mut offered = false;
         if let Some(link) = self.punch.as_mut()
             && (self.lane.is_none() || Instant::now() < deadline)
         {
             #[cfg(test)]
             if let Some(events) = &self.events {
                 events.record(super::super::RoleEvent::BirthdayPunch);
+                events.record_trace("punch-entry", None);
             }
             let round = link.next_round(&mut self.punch_epoch, &self.scan_epoch);
             let epoch = round.0;
@@ -254,10 +258,18 @@ impl<P: NativePort> Dialer for NativeDialer<P> {
                 self.spray = link.lane_spray(peer);
             }
             if let Some(spray) = self.spray.as_mut() {
-                spray
+                offered = spray
                     .attempt(link, *peer.as_bytes(), epoch, deadline, reason)
                     .await;
             }
+        }
+        // A started trial is not waited beside: its hit is taken by the next dial at once.
+        if let Some(lookup) = &self.pending_resolve
+            && self.punch.is_some()
+            && pending
+            && !offered
+        {
+            await_record(lookup, &self.failed, deadline).await;
         }
         // Relay negotiation only when a relay is configured and time remains:
         // exhausting the list exactly at the deadline still ends the attempt
@@ -307,11 +319,15 @@ impl<P: NativePort> Dialer for NativeDialer<P> {
         self.lane.as_ref().is_none_or(|lane| lane.informed)
     }
 
-    /// A session of a birthday-trial hit waits in the mailbox (leaf BDAY-6b), or a lane's record
-    /// arrived after an attempt without it (PDN-3): the owner dials at once, not after its
-    /// backoff. cancel-safe: yes — the session and the lane's mark change only as this resolves.
+    /// A session of a birthday-trial hit waits in the mailbox (leaf BDAY-6b), a lane's record
+    /// arrived after an attempt without it (PDN-3), or a pending lookup found a record: the owner
+    /// dials at once, not after its backoff. cancel-safe: yes — the session and the lane's mark
+    /// change only as this resolves, and the record stays for the dial.
     async fn ready(&mut self) {
-        woken(self.spray.as_mut(), self.lane.as_mut()).await;
+        tokio::select! {
+            () = woken(self.spray.as_mut(), self.lane.as_mut()) => {}
+            () = record_found(self.pending_resolve.as_ref(), &self.failed) => {}
+        }
         // A denial is read as it wakes the owner: no link of this dialer is held now.
         self.denied();
     }
