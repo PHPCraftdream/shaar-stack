@@ -351,18 +351,19 @@ impl<T: Send + 'static> HeldLookup<T> {
         None
     }
 
-    /// Resolves once a stored answer is a success that `worth` accepts, without taking it; any
-    /// other end never resolves it. cancel-safe: yes — nothing changes here.
+    /// Whether a stored, uncollected answer is a success that `worth` accepts.
+    pub(crate) fn holds(&self, worth: impl Fn(&T) -> bool) -> bool {
+        held(&self.shared)
+            .answer
+            .as_ref()
+            .is_some_and(|(_, answer)| answer.as_ref().is_ok_and(&worth))
+    }
+
+    /// Resolves once [`Self::holds`] is true, without taking the answer; any other end never
+    /// resolves it. cancel-safe: yes — nothing changes here.
     pub(crate) async fn ready(&self, worth: impl Fn(&T) -> bool) {
         let mut seen = self.shared.changed.subscribe();
-        loop {
-            let found = held(&self.shared)
-                .answer
-                .as_ref()
-                .is_some_and(|(_, answer)| answer.as_ref().is_ok_and(&worth));
-            if found {
-                return;
-            }
+        while !self.holds(&worth) {
             // The sender lives in `shared`, so this cannot fail.
             let _ = seen.changed().await;
         }

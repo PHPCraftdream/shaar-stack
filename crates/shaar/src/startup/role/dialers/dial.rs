@@ -10,13 +10,114 @@ use crate::network::observe::{
 use crate::network::signaling::punch;
 use crate::network::{NetworkError, Session};
 use crate::path::{DialError, Dialer};
-use crate::startup::role::client::candidates::{candidate_is_local, dial_candidate_list};
+use crate::startup::role::client::candidates::{
+    LOCAL_CANDIDATE_SLICE, candidate_is_local, dial_candidate_list,
+};
 use crate::startup::role::client::route_link::{
-    negotiated, negotiation_target, punch_round, reserve_once, woken,
+    PhaseRefusals, negotiated, negotiation_target, punch_round, reserve_once, woken,
 };
 
 use super::resolve::{await_record, record_found};
 use super::{LaneDial, NativeDialer, NativePort};
+
+impl<P: NativePort> NativeDialer<P> {
+    /// The direct candidates of one attempt. `reserve_punch` cuts a silent public candidate so
+    /// that a punch still to come has its time.
+    /// cancel-safe: NO — handshakes may complete after cancellation.
+    async fn direct_phase(
+        &mut self,
+        slot: &P::Slot,
+        deadline: Instant,
+        reserve_punch: bool,
+        refusals: Option<&PhaseRefusals>,
+    ) -> Result<Option<Session>, DialError> {
+        // One handle clone per candidate attempt (bounded by MAX_CANDIDATES) so
+        // the connect future is owned and the seam stays injectable in tests.
+        let endpoint = self.endpoint.clone();
+        let (told, shared) = (refusals.cloned(), slot.clone());
+        let denial = self.denial.clone();
+        let peer = self.peer;
+        let listed = self.candidates.len();
+        let local = self
+            .candidates
+            .iter()
+            .filter(|a| candidate_is_local(**a))
+            .count();
+        let direct_started = std::time::Instant::now();
+        #[cfg(test)]
+        if let Some(events) = &self.events {
+            events.record(super::super::RoleEvent::BirthdayDirect);
+        }
+        // Test-only: the closure records each candidate connect start in the event log.
+        #[cfg(test)]
+        let events = self.events.clone();
+        let connected = dial_candidate_list(
+            &mut self.candidates,
+            &mut self.failed,
+            deadline,
+            reserve_punch.then_some(&mut self.punch_cut),
+            move |address| {
+                #[cfg(test)]
+                if let Some(events) = &events {
+                    events.record_trace("candidate", None);
+                }
+                let endpoint = endpoint.clone();
+                let refusals = told.clone();
+                let slot = shared.clone();
+                let denial = denial.clone();
+                async move {
+                    let connected = endpoint.dial_native(&slot, peer, address).await;
+                    if let Err(error) = &connected {
+                        denial.note(*error);
+                        if let Some(refusals) = &refusals {
+                            refusals.candidate(*error);
+                        }
+                    }
+                    connected
+                }
+            },
+        )
+        .await;
+        if let Some(refusals) = refusals {
+            refusals.ended(matches!(connected, Ok(Some(_))));
+        }
+        if listed > 0 {
+            let connected = matches!(connected, Ok(Some(_)));
+            emit(client_direct(
+                listed,
+                local,
+                connected,
+                elapsed_ms(direct_started),
+            ));
+        }
+        connected
+    }
+
+    /// Dials a record that arrived during the phases: the attempt budget may hold no other
+    /// attempt. With less than a candidate slice left, a failure does not count against the
+    /// record, which stays for the next attempt.
+    /// cancel-safe: NO — as [`Self::direct_phase`].
+    async fn late_record(
+        &mut self,
+        slot: &P::Slot,
+        deadline: Instant,
+    ) -> Result<Option<(ResolveObservation, Session)>, DialError> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() || !self.has_record() {
+            return Ok(None);
+        }
+        let observation = self.resolve_candidates(deadline).await?;
+        let failed = self.failed.len();
+        let kept = (left < LOCAL_CANDIDATE_SLICE).then(|| self.candidates.clone());
+        // Only the composed Client holds a pending lookup: there is no lane to tell.
+        let connected = self.direct_phase(slot, deadline, false, None).await;
+        if let Some(kept) = kept {
+            self.candidates = kept;
+            self.failed.truncate(failed);
+        }
+        Ok(connected?.map(|session| (observation, session)))
+    }
+}
 
 impl<P: NativePort> Dialer for NativeDialer<P> {
     type Link = Session;
@@ -134,66 +235,11 @@ impl<P: NativePort> Dialer for NativeDialer<P> {
                 return Err(DialError);
             }
         };
-        // One handle clone per candidate attempt (bounded by MAX_CANDIDATES) so
-        // the connect future is owned and the seam stays injectable in tests.
-        let endpoint = self.endpoint.clone();
         let refusals = self.lane.as_ref().map(LaneDial::phase);
-        let (told, shared) = (refusals.clone(), slot.clone());
-        let denial = self.denial.clone();
-        let peer = self.peer;
-        let listed = self.candidates.len();
-        let local = self
-            .candidates
-            .iter()
-            .filter(|a| candidate_is_local(**a))
-            .count();
-        let direct_started = std::time::Instant::now();
-        #[cfg(test)]
-        if let Some(events) = &self.events {
-            events.record(super::super::RoleEvent::BirthdayDirect);
-        }
-        // Test-only: the closure records each candidate connect start in the event log.
-        #[cfg(test)]
-        let events = self.events.clone();
-        let connected = dial_candidate_list(
-            &mut self.candidates,
-            &mut self.failed,
-            deadline,
-            (self.punch.is_some() || self.carrier_punch.is_some()).then_some(&mut self.punch_cut),
-            move |address| {
-                #[cfg(test)]
-                if let Some(events) = &events {
-                    events.record_trace("candidate", None);
-                }
-                let endpoint = endpoint.clone();
-                let refusals = told.clone();
-                let slot = shared.clone();
-                let denial = denial.clone();
-                async move {
-                    let connected = endpoint.dial_native(&slot, peer, address).await;
-                    if let Err(error) = &connected {
-                        denial.note(*error);
-                        if let Some(refusals) = &refusals {
-                            refusals.candidate(*error);
-                        }
-                    }
-                    connected
-                }
-            },
-        )
-        .await;
-        if let Some(refusals) = &refusals {
-            refusals.ended(matches!(connected, Ok(Some(_))));
-        }
-        if listed > 0 {
-            let connected = matches!(connected, Ok(Some(_)));
-            emit(client_direct(
-                listed,
-                local,
-                connected,
-                elapsed_ms(direct_started),
-            ));
-        }
+        let punching = self.punch.is_some() || self.carrier_punch.is_some();
+        let connected = self
+            .direct_phase(&slot, deadline, punching, refusals.as_ref())
+            .await;
         if let Some(session) = connected? {
             #[cfg(test)]
             if let Some(events) = &self.events {
@@ -263,13 +309,26 @@ impl<P: NativePort> Dialer for NativeDialer<P> {
                     .await;
             }
         }
-        // A started trial is not waited beside: its hit is taken by the next dial at once.
-        if let Some(lookup) = &self.pending_resolve
-            && self.punch.is_some()
-            && pending
-            && !offered
-        {
-            await_record(lookup, &self.failed, deadline).await;
+        if self.punch.is_some() {
+            // A started trial is not waited beside: its hit is taken by the next dial at once.
+            if let Some(lookup) = &self.pending_resolve
+                && pending
+                && !offered
+            {
+                await_record(lookup, &self.failed, deadline).await;
+            }
+            if let Some((observation, session)) = self.late_record(&slot, deadline).await? {
+                #[cfg(test)]
+                if let Some(events) = &self.events {
+                    events.capture_native(&session);
+                }
+                emit(client_route(
+                    RoutePath::Native,
+                    observation,
+                    elapsed_ms(started),
+                ));
+                return Ok(session);
+            }
         }
         // Relay negotiation only when a relay is configured and time remains:
         // exhausting the list exactly at the deadline still ends the attempt
@@ -324,9 +383,12 @@ impl<P: NativePort> Dialer for NativeDialer<P> {
     /// dials at once, not after its backoff. cancel-safe: yes — the session and the lane's mark
     /// change only as this resolves, and the record stays for the dial.
     async fn ready(&mut self) {
+        // A denied dial returns before it collects a record: waking for one would repeat.
+        let denied = self.denied();
+        let lookup = self.pending_resolve.as_ref().filter(|_| !denied);
         tokio::select! {
             () = woken(self.spray.as_mut(), self.lane.as_mut()) => {}
-            () = record_found(self.pending_resolve.as_ref(), &self.failed) => {}
+            () = record_found(lookup, &self.failed) => {}
         }
         // A denial is read as it wakes the owner: no link of this dialer is held now.
         self.denied();
@@ -369,6 +431,9 @@ impl<P: NativePort> Dialer for NativeDialer<P> {
         self.failed.clear();
         self.punch_cut = false;
         self.refresh_after_loss = true;
+        // A lookup asked before the loss can answer with the record of the lost process, and
+        // would answer in place of the fresh one. Dropping it aborts its task.
+        self.pending_resolve = None;
     }
 
     /// Releases the owned relay lease over the retained ops handle. Tolerates

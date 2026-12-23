@@ -25,8 +25,8 @@ const RESOLVE_BUDGET: Duration = Duration::from_secs(5);
 /// Longest an attempt waits for the record lookup while a punch channel exists. A live lookup
 /// takes 6 to 10 s against a 3 s attempt, so waiting it out ended every attempt before its
 /// punch phase began (live smoke 43784413811: nine attempts, `reason=deadline` after 0 ms).
-/// Only the attempt that starts a lookup waits before its phases; a later one takes a ready
-/// answer and, where a punch leaves nothing to do after it, waits this long at its end.
+/// With an own punch link only the attempt that starts a lookup waits before its phases; a
+/// later one takes a ready answer and waits this long after its punch.
 const RESOLVE_BUDGET_WITH_PUNCH: Duration = Duration::from_secs(1);
 
 /// The instant by which the record lookup of this attempt must have answered.
@@ -48,12 +48,13 @@ pub(super) async fn record_found(
     let Some(lookup) = lookup else {
         return std::future::pending().await;
     };
-    lookup
-        .ready(|record| {
-            let mut listed = record.addresses().iter().take(MAX_CANDIDATES);
-            listed.any(|address| !failed.contains(address))
-        })
-        .await;
+    lookup.ready(|record| usable(record, failed)).await;
+}
+
+/// Whether the record lists an address that has not failed.
+fn usable(record: &ResolvedAddresses, failed: &[SocketAddr]) -> bool {
+    let mut listed = record.addresses().iter().take(MAX_CANDIDATES);
+    listed.any(|address| !failed.contains(address))
 }
 
 /// The wait that a punching attempt did not spend on a pending lookup, after its phases:
@@ -69,6 +70,12 @@ pub(super) async fn await_record(
 }
 
 impl<P: NativePort> NativeDialer<P> {
+    /// Whether the pending lookup holds a record that [`record_found`] would resolve for.
+    pub(super) fn has_record(&self) -> bool {
+        let lookup = self.pending_resolve.as_ref();
+        lookup.is_some_and(|lookup| lookup.holds(|record| usable(record, &self.failed)))
+    }
+
     /// One Mainline resolve (or none) for the route decision. Classifies the
     /// EXISTING resolver result into the stable route-line observation (no new
     /// network call) and fills the candidate list.
@@ -107,9 +114,9 @@ impl<P: NativePort> NativeDialer<P> {
         } else {
             let key = EndpointId::from_bytes(self.peer.as_bytes()).map_err(|_| DialError)?;
             let punching = self.punch.is_some() || self.carrier_punch.is_some();
-            // The punch needs no record: a lookup that an earlier attempt left pending is not
-            // waited for again, and its end wakes the owner.
-            let budget = if punching && self.pending_resolve.is_some() {
+            // The punch over an own link needs no record: a lookup that an earlier attempt left
+            // pending is not waited for again. A pinned relay keeps the wait.
+            let budget = if self.punch.is_some() && self.pending_resolve.is_some() {
                 Instant::now()
             } else {
                 resolve_budget(Instant::now(), deadline, punching)
