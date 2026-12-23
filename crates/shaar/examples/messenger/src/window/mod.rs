@@ -187,6 +187,14 @@ fn names_a_device(path: &Path) -> io::Result<bool> {
     })
 }
 
+struct Unreadable;
+
+impl Read for Unreadable {
+    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+        Err(io::ErrorKind::Other.into())
+    }
+}
+
 #[cfg(test)]
 mod save_tests {
     use std::fs;
@@ -224,13 +232,5 @@ mod save_tests {
         }
         assert_eq!(entries(), 1);
         fs::remove_dir_all(&folder).expect("removed");
-    }
-}
-
-struct Unreadable;
-
-impl Read for Unreadable {
-    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
-        Err(io::ErrorKind::Other.into())
     }
 }
