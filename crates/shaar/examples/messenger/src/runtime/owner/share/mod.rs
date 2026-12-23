@@ -1,8 +1,9 @@
-//! Handing an address over: its share code, and reading the code of another one, from a text
-//! or a picture, and saving that picture; none of it changes the model. `backup` moves every
-//! key and contact to another device and back.
+//! Handing an address over: its share code, reading the code of another one from a text, a
+//! picture or a camera frame, and saving that picture; none of it changes the model. `backup`
+//! moves every key and contact to another device and back.
 
 mod backup;
+mod scan;
 
 use std::future::poll_fn;
 use std::io::Read;
@@ -27,6 +28,8 @@ pub(super) struct ShareState<P: PicturePicker> {
     picker: Arc<P>,
     /// Ends the wait of the open dialog; present while one is in flight.
     dialog: Option<oneshot::Sender<()>>,
+    /// A camera frame is being decoded.
+    scanning: bool,
 }
 
 impl<P: PicturePicker> ShareState<P> {
@@ -34,6 +37,7 @@ impl<P: PicturePicker> ShareState<P> {
         Self {
             picker: Arc::new(picker),
             dialog: None,
+            scanning: false,
         }
     }
 

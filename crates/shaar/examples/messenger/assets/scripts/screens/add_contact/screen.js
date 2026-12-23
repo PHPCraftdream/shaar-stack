@@ -1,6 +1,6 @@
-import { applyEvent, command, getState, setImported, setRoute, setSelectedAddress } from '../state.js';
-import { request } from '../bridge.js';
-import { t } from '../strings/index.js';
+import { applyEvent, command, getState, setImported, setRoute, setSelectedAddress } from '../../state.js';
+import { request } from '../../bridge.js';
+import { t } from '../../strings/index.js';
 import {
   announce,
   button,
@@ -12,7 +12,16 @@ import {
   monoText,
   paint,
   screenTitle,
-} from '../dom.js';
+} from '../../dom.js';
+import { createScanner, frameGrabber } from './scanner.js';
+
+const SCAN_FAILURES = {
+  'no_camera': 'scan.no_camera',
+  'denied': 'scan.denied',
+  'busy': 'scan.busy',
+  'failed': 'scan.failed',
+  'timeout': 'scan.timeout',
+};
 
 export function createAddContactScreen() {
   const root = el('section', { class: 'screen screen-add-contact' });
@@ -25,6 +34,48 @@ export function createAddContactScreen() {
   let pickWait = null;
   let addBusy = false;
   let addError = null;
+
+  // One element for all renders, so that the picture keeps playing.
+  const video = el('video', { class: 'scan-view', autoplay: true, playsinline: true });
+  video.muted = true;
+  const scanner = createScanner({
+    video,
+    grab: frameGrabber(video, el('canvas')),
+    onChange: () => render(getState()),
+    onFound: (event) => {
+      codeDraft = event.code || codeDraft;
+      applyEvent(event);
+      announce(t('add_contact.checked'));
+    },
+  });
+
+  function scanCamera() {
+    if (checkBusy) return;
+    checkError = null;
+    forgetImported();
+    scanner.start();
+  }
+
+  function renderScan() {
+    const status = scanner.status;
+    if (status === 'idle') return null;
+    if (status === 'refused') return errorPanel(scanner.code, scanCamera);
+    if (status !== 'starting' && status !== 'scanning') {
+      return el('div', { class: 'panel panel-error', role: 'alert' }, [
+        el('p', { class: 'panel-text error-text', text: t(SCAN_FAILURES[status]) }),
+        button(t('common.retry'), { variant: 'secondary', icon: 'retry', onClick: scanCamera }),
+      ]);
+    }
+    video.setAttribute('aria-label', t('scan.preview'));
+    return el('div', { class: 'card scan-card' }, [
+      status === 'starting' ? loadingPanel(t('scan.starting')) : null,
+      video,
+      el('p', { class: 'hint-text', text: t('scan.hint') }),
+      el('div', { class: 'card-actions' }, [
+        button(t('scan.stop'), { variant: 'secondary', focus: 'add:scan-stop', onClick: () => scanner.stop() }),
+      ]),
+    ]);
+  }
 
   function codeOf(error) {
     return error && error.code ? error.code : 'internal';
@@ -53,6 +104,7 @@ export function createAddContactScreen() {
 
   function checkCode() {
     if (checkBusy) return;
+    scanner.stop();
     checkError = null;
     forgetImported();
     const code = codeDraft.trim();
@@ -81,6 +133,7 @@ export function createAddContactScreen() {
 
   function pickPicture() {
     if (checkBusy) return;
+    scanner.stop();
     checkError = null;
     forgetImported();
     checkBusy = true;
@@ -231,6 +284,7 @@ export function createAddContactScreen() {
         onInput: (event) => {
           codeDraft = event.target.value;
           forgetImported();
+          scanner.stop();
         },
       });
       codeArea.value = codeDraft;
@@ -255,9 +309,18 @@ export function createAddContactScreen() {
             busy: checkBusy,
             onClick: () => pickPicture(),
           }),
+          button(t('scan.button'), {
+            variant: 'secondary',
+            icon: 'plus',
+            focus: 'add:scan',
+            busy: checkBusy || scanner.status === 'starting' || scanner.status === 'scanning',
+            onClick: () => scanCamera(),
+          }),
         ]),
       ]);
       root.appendChild(codeCard);
+      const scan = renderScan();
+      if (scan) root.appendChild(scan);
       if (checkBusy) root.appendChild(loadingPanel(t('common.loading')));
       if (checkError) root.appendChild(errorPanel(checkError.code, checkError.retry));
       if (imported.status === 'ready') root.appendChild(renderImported(items, state, imported));
@@ -278,6 +341,7 @@ export function createAddContactScreen() {
     },
     dispose() {
       if (pickWait) pickWait.abort();
+      scanner.dispose();
     },
   };
 }

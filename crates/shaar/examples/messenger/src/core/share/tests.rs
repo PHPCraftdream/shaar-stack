@@ -3,7 +3,9 @@ use shaar::identity::Identity;
 use shaar::{PeerKey, ShareCodeError};
 
 use super::picture::{draw, encode, read};
-use super::{MAX_PICTURE_BYTES, MAX_PICTURE_SIDE, PictureError, from_picture, to_picture};
+use super::{
+    MAX_PICTURE_BYTES, MAX_PICTURE_SIDE, PictureError, from_gray, from_picture, to_picture,
+};
 
 fn key(tag: u8) -> PeerKey {
     let mut seed = [tag; 32];
@@ -112,6 +114,21 @@ fn two_addresses_in_one_picture_are_not_guessed() {
         let file = gray_file(2 * side, side, &both);
         assert_eq!(from_picture(&file), expected);
     }
+}
+
+#[test]
+fn gray_pixels_give_their_address_or_a_typed_refusal() {
+    let (side, gray) = pixels(&to_picture(key(8)).expect("the picture is drawn"));
+    assert_eq!(from_gray(side, side, &gray), Ok(key(8)));
+    let white = vec![255; side * side];
+    assert_eq!(from_gray(side, side, &white), Err(PictureError::NoCode));
+    for length in [0, side * side - 1, side * side + 1] {
+        let wrong = from_gray(side, side, &vec![255; length]);
+        assert_eq!(wrong, Err(PictureError::NotAPicture), "{length} bytes");
+    }
+    let long = MAX_PICTURE_SIDE as usize + 1;
+    assert_eq!(from_gray(long, 1, &[]), Err(PictureError::TooLarge));
+    assert_eq!(from_gray(usize::MAX, 2, &[]), Err(PictureError::TooLarge));
 }
 
 #[test]

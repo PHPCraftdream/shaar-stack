@@ -2,7 +2,7 @@
 //! scripted host whose side of a stream the case drives itself. `acks` covers what is told
 //! to a sender only once the text is saved, `follow` and `follow_asked` how a contact goes
 //! over to a changed key, `network` two owners that find each other by key alone, `path` the
-//! mark of how a dialed session runs.
+//! mark of how a live session runs.
 
 mod acks;
 mod follow;
@@ -24,11 +24,13 @@ use crate::bridge::{
     Action, AddressId, ContactId, DisplayName, Event, EventBody, MessageDirection, MessageId,
     MessageState, MessageText, MessageView, ShareCodeText,
 };
+use crate::core::contacts::{self, ConversationId};
 use crate::core::proto::{
     self, Conversation, ConversationEvent, RETRY_FIRST, TimestampHint, drive,
 };
+use crate::core::state::{self, Model};
 use crate::runtime::Runtime;
-use crate::runtime::data::{MemoryClock, MemoryPicker};
+use crate::runtime::data::{Journal, MemoryClock, MemoryPicker, Record};
 use crate::runtime::net::Wire;
 
 use MessageDirection::{Incoming, Outgoing};
@@ -182,6 +184,33 @@ fn boot(net: &ScriptNet, keys: Arc<TestKeys>, journal: Arc<TestJournal>) -> App 
     }
 }
 
+/// `side` started again with a saved contact "1", pending, that holds `key`: an added one is
+/// accepted at once, a loaded one still waits.
+async fn with_pending(net: &ScriptNet, side: Side, key: PeerKey) -> Side {
+    let App {
+        handle,
+        keys,
+        journal,
+        ..
+    } = side.app;
+    within(handle.shutdown()).await;
+    let saved = journal.saved().await.model.expect("a model is saved");
+    let mut model = Model::from_snapshot(saved).expect("the model is valid");
+    model
+        .apply(state::Command::AddContact {
+            id: contacts::ContactId::new(1),
+            address: state::AddressId::new(1),
+            conversation: ConversationId::new(1),
+            name: named("Peer"),
+            key,
+        })
+        .expect("the command applies");
+    journal.memory.append(vec![Record::Model(model.snapshot())]);
+    let mut app = boot(net, keys, journal);
+    app.ask(Action::PageReady).await;
+    Side { app, ..side }
+}
+
 async fn started(net: &ScriptNet) -> Side {
     let mut app = boot(net, Arc::default(), Arc::default());
     app.ask(Action::PageReady).await;
@@ -214,10 +243,8 @@ async fn friends() -> (ScriptNet, Side, Side) {
     let mut a = started(&net).await;
     let mut b = started(&net).await;
     a.app.ask(add(&b.code)).await;
-    b.app.ask(add(&a.code)).await;
     // The first dial is refused; the later side dials in.
-    a.app.ask(accept()).await;
-    b.app.ask(accept()).await;
+    b.app.ask(add(&a.code)).await;
     a.app.ask(open()).await;
     b.app.ask(open()).await;
     (net, a, b)
@@ -418,9 +445,8 @@ async fn a_shutdown_cancels_a_walk_in_flight() {
     let net = ScriptNet::default();
     let mut a = started(&net).await;
     let b = started(&net).await;
-    a.app.ask(add(&b.code)).await;
     net.script_dial(b.key, Dial::Hang);
-    a.app.ask(accept()).await;
+    a.app.ask(add(&b.code)).await;
 
     within(a.app.handle.shutdown()).await;
     let release = Call::Release {
@@ -433,9 +459,9 @@ async fn a_shutdown_cancels_a_walk_in_flight() {
 #[tokio::test(start_paused = true)]
 async fn only_an_accepted_contact_is_dialed() {
     let net = ScriptNet::default();
-    let mut a = started(&net).await;
+    let a = started(&net).await;
     let b = started(&net).await;
-    a.app.ask(add(&b.code)).await;
+    let mut a = with_pending(&net, a, b.key).await;
     a.app.ask(open()).await;
     assert_eq!(opens(&net), 0, "a pending contact");
 
@@ -456,9 +482,8 @@ async fn an_accept_that_is_saved_during_the_shutdown_dials_nobody() {
     let net = ScriptNet::default();
     let mut a = started(&net).await;
     let b = started(&net).await;
-    a.app.ask(add(&b.code)).await;
     a.app.journal.held.store(true, SeqCst);
-    a.app.ask(accept()).await;
+    a.app.ask(add(&b.code)).await;
 
     let App {
         handle, journal, ..
@@ -473,10 +498,9 @@ async fn an_accept_that_is_saved_during_the_shutdown_dials_nobody() {
 #[tokio::test(start_paused = true)]
 async fn a_stream_of_a_pending_or_blocked_contact_is_dropped() {
     let net = ScriptNet::default();
-    let mut a = started(&net).await;
+    let a = started(&net).await;
     let raw = start(&net, 60, 1, &[a.key]).await;
-    let code = ShareCodeText::new(&raw.key.to_share_code()).expect("the code is valid");
-    a.app.ask(add(&code)).await;
+    let mut a = with_pending(&net, a, raw.key).await;
 
     net.force_allow(a.key, raw.key);
     let mut stream = raw.dial(a.key).await;
@@ -497,9 +521,8 @@ async fn a_contact_whose_accept_is_not_saved_is_neither_dialed_nor_served() {
     let mut a = started(&net).await;
     let raw = start(&net, 62, 1, &[a.key]).await;
     let code = ShareCodeText::new(&raw.key.to_share_code()).expect("the code is valid");
-    a.app.ask(add(&code)).await;
     a.app.journal.held.store(true, SeqCst);
-    a.app.ask(accept()).await;
+    a.app.ask(add(&code)).await;
     a.app.ask(open()).await;
     let dial = Call::Open {
         host: a.key,
@@ -553,7 +576,6 @@ async fn a_text_sent_again_on_a_new_stream_is_shown_once() {
     let mut raw = start(&net, 61, 1, &[a.key]).await;
     let code = ShareCodeText::new(&raw.key.to_share_code()).expect("the code is valid");
     a.app.ask(add(&code)).await;
-    a.app.ask(accept()).await;
     a.app.ask(open()).await;
 
     let dialed = raw.admitted().await;

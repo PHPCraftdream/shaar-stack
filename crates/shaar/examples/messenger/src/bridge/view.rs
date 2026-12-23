@@ -365,12 +365,14 @@ closed_code_enum! {
 }
 
 closed_code_enum! {
-    /// The path that carries the session this side dialed to a contact.
+    /// How the live session with a contact runs.
     pub enum ContactPath {
         /// The direct path.
         Direct => "direct",
         /// A backup path.
         Standby => "standby",
+        /// A live session whose path this side is not told: the contact dialed it.
+        Open => "open",
     }
 }
 
@@ -456,7 +458,7 @@ pub struct ContactView {
     /// The messages of the contact that the user has not read; left out when none.
     #[serde(skip_serializing_if = "is_zero", serialize_with = "serialize_number")]
     pub unread: u64,
-    /// The path of the live session this side dialed; left out otherwise.
+    /// The path of the live session with the contact; left out without one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<ContactPath>,
 }

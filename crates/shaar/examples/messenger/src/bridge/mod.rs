@@ -36,7 +36,7 @@ pub use codec::{
     MAX_CONTACTS_MESSAGE_BYTES, MAX_DEPTH, MAX_MESSAGE_BYTES, decode_command, decode_event,
     encode_command, encode_event, escape_for_script,
 };
-pub use commands::{Action, Command, Grouping};
+pub use commands::{Action, Command, FRAME_PIXELS, FRAME_SIDE, Grouping, ScanFrame};
 pub use convert::conversation_page;
 pub use events::{Event, EventBody};
 pub use view::{

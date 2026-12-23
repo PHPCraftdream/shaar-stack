@@ -19,7 +19,7 @@ import {
 import { announce, button, clear, el, setButtonLabel } from './dom.js';
 import { createGate } from './vault/unlock.js';
 import { createAddressesScreen } from './screens/addresses.js';
-import { createAddContactScreen } from './screens/add_contact.js';
+import { createAddContactScreen } from './screens/add_contact/screen.js';
 import { createContactsScreen } from './screens/contacts.js';
 import { createConversationScreen } from './screens/conversation.js';
 import { createRotationScreen } from './screens/rotation.js';

@@ -13,7 +13,10 @@ use tao::window::WindowBuilder;
 use tokio::sync::{mpsc, oneshot};
 use wry::http::header::{CONTENT_TYPE, HeaderName, HeaderValue};
 use wry::http::{Request, Response, StatusCode};
-use wry::{NewWindowResponse, WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows};
+use wry::{
+    NewWindowResponse, PermissionKind, PermissionResponse, WebContext, WebView, WebViewBuilder,
+    WebViewBuilderExtWindows,
+};
 use zeroize::Zeroizing;
 
 use super::assets::{self, Reply};
@@ -115,6 +118,7 @@ pub fn run() -> Result<(), &'static str> {
         })
         .with_navigation_handler(|url| guard::is_page(&url))
         .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
+        .with_permission_handler(permission)
         .with_devtools(cfg!(debug_assertions))
         .with_browser_accelerator_keys(false)
         .with_default_context_menus(false)
@@ -169,6 +173,17 @@ pub fn run() -> Result<(), &'static str> {
     drop(view);
     drop(runtime);
     failure.map_or(Ok(()), Err)
+}
+
+/// What the page may use. The camera is granted without a question: the page asks for it
+/// only when the user presses the scan button, and no other page can be shown.
+fn permission(kind: PermissionKind) -> PermissionResponse {
+    match kind {
+        PermissionKind::Camera => PermissionResponse::Allow,
+        // The muted preview of the camera plays by the browser's own rule.
+        PermissionKind::Autoplay => PermissionResponse::Default,
+        _ => PermissionResponse::Deny,
+    }
 }
 
 /// The body of the runtime thread.
@@ -323,4 +338,33 @@ fn answer(request: &Request<Vec<u8>>, opened: &Opened) -> Response<Cow<'static, 
         );
     }
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use wry::{PermissionKind, PermissionResponse};
+
+    use super::permission;
+
+    #[test]
+    fn only_the_camera_is_granted() {
+        assert_eq!(
+            permission(PermissionKind::Camera),
+            PermissionResponse::Allow
+        );
+        let by_default = permission(PermissionKind::Autoplay);
+        assert_eq!(by_default, PermissionResponse::Default);
+        let refused = [
+            PermissionKind::Microphone,
+            PermissionKind::Geolocation,
+            PermissionKind::Notifications,
+            PermissionKind::ClipboardRead,
+            PermissionKind::DisplayCapture,
+            PermissionKind::FileSystemAccess,
+            PermissionKind::Other,
+        ];
+        for kind in refused {
+            assert_eq!(permission(kind), PermissionResponse::Deny, "{kind}");
+        }
+    }
 }

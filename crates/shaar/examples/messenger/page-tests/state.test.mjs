@@ -1,10 +1,20 @@
-// The logic of state.js and bridge.js. Namespace imports: a missing export fails its own
-// case, not the whole file.
+// The logic of state.js, bridge.js and the camera scanner. Namespace imports: a missing export
+// fails its own case, not the whole file.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { advance, answer, lastSent, outcome, sentCount, settled, withoutCore } from './standin.mjs';
+import {
+  advance, answer, body, lastSent, outcome, sentCount, settled, withoutCore,
+} from './standin.mjs';
 import * as bridge from '../assets/scripts/bridge.js';
 import * as state from '../assets/scripts/state.js';
+import {
+  FRAME_SIDE, createScanner, encodeGray, frameGrabber,
+} from '../assets/scripts/screens/add_contact/scanner.js';
+import { createAddContactScreen } from '../assets/scripts/screens/add_contact/screen.js';
+import * as strings from '../assets/scripts/strings/index.js';
+import { createContactsScreen } from '../assets/scripts/screens/contacts.js';
+import { createConversationScreen } from '../assets/scripts/screens/conversation.js';
+import { createGate } from '../assets/scripts/vault/unlock.js';
 
 const message = (id, status = 'queued') => ({ id, state: status, direction: 'outgoing', text: id });
 
@@ -156,4 +166,336 @@ test('an error without an id does not touch a pending request', async (t) => {
   assert.deepEqual(pushed, ['internal']);
   await answer(asked, { type: 'addresses', addresses: [] });
   assert.equal(listing.state, 'resolved');
+});
+
+/* A camera whose stream the case hands out, and what it did. */
+function camera(context, grab = () => 'AAAA') {
+  const log = { changes: [], found: [], opened: [], asked: null };
+  const tracks = [{ stopped: false, ended: null }];
+  const stream = {
+    getTracks: () => tracks.map((track) => ({
+      stop: () => { track.stopped = true; },
+      addEventListener: (type, handler) => { track.ended = handler; },
+    })),
+  };
+  const video = { srcObject: null, play: () => null };
+  const scanner = createScanner({
+    video,
+    grab,
+    onChange: () => log.changes.push(scanner.status),
+    onFound: (event) => log.found.push(event),
+    media: () => ({
+      getUserMedia: (constraints) => new Promise((resolve, reject) => {
+        log.asked = constraints;
+        log.opened.push({ resolve: () => resolve(stream), reject });
+      }),
+    }),
+  });
+  context.after(() => scanner.dispose());
+  return { scanner, video, log, track: tracks[0] };
+}
+
+async function scanning(context, grab) {
+  const made = camera(context, grab);
+  made.scanner.start();
+  made.log.opened[0].resolve();
+  await settled();
+  return made;
+}
+
+const frames = () => sentCount('share_scan_frame');
+const reply = (event) => answer(lastSent('share_scan_frame'), event);
+const noCode = { type: 'error', code: 'no_qr_code' };
+
+test('the camera sends one frame at a time, after a pause', async (context) => {
+  const before = frames();
+  const { scanner, video, log } = await scanning(context);
+  assert.deepEqual(log.asked, { video: { facingMode: 'environment' }, audio: false });
+  assert.deepEqual(log.changes, ['starting', 'scanning']);
+  assert.ok(video.srcObject);
+  scanner.start();
+  assert.equal(log.opened.length, 1);
+  advance(249);
+  assert.equal(frames(), before);
+  advance(1);
+  assert.equal(frames(), before + 1);
+  assert.equal(lastSent('share_scan_frame').pixels, 'AAAA');
+  advance(5000);
+  assert.equal(frames(), before + 1);
+  await reply(noCode);
+  advance(250);
+  assert.equal(frames(), before + 2);
+});
+
+test('a video without a picture sends nothing yet', async (context) => {
+  const before = frames();
+  let picture = null;
+  await scanning(context, () => picture);
+  advance(250);
+  assert.equal(frames(), before);
+  picture = 'AAAA';
+  advance(250);
+  assert.equal(frames(), before + 1);
+});
+
+test('a found address stops the camera and is handed on', async (context) => {
+  const { scanner, video, log, track } = await scanning(context);
+  advance(250);
+  await reply({ type: 'share_imported', code: 'shaar-x', fingerprint: 'f' });
+  assert.equal(log.found.length, 1);
+  assert.equal(log.found[0].code, 'shaar-x');
+  assert.equal(scanner.status, 'idle');
+  assert.ok(track.stopped);
+  assert.equal(video.srcObject, null);
+});
+
+test('another refusal stops the camera and names its code', async (context) => {
+  const { scanner, track } = await scanning(context);
+  advance(250);
+  await reply({ type: 'error', code: 'invalid_share_code' });
+  assert.deepEqual([scanner.status, scanner.code, track.stopped], ['refused', 'invalid_share_code', true]);
+});
+
+test('Stop drops the late answer of the frame in flight', async (context) => {
+  const { scanner, log, track } = await scanning(context);
+  advance(250);
+  const asked = lastSent('share_scan_frame');
+  const before = frames();
+  scanner.stop();
+  await answer(asked, { type: 'share_imported', code: 'shaar-late', fingerprint: 'f' });
+  advance(60000);
+  assert.deepEqual([scanner.status, track.stopped, log.found.length], ['idle', true, 0]);
+  assert.equal(frames(), before);
+});
+
+test('a camera that opens after Stop is stopped at once', async (context) => {
+  const { scanner, video, log, track } = camera(context);
+  scanner.start();
+  scanner.stop();
+  log.opened[0].resolve();
+  await settled();
+  assert.deepEqual([scanner.status, track.stopped, video.srcObject], ['idle', true, null]);
+});
+
+test('the camera stops after a minute, also while it is still opening', async (context) => {
+  const open = await scanning(context);
+  advance(60000);
+  assert.deepEqual([open.scanner.status, open.track.stopped], ['timeout', true]);
+  const closed = camera(context);
+  closed.scanner.start();
+  advance(60000);
+  assert.equal(closed.scanner.status, 'timeout');
+});
+
+test('a hidden window, a lost camera and a broken frame each stop the camera', async (context) => {
+  const handlers = new Set();
+  context.mock.method(document, 'addEventListener', (type, handler) => handlers.add(handler));
+  context.mock.method(document, 'removeEventListener', (type, handler) => handlers.delete(handler));
+  const hidden = await scanning(context);
+  for (const handler of handlers) handler();
+  assert.equal(hidden.scanner.status, 'scanning');
+  document.hidden = true;
+  context.after(() => { delete document.hidden; });
+  for (const handler of Array.from(handlers)) handler();
+  assert.deepEqual([hidden.scanner.status, hidden.track.stopped, handlers.size], ['idle', true, 0]);
+
+  const lost = await scanning(context);
+  lost.track.ended();
+  assert.deepEqual([lost.scanner.status, lost.track.stopped], ['failed', true]);
+
+  const broken = await scanning(context, () => { throw new Error('no canvas'); });
+  advance(250);
+  assert.deepEqual([broken.scanner.status, broken.track.stopped], ['failed', true]);
+});
+
+test('each refusal of the camera has its state', async (context) => {
+  const cases = {
+    NotFoundError: 'no_camera',
+    OverconstrainedError: 'no_camera',
+    NotAllowedError: 'denied',
+    SecurityError: 'denied',
+    NotReadableError: 'busy',
+    AbortError: 'busy',
+    TypeError: 'failed',
+  };
+  for (const [name, status] of Object.entries(cases)) {
+    const { scanner, log } = camera(context);
+    scanner.start();
+    log.opened[0].reject({ name });
+    await settled();
+    assert.equal(scanner.status, status, name);
+  }
+  const absent = createScanner({
+    video: {}, grab: () => null, onChange() {}, onFound() {}, media: () => undefined,
+  });
+  absent.start();
+  await settled();
+  assert.equal(absent.status, 'failed');
+});
+
+test('a frame is one gray byte a pixel in base64', () => {
+  const pixels = Uint8ClampedArray.from([255, 255, 255, 255, 0, 0, 0, 255, 255, 0, 0, 255]);
+  assert.deepEqual([...Buffer.from(encodeGray(pixels), 'base64')], [255, 0, 76]);
+});
+
+test('the grabbed frame is the middle square of the video', () => {
+  const drawn = [];
+  const context2d = {
+    drawImage: (...parts) => drawn.push(parts.slice(1)),
+    getImageData: (x, y, width, height) => ({ data: new Uint8ClampedArray(4 * width * height) }),
+  };
+  const video = { videoWidth: 0, videoHeight: 0 };
+  const grab = frameGrabber(video, { getContext: () => context2d });
+  assert.equal(grab(), null);
+  Object.assign(video, { videoWidth: 640, videoHeight: 480 });
+  assert.equal(Buffer.from(grab(), 'base64').length, FRAME_SIDE * FRAME_SIDE);
+  assert.deepEqual(drawn, [[80, 0, 480, 480, 0, 0, FRAME_SIDE, FRAME_SIDE]]);
+});
+
+test('Add contact shows the camera state with its way out', async (context) => {
+  let refuse = null;
+  Object.defineProperty(navigator, 'mediaDevices', {
+    configurable: true,
+    value: { getUserMedia: () => new Promise((resolve, reject) => { refuse = reject; }) },
+  });
+  context.after(() => { delete navigator.mediaDevices; });
+  state.setImported({ status: 'idle', code: null, fingerprint: null, error: null });
+  const screen = createAddContactScreen();
+  context.after(() => screen.dispose());
+  screen.update(state.getState());
+  const find = (focus) => screen.element.find((node) => node.getAttribute('data-focus') === focus);
+  const shows = (key) => screen.element.textContent.includes(strings.t(key));
+
+  find('add:scan').click();
+  assert.ok(shows('scan.starting') && shows('scan.hint'));
+  find('add:scan-stop').click();
+  assert.ok(!shows('scan.hint'));
+
+  find('add:scan').click();
+  refuse({ name: 'NotAllowedError' });
+  await settled();
+  assert.ok(shows('scan.denied') && shows('common.retry'));
+  assert.ok(!find('add:scan-stop'));
+});
+
+const { t } = strings;
+
+function mount(context, factory) {
+  const screen = factory();
+  body.appendChild(screen.element);
+  const stop = state.subscribe((value) => screen.update(value));
+  context.after(() => {
+    stop();
+    if (screen.dispose) screen.dispose();
+    body.removeChild(screen.element);
+  });
+  screen.update(state.getState());
+  return screen.element;
+}
+
+/* An address in `addressState` with contact "c" as `more` shapes it. */
+function chat(address, addressState, more) {
+  state.applyEvent({ type: 'addresses', addresses: [{ id: address, name: address, state: addressState }] });
+  const contact = Object.assign({ id: 'c', name: 'c', state: 'active', fingerprint: 'c' }, more);
+  state.applyEvent({ type: 'contacts', address_id: address, contacts: [contact] });
+}
+
+const startButton = (root) => root.find((node) => node.getAttribute('data-focus') === 'conv:start');
+const linkText = (root) => root.find((node) => node.classList.contains('conversation-link')).textContent;
+const says = (...keys) => keys.map((key) => t(key)).join('');
+
+test('a conversation says why nothing is sent and offers to start a stopped address', async (context) => {
+  chat('why', 'stopped');
+  state.openConversation('why', 'c');
+  const root = mount(context, createConversationScreen);
+  assert.ok(linkText(root).startsWith(t('chat.not_started')));
+  const before = sentCount('address_start');
+  startButton(root).click();
+  startButton(root).click();
+  assert.equal(sentCount('address_start'), before + 1);
+  await answer(lastSent('address_start'), { type: 'error', code: 'start_failed' });
+  assert.ok(linkText(root).includes(t('error.start_failed')));
+  startButton(root).click();
+  await answer(lastSent('address_start'), {
+    type: 'addresses',
+    addresses: [{ id: 'why', name: 'why', state: 'serving' }],
+  });
+  assert.equal(linkText(root), says('chat.not_connected', 'chat.both_add'));
+  assert.ok(!startButton(root));
+
+  chat('why', 'starting');
+  assert.equal(linkText(root), t('chat.starting'));
+  chat('why', 'paused');
+  assert.equal(linkText(root), says('chat.not_connected', 'chat.paused_closed'));
+  assert.ok(!startButton(root));
+  chat('why', 'serving', { state: 'pending' });
+  assert.equal(linkText(root), t('chat.not_accepted'));
+  chat('why', 'serving', { state: 'blocked' });
+  assert.equal(linkText(root), t('chat.blocked'));
+});
+
+test('a connected chat shows its path, and that the address may be paused', (context) => {
+  context.after(() => strings.setLanguage('en'));
+  chat('live', 'serving', { path: 'open' });
+  state.openConversation('live', 'c');
+  const root = mount(context, createConversationScreen);
+  for (const language of ['en', 'ru', 'he']) {
+    strings.setLanguage(language);
+    state.setUiLanguage(language);
+    for (const path of ['direct', 'standby', 'open']) {
+      chat('live', 'serving', { path });
+      assert.equal(linkText(root), says('chat.path.' + path, 'chat.may_pause'));
+      assert.ok(!linkText(root).includes('chat.'), language + ' lacks a text');
+    }
+  }
+  chat('live', 'paused', { path: 'direct' });
+  assert.equal(linkText(root), says('chat.path.direct', 'chat.paused_open'));
+  chat('live', 'serving');
+  assert.ok(!linkText(root).includes(t('chat.may_pause')));
+});
+
+test('an accepted contact without a session is reminded to add this side', (context) => {
+  state.setSelectedAddress('remind');
+  chat('remind', 'serving');
+  const root = mount(context, createContactsScreen);
+  const reminder = () => root.find((node) => node.classList.contains('contact-reminder'));
+  assert.equal(reminder().textContent, t('chat.both_add'));
+  chat('remind', 'serving', { path: 'open' });
+  assert.ok(!reminder());
+  assert.ok(root.textContent.includes(t('chat.path.open')));
+  chat('remind', 'serving', { state: 'pending' });
+  assert.ok(!reminder());
+  assert.ok(root.find((node) => node.getAttribute('data-focus') === 'contact:c:accept'));
+});
+
+test('a contact removed from the address says so and gets no hint to wait', (context) => {
+  context.after(() => strings.setLanguage('en'));
+  state.setSelectedAddress('cut');
+  chat('cut', 'serving', { state: 'retired' });
+  state.openConversation('cut', 'c');
+  const list = mount(context, createContactsScreen);
+  const talk = mount(context, createConversationScreen);
+  const note = () => list.find((node) => node.classList.contains('contact-retired'));
+  for (const language of ['en', 'ru', 'he']) {
+    strings.setLanguage(language);
+    state.setUiLanguage(language);
+    chat('cut', 'serving', { state: 'retired' });
+    assert.equal(note().textContent, t('chat.retired'));
+    assert.equal(linkText(talk), t('chat.retired'));
+    assert.ok(!t('chat.retired').includes('chat.'), language + ' lacks a text');
+    assert.ok(!list.textContent.includes(t('chat.both_add')));
+  }
+  chat('cut', 'serving');
+  assert.ok(!note());
+  assert.ok(!linkText(talk).includes(t('chat.retired')));
+  assert.ok(linkText(talk).includes(t('chat.both_add')));
+});
+
+test('a modal dialog of the vault stops the camera', async (context) => {
+  const gate = createGate(document.createElement('div'), () => {}, document.createElement('div'));
+  for (const open of [gate.changePassword, gate.keysBackup]) {
+    const { scanner, track } = await scanning(context);
+    open();
+    assert.deepEqual([scanner.status, track.stopped], ['idle', true]);
+  }
 });

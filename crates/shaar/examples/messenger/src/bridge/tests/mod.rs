@@ -4,4 +4,5 @@ mod bounds;
 mod convert;
 mod page;
 mod roundtrip;
+mod scan;
 mod types;

@@ -184,6 +184,12 @@ pub enum SaveError {
 
 /// The user's choice of picture files; the core never sees a path.
 pub trait PicturePicker: Send + Sync + 'static {
+    /// Tests only: the next camera frame is decoded after this receiver's sender is done.
+    #[cfg(test)]
+    fn scan_hold(&self) -> Option<std::sync::mpsc::Receiver<()>> {
+        None
+    }
+
     /// The chosen file, or `None` when the user closes the dialog.
     fn pick(&self) -> impl Future<Output = Option<Box<dyn Read + Send>>> + Send;
 

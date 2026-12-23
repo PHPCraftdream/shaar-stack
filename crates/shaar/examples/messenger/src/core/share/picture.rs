@@ -61,16 +61,40 @@ pub(super) fn read(file: &[u8]) -> Result<Vec<Vec<u8>>, PictureError> {
     }
     // Both libraries index into tables computed from the picture; a panic on a crafted one
     // is contained here. Nothing outside the closure is shared with it.
-    catch_unwind(AssertUnwindSafe(|| {
+    contained(|| {
         let (width, height, gray) = decode(file)?;
-        let mut reader = Quirc::new();
-        Ok(reader
-            .identify(width, height, &gray)
-            .filter_map(|code| code.ok()?.decode().ok())
-            .map(|data| data.payload)
-            .collect())
-    }))
-    .unwrap_or(Err(PictureError::NotAPicture))
+        Ok(identify(width, height, &gray))
+    })
+}
+
+/// The payloads of all QR codes in 8-bit gray pixels, row by row.
+pub(super) fn read_gray(
+    width: usize,
+    height: usize,
+    gray: &[u8],
+) -> Result<Vec<Vec<u8>>, PictureError> {
+    let pixels = width.checked_mul(height).ok_or(PictureError::TooLarge)?;
+    let side = MAX_PICTURE_SIDE as usize;
+    if width > side || height > side || pixels > MAX_PICTURE_PIXELS {
+        return Err(PictureError::TooLarge);
+    }
+    if gray.len() != pixels {
+        return Err(PictureError::NotAPicture);
+    }
+    contained(|| Ok(identify(width, height, gray)))
+}
+
+/// Turns a panic of a picture library into a refusal.
+fn contained<T>(work: impl FnOnce() -> Result<T, PictureError>) -> Result<T, PictureError> {
+    catch_unwind(AssertUnwindSafe(work)).unwrap_or(Err(PictureError::NotAPicture))
+}
+
+fn identify(width: usize, height: usize, gray: &[u8]) -> Vec<Vec<u8>> {
+    Quirc::new()
+        .identify(width, height, gray)
+        .filter_map(|code| code.ok()?.decode().ok())
+        .map(|data| data.payload)
+        .collect()
 }
 
 /// Decodes a PNG file into 8-bit gray, transparent parts over white.
