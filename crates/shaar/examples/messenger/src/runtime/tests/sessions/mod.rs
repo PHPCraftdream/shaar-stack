@@ -569,6 +569,20 @@ async fn deliver<S: Wire>(own: Identity, to: PeerKey, stream: S, number: u64) {
     .await;
 }
 
+/// The number of new pages, and the last unread count told. The start and the end of a session
+/// tell the contacts too.
+fn pages_and_unread(events: &[Event]) -> (usize, Option<u64>) {
+    let mut told = (0, None);
+    for event in events {
+        match &event.body {
+            EventBody::Conversation(_) => told.0 += 1,
+            EventBody::Contacts(view) => told.1 = view.contacts.first().map(|found| found.unread),
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+    told
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_text_sent_again_on_a_new_stream_is_shown_once() {
     let net = ScriptNet::default();
@@ -581,11 +595,12 @@ async fn a_text_sent_again_on_a_new_stream_is_shown_once() {
     let dialed = raw.admitted().await;
     deliver(identity(61, 1), a.key, dialed.stream, 7).await;
     let events = a.app.quiet().await;
-    assert_eq!(events.len(), 2, "the count and one new page: {events:?}");
+    assert_eq!(pages_and_unread(&events), (1, Some(1)), "{events:?}");
 
     let again = raw.dial(a.key).await;
     deliver(identity(61, 1), a.key, again, 7).await;
-    assert_eq!(a.app.quiet().await, []);
+    let events = a.app.quiet().await;
+    assert_eq!(pages_and_unread(&events), (0, Some(1)), "{events:?}");
     assert_eq!(shown(&mut a.app).await, [view(7, Incoming, Delivered)]);
     raw.join().await;
 }
