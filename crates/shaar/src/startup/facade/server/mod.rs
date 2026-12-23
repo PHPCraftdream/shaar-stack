@@ -544,8 +544,9 @@ async fn accept_loop(
                     spawn_control(&mut controls, control, stop_rx.clone())
                 }
                 Err(NetworkError::Closed) => break Err(SdkError::Network(NetworkError::Closed)),
-                // A rejected or failed admission never ends the Server.
-                Err(_) => {}
+                // A rejected or failed admission never ends the Server; it is named, as the
+                // composed Server names it.
+                Err(error) => crate::network::observe::emit(error.rejected_line()),
             },
             _ = controls.join_next(), if !controls.is_empty() => {},
         }
