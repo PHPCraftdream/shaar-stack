@@ -206,3 +206,26 @@ The window of section 7 is not built. Withdraw followed by republish and the ref
 process, both open at the time of the design, are now covered by CI cases over fixtures. Line counts of the design
 lanes are the last line the file reader showed, not `wc`. Resource use and fairness of many live addresses, real DHT behavior
 and Windows scheduling were not observed.
+
+## Defaults in force (engineer's choices, open to the owner's correction; recorded on 2026-12-23)
+
+Until 2026-12-23 this list lived only in the session's task list. A later word of the owner replaces any line.
+
+1. Storage: the history on disk is encrypted; a password by default, a start without one only as an explicit choice with a
+   warning; no recovery after a lost password, a forgotten one offers "start over" with a typed confirmation and sets the old
+   files aside; a password change does not replace the internal key and the interface says so; a damaged journal is refused
+   and left untouched; copying the folder is the way to another device for now.
+2. Key rotation: a distinct new key per chosen contact is preselected, with a 7-day window; nobody is invited until every new
+   address is up; the old key of a contact is removed after the first success by the new one; an answering older key does not
+   become the main one; a ninth key asks the user and then drops the oldest that is not the main one; a confirmed move has no
+   undo; a target key that belongs to another known contact is refused by the messenger (a countersignature of the target is
+   a later protocol change); a removed contact that had already moved stays final (`MovedCut`).
+3. Contacts: the identity card announces no further keys; there is no knock channel in the first version.
+4. Limits: up to 32 addresses only after their resource use was measured, 8 until then; 16 contacts of an address get hole
+   punching and Yggdrasil, at most 8 live sessions per contact; those places go to the most recently active contacts (time of
+   the newest message), a contact without messages ranks last and gets a place at the start after its first message.
+5. Network: when the direct path returns, a conversation reopens silently if nothing is in flight; refresh lookups rest 20 s
+   across the Peer, and priority for a freshly lost link comes only if the wait proves real; the opt-in mapping call of the
+   SDK also traces toward a second router through the three root name servers when the home router answers a private address,
+   as the command line does (owner's row of 2026-12-20).
+6. Interface: Hebrew stays. The first window keeps everything in memory; an unlock screen comes next.
