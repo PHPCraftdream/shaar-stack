@@ -244,10 +244,11 @@ impl<E: Env> Owner<E> {
         let net = Arc::clone(&self.lifecycle.net);
         let inbox = Inbox::new(address, self.lifecycle.inbound.clone());
         let started_with = admitted.clone();
+        let mapping = self.model.router_mapping();
         self.spawn_or(
             async move {
                 let started = net
-                    .start(identity.clone(), admitted, places, true, inbox)
+                    .start(identity.clone(), admitted, places, true, mapping, inbox)
                     .await;
                 started
                     .map(|host| (identity, host))

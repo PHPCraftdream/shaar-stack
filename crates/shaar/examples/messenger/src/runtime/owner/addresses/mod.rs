@@ -175,6 +175,19 @@ impl<E: Env> Owner<E> {
         }
     }
 
+    /// The setting of the program; it reaches the addresses started from now on.
+    pub(super) fn set_router_mapping(&mut self, ticket: Ticket, on: bool) {
+        match self.model.apply(Command::SetRouterMapping { on }) {
+            Ok(changes) => {
+                if !changes.is_empty() {
+                    self.commit();
+                }
+                self.output.reply(ticket, Reply::Addresses);
+            }
+            Err(error) => self.output.fail(ticket, (&error).into()),
+        }
+    }
+
     /// Removes a stopped address with its contacts and histories. Its key is deleted only
     /// once the removal is durable, so no saved address is ever left without one.
     pub(super) fn remove_address(&mut self, ticket: Ticket, id: &bridge::AddressId) {

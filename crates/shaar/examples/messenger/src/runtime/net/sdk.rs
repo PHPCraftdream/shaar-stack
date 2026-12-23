@@ -104,6 +104,7 @@ impl Net for SdkNet {
         allow: AllowList,
         places: Vec<PeerKey>,
         start_paused: bool,
+        router_mapping: bool,
         inbox: Inbox<ServiceStream>,
     ) -> Result<SdkHost, SdkError> {
         let builder = Server::builder(identity).allow(allow).handler(
@@ -119,6 +120,9 @@ impl Net for SdkNet {
         builder = builder.fallback_priority(places);
         if start_paused {
             builder = builder.start_paused();
+        }
+        if router_mapping {
+            builder = builder.router_mapping();
         }
         // Right before the start: the journal as it is now.
         if let Some(shelf) = &self.shelf {

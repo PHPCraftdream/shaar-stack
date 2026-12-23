@@ -511,6 +511,7 @@ fn model(addresses: Vec<AddressSnapshot>, contacts: Vec<ContactSnapshot>) -> Sna
         contacts,
         cuts: Vec::new(),
         rotations_expected: false,
+        router_mapping: false,
     }
 }
 
@@ -561,6 +562,21 @@ fn cut_marks_and_the_journal_flag_are_written_as_differences_and_replay() {
     let lifted = vec![Record::Model(marked(cut[..2].to_vec(), true))];
     let changes = mirror.append(lifted).unwrap();
     assert!(!changes.is_empty() && changes.removes());
+}
+
+#[test]
+fn the_router_mapping_setting_replays_from_batches_and_parts() {
+    let mut log = Log::new();
+    for on in [false, true, false, true] {
+        let snapshot = Snapshot {
+            router_mapping: on,
+            ..model(Vec::new(), Vec::new())
+        };
+        log.append(vec![Record::Model(snapshot.clone())]);
+        assert!(log.replay().saved().model == Some(snapshot.clone()));
+        log.compact();
+        assert!(log.replay().saved().model == Some(snapshot));
+    }
 }
 
 #[test]

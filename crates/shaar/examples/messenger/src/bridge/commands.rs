@@ -43,6 +43,8 @@ pub enum Action {
         address_id: AddressId,
         name: DisplayName,
     },
+    /// Set whether addresses started from now on ask the home router to open a port.
+    RouterMappingSet { enabled: bool },
     /// Export the share code text of an address.
     ShareExport { address_id: AddressId },
     /// Validate an imported share code text and return its fingerprint.
@@ -207,6 +209,10 @@ impl Serialize for Command {
                 map.serialize_entry("cmd", "address_rename")?;
                 map.serialize_entry("address_id", address_id)?;
                 map.serialize_entry("name", name.as_str())?;
+            }
+            Action::RouterMappingSet { enabled } => {
+                map.serialize_entry("cmd", "router_mapping_set")?;
+                map.serialize_entry("enabled", enabled)?;
             }
             Action::ShareExport { address_id } => {
                 map.serialize_entry("cmd", "share_export")?;
@@ -400,6 +406,12 @@ pub(crate) fn command_from_wire(value: WireValue) -> Result<Command, ErrorCode> 
             Action::AddressRename {
                 address_id: take_address_id(&mut fields)?,
                 name: take_name(&mut fields)?,
+            }
+        }
+        "router_mapping_set" => {
+            fields.deny_unknown(&["enabled"])?;
+            Action::RouterMappingSet {
+                enabled: fields.take_bool("enabled")?,
             }
         }
         "share_export" => {

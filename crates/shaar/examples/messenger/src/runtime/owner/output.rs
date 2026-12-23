@@ -368,7 +368,10 @@ fn addresses_body(model: &Model) -> EventBody {
             state: address_state(address.serving()),
         })
         .collect();
-    EventBody::Addresses(AddressesView { addresses })
+    EventBody::Addresses(AddressesView {
+        addresses,
+        router_mapping: model.router_mapping(),
+    })
 }
 
 fn address_state(serving: ServingState) -> AddressState {

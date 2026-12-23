@@ -114,6 +114,7 @@ impl Net for GatedNet {
         allow: AllowList,
         places: Vec<PeerKey>,
         start_paused: bool,
+        router_mapping: bool,
         inbox: Inbox<DuplexStream>,
     ) -> Result<GatedHost, SdkError> {
         let key = PeerKey::of(&identity);
@@ -122,7 +123,7 @@ impl Net for GatedNet {
         self.may_panic();
         let inner = self
             .inner
-            .start(identity, allow, places, start_paused, inbox)
+            .start(identity, allow, places, start_paused, router_mapping, inbox)
             .await?;
         lock(&self.hosts).insert(key, inner.status());
         Ok(GatedHost {

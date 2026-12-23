@@ -193,6 +193,7 @@ fn adds(action: &Action) -> bool {
             | Action::AddressStart { .. }
             | Action::AddressResume { .. }
             | Action::AddressRename { .. }
+            | Action::RouterMappingSet { enabled: true }
             | Action::ContactAdd { .. }
             | Action::ContactRename { .. }
             | Action::ContactAccept { .. }
@@ -291,6 +292,7 @@ impl<E: Env> Owner<E> {
             Action::AddressRename { address_id, name } => {
                 self.rename_address(ticket, &address_id, name);
             }
+            Action::RouterMappingSet { enabled } => self.set_router_mapping(ticket, enabled),
             Action::ShareExport { address_id } => self.export_share(ticket, &address_id),
             Action::ShareImport { code } => self.import_share(ticket, code),
             Action::SharePickPicture => self.pick_share_picture(ticket),

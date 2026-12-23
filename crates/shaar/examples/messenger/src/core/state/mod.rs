@@ -122,6 +122,7 @@ pub struct Model {
     key_limit: usize,
     cuts: BTreeMap<cuts::CutPlace, CutState>,
     rotations_expected: bool,
+    router_mapping: bool,
 }
 
 impl Model {
@@ -133,12 +134,18 @@ impl Model {
             key_limit: DEFAULT_KEY_LIMIT,
             cuts: BTreeMap::new(),
             rotations_expected: false,
+            router_mapping: false,
         }
     }
 
     /// Most public keys one contact may hold in this model.
     pub fn key_limit(&self) -> usize {
         self.key_limit
+    }
+
+    /// Whether a started address asks the home router to open a port; off by default.
+    pub fn router_mapping(&self) -> bool {
+        self.router_mapping
     }
 
     /// Every address, in ascending [`AddressId`] order.
@@ -396,6 +403,13 @@ impl Model {
                 self.rotations_expected = true;
                 Ok(vec![Change::RotationsExpected])
             }
+            Command::SetRouterMapping { on } => {
+                if self.router_mapping == on {
+                    return Ok(Vec::new());
+                }
+                self.router_mapping = on;
+                Ok(vec![Change::RouterMapping { on }])
+            }
             Command::SetKeyLimit { limit } => {
                 ensure(
                     (1..=MAX_KEYS_PER_CONTACT).contains(&limit),
@@ -514,4 +528,6 @@ pub struct Snapshot {
     pub cuts: Vec<CutMark>,
     /// Whether a rotation journal was ever begun.
     pub rotations_expected: bool,
+    /// Whether a started address asks the home router to open a port.
+    pub router_mapping: bool,
 }

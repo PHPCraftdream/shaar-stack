@@ -249,6 +249,7 @@ impl Net for ScriptNet {
         allow: AllowList,
         places: Vec<PeerKey>,
         start_paused: bool,
+        _router_mapping: bool,
         inbox: Inbox<DuplexStream>,
     ) -> Result<ScriptHost, SdkError> {
         let key = PeerKey::of(&identity);
@@ -473,6 +474,7 @@ async fn a_scripted_start_failure_applies_once() {
         AllowList::empty(),
         Vec::new(),
         false,
+        false,
         inbox,
     ))
     .await;
@@ -527,7 +529,7 @@ async fn a_start_list_above_the_capacity_is_refused_as_the_composed_shape_does()
     let allow = AllowList::new((1..=17).map(|index| key(36, index))).expect("the list is valid");
     let (sender, _inbound) = mpsc::channel(1);
     let inbox = Inbox::new(AddressId::new(1), sender);
-    let refused = within(net.start(identity(36, 0), allow, Vec::new(), false, inbox)).await;
+    let refused = within(net.start(identity(36, 0), allow, Vec::new(), false, false, inbox)).await;
     assert!(matches!(
         refused,
         Err(SdkError::Startup(StartupError::TooManyAppPeers {

@@ -279,7 +279,7 @@ async fn host_of(net: &ScriptNet, own: Identity, allow: &[PeerKey], paused: bool
     let (sender, _) = mpsc::channel(1);
     let inbox = Inbox::new(HOME, sender);
     let allow = AllowList::new(allow.iter().copied()).expect("the test list is valid");
-    within(net.start(own, allow, Vec::new(), paused, inbox))
+    within(net.start(own, allow, Vec::new(), paused, false, inbox))
         .await
         .expect("the host starts")
 }

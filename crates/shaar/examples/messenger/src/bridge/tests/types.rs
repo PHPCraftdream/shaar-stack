@@ -61,6 +61,8 @@ const ALLOWED_FIELDS: &[&str] = &[
     "contact_ids",
     "result",
     "path",
+    "router_mapping",
+    "enabled",
 ];
 
 fn check_keys(value: &serde_json::Value) {
@@ -187,6 +189,7 @@ fn touch_action(action: &Action) -> &'static str {
         | Action::AddressStop { .. }
         | Action::AddressRemove { .. }
         | Action::AddressRename { .. }
+        | Action::RouterMappingSet { .. }
         | Action::ShareExport { .. }
         | Action::ShareImport { .. }
         | Action::ShareSavePicture { .. }
@@ -395,6 +398,7 @@ fn public_types_have_no_secret_fields_by_construction() {
             address_id: address_id.clone(),
             name: name.clone(),
         },
+        Action::RouterMappingSet { enabled: true },
         Action::ShareExport {
             address_id: address_id.clone(),
         },
@@ -478,6 +482,7 @@ fn public_types_have_no_secret_fields_by_construction() {
     };
     let addresses = AddressesView {
         addresses: vec![address],
+        router_mapping: true,
     };
     let contact = ContactView {
         id: contact_id.clone(),

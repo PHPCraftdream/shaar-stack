@@ -99,6 +99,9 @@ impl Serialize for Event {
             EventBody::Addresses(view) => {
                 map.serialize_entry("type", "addresses")?;
                 map.serialize_entry("addresses", &view.addresses)?;
+                if view.router_mapping {
+                    map.serialize_entry("router_mapping", &true)?;
+                }
             }
             EventBody::Contacts(view) => {
                 map.serialize_entry("type", "contacts")?;
@@ -179,10 +182,17 @@ pub(crate) fn event_from_wire(value: WireValue) -> Result<Event, ErrorCode> {
     let kind = fields.take_string("type")?;
     let body = match kind.as_str() {
         "addresses" => {
-            fields.deny_unknown(&["addresses"])?;
+            fields.deny_unknown(&["addresses", "router_mapping"])?;
             let items = fields.take_array("addresses")?;
+            // Present only when on.
+            let router_mapping = match fields.take("router_mapping") {
+                None => false,
+                Some(WireValue::Bool(true)) => true,
+                Some(_) => return Err(ErrorCode::InvalidField),
+            };
             EventBody::Addresses(AddressesView {
                 addresses: parse_addresses(items)?,
+                router_mapping,
             })
         }
         "contacts" => {

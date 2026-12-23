@@ -500,7 +500,10 @@ fn refuses_oversize_and_unbounded_output() {
             state: AddressState::Serving,
         })
         .collect();
-    let event = Event::push(EventBody::Addresses(AddressesView { addresses }));
+    let event = Event::push(EventBody::Addresses(AddressesView {
+        addresses,
+        router_mapping: false,
+    }));
     assert_eq!(encode_event(&event).unwrap_err(), ErrorCode::LimitExceeded);
 
     let long_text = MessageText::new(&"t".repeat(4096)).unwrap();

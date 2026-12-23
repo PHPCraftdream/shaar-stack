@@ -436,6 +436,9 @@ pub struct AddressView {
 pub struct AddressesView {
     /// The addresses.
     pub addresses: Vec<AddressView>,
+    /// Whether started addresses ask the home router to open a port; left out when off.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub router_mapping: bool,
 }
 
 /// One contact of an address.

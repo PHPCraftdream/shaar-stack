@@ -228,6 +228,7 @@ export function applyEvent(event) {
         status: 'ready',
         items: Array.isArray(event.addresses) ? event.addresses : [],
         error: null,
+        routerMapping: event.router_mapping === true,
       };
       notify();
       return true;

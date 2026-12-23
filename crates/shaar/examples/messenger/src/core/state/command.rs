@@ -83,6 +83,8 @@ pub enum Command {
     /// Records that a rotation journal exists from now on. Made durable before the first
     /// rotation is begun.
     ExpectRotations,
+    /// Sets whether addresses started from now on ask the home router to open a port.
+    SetRouterMapping { on: bool },
     /// Sets how many keys one contact may hold: 1 to
     /// [`MAX_KEYS_PER_CONTACT`](crate::core::contacts::MAX_KEYS_PER_CONTACT), never below
     /// the keys a contact already holds.
@@ -144,6 +146,8 @@ pub enum Change {
     CutLifted { address: AddressId },
     /// A rotation journal is expected from now on.
     RotationsExpected,
+    /// The router mapping setting changed.
+    RouterMapping { on: bool },
     /// The key limit of the model changed.
     KeyLimit { limit: usize },
     /// A contact entered another rotation phase on its address.

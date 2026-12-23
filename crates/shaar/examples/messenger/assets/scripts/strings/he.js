@@ -37,6 +37,8 @@ export const he = {
   'addresses.confirm.remove.title': 'להסיר את הכתובת?',
   'addresses.confirm.remove.body': 'הכתובת וכל אנשי הקשר שלה יוסרו מהרשימה. אי אפשר לבטל פעולה זו.',
   'addresses.confirm.remove.confirm': 'הסר כתובת',
+  'addresses.router.label': 'לבקש מהנתב לפתוח פורט',
+  'addresses.router.hint': 'עשוי לעזור לאנשי קשר להגיע אליך ישירות מאחורי נתב ביתי. פועל רק אם הנתב תומך בכך. אם מאחוריו נמצא נתב נוסף, כמה מנות בדיקה נשלחות לעבר שרת ציבורי באינטרנט כדי לאתר אותו. חל על כתובות שיופעלו מעתה.',
   'addresses.create.action': 'כתובת חדשה',
   'addresses.create.title': 'כתובת חדשה',
   'addresses.create.confirm': 'יצירה',

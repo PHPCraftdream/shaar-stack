@@ -503,3 +503,24 @@ async fn a_writer_that_panics_lets_the_store_go_before_the_watch_closes() {
     gated.gate.set(|held| held.panics = false);
     assert!(reopen(&gated).journal().is_ok());
 }
+
+#[tokio::test]
+async fn the_router_mapping_setting_is_off_in_a_new_store_and_survives_a_reopen() {
+    let disk = MemoryDisk::new();
+    let store = create(&disk);
+    let journal = store.journal().unwrap();
+    assert!(journal.load().await.unwrap().model.is_none());
+    let mut durable = journal.durable();
+    let mut snapshot = model(&[]);
+    assert!(!snapshot.router_mapping);
+    snapshot.router_mapping = true;
+    let revision = journal.append(vec![Record::Model(snapshot.clone())]);
+    assert!(saved(&mut durable, revision).await);
+    assert_eq!(journal.close(), Ok(()));
+    drop(store);
+
+    let store = reopen(&disk);
+    let journal = store.journal().unwrap();
+    assert!(journal.load().await.unwrap().model == Some(snapshot));
+    assert_eq!(journal.close(), Ok(()));
+}

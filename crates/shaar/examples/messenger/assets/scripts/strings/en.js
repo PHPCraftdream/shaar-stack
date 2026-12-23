@@ -37,6 +37,8 @@ export const en = {
   'addresses.confirm.remove.title': 'Remove this address?',
   'addresses.confirm.remove.body': 'The address and all of its contacts are removed from the list. This cannot be undone.',
   'addresses.confirm.remove.confirm': 'Remove address',
+  'addresses.router.label': 'Ask my router to open a port',
+  'addresses.router.hint': 'May help contacts reach you directly behind a home router. It works only if the router supports it. If another router stands behind it, a few probe packets go toward a public internet server to find it. Applies to addresses started from now on.',
   'addresses.create.action': 'New address',
   'addresses.create.title': 'New address',
   'addresses.create.confirm': 'Create',

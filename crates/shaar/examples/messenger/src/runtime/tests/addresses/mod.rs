@@ -54,7 +54,10 @@ fn stopped(id: &str, name: &str) -> AddressView {
 }
 
 fn listed(request_id: RequestId, addresses: Vec<AddressView>) -> Event {
-    let view = AddressesView { addresses };
+    let view = AddressesView {
+        addresses,
+        router_mapping: false,
+    };
     Event::answer(request_id, EventBody::Addresses(view))
 }
 

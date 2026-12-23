@@ -6,6 +6,7 @@ import { createGate, RESET_WORD } from '../assets/scripts/unlock.js';
 import * as state from '../assets/scripts/state.js';
 import * as strings from '../assets/scripts/strings/index.js';
 import { createAddContactScreen } from '../assets/scripts/screens/add_contact.js';
+import { createAddressesScreen } from '../assets/scripts/screens/addresses.js';
 import { createContactsScreen } from '../assets/scripts/screens/contacts.js';
 import { isolate } from '../assets/scripts/dom.js';
 import { createConversationScreen } from '../assets/scripts/screens/conversation.js';
@@ -556,4 +557,25 @@ test('the open window changes the password and keeps none of it', (context) => {
   // A late answer finds no dialog.
   tell('changed', 'failed');
   assert.equal(host.childNodes.length, 0);
+});
+
+test('the router setting is off until the core says on, and a change is asked of it', async (context) => {
+  state.applyEvent(addresses('router-a'));
+  const { root } = mount(context, createAddressesScreen);
+  const box = () => byFocus(root, 'addresses:router');
+  assert.ok(!box().checked);
+  assert.ok(root.textContent.includes(t('addresses.router.hint')));
+  box().checked = true;
+  box().dispatch('change');
+  const asked = lastSent('router_mapping_set');
+  assert.equal(asked.enabled, true);
+  // Until the core answers, the box shows what is saved.
+  assert.ok(!box().checked);
+  await answer(asked, Object.assign(addresses('router-a'), { router_mapping: true }));
+  assert.equal(box().checked, true);
+  box().checked = false;
+  box().dispatch('change');
+  await answer(lastSent('router_mapping_set'), refusal('internal'));
+  assert.equal(box().checked, true);
+  assert.ok(byClass(root, 'panel-error'));
 });

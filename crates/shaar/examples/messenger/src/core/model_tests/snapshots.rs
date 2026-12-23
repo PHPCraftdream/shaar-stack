@@ -6,7 +6,8 @@ use super::errors::{
 };
 use crate::core::contacts::{ContactPhase, ContactSnapshot, DEFAULT_KEY_LIMIT, TrustState};
 use crate::core::state::{
-    AddressId, AddressSnapshot, Model, ModelError, RunState, SNAPSHOT_VERSION, Snapshot,
+    AddressId, AddressSnapshot, Change, Command, Model, ModelError, RunState, SNAPSHOT_VERSION,
+    Snapshot,
 };
 
 fn snap_contact(id: u16, conversation: u16, key_index: u16) -> ContactSnapshot {
@@ -145,6 +146,7 @@ fn from_snapshot_refuses_duplicate_addresses() {
             contacts: vec![],
             cuts: vec![],
             rotations_expected: false,
+            router_mapping: false,
         })
     };
     assert_eq!(
@@ -159,4 +161,16 @@ fn from_snapshot_refuses_duplicate_addresses() {
         pair_case([first, same_id]),
         Err(ModelError::DuplicateAddressId(ADDRESS_A))
     );
+}
+
+#[test]
+fn router_mapping_is_off_by_default_and_kept_by_a_snapshot() {
+    let mut model = Model::empty();
+    assert!(!model.router_mapping());
+    let set = Command::SetRouterMapping { on: true };
+    let changes = vec![Change::RouterMapping { on: true }];
+    assert_eq!(model.apply(set.clone()), Ok(changes));
+    assert_eq!(model.apply(set), Ok(Vec::new()));
+    let restored = Model::from_snapshot(model.snapshot()).expect("the snapshot is valid");
+    assert!(restored.router_mapping());
 }
