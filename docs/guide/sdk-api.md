@@ -78,7 +78,7 @@ For an application with its own `Cargo.lock` and dependencies. The script only r
    cargo build
    ```
 
-   `check` prints `SDK_CHECK_OK`, or fails naming each problem: a patched crate that is not the prepared copy, a second copy of it at the patched version, `shaar` missing, or the test-only `iroh` feature `shaar-native-gate`. A copy at the patched version comes with the `cargo update` command that removes it. It reads the graph of all platforms and features that Cargo resolved; run it again after every change of dependencies.
+   `check` prints `SDK_CHECK_OK`, or fails naming each problem: a patched crate that `shaar` uses and that is not the prepared copy, any other copy at the patched version, `shaar` missing, or the test-only `iroh` feature `shaar-native-gate`. A copy at the patched version comes with the `cargo update` command that removes it. It reads the graph of all platforms and features that Cargo resolved; run it again after every change of dependencies.
 
 CI runs these steps on Ubuntu and Windows on the fixture [`existing/`](../../.github/actions/prepare-sources/sdk-consumer/existing/run.sh), an application with a registry `multibase` and an older `tokio`: the check fails before the steps and passes after them, and the application builds. CI resolves offline among already downloaded crates, so an online resolution with untested versions, a merge into an existing patch table and a multi-crate workspace are not covered there.
 

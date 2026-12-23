@@ -15,8 +15,14 @@ cp "$fixture/main.rs" "$app/src/main.rs"
 # The lock comes from the product lock: every registry version is a reviewed one.
 cp Cargo.lock "$app/Cargo.lock"
 cargo fetch --locked
-(cd "$app" && cargo metadata --format-version 1 >/dev/null)
+# Resolve what the application adds without downloading it, then set the older tokio and the
+# reviewed versions of what the registry multibase pulls in, so nothing newer is downloaded.
+(cd "$app" && cargo update --workspace)
 (cd "$app" && cargo update -p tokio --precise 1.53.0)
+for reviewed in base256emoji@1.0.2 const-str@0.4.3 match-lookup@0.1.3 base45@3.2.0; do
+    (cd "$app" && cargo update -p "${reviewed%@*}" --precise "${reviewed#*@}")
+done
+(cd "$app" && cargo fetch --locked)
 
 # Negative control: before the steps the check fails, and for the registry copy.
 (cd "$app" && cargo metadata --format-version 1 --locked >metadata.json)
