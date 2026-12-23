@@ -531,6 +531,9 @@ pub(in crate::startup::role) async fn close_parts(
             });
         }
     }
+    if let Some(control) = &parts.control {
+        control.flush_refusals();
+    }
     // Restore the OWNED owners into the retained slot for ordered close.
     // The punch responder was aborted and joined above, so its probe handle
     // clones are gone; iroh's close does not depend on remaining clones.

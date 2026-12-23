@@ -480,7 +480,7 @@ async fn direct(
     // The control connections share the SAME gate clone as the ControlCell:
     // pause/resume closes and opens control admission with session admission.
     let control = ControlContext::new(ControlSlots::of(), admission.clone());
-    endpoint.attach_control(control.with_desk(desk));
+    endpoint.attach_control(control.clone().with_desk(desk));
     // The direct shape dispatches through the same single ingress and plan
     // as the composed role, bound to this endpoint's exact admission pool.
     let slots = endpoint.admission_slots();
@@ -501,6 +501,7 @@ async fn direct(
     let outcome = accept_loop(&mut endpoint, &dispatcher, shutdown).await;
     drop(activation);
     endpoint.close().await;
+    control.flush_refusals();
     outcome
 }
 

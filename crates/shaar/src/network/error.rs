@@ -285,30 +285,42 @@ const REFUSAL_LINES: u32 = 8;
 /// The window of that bound; it opens at the first refusal after the previous one ended.
 const REFUSAL_WINDOW: Duration = Duration::from_secs(10);
 
-/// The bounded printer of one accept loop's refused-session lines: a remote peer cannot
-/// flood the operator output. Suppressed lines are counted and the count is printed when
-/// the window ends or, at the latest, on drop.
+/// The bounded printer of the lines that a remote peer can drive, so that it cannot flood
+/// the operator output. Suppressed lines are counted and the count is printed with the next
+/// line after the window, by [`Self::flush`] or, at the latest, on drop. Public only for the
+/// Server's command line.
+#[doc(hidden)]
 #[derive(Debug, Default)]
-pub(crate) struct RefusalLines {
+pub struct RefusalLines {
+    /// What the count names; `None` is the refused sessions.
+    what: Option<&'static str>,
     window: Option<Instant>,
     printed: u32,
     suppressed: u64,
 }
 
 impl RefusalLines {
+    /// A bound of its own whose count is named `what`.
+    pub(crate) fn of(what: &'static str) -> Self {
+        Self {
+            what: Some(what),
+            ..Self::default()
+        }
+    }
+
     /// Prints `line`, or counts it when the window is full.
-    pub(crate) fn refused(&mut self, line: &str) {
+    pub fn refused(&mut self, line: &str) {
         self.note(Instant::now(), line, &mut observe::emit_str);
     }
 
     /// When the count of suppressed lines is due; `None` while nothing is suppressed.
-    pub(crate) fn deadline(&self) -> Option<Instant> {
+    pub fn deadline(&self) -> Option<Instant> {
         let start = self.window.filter(|_| self.suppressed > 0)?;
         Some(start + REFUSAL_WINDOW)
     }
 
     /// Waits for [`Self::deadline`]; pends forever without one. cancel-safe: YES.
-    pub(crate) async fn wait(deadline: Option<Instant>) {
+    pub async fn wait(deadline: Option<Instant>) {
         match deadline {
             Some(deadline) => tokio::time::sleep_until(deadline).await,
             None => std::future::pending().await,
@@ -316,8 +328,13 @@ impl RefusalLines {
     }
 
     /// Prints the count of suppressed lines, if any.
-    pub(crate) fn flush(&mut self) {
+    pub fn flush(&mut self) {
         self.summarize(&mut observe::emit_str);
+    }
+
+    /// The lines counted and not yet reported.
+    pub fn suppressed(&self) -> u64 {
+        self.suppressed
     }
 
     fn note(&mut self, now: Instant, line: &str, out: &mut impl FnMut(&str)) {
@@ -340,7 +357,8 @@ impl RefusalLines {
     fn summarize(&mut self, out: &mut impl FnMut(&str)) {
         let count = std::mem::take(&mut self.suppressed);
         if count > 0 {
-            out(&format!("shaar: refused-session lines suppressed={count}"));
+            let what = self.what.unwrap_or("refused-session");
+            out(&format!("shaar: {what} lines suppressed={count}"));
         }
     }
 }
@@ -402,6 +420,20 @@ mod tests {
         lines.summarize(&mut |line| out.push(line.to_owned()));
         assert_eq!(out, ["shaar: refused-session lines suppressed=1"]);
         assert_eq!(lines.deadline(), None);
+    }
+
+    #[test]
+    fn a_named_bound_reports_its_count_under_its_name() {
+        let mut lines = RefusalLines::of("ygg accept parked");
+        let mut out = Vec::new();
+        let start = Instant::now();
+        for _ in 0..=REFUSAL_LINES {
+            lines.note(start, "parked", &mut |line| out.push(line.to_owned()));
+        }
+        assert_eq!(lines.suppressed(), 1);
+        out.clear();
+        lines.summarize(&mut |line| out.push(line.to_owned()));
+        assert_eq!(out, ["shaar: ygg accept parked lines suppressed=1"]);
     }
 
     #[test]

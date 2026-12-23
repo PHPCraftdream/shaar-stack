@@ -188,7 +188,7 @@ Client route line — printed once when a dial establishes or adopts a link:
 shaar-client: route path=<P> candidates=record:<R>,hint:<H> resolve=<X> elapsed_ms=<MS>
 ```
 
-The listed lines are product observations: a Client route line describes the link established or adopted for that dial, not a path/policy selection for later traffic. A composed Server route line reports the path of a session that passed the Server's single ingress; a refused session has no route line, only its bounded rejection line. The command-line direct-only Server prints its route line before its per-key session limit, so there the line alone does not show that the session was admitted. A Server `session result=ok` reports the serving task's outcome, not success of every stream; handler bytes are not measured.
+The listed lines are product observations: a Client route line describes the link established or adopted for that dial, not a path/policy selection for later traffic. A composed Server route line reports the path of a session that passed the Server's single ingress; a refused session has no route line, only its bounded rejection line. The command-line direct-only Server likewise prints its route line only after its per-key session limit. A Server `session result=ok` reports the serving task's outcome, not success of every stream; handler bytes are not measured.
 
 ```text
 shaar-server: route path=<P>
@@ -246,6 +246,9 @@ shaar: ygg accept completed
 shaar: rejected/failed session
 shaar: rejected/failed session: <fixed NetworkError display text>
 shaar: refused-session lines suppressed=<N>
+shaar: ygg accept parked lines suppressed=<N>
+shaar: control refused (<gate|capacity|read bound|malformed>)
+shaar: control acceptance refused
 shaar: router mapping outcome=granted protocol=<pcp|nat-pmp|upnp> lifetime_s=<N>
 shaar: router mapping outcome=unavailable reason=<refused:<CODE>|silent|unsupported|io|no-gateway>
 shaar: pkarr read relay=<I> result=<TOKEN> ms=<MS>
@@ -273,7 +276,16 @@ stderr directly.
 The refused-session lines of one SDK Server accept loop (`rejected/failed session`, `ingress rejected` and `ingress refused`)
 share one bound: at most 8 in a window of 10 seconds, which opens at the first refusal after the previous
 window ended. The rest are only counted, and `shaar: refused-session lines suppressed=<N>` reports the count
-when the window ends or the Server closes. The command-line direct-only Server is not bounded this way.
+when the window ends or the Server closes. The accept loop of the command-line direct-only Server has the same
+bound for its `rejected/failed session` lines.
+
+Two more groups of lines have a bound of the same size, each of its own. The count of such a group is
+reported with its next line after the window, or when its owner closes, not by a timer:
+
+- the `control refused` and `control acceptance refused` lines, one bound per Server; their count is
+  reported as `shaar: refused-session lines suppressed=<N>`;
+- `shaar: ygg accept parked`, one bound per Yggdrasil endpoint; it is printed before the allowlist check,
+  and its count is reported as `shaar: ygg accept parked lines suppressed=<N>`.
 
 - A punch attempt names why it ended. The Client counts the candidate list it offered; in a server burst the count is the eligible candidate list received from the peer. A side can offer a usable bound address without a reflexive vote, so a count does not prove a public observation.
 - `punch ports` lists candidate ports offered by this side (`own`) and offered or answered by the peer (`peer`), comma separated and at most four per side, `-` for none; it never prints an address. These are offered candidate values, not observed source ports, and do not establish NAT source-port rewriting. The Client prints it when the Answer arrives, the Server when it answers an Offer. Mainline's port comparison refers to the DHT UDP socket, not the QUIC socket.

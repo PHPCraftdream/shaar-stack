@@ -13,8 +13,8 @@ use super::PendingHandshake;
 use super::{AdmissionPermit, Pending, park_handshake};
 use crate::network::{
     ALPN, Accepted, AdmissionSlots, Allowlist, CONTROL_ALPN, CONTROL_CONNECTIONS, ControlContext,
-    ControlPort, FailureKind, Limits, NetworkError, Offer, STREAM_TRANSPORT_LIMIT, Session,
-    classify_control, session::ACCESS_DENIED,
+    ControlPort, FailureKind, Limits, NetworkError, Offer, RefusalLines, STREAM_TRANSPORT_LIMIT,
+    Session, classify_control, session::ACCESS_DENIED,
 };
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -40,6 +40,8 @@ pub(crate) struct YggEndpoint {
     #[cfg(test)]
     gate: Option<tokio::sync::watch::Receiver<bool>>,
     closed: bool,
+    /// A stranger drives the parked line: it is printed before the allowlist check.
+    parked_lines: RefusalLines,
 }
 
 impl YggEndpoint {
@@ -111,6 +113,7 @@ impl YggEndpoint {
                 #[cfg(test)]
                 gate: None,
                 closed: false,
+                parked_lines: RefusalLines::of("ygg accept parked"),
             },
             pump,
         ))
@@ -270,7 +273,7 @@ impl YggEndpoint {
                         self.pending.push(handshake);
                         #[cfg(test)]
                         self.note_pending_change();
-                        crate::network::observe::emit_str("shaar: ygg accept parked");
+                        self.parked_lines.refused("shaar: ygg accept parked");
                     }
                     None => return Err(NetworkError::Closed),
                 },
@@ -344,6 +347,7 @@ impl YggEndpoint {
     /// Still-parked inbound handshakes are dropped, not replayed.
     pub(crate) async fn close(&mut self, pump: &mut YggPump) -> Result<(), NetworkError> {
         self.closed = true;
+        self.parked_lines.flush();
         self.slots.close();
         self.pending.clear();
         #[cfg(test)]
