@@ -4,6 +4,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
 
+mod key_cases;
+
 const KEY_A: &str = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
 
 fn args(parts: &[&str]) -> Vec<OsString> {
@@ -108,14 +110,16 @@ fn subcommands_parse_into_typed_invocations() {
         parsed(&["init", "--dir", "d", "--private"]),
         Invocation::Init {
             dir: Some("d".into()),
-            private: true
+            private: true,
+            encrypt: None
         }
     );
     assert_eq!(
         parsed(&["init"]),
         Invocation::Init {
             dir: None,
-            private: false
+            private: false,
+            encrypt: None
         }
     );
     assert_eq!(
@@ -420,273 +424,4 @@ async fn run_is_not_an_administration_command() {
     .await
     .unwrap_err();
     assert_eq!(error, "run is not an administration command");
-}
-
-#[test]
-fn key_subcommands_parse_and_never_take_the_text_from_an_argument() {
-    let place = |dir: Option<&str>| Place {
-        config: None,
-        dir: dir.map(Into::into),
-    };
-    assert_eq!(
-        parsed(&[
-            "key",
-            "export",
-            "--out",
-            "k.txt",
-            "--print-secret",
-            "--dir",
-            "d"
-        ]),
-        Invocation::Key {
-            place: place(Some("d")),
-            command: KeyCommand::Export {
-                out: Some("k.txt".into()),
-                print_secret: true,
-                passwords: key::PasswordArgs::default()
-            }
-        }
-    );
-    assert_eq!(
-        parsed(&["key", "export"]),
-        Invocation::Key {
-            place: place(None),
-            command: KeyCommand::Export {
-                out: None,
-                print_secret: false,
-                passwords: key::PasswordArgs::default()
-            }
-        }
-    );
-    assert_eq!(
-        parsed(&["key", "import", "--from", "k.txt"]),
-        Invocation::Key {
-            place: place(None),
-            command: KeyCommand::Import {
-                from: Some("k.txt".into())
-            }
-        }
-    );
-    assert_eq!(
-        parsed(&["key", "import"]),
-        Invocation::Key {
-            place: place(None),
-            command: KeyCommand::Import { from: None }
-        }
-    );
-    assert_eq!(
-        parsed(&["key", "public", "--config", "c.ktav"]),
-        Invocation::Address(Place {
-            config: Some("c.ktav".into()),
-            dir: None
-        })
-    );
-    for bad in [
-        &["key"][..],
-        &["key", "import", "3mJr7AoUXx2Wqd"],
-        &["key", "export", "--secret", "x"],
-    ] {
-        assert!(matches!(refused(bad), ParseError::Clap(_)), "{bad:?}");
-    }
-}
-
-#[test]
-fn a_positional_key_text_operand_is_redacted() {
-    const SENTINEL: &str = "SECRETOPERANDSENTINELXYZ123";
-    const HINT: &str = "it is never taken from an argument";
-    for parts in [
-        &["key", "import", SENTINEL][..],
-        &["key", "export", SENTINEL],
-        &["address-key", "export", "address.key", SENTINEL],
-    ] {
-        match refused(parts) {
-            ParseError::Clap(error) => {
-                assert_eq!(
-                    error.kind(),
-                    clap::error::ErrorKind::UnknownArgument,
-                    "{parts:?}"
-                );
-                assert_eq!(error.exit_code(), 2, "{parts:?}");
-                let rendered = error.to_string();
-                assert!(!rendered.contains(SENTINEL), "{parts:?}: {rendered}");
-                assert!(rendered.contains(HINT), "{parts:?}: {rendered}");
-            }
-            other => panic!("{parts:?}: {other:?}"),
-        }
-    }
-}
-
-#[tokio::test]
-async fn a_key_moves_between_two_data_directories_and_is_never_overwritten() {
-    let first = Fixture::new();
-    let second = Fixture::new();
-    run(&["init", "--dir", first.dir(), "--private"])
-        .await
-        .unwrap();
-    let refused = run(&["key", "export", "--dir", first.dir()])
-        .await
-        .unwrap_err();
-    assert!(refused.contains("--print-secret"), "{refused}");
-    let out = first.0.join("key.txt");
-    let out = out.to_str().unwrap();
-    let written = run(&["key", "export", "--out", out, "--dir", first.dir()])
-        .await
-        .unwrap();
-    assert!(written[0].starts_with("written: "), "{written:?}");
-    run(&["key", "import", "--from", out, "--dir", second.dir()])
-        .await
-        .unwrap();
-    let original = run(&["address", "--dir", first.dir()]).await.unwrap();
-    assert_eq!(
-        run(&["key", "public", "--dir", second.dir()])
-            .await
-            .unwrap(),
-        original,
-        "key public prints what address prints"
-    );
-    assert_eq!(
-        run(&["address", "--dir", second.dir()]).await.unwrap(),
-        original
-    );
-    let again = run(&["key", "import", "--from", out, "--dir", second.dir()])
-        .await
-        .unwrap_err();
-    assert!(again.contains("not overwritten"), "{again}");
-    let shown = run(&["key", "export", "--print-secret", "--dir", first.dir()])
-        .await
-        .unwrap();
-    assert_eq!(shown.len(), 1);
-    assert_eq!(shown[0], std::fs::read_to_string(out).unwrap());
-}
-
-#[test]
-fn encryption_commands_parse_with_their_costs_and_passwords() {
-    let given = |password: Option<&str>, file: Option<&str>| key::PasswordArgs {
-        password: password.map(str::to_owned),
-        file: file.map(Into::into),
-    };
-    assert_eq!(
-        parsed(&[
-            "key",
-            "encrypt",
-            "--memory-kib",
-            "8",
-            "--passes",
-            "1",
-            "--password",
-            "pw"
-        ]),
-        Invocation::Key {
-            place: Place::default(),
-            command: KeyCommand::Encrypt {
-                cost: key::CostArgs {
-                    memory_kib: Some(8),
-                    passes: Some(1)
-                },
-                passwords: given(Some("pw"), None)
-            }
-        }
-    );
-    assert_eq!(
-        parsed(&["key", "decrypt", "--password-file", "p.txt"]),
-        Invocation::Key {
-            place: Place::default(),
-            command: KeyCommand::Decrypt {
-                passwords: given(None, Some("p.txt"))
-            }
-        }
-    );
-    assert_eq!(
-        parsed(&[
-            "key",
-            "password",
-            "--password",
-            "old",
-            "--new-password",
-            "new"
-        ]),
-        Invocation::Key {
-            place: Place::default(),
-            command: KeyCommand::Password {
-                cost: key::CostArgs::default(),
-                passwords: given(Some("old"), None),
-                new_password: given(Some("new"), None)
-            }
-        }
-    );
-    let shown = format!("{:?}", parsed(&["key", "decrypt", "--password", "hunter2"]));
-    assert!(!shown.contains("hunter2"), "{shown}");
-    for bad in [
-        &["key", "encrypt", "--passes", "many"][..],
-        &["key", "encrypt", "extra"],
-    ] {
-        assert!(matches!(refused(bad), ParseError::Clap(_)), "{bad:?}");
-    }
-}
-
-/// The arguments with the data directory and a tiny cost, so that a debug build stays fast.
-fn with_cost<'a>(dir: &'a str, parts: &[&'a str]) -> Vec<&'a str> {
-    let mut all = parts.to_vec();
-    all.extend(["--dir", dir, "--memory-kib", "8", "--passes", "1"]);
-    all
-}
-
-#[tokio::test]
-async fn a_key_is_encrypted_opened_changed_and_made_plain_again() {
-    let fixture = Fixture::new();
-    run(&["init", "--dir", fixture.dir(), "--private"])
-        .await
-        .unwrap();
-    let dir = fixture.dir();
-    let plain = run(&["key", "export", "--print-secret", "--dir", dir])
-        .await
-        .unwrap();
-    let encrypted = run(&with_cost(dir, &["key", "encrypt", "--password", "one"]))
-        .await
-        .unwrap();
-    assert!(encrypted[0].starts_with("encrypted: "), "{encrypted:?}");
-    let export = |password: &'static str| async move {
-        run(&[
-            "key",
-            "export",
-            "--print-secret",
-            "--password",
-            password,
-            "--dir",
-            dir,
-        ])
-        .await
-    };
-    assert_eq!(export("one").await.unwrap(), plain);
-    let wrong = export("wrong").await.unwrap_err();
-    assert!(wrong.contains("wrong password"), "{wrong}");
-    let again = run(&with_cost(dir, &["key", "encrypt", "--password", "one"]))
-        .await
-        .unwrap_err();
-    assert!(again.contains("already encrypted"), "{again}");
-    run(&with_cost(
-        dir,
-        &[
-            "key",
-            "password",
-            "--password",
-            "one",
-            "--new-password",
-            "two",
-        ],
-    ))
-    .await
-    .unwrap();
-    assert!(export("one").await.is_err());
-    assert_eq!(export("two").await.unwrap(), plain);
-    let decrypted = run(&["key", "decrypt", "--password", "two", "--dir", dir])
-        .await
-        .unwrap();
-    assert!(decrypted[0].starts_with("decrypted: "), "{decrypted:?}");
-    assert_eq!(
-        run(&["key", "export", "--print-secret", "--dir", dir])
-            .await
-            .unwrap(),
-        plain
-    );
 }

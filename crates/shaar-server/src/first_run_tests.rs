@@ -354,7 +354,9 @@ async fn init_guidance_lines_name_the_invocation_program_exactly() {
         ("shaar server", "shaar server"),
     ] {
         let dir = FixtureDir::new();
-        let lines = init(Some(dir.0.clone()), false, program).await.unwrap();
+        let lines = init(Some(dir.0.clone()), false, None, program)
+            .await
+            .unwrap();
         let public_key = lines
             .iter()
             .find_map(|line| line.strip_prefix("public_key="))
@@ -372,7 +374,9 @@ async fn init_guidance_lines_name_the_invocation_program_exactly() {
             lines[lines.len() - 1],
             format!("clients connect with this address: {public_key}")
         );
-        let again = init(Some(dir.0.clone()), false, program).await.unwrap();
+        let again = init(Some(dir.0.clone()), false, None, program)
+            .await
+            .unwrap();
         assert_eq!(
             again
                 .iter()

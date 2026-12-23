@@ -9,10 +9,10 @@ use std::path::{Path, PathBuf};
 
 use zeroize::Zeroizing;
 
-use super::password::{PasswordSources, load_unlocked};
+use super::password::{PASSWORD_ENV, PasswordSources, load_unlocked, obtain_new_password};
 use crate::PeerKey;
 use crate::identity::store::{self, Stored, seal};
-use crate::identity::{Identity, IdentityError, KeyCost};
+use crate::identity::{DEFAULT_KEY_COST, Identity, IdentityError, KeyCost};
 
 mod address;
 #[cfg(test)]
@@ -80,6 +80,39 @@ pub async fn import_key(key_file: &Path, text: &str) -> Result<Vec<String>, Stri
     // text is refused as a `KeyKindMismatch` (the two kinds are not interchangeable).
     store::text::decode(text, store::text::KeyKind::Identity)
         .map_err(|error| format!("import: {error}"))?;
+    create_parent(key_file).await?;
+    let identity = Identity::import_text(key_file, text)
+        .await
+        .map_err(|error| format!("import: {}", describe(&error, "the key file")))?;
+    Ok(imported_lines(key_file, &identity))
+}
+
+/// [`import_key`] with the key file created already encrypted: the plain seed reaches no file.
+/// The new password comes from `sources` by the rules of `key encrypt`; a text that is not a key
+/// and an existing key file are refused before it is asked.
+/// cancel-safe: NO - a running file write or key derivation finishes after the waiter is dropped.
+pub async fn import_key_encrypted(
+    key_file: &Path,
+    text: &str,
+    sources: PasswordSources,
+) -> Result<Vec<String>, String> {
+    let identity = Identity::from_text(text).map_err(|error| format!("import: {error}"))?;
+    let refused = |error: IdentityError| format!("import: {}", describe(&error, "the key file"));
+    // Early, so no password is asked for nothing; the exclusive creation is the guarantee.
+    if tokio::fs::symlink_metadata(key_file).await.is_ok() {
+        return Err(refused(IdentityError::AlreadyExists));
+    }
+    let password = new_key_password(sources)
+        .await
+        .map_err(|error| format!("password: {error}"))?;
+    create_parent(key_file).await?;
+    create_sealed(key_file, &identity, password)
+        .await
+        .map_err(refused)?;
+    Ok(imported_lines(key_file, &identity))
+}
+
+async fn create_parent(key_file: &Path) -> Result<(), String> {
     if let Some(parent) = key_file
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -88,12 +121,37 @@ pub async fn import_key(key_file: &Path, text: &str) -> Result<Vec<String>, Stri
             .await
             .map_err(|error| format!("import: {error}"))?;
     }
-    let identity = Identity::import_text(key_file, text)
-        .await
-        .map_err(|error| format!("import: {}", describe(&error, "the key file")))?;
+    Ok(())
+}
+
+fn imported_lines(key_file: &Path, identity: &Identity) -> Vec<String> {
     let mut lines = vec![format!("imported: {}", key_file.display())];
-    lines.extend(PeerKey::of(&identity).summary_lines().to_vec());
-    Ok(lines)
+    lines.extend(PeerKey::of(identity).summary_lines().to_vec());
+    lines
+}
+
+/// A new password, by the sources and the rules of `key encrypt`.
+pub(super) async fn new_key_password(
+    sources: PasswordSources,
+) -> Result<Zeroizing<String>, IdentityError> {
+    obtain_new_password(sources, PASSWORD_ENV, "New key password: ").await
+}
+
+/// Creates a NEW owner-only key file (never overwrites) that holds `identity` sealed under
+/// `password`. Only the sealed bytes are written; a failed write removes the file.
+pub(super) async fn create_sealed(
+    key_file: &Path,
+    identity: &Identity,
+    password: Zeroizing<String>,
+) -> Result<(), IdentityError> {
+    let path = key_file.to_path_buf();
+    let seed = Zeroizing::new(identity.secret.to_bytes());
+    tokio::task::spawn_blocking(move || {
+        let bytes = seal::seal(&seed, &password, DEFAULT_KEY_COST)?;
+        store::create_private_new_blocking(&path, &bytes)
+    })
+    .await
+    .map_err(|error| IdentityError::Io(std::io::Error::other(error)))?
 }
 
 fn key_error(error: &IdentityError) -> String {

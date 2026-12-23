@@ -35,7 +35,7 @@ pub use admin::{
 };
 pub use key::{
     change_key_password, decrypt_key, encrypt_key, export_address_key, export_key,
-    import_address_key, import_key, read_key_text, refuse_key_text_path,
+    import_address_key, import_key, import_key_encrypted, read_key_text, refuse_key_text_path,
 };
 pub use network::{NetworkChoice, public_network_text};
 pub use password::{
@@ -48,6 +48,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use tokio::io::AsyncWriteExt;
+use zeroize::Zeroizing;
 
 use crate::config::{ClientConfig, ConfigError, ValidationKind};
 use crate::identity::Identity;
@@ -119,6 +120,8 @@ pub enum ProvisionError {
     /// The wrapped [`ConfigError`] names only the schema field and a
     /// static kind; the rejected path is never included.
     Config(ConfigError),
+    /// An encrypted key file was asked for, and a plain one already exists; it was not changed.
+    PlainKeyExists,
 }
 
 impl fmt::Display for ProvisionError {
@@ -138,6 +141,9 @@ impl fmt::Display for ProvisionError {
             }
             Self::Key(e) => write!(f, "identity key error: {e}"),
             Self::Config(e) => write!(f, "provision configuration error: {e}"),
+            Self::PlainKeyExists => f.write_str(
+                "the key file already exists and is not encrypted; it was not changed (encrypt it with `key encrypt`)",
+            ),
         }
     }
 }
@@ -402,6 +408,49 @@ pub async fn provision_with(
     server_address: Option<&str>,
     network: NetworkChoice,
 ) -> Result<Provisioned, ProvisionError> {
+    provision_role(role, base, server_key, server_address, network, None).await
+}
+
+/// [`provision_with`], with a new key file created already encrypted: the plain seed reaches no
+/// file. The new password comes from `sources` by the rules of `key encrypt` and is asked before
+/// anything is created. An existing encrypted key file is kept and opened with `sources`; an
+/// existing plain one is [`ProvisionError::PlainKeyExists`].
+/// cancel-safe: NO - a running file write or key derivation finishes after the waiter is dropped.
+pub async fn provision_encrypted(
+    role: Role,
+    base: &Path,
+    server_key: Option<&str>,
+    server_address: Option<&str>,
+    network: NetworkChoice,
+    sources: PasswordSources,
+) -> Result<Provisioned, ProvisionError> {
+    let encrypt = Some(sources);
+    provision_role(role, base, server_key, server_address, network, encrypt).await
+}
+
+/// The password of the key file to create, or `None` when an encrypted one is already there.
+async fn password_for_new_key(
+    key_file: &Path,
+    sources: PasswordSources,
+) -> Result<Option<Zeroizing<String>>, ProvisionError> {
+    match Identity::is_encrypted(key_file).await {
+        Ok(true) => Ok(None),
+        Ok(false) => Err(ProvisionError::PlainKeyExists),
+        Err(IdentityError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+            Ok(Some(key::new_key_password(sources).await?))
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+async fn provision_role(
+    role: Role,
+    base: &Path,
+    server_key: Option<&str>,
+    server_address: Option<&str>,
+    network: NetworkChoice,
+    encrypt: Option<PasswordSources>,
+) -> Result<Provisioned, ProvisionError> {
     // The supplied server pins must validate against the real client config
     // parse rules BEFORE any filesystem side effect; a rejected value is
     // reported as a redacted ConfigError naming only the schema field.
@@ -436,14 +485,29 @@ pub async fn provision_with(
         Role::Client => client_config_text(&paths, server_key, server_address)?,
     };
     network::append(&mut config_text, network);
+    // The password is asked before anything is created.
+    let new_password = match &encrypt {
+        Some(sources) => password_for_new_key(&key, sources.clone()).await?,
+        None => None,
+    };
     let dir_state = create_role_dir(&dir).await?;
-    let key_existed = tokio::fs::metadata(&key).await.is_ok();
-    let identity = match Identity::load_or_create(&key).await {
-        // A key file that was encrypted by `key encrypt` is opened with the installed password sources.
-        Err(IdentityError::PasswordRequired) => load_unlocked_default(&key, "Key password: ").await,
-        other => other,
-    }
-    .map_err(ProvisionError::Key)?;
+    let key_existed = new_password.is_none() && tokio::fs::metadata(&key).await.is_ok();
+    let identity = match (new_password, encrypt) {
+        (Some(password), _) => {
+            let identity = Identity::generate();
+            key::create_sealed(&key, &identity, password).await?;
+            identity
+        }
+        // Never `load_or_create` here: it could write a plain key.
+        (None, Some(sources)) => load_unlocked(&key, sources, "Key password: ").await?,
+        (None, None) => match Identity::load_or_create(&key).await {
+            // A key file that was encrypted by `key encrypt` is opened with the installed password sources.
+            Err(IdentityError::PasswordRequired) => {
+                load_unlocked_default(&key, "Key password: ").await?
+            }
+            other => other?,
+        },
+    };
     let key_state = if key_existed {
         FileState::Kept
     } else {

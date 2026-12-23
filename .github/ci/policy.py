@@ -451,11 +451,11 @@ def select(paths, *, full=False):
                     else:
                         # The cli library is shared: it feeds both the server library tests and
                         # the unified bin, so neither selection may replace the other. The
-                        # shared contract sources (lib.rs, mod.rs, tests.rs) need both; every
+                        # shared contract sources (lib.rs, mod.rs, tests/mod.rs) need both; every
                         # other cli file keeps the plain server library mapping.
                         add(target("shaar-server"))
                         owned = ["package:shaar-server"]
-                        if source in {"lib.rs", "mod.rs", "tests.rs"}:
+                        if source in {"lib.rs", "mod.rs", "tests/mod.rs"}:
                             add(target("shaar-server", kind="bin", name="shaar",
                                        features=REQUIRED_FEATURES[("shaar-server", "bin", "shaar")]))
                             owned = ["package:shaar-server", "bin:shaar"]
