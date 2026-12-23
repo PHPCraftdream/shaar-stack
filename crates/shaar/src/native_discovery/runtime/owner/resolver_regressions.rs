@@ -440,54 +440,9 @@ async fn fresh_lookup_bypasses_live_address_cache_but_preserves_replay_watermark
         .expect("actual fresh-lookup owner joins");
 }
 
-/// A lookup whose walk still waits for a silent node at its deadline: the 800 ms end
-/// before that request can time out (900 ms at least).
-async fn resolve_cut(
-    owner: &mut RuntimeOwner,
-    peer: &mut LoopbackPeer,
-    item: &MutableItem,
-) -> Result<crate::native_discovery::runtime::owner::resolver::ResolvedAddresses, RuntimeError> {
-    let silent = tokio::net::UdpSocket::bind("127.0.0.1:0")
-        .await
-        .expect("silent node");
-    let next = silent.local_addr().expect("silent node address");
-    let key = EndpointId::from_bytes(item.key()).expect("expected key");
-    let deadline = Instant::now() + Duration::from_millis(800);
-    tokio::time::timeout(Duration::from_secs(15), async {
-        tokio::select! {
-            result = owner.resolve_fresh_until(key, deadline) => result,
-            _ = peer.serve_record_and_refer(item, &next) => unreachable!("serve until the end"),
-        }
-    })
-    .await
-    .expect("bounded cut query")
-}
-
-#[tokio::test]
-async fn a_walk_cut_by_its_deadline_is_judged_like_a_completed_one() {
-    let (mut peer, mut owner, _) = setup().await;
-    let address = "127.0.0.1:9002".parse::<SocketAddr>().expect("new socket");
-    let new = record_at(0xc1, WALL, address);
-    let key = EndpointId::from_bytes(new.key()).expect("record key");
-    let found = resolve_cut(&mut owner, &mut peer, &new)
-        .await
-        .expect("the held record resolves");
-    assert_eq!(found.addresses(), &[address]);
-    drop(found);
-    assert_eq!(owner.resolver.winner_sequence(key), Some(WALL));
-    assert_eq!(owner.resolver.cache_deadline(key), None);
-
-    // An older record and an age-expired one end as the deadline always did.
-    for refused in [record(0xc1, WALL - 1), record(0xc2, WALL - 300_000_001)] {
-        let result = resolve_cut(&mut owner, &mut peer, &refused).await;
-        assert!(
-            matches!(result, Err(RuntimeError::DeadlineExceeded)),
-            "{result:?}"
-        );
-    }
-    assert_eq!(owner.resolver.winner_sequence(key), Some(WALL));
-    owner.close().await.expect("actual cut-walk owner joins");
-}
+#[cfg(test)]
+#[path = "resolver/cut_walk_tests.rs"]
+mod cut_walk_tests;
 
 #[cfg(test)]
 mod window_line_tests {

@@ -219,7 +219,10 @@ impl RuntimeOwner {
             .complete(key, completion, sample, deadline)
             .await
             .map_err(|error| match error {
-                ResolveError::Policy(RecordError::ClockFault) => RuntimeError::Resolve(error),
+                // A clock fault and a signed equivocation are findings, however the walk ended.
+                ResolveError::Policy(
+                    RecordError::ClockFault | RecordError::EqualSequenceConflict,
+                ) => RuntimeError::Resolve(error),
                 // A walk cut by its deadline that fails validation ends as the deadline does.
                 ResolveError::Policy(_) | ResolveError::Decode(_) if partial => {
                     RuntimeError::DeadlineExceeded

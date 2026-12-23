@@ -242,11 +242,18 @@ impl ResolverState {
             return Err(ResolveError::DeadlineExceeded);
         }
         let addresses = match prepared {
-            PreparedQuery::Deliver(outcome) => self
-                .policy
-                .commit_query_deliver(outcome, policy_clock(sample).monotonic_us, use_wall_us)
+            PreparedQuery::Deliver(outcome) => {
+                let receipt = policy_clock(sample).monotonic_us;
+                if partial {
+                    self.policy
+                        .commit_query_partial(outcome, receipt, use_wall_us)
+                } else {
+                    self.policy
+                        .commit_query_deliver(outcome, receipt, use_wall_us)
+                }
                 .map_err(ResolveError::Policy)?
-                .to_vec(),
+                .to_vec()
+            }
             PreparedQuery::Conflict(outcome) => {
                 self.policy.commit_query_conflict(outcome);
                 return Err(ResolveError::Policy(RecordError::EqualSequenceConflict));
@@ -255,11 +262,6 @@ impl ResolverState {
                 return Err(ResolveError::Policy(RecordError::CacheExpired));
             }
         };
-        // A partial walk is no proof that its record is the newest: it raises the replay
-        // watermark but leaves nothing to answer later lookups from.
-        if partial {
-            self.policy.expire_cache(key);
-        }
         Ok(ResolvedAddresses {
             addresses,
             _completion: completion,
