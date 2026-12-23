@@ -33,6 +33,7 @@ use crate::startup::resources::SharedResources;
 use crate::startup::role::server::ServerParts;
 use crate::startup::role::server::ServerRole;
 use crate::startup::role::{RoleEventLog, RoleOptions, StreamHandler};
+use crate::startup::tests::resources::{reserve_tcp_port, reserve_udp_port};
 
 /// Bounded wait for one fixture step.
 pub(super) const WAIT: Duration = Duration::from_secs(20);
@@ -459,24 +460,6 @@ impl OverlayAdapter for ScriptedAdapter {
 // 0xD3/0x19 (acceptor_cases), all unused as fixture seeds elsewhere in the
 // crate; the role identities come from the disjoint 0xB4/0x20/0x4x marked
 // cohort (acceptor_cases marks 0xB4/0x20/0x6x).
-
-/// A currently free loopback TCP port for the signaling bind.
-pub(super) fn reserve_tcp_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("the signaling probe binds");
-    listener
-        .local_addr()
-        .expect("the signaling probe address")
-        .port()
-}
-
-/// A currently free loopback UDP port for the mainline bind.
-pub(super) fn reserve_udp_port() -> u16 {
-    let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("the mainline probe binds");
-    match socket.local_addr().expect("the mainline probe address") {
-        SocketAddr::V4(address) => address.port(),
-        SocketAddr::V6(_) => unreachable!("the v4 loopback probe"),
-    }
-}
 
 /// A mainline bootstrap address that is never answered: the publisher only
 /// binds and never dials it, so a dropped probe socket is a dead seed.

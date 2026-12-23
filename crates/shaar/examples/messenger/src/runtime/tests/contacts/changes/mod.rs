@@ -1,12 +1,13 @@
 //! Key changes by bridge texts on the SDK's loopback network; the contacts are raw SDK
 //! `Peer`s, which ask and accept as a program of their own would. `moves` covers the change,
-//! `retire` what ends part of it, `presence` pauses, stops and removals, and `crashes` what a
-//! run finds after one that broke off.
+//! `retire` what ends part of it, `presence` pauses, stops and removals, `crashes` what a run
+//! finds after one that broke off, and `stale` a walk that a change supersedes.
 
 mod crashes;
 mod moves;
 mod presence;
 mod retire;
+mod stale;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};

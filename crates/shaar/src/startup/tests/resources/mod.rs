@@ -97,7 +97,7 @@ fn next_reserved_port() -> u16 {
 }
 
 /// Pick a currently free loopback TCP port that no parallel test can also hold.
-pub(super) fn reserve_tcp_port() -> u16 {
+pub(in crate::startup) fn reserve_tcp_port() -> u16 {
     (0..RESERVED_SPAN)
         .map(|_| next_reserved_port())
         .find(|port| TcpListener::bind(("127.0.0.1", *port)).is_ok())
@@ -106,7 +106,7 @@ pub(super) fn reserve_tcp_port() -> u16 {
 
 /// Pick a free UDP port from the reserved range (see above); the port is
 /// still observable for configuring a mainline bind.
-pub(super) fn reserve_udp_port() -> u16 {
+pub(in crate::startup) fn reserve_udp_port() -> u16 {
     (0..RESERVED_SPAN)
         .map(|_| next_reserved_port())
         .find(|port| UdpSocket::bind(("127.0.0.1", *port)).is_ok())

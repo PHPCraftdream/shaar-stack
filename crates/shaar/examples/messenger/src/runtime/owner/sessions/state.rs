@@ -110,6 +110,8 @@ pub(super) struct Talk<S> {
     pub(super) gone: bool,
     /// The current key opened and never greeted: the offered one is tried once idle.
     pub(super) untried: bool,
+    /// Times its attempts were forgotten: one begun before says nothing about the contact now.
+    pub(super) forgotten: u32,
 }
 
 impl<S> Talk<S> {
@@ -132,6 +134,7 @@ impl<S> Talk<S> {
             again: false,
             gone: false,
             untried: false,
+            forgotten: 0,
         }
     }
 
@@ -158,6 +161,7 @@ impl<S> Talk<S> {
         self.failures = 0;
         self.breaks = 0;
         self.not_before = None;
+        self.forgotten = self.forgotten.wrapping_add(1);
     }
 }
 

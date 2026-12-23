@@ -117,7 +117,7 @@ async fn greet(from: &Peer, to: PeerTarget) -> Result<(), Failure> {
 
 A composed Peer needs no such table: `PeerTarget::by_key(key)` (see [Messenger](#messenger-peer)). A destination holds one of the Peer's [destination places](#bounds) until `peer.forget(key)`.
 
-**Adding and removing a contact at run time** (not part of the example). `peer.server_control().allow_key(key)` admits a key and `remove_key(key, SessionClose::CloseLive)` removes it and closes its sessions (see [Server control](#server-control)). Both change the running Server only: write the contact file too, because a restart starts from it. On a Server with a network a key added at run time ranks last for a [fallback place](#fallback-places): it gets hole punching and Yggdrasil standby if one is free. On the lane this program dials the contact with, `remove_key` takes the Yggdrasil standby from new streams and, with `CloseLive`, closes the session that the lane dialed over Yggdrasil; its native session stays (that part: written, not yet run), and `peer.forget(key)` ends the lane.
+**Adding and removing a contact at run time** (not part of the example). `peer.server_control().allow_key(key)` admits a key and `remove_key(key, SessionClose::CloseLive)` removes it and closes its sessions (see [Server control](#server-control)). Both change the running Server only: write the contact file too, because a restart starts from it. On a Server with a network a key added at run time ranks last for a [fallback place](#fallback-places): it gets hole punching and Yggdrasil standby if one is free. On the lane this program dials the contact with, `remove_key` takes the Yggdrasil standby from new streams and, with `CloseLive`, closes the session that the lane dialed over Yggdrasil; its native session stays, and `peer.forget(key)` ends the lane.
 
 A contact that is refused gets the typed denial, also when the close of its session arrives before the open:
 
@@ -777,10 +777,12 @@ over it is denied meanwhile. The binding then goes, after a second in which the
 close frames leave, and the key's later dials meet silence. A datagram whose send was already under way when the call
 was made may still leave. On a Server with a pinned relay the key's relay carrier
 link still comes up, because the carrier admits the peers it was built with; every
-handshake on that link is refused. Allowing the key again serves it again:
-punching by the places as they then stand, the rest through what was built at the
-start. (The relay carrier link and the allowing again on a pinned relay: written,
-not yet run.)
+handshake on that link is refused. Allowing the key again serves it again. On a
+Server with a pinned relay, punching uses the channel built at the start, which a
+key of the start that held a place keeps. Standby bindings, and punching on a
+relay-less Server, go by the [places](#fallback-places) as they then stand, where
+a removed key comes back ranked last. (The relay carrier link and the allowing
+again on a pinned relay: written, not yet run.)
 
 A paused Server looks to a client like an unknown or removed key: it refuses new
 sessions with the same access-denied close code and adds no wire message, ALPN

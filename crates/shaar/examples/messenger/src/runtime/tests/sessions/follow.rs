@@ -2,13 +2,15 @@
 //! bridge texts only. `follow_asked` drives the changing side by hand.
 
 use std::fs;
+use std::panic::Location;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
 use shaar::{JournalSeal, PeerKey};
+use tokio::time::timeout;
 
-use super::super::{App, TestJournal, TestKeys, within};
+use super::super::{App, TestJournal, TestKeys, WAIT, within};
 use crate::bridge::{
     Action, AddressId, AddressState, ContactFollowedView, ContactId, ContactState,
     ConversationPage, DisplayName, EventBody, FollowResult, Grouping, MessageDirection, MessageId,
@@ -139,19 +141,33 @@ impl Drop for Home {
     }
 }
 
-/// Takes events, none of them an error, until `done` has what it waits for.
-pub(super) async fn until(app: &mut App, mut done: impl FnMut(&EventBody) -> bool) {
-    within(async {
-        loop {
-            let text = app.handle.recv().await.expect("the runtime is up");
-            let body = decode_event(&text).expect("a bridge event").body;
-            assert!(!matches!(body, EventBody::Error(_)), "{body:?}");
-            if done(&body) {
-                return;
+/// Takes events, none of them an error, until `done` has what it waits for. A late wait names the
+/// line that started it and the events it saw.
+#[track_caller]
+pub(super) fn until<'a>(
+    app: &'a mut App,
+    mut done: impl FnMut(&EventBody) -> bool + 'a,
+) -> impl Future<Output = ()> + 'a {
+    let at = Location::caller();
+    async move {
+        let mut seen = Vec::new();
+        let waited = timeout(WAIT, async {
+            loop {
+                let text = app.handle.recv().await.expect("the runtime is up");
+                let body = decode_event(&text).expect("a bridge event").body;
+                assert!(!matches!(body, EventBody::Error(_)), "{body:?}");
+                let ended = done(&body);
+                seen.push(body);
+                if ended {
+                    return;
+                }
             }
-        }
-    })
-    .await;
+        })
+        .await;
+        waited.unwrap_or_else(|late| {
+            panic!("the wait at {at} did not end in time: {late}; events: {seen:#?}")
+        });
+    }
 }
 
 /// The next word on a followed or refused key change.

@@ -1,10 +1,13 @@
-# P08 — native carrier accepted; relay/Iroh integration pending
+# P08 — native carrier, relay and Iroh adapter run in CI; public Amino smoke not run
 
 The dependency/source gate and native carrier prerequisite are accepted.
 The product adopts the byte-reviewed CI graph and bounded source preparation.
 Framing, managed-executor and native TCP/Noise/Yamux carrier contracts have verified
-Linux/Windows CI tests. This is not a working Amino/relay/Iroh transport or complete
-P08 acceptance.
+Linux/Windows CI tests. As of 2026-12-22 the relay lifecycle, the Iroh adapter and
+relay discovery over owned loopback fixtures are also green on both systems in full CI
+run `48992505160` (`f148093`), and the plan record of 2026-11-17 lists P08 among the
+accepted stages. A smoke run against the public Amino network is still gated and none
+is recorded.
 
 ## Reviewed candidate family
 
@@ -260,8 +263,8 @@ advertisement or a task panic. Both managed task groups are joined after each ca
 
 This accepts only the reservation parsing/expiry boundary. Relay reservation and
 circuit lifecycle, authenticated stale-generation handling, Amino discovery,
-common SDK/Iroh identity and full signaling-only relay frame proof remain separate
-implementation and acceptance work.
+common SDK/Iroh identity and full signaling-only relay frame proof were separate
+implementation and acceptance work at that point; the sections below record them.
 
 ### Authenticated relay connection context — verified API prerequisite
 
@@ -283,9 +286,10 @@ At `4791003`, actual completed [CI 40125792125](https://github.com/PHPCraftdream
 logs confirm both OSes passed 13 source/graph controls and the three real HOP/fixture
 cases, including the new reservation-to-connection assertion. Native carrier,
 codec and SDK/kernel-close regressions also passed. The live circuit-event paths
-and owned stale-generation policy remain part of the pending lifecycle integration.
+and owned stale-generation policy came with the lifecycle integration (see "Owned
+relay lifecycle" below).
 
-### Cancelled relay transport work — authored, pending CI
+### Cancelled relay transport work — green in CI
 
 The upstream listener close path reported ListenerClosed before closing its
 from-behaviour receiver. A ListenReq already queued to the behaviour could therefore
@@ -300,8 +304,9 @@ there is no recursive drain or unbounded per-poll loop. Four authored controls u
 the actual relay transport/behaviour APIs: live reservation/circuit requests must
 reach dial admission, while 64 listener-close and 64 circuit-future cancellations
 must never produce a dial or handler action. These deterministic controls do not
-need network timing or a success-by-nondelivery timeout. Their runtime outcomes are
-pending CI; complete reservation/circuit ownership is still not accepted.
+need network timing or a success-by-nondelivery timeout. All four cases of
+`tests/relay_cancel.rs` are green on Linux and Windows in full CI run `48992505160`
+(`f148093`); the reservation/circuit lifecycle is covered in the next section.
 
 ## Owned relay lifecycle — real-path CI proof
 
@@ -365,7 +370,7 @@ published lease is revoked at its local deadline, a late renewal cannot resurrec
 it, and a copied lease does not extend. It is not included in the earlier 30-test
 count. This is a controller transition test with injected authenticated context,
 not another real-network expiry proof. Common SDK identity, Iroh custom transport,
-Amino discovery and consolidated signaling-only frame proof remain separate leaves.
+Amino discovery and consolidated signaling-only frame proof were separate leaves.
 
 At `9626c37`, completed [CI 40174230988](https://github.com/PHPCraftdream/shaar-stack/actions/runs/40174230988)
 confirmed that additional expiry regression on Linux and Windows: 31 P2P library
@@ -509,7 +514,7 @@ acceptance. A generic factory is not positive application-data authority: the
 trusted Noq NativeOnly filter remains mandatory, before packetization/encryption.
 No opaque custom sender can enforce that policy by inspecting encrypted bytes.
 
-## Joined SDK owner and source identity — authored, pending CI
+## Joined SDK owner and source identity — green in CI
 
 `shaar::network::SignaledEndpoint` is a crate-private internal building block, not
 an external consumer constructor: it composes the native SDK endpoint with one
@@ -542,7 +547,9 @@ classification order and notification gap. This is not a sleep, retry or diagnos
 suppression. Final lease observations are also cleared on owner destruction rather
 than leaving a closed endpoint's advertisement as the last watch value.
 
-New SDK tests are authored, not yet executed: valid custom identity versus A/D
+The SDK tests (`network::signaling::endpoint::tests` and
+`network::signaling::owner::tests`) are green on Linux and Windows in targeted CI run
+`51117716277`. They cover: valid custom identity versus A/D
 laundering with both ACL entries and a client with no IP shortcut; public direct
 signaling negotiation plus native APP exchange; owned relay reservation/bootstrap
 without a destination direct-TCP shortcut; final lease revocation; immediate native
@@ -552,11 +559,15 @@ close awaits its coordinator; and both child-completion/error orders. The relay
 fixture reuses exact already-locked libp2p/futures packages as dev-only SDK edges;
 all package versions, identities, sources and checksums remain preserved.
 
-SDK integration acceptance still requires actual Linux/Windows CI. Consolidated
-single-connection frame/path attribution with positive allow-all calibration,
-Amino discovery and separate public-network smoke remain independent later leaves.
+The BrokenPipe regressions
+(`bridge::driver::shutdown_tests::only_an_already_closed_pipe_is_normalized_before_local_cleanup`
+and `bridge::state::tests::shutdown_observation_does_not_depend_on_watch_notification_publication`),
+the consolidated frame/path proof
+(`carrier_frames_actual_relay_bootstrap_and_payload_policy`) and Amino discovery over
+owned loopback fixtures are green on both systems in full run `48992505160`. The
+public-network smoke has not been run.
 
-## Native after custom negotiation — diagnosed; correction pending CI
+## Native after custom negotiation — corrected, green in CI
 
 SDK run `40193934972` localized the remaining Linux failure: both custom and later
 native-requested handshakes succeeded, but the APP-bearing second connection exposed
@@ -582,9 +593,13 @@ check an established exact native path on the second connection, repeat ensure w
 allocating another PathId, reject invalid/native-reserved/server-side inputs, and test
 an unreachable explicit candidate: no client Session is published, its new connection
 closes, the prior control connection remains open, and explicit endpoint close joins.
-These corrections and new cases are not yet runtime-accepted. Forced pending-QNT and
-capacity-exhaustion interleavings are source-reviewed but must not be described as
-newly executed runtime coverage.
+These cases are green on Linux and Windows in targeted CI run `51117716277`:
+`native_app_and_both_joined_backends_close_with_sessions_and_factories_retained`
+(custom first, native second, repeated ensure, invalid and server-side inputs) and
+`native_path_tests::unreachable_native_finalization_closes_only_the_unpublished_connection`.
+Path-ID and remote-CID exhaustion and pending-path reuse are covered at `noq-proto`
+level only (`tests::native_retention`, full run `48992505160`). As of 2026-12-22 no
+case forces a pending QNT path or either exhaustion through the SDK connect operation.
 
 The first correction exposed a second readiness boundary: main CI `40199013113`
 passed 52 SDK cases on each OS but native connect returned RemoteCidsExhausted before
@@ -594,7 +609,8 @@ first successfully accepted CID for a PathId, and the same native operation wait
 that actual state change only for this error. No sleep, retry task, actor queue,
 deadline extension, hard-limit suppression or APP policy change is involved.
 Unreachable-path testing now requires observed native transmission and excludes
-arbitrary admission errors. This event/readiness correction still requires CI.
+arbitrary admission errors. The runs above include this event/readiness correction;
+no case forces its `RemoteCidsExhausted` wait through the SDK operation.
 
 ## Carrier-owned DNS foundation — verified in CI
 
@@ -611,10 +627,10 @@ Configured carriers retain seed descriptors as infrastructure reservations that
 cannot authorize application packets or link/bridge observations. Their native
 path contains FreshPorts TCP, the prepared DNS transport with a private owned
 resolver, Noise, Yamux and the existing overall timeout; relay composition is
-unchanged. An outer numeric-only gate currently rejects every DNS dial before
-resolution. Real DNS/Noise fixtures are private; there is no public discovery
-command or permissive-address mode. This intentionally keeps untrusted DNS input
-unavailable until the next wire and destination-role unit is integrated.
+unchanged. In this unit an outer numeric-only gate rejected every DNS dial before
+resolution; since the destination-role unit was integrated that gate is test-only.
+Real DNS/Noise fixtures are private; there is no public discovery command or
+permissive-address mode.
 
 The resolver uses only explicit in-memory UDP/TCP connections and the supplied
 numeric endpoints. Hosts and search loading, opportunistic encryption, persistence
@@ -679,9 +695,13 @@ source addresses are not substituted for wildcard socket bindings. No precise
 Windows kernel reuse mechanism is inferred from the earlier failed witness.
 
 The foundation alone does not implement wire length/header gates or destination-role
-policy. The next wire-only unit is described below; discovery-role policy, bounded
-Kademlia/Identify ownership, `discover_relay`, SDK forwarding and Amino discovery
-remain unimplemented. No public-network availability is claimed.
+policy. The next wire-only unit is described below. Discovery-role policy, bounded
+Kademlia/Identify ownership, relay discovery (`CarrierHandle::discover_relays`) and
+the reservation handoff were implemented later; their `discovery::roles` and
+`carrier::driver::infrastructure` cases are green on both systems in full CI run
+`48992505160`, over owned loopback fixtures only. SDK forwarding exists for tests only
+(`SignaledEndpoint::discover_relays` is `cfg(test)`). Discovery against the public
+Amino network has not been run. No public-network availability is claimed.
 
 ### Private DNS wire input envelope — verified in CI
 
@@ -726,15 +746,18 @@ exactly 29 cases on both OSes while retaining the separate 30 foundation, 24 DNS
 expansion and 58 SDK contracts. CI run `40283709195` at `49ade51` passed the complete
 workflow on Linux and Windows; all four contract counts and the preserved host
 graph/lock receipts were independently checked. No tests were executed locally.
-Public DNS dials remain rejected by `NumericOnly`; this is neither destination-role
-policy nor Amino readiness.
+`NumericOnly` is now test-only: a carrier with discovery passes DNS names through the
+role-aware resolver and numeric dials through `Guard::numeric`. Neither this unit nor
+any recorded run shows public Amino readiness.
 
 ## Remaining implementation and acceptance
 
 P08 is decomposed into dependency/safety gate, bounded carrier and owned executor,
 Amino/relay/Iroh integration, then consolidated owned-relay and separate public
 smoke evidence. Each implementation leaf adds and executes its own tests; the last
-leaf is not permission to postpone bugs or test failures.
+leaf is not permission to postpone bugs or test failures. As of 2026-12-22 the owned
+parts, including the finite bootstrap frame proof with its allow-all calibration, are
+green in full CI run `48992505160`; the public smoke is still gated and not run.
 
 Signaling-only enforcement remains the reviewed Noq pre-packetization gate. An
 opaque encrypted custom sender cannot classify application STREAM after encryption.

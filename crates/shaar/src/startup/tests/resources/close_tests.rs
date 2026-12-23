@@ -1,7 +1,7 @@
 //! Close lifecycle of the retained composition (`SharedResourcesStart`):
 //! cached results, real late-close barriers, and retained-Mainline retry.
 
-use std::net::{SocketAddrV4, TcpListener, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, UdpSocket};
 use std::time::Duration;
 
 use shaar_ygg::{YggConfig, YggError, YggTransport};
@@ -44,6 +44,29 @@ pub(super) type CapturedPut = (
     iroh_dns::pkarr::SignedPacket,
     n0_mainline::MutableItem,
 );
+
+/// A native bind that no other case takes between a close and the rebind that proves it.
+fn loopback_native() -> SocketAddr {
+    SocketAddr::from((Ipv4Addr::LOCALHOST, reserve_udp_port()))
+}
+
+/// [`PausedStart`] with a held cleanup and its own native port.
+pub(super) fn held_cleanup_on_loopback(
+    identity: &crate::identity::Identity,
+    plan: &crate::startup::preflight::ComposedStartupPlan<'_>,
+    limits: Limits,
+) -> (SharedResourcesStart, Option<StageControls>) {
+    let (start, controls) = SharedResourcesStart::start_gated_for_tests(
+        identity,
+        plan,
+        limits,
+        true,
+        false,
+        false,
+        Some(loopback_native()),
+    );
+    (start, Some(controls))
+}
 
 /// Retains admission and the actual initial Mainline PUT concurrently.
 pub(super) async fn admit_and_capture_initial_put(
@@ -137,12 +160,14 @@ async fn start_paused_with_reserved_ports(
     let config = parse_server_config(&text);
     let identity = identity(seed);
     let plan = super::plan_for(&config, &identity, &[]);
-    let (start, controls) = SharedResourcesStart::start_paused_for_tests(
+    let (start, controls) = SharedResourcesStart::start_gated_for_tests(
         &identity,
         &plan,
         Limits::default(),
+        false,
         pause_after_bridge,
         pause_after_native_close,
+        Some(loopback_native()),
     );
     (start, controls, transit, signaling_port, mainline_port)
 }
@@ -390,7 +415,16 @@ async fn incomplete_mainline_close_retains_owner_for_retry_and_caches_terminal_e
     let mut peer = LoopbackPeer::bind().await;
     let (mut start, _controls, _identity, transit, signaling_port, mainline_port) =
         peer_composition(&mut peer, 0xF3, 0xF9, |identity, plan, limits| {
-            (SharedResourcesStart::start(identity, plan, limits), None)
+            let (start, controls) = SharedResourcesStart::start_gated_for_tests(
+                identity,
+                plan,
+                limits,
+                false,
+                false,
+                false,
+                Some(loopback_native()),
+            );
+            (start, Some(controls))
         })
         .await;
 

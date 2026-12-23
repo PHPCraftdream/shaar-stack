@@ -331,3 +331,23 @@ async fn the_measurement_names_a_refusal_silence_and_a_missing_gateway() {
     assert!(started.elapsed() < Duration::from_secs(2));
     assert!(measure_upnp(None, INTERNAL, false, BUDGET).await.is_empty());
 }
+
+/// Fails on Windows if the report of a closed SSDP port ends the search before its deadline;
+/// elsewhere an unconnected socket gets no report.
+#[tokio::test]
+async fn a_closed_search_port_is_silent_only_at_the_deadline() {
+    let closed = {
+        let socket = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        socket.local_addr().unwrap()
+    };
+    // Registered as a test endpoint, so that no search leaves the loopback.
+    super::note_search_endpoint(closed);
+    let started = StdInstant::now();
+    let deadline = tokio::time::Instant::now() + SHORT;
+    let result = super::search(closed, LOCAL, deadline).await;
+    super::forget_search_endpoint(closed);
+    assert_eq!(result, Err(MapError::Silent));
+    assert!(started.elapsed() >= SHORT, "{:?}", started.elapsed());
+}

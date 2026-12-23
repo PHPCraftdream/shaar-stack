@@ -13,7 +13,8 @@ use crate::startup::SharedResourcesStart;
 use crate::startup::StartupError;
 
 use super::close_tests::{
-    Fixture, admit_and_capture_initial_put, close_transit_and_release_claims, peer_composition,
+    Fixture, admit_and_capture_initial_put, close_transit_and_release_claims,
+    held_cleanup_on_loopback, peer_composition,
 };
 use super::status_tests::{
     acknowledge_initial, close_composition, current_publication, drive_snapshot, endpoint_id,
@@ -22,7 +23,7 @@ use super::status_tests::{
 use super::{BUDGET, probe_claim_free, published_on_watch, wait_admitted};
 
 /// Mainline cleanup held by a publication-observer hold keeps shutdown bounded and retryable;
-/// the snapshot is a concrete loopback UDP candidate (a wildcard `local_addr()` is rejected).
+/// the replacement snapshot is a concrete loopback UDP candidate of its own.
 #[tokio::test]
 async fn held_mainline_cleanup_shutdown_stays_bounded_and_retryable() {
     // Exceeds the bounded-stage sum (watcher stop + two 5s bounds + margin).
@@ -30,13 +31,7 @@ async fn held_mainline_cleanup_shutdown_stays_bounded_and_retryable() {
 
     let mut peer = LoopbackPeer::bind().await;
     let (mut start, _, identity, transit, signaling_port, mainline_port) =
-        peer_composition(&mut peer, 0xF4, 0xF6, |identity, plan, limits| {
-            (
-                SharedResourcesStart::start_with_cleanup_hold_for_tests(identity, plan, limits),
-                None,
-            )
-        })
-        .await;
+        peer_composition(&mut peer, 0xF4, 0xF6, held_cleanup_on_loopback).await;
 
     let (resources, (source, transaction, _signed, _item)) =
         admit_and_capture_initial_put(&mut start, &mut peer).await;
@@ -61,10 +56,8 @@ async fn held_mainline_cleanup_shutdown_stays_bounded_and_retryable() {
         .expect("arm mainline cleanup hold");
     let endpoint_id = EndpointId::from_bytes(&identity.public_key_bytes())
         .expect("identity key is an EndpointId");
-    // Production binds the native endpoint to the unspecified address, so the
-    // wildcard `local_addr()` is rejected by real publisher validation (P09);
-    // the candidate below is concrete loopback on the same bound UDP port.
-    let candidate = SocketAddr::from(([127, 0, 0, 1], native_addr.port()));
+    // Not the bound address, which the initial record already carries.
+    let candidate = SocketAddr::from(([127, 0, 0, 1], 9210));
     let address = EndpointAddr::from_parts(endpoint_id, [TransportAddr::Ip(candidate)]);
     {
         let mut submit = Box::pin(resources.submit_watcher_snapshot_for_tests(address));
