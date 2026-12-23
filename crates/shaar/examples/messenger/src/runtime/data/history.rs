@@ -235,7 +235,7 @@ fn charged(bytes: usize, messages: usize) -> usize {
 }
 
 /// The histories of all conversations.
-#[derive(Clone, Default, Eq, PartialEq)]
+#[derive(Clone, Default)]
 pub struct History {
     threads: HashMap<ConversationId, Thread>,
     /// Conversations with something to evict, the largest last; of equals the lowest id.
@@ -244,7 +244,23 @@ pub struct History {
     pending_bytes: usize,
     messages: usize,
     pending_messages: usize,
+    /// Conversations where eviction lowered the unread count, until the owner takes them.
+    uncounted: BTreeSet<ConversationId>,
 }
+
+// `uncounted` is news for the owner, not part of the history.
+impl PartialEq for History {
+    fn eq(&self, other: &Self) -> bool {
+        self.threads == other.threads
+            && self.evictable == other.evictable
+            && self.bytes == other.bytes
+            && self.pending_bytes == other.pending_bytes
+            && self.messages == other.messages
+            && self.pending_messages == other.pending_messages
+    }
+}
+
+impl Eq for History {}
 
 impl History {
     /// The conversations that hold a message, in no particular order.
@@ -312,6 +328,11 @@ impl History {
         self.threads
             .get(&conversation)
             .map_or(0, |thread| thread.unread)
+    }
+
+    /// The conversations whose unread count eviction lowered since the last call.
+    pub fn take_uncounted(&mut self) -> BTreeSet<ConversationId> {
+        std::mem::take(&mut self.uncounted)
     }
 
     /// Whether `conversation` has a text to deliver.
@@ -408,6 +429,7 @@ impl History {
     /// Forgets a conversation, pending texts included.
     pub fn remove(&mut self, conversation: ConversationId) -> Option<Record> {
         let thread = self.threads.remove(&conversation)?;
+        self.uncounted.remove(&conversation);
         if let Some(size) = thread.evictable_size() {
             self.evictable.remove(&(size, Reverse(conversation)));
         }
@@ -498,7 +520,7 @@ impl History {
         }
         // Room first, so that the new message is never the one evicted. The pending bounds
         // are far below the others, so there is always something to evict.
-        self.with_thread(conversation, |thread| {
+        self.evict(conversation, |thread| {
             while (thread.entries.len() >= MAX_CONVERSATION_MESSAGES
                 || thread.bytes + size > MAX_CONVERSATION_BYTES)
                 && thread.evict_oldest()
@@ -508,12 +530,21 @@ impl History {
             let Some(&(_, Reverse(largest))) = self.evictable.last() else {
                 break;
             };
-            self.with_thread(largest, |thread| {
+            self.evict(largest, |thread| {
                 thread.evict_oldest();
             });
         }
         self.with_thread(conversation, |thread| thread.push(entry));
         Ok(true)
+    }
+
+    /// Evicts from one conversation and notes it when an unread text went.
+    fn evict(&mut self, conversation: ConversationId, change: impl FnOnce(&mut Thread)) {
+        let before = self.unread(conversation);
+        self.with_thread(conversation, change);
+        if self.unread(conversation) < before {
+            self.uncounted.insert(conversation);
+        }
     }
 
     fn has_pending_room(&self, conversation: ConversationId, size: usize) -> bool {

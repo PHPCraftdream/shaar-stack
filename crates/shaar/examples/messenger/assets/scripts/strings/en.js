@@ -76,6 +76,8 @@ export const en = {
   'add_contact.no_addresses': 'No address is available yet. Add an address first, then come back.',
   'add_contact.added': 'Contact added.',
   'contacts.address_label': 'Address',
+  'contacts.address_unread': '{name} (unread: {count})',
+  'contacts.address_unread_over': '{name} (unread: more than {limit})',
   'contacts.loading': 'Loading contacts…',
   'contacts.empty': 'No contacts on this address yet.',
   'contacts.no_addresses': 'No address is available yet.',

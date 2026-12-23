@@ -76,6 +76,8 @@ export const ru = {
   'add_contact.no_addresses': 'Адреса пока нет. Сначала добавьте адрес и вернитесь сюда.',
   'add_contact.added': 'Контакт добавлен.',
   'contacts.address_label': 'Адрес',
+  'contacts.address_unread': '{name} (непрочитанные: {count})',
+  'contacts.address_unread_over': '{name} (непрочитанные: больше {limit})',
   'contacts.loading': 'Загрузка контактов…',
   'contacts.empty': 'На этом адресе пока нет контактов.',
   'contacts.no_addresses': 'Адреса пока нет.',

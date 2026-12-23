@@ -133,6 +133,7 @@ impl<E: Env> Owner<E> {
         if let Some(record) = record {
             self.append(vec![record]);
             self.messages.unsaved.insert((conversation, id));
+            self.recount();
         }
         // A repeated text waits too: its first record may not be durable yet.
         let revision = self.revision;
@@ -217,17 +218,17 @@ mod tests {
     /// Not accepted yet.
     const EVE: ContactId = ContactId::new(2);
 
-    fn mid(number: u64) -> MessageId {
+    pub(super) fn mid(number: u64) -> MessageId {
         let mut bytes = [0; 16];
         bytes[..8].copy_from_slice(&number.to_be_bytes());
         MessageId::from_bytes(bytes)
     }
 
-    fn body(text: &str) -> proto::MessageText {
+    pub(super) fn body(text: &str) -> proto::MessageText {
         proto::MessageText::new(text).expect("the text is valid")
     }
 
-    fn arrived(number: u64, text: &str) -> TextMessage {
+    pub(super) fn arrived(number: u64, text: &str) -> TextMessage {
         TextMessage::new(mid(number), TimestampHint::from_unix_seconds(7), body(text))
     }
 
@@ -260,14 +261,14 @@ mod tests {
         model
     }
 
-    fn command(owner: &mut Owner<Seams>, action: Action) {
+    pub(super) fn command(owner: &mut Owner<Seams>, action: Action) {
         let request_id = RequestId::new("r").expect("the id is valid");
         let command = PageCommand { request_id, action };
         owner.command(&encode_command(&command).expect("the command is valid"));
     }
 
     /// Releases what is durable and takes every event that is then owed.
-    fn events(owner: &mut Owner<Seams>) -> Vec<Event> {
+    pub(super) fn events(owner: &mut Owner<Seams>) -> Vec<Event> {
         let durable = owner.journal.durable();
         let saved = *durable.borrow();
         owner.release_gate(saved);
@@ -277,7 +278,7 @@ mod tests {
     }
 
     /// A loaded owner with a ready page, over Bob's saved `history`.
-    async fn owner_with(history: Vec<Record>) -> Owner<Seams> {
+    pub(super) async fn owner_with(history: Vec<Record>) -> Owner<Seams> {
         let journal = MemoryJournal::default();
         journal.append(vec![Record::Model(model().snapshot())]);
         journal.append(history);

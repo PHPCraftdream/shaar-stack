@@ -76,6 +76,8 @@ export const he = {
   'add_contact.no_addresses': 'אין עדיין כתובת. הוסף כתובת וחזור.',
   'add_contact.added': 'איש הקשר נוסף.',
   'contacts.address_label': 'כתובת',
+  'contacts.address_unread': '{name} (לא נקראו: {count})',
+  'contacts.address_unread_over': '{name} (לא נקראו: יותר מ-{limit})',
   'contacts.loading': 'טוען אנשי קשר…',
   'contacts.empty': 'אין עדיין אנשי קשר בכתובת הזו.',
   'contacts.no_addresses': 'אין עדיין כתובת.',

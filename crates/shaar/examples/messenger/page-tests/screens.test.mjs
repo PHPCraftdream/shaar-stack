@@ -7,6 +7,7 @@ import * as state from '../assets/scripts/state.js';
 import * as strings from '../assets/scripts/strings/index.js';
 import { createAddContactScreen } from '../assets/scripts/screens/add_contact.js';
 import { createContactsScreen } from '../assets/scripts/screens/contacts.js';
+import { isolate } from '../assets/scripts/dom.js';
 import { createConversationScreen } from '../assets/scripts/screens/conversation.js';
 import { createRotationScreen } from '../assets/scripts/screens/rotation.js';
 import { createShareScreen } from '../assets/scripts/screens/share.js';
@@ -196,6 +197,81 @@ test('a contact with unread messages is marked, in words for a screen reader', (
   // What follows the conversation_read of the conversation.
   counted(undefined);
   assert.ok(!byClass(root, 'unread-badge'));
+});
+
+const addresses = (...ids) => ({
+  type: 'addresses',
+  addresses: ids.map((id) => ({ id, name: id, state: 'serving' })),
+});
+const unreadContacts = (address, ...counts) => contacts(address, counts.map((unread, at) => (
+  Object.assign(contact(address + at), { unread })
+)));
+const summed = (name, count) => t('contacts.address_unread', { name: isolate(name), count });
+
+test('each address of the selector carries the unread sum of its contacts', (context) => {
+  context.after(() => strings.setLanguage('en'));
+  state.setSelectedAddress('sum-a');
+  state.applyEvent(addresses('sum-a', 'sum-b'));
+  state.applyEvent(unreadContacts('sum-a', '0'));
+  state.applyEvent(unreadContacts('sum-b', '0', '0'));
+  const { root } = mount(context, createContactsScreen);
+  const said = () => byFocus(root, 'contacts:address').childNodes.map((option) => option.textContent);
+  assert.deepEqual(said(), ['sum-a', 'sum-b']);
+
+  // A message arrives for the address that is not shown.
+  state.applyEvent(unreadContacts('sum-b', '2', '1'));
+  assert.deepEqual(said(), ['sum-a', summed('sum-b', 3)]);
+  state.applyEvent(unreadContacts('sum-b', '0', '1'));
+  assert.deepEqual(said(), ['sum-a', summed('sum-b', 1)]);
+  state.applyEvent(unreadContacts('sum-b', '98', '2'));
+  const over = () => t('contacts.address_unread_over', { name: isolate('sum-b'), limit: 99 });
+  assert.equal(said()[1], over());
+  for (const language of ['ru', 'he', 'en']) {
+    strings.setLanguage(language);
+    state.setUiLanguage(language);
+    assert.equal(said()[1], over());
+    assert.ok(!said()[1].startsWith('contacts.'), language + ' lacks the text');
+  }
+  state.applyEvent(unreadContacts('sum-b', '0', '0'));
+  assert.deepEqual(said(), ['sum-a', 'sum-b']);
+});
+
+test('the address selector keeps its element while the list under it changes', (context) => {
+  state.setSelectedAddress('keep-a');
+  state.applyEvent(addresses('keep-a', 'keep-b'));
+  state.applyEvent(unreadContacts('keep-a', '0'));
+  state.applyEvent(unreadContacts('keep-b', '0'));
+  const { root } = mount(context, createContactsScreen);
+  const select = byFocus(root, 'contacts:address');
+  const field = select.parentNode;
+  const options = Array.from(select.childNodes);
+  const put = select.inserted.length;
+  const kept = () => {
+    assert.equal(byFocus(root, 'contacts:address'), select);
+    // Never taken out of the page and put back.
+    assert.equal(root.inserted.filter((node) => node === field).length, 1);
+    assert.equal(select.inserted.length, put);
+    options.forEach((option, at) => assert.equal(select.childNodes[at], option));
+  };
+
+  state.applyEvent(unreadContacts('keep-a', '0'));
+  kept();
+  state.applyEvent(unreadContacts('keep-b', '4'));
+  kept();
+  assert.equal(options[1].textContent, summed('keep-b', 4));
+  state.setSelectedAddress('keep-b');
+  kept();
+  assert.equal(select.value, 'keep-b');
+  assert.equal(root.childNodes.length, 3);
+
+  // A new address replaces the options, in the same selector.
+  state.applyEvent(addresses('keep-a', 'keep-b', 'keep-c'));
+  assert.equal(byFocus(root, 'contacts:address'), select);
+  assert.equal(select.childNodes.length, 3);
+  assert.equal(select.value, 'keep-b');
+  state.applyEvent(addresses());
+  assert.ok(!byFocus(root, 'contacts:address'));
+  assert.ok(root.textContent.includes(t('contacts.no_addresses')));
 });
 
 test('a contact shows how its dialed session runs, and nothing without one', (context) => {

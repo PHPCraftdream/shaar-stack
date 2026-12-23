@@ -71,6 +71,7 @@ impl<E: Env> Owner<E> {
         let new = record.is_some();
         if let Some(record) = record {
             self.append(vec![record]);
+            self.recount();
         }
         // An id of one of ours holds nothing of the peer's: nothing to confirm.
         let held = self.history.entry(conversation, id);
@@ -95,6 +96,20 @@ impl<E: Env> Owner<E> {
                 self.output.pages.insert(chat);
             }
         }
+    }
+
+    /// Marks the lists of the addresses where eviction lowered an unread count.
+    pub(in super::super) fn recount(&mut self) {
+        let lowered = self.history.take_uncounted();
+        if lowered.is_empty() {
+            return;
+        }
+        let model = &self.model;
+        let addresses = model.addresses().map(|address| address.id());
+        self.output.contacts.extend(addresses.filter(|&address| {
+            let mut contacts = model.contacts_of(address);
+            contacts.any(|contact| lowered.contains(&contact.conversation()))
+        }));
     }
 
     /// The peer acknowledged one of our texts.
@@ -143,5 +158,137 @@ impl<E: Env> Owner<E> {
     /// Takes the oldest read mark that no session has taken.
     pub(in super::super) fn next_receipt(&mut self, contact: ContactId) -> Option<MessageId> {
         self.messages.receipts.get_mut(&contact)?.pop_front()
+    }
+}
+
+/// The unread counts across addresses, on an owner without its loop.
+#[cfg(test)]
+mod tests {
+    use shaar::PeerKey;
+    use shaar::identity::Identity;
+
+    use super::super::tests::{arrived, body, command, events, mid, owner_with};
+    use crate::bridge::{self, Action, Event, EventBody};
+    use crate::core::DisplayName;
+    use crate::core::contacts::{ContactId, ConversationId, KeyLabel, TrustState};
+    use crate::core::proto::{MessageId, TEXT_MAX_BYTES};
+    use crate::core::state::{AddressId, Command, Model};
+    use crate::runtime::data::{History, MESSAGE_OVERHEAD_BYTES, Record};
+
+    /// Accepted, on the first address.
+    const BOB: ContactId = ContactId::new(1);
+    const BOB_TALK: ConversationId = ConversationId::new(1);
+    /// Accepted, on the second address.
+    const CAROL: ContactId = ContactId::new(3);
+
+    fn add_carol(model: &mut Model) {
+        let address = AddressId::new(2);
+        let name = DisplayName::new("other").expect("the name is valid");
+        let key = |seed| PeerKey::of(&Identity::from_seed([seed; 32]));
+        let mut apply = |command| {
+            model.apply(command).expect("the command applies");
+        };
+        apply(Command::AddAddress {
+            id: address,
+            label: name.clone(),
+            key: key(4),
+            key_label: KeyLabel::new("other-key").expect("the label is valid"),
+        });
+        apply(Command::AddContact {
+            id: CAROL,
+            address,
+            conversation: ConversationId::new(CAROL.get()),
+            name,
+            key: key(5),
+        });
+        apply(Command::SetTrust {
+            contact: CAROL,
+            trust: TrustState::Accepted,
+        });
+    }
+
+    /// The unread counts of each contact list among `events`, with its address.
+    fn lists(events: Vec<Event>) -> Vec<(bridge::AddressId, Vec<u64>)> {
+        events
+            .into_iter()
+            .filter_map(|event| match event.body {
+                EventBody::Contacts(view) => {
+                    let unread = view.contacts.iter().map(|contact| contact.unread);
+                    Some((view.address_id, unread.collect()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn of(address: u64, unread: &[u64]) -> (bridge::AddressId, Vec<u64>) {
+        (AddressId::new(address).into(), unread.to_vec())
+    }
+
+    fn send_to_carol(number: u64) -> Action {
+        Action::SendText {
+            address_id: AddressId::new(2).into(),
+            contact_id: CAROL.into(),
+            message_id: mid(number).into(),
+            text: bridge::MessageText::new("x").expect("the text is valid"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_text_for_another_address_is_counted_there_until_read() {
+        let mut owner = owner_with(Vec::new()).await;
+        add_carol(&mut owner.model);
+        owner.text_arrived(CAROL, &arrived(1, "in"));
+        assert_eq!(lists(events(&mut owner)), [of(2, &[1])]);
+        let read = Action::ConversationRead {
+            address_id: AddressId::new(2).into(),
+            contact_id: CAROL.into(),
+            message_id: mid(1).into(),
+        };
+        command(&mut owner, read);
+        assert_eq!(lists(events(&mut owner)), [of(2, &[0])]);
+    }
+
+    #[tokio::test]
+    async fn an_own_send_that_evicts_elsewhere_sends_that_list_again() {
+        // Eight conversations of 256 texts fill the bound of all; Bob's has the lowest id,
+        // so it gives way first.
+        let size = TEXT_MAX_BYTES - MESSAGE_OVERHEAD_BYTES;
+        let text = body(&"a".repeat(size));
+        let mut history = History::default();
+        let mut records: Vec<Record> = Vec::new();
+        let others = (10..=16).map(ConversationId::new);
+        for (index, talk) in std::iter::once(BOB_TALK).chain(others).enumerate() {
+            for number in 0..256 {
+                let id: MessageId = mid(index as u64 * 1000 + number);
+                records.extend(history.insert_incoming(talk, id, 0, text.clone()));
+            }
+        }
+        let mut owner = owner_with(records).await;
+        add_carol(&mut owner.model);
+
+        command(&mut owner, send_to_carol(9000));
+        assert_eq!(owner.history.unread(BOB_TALK), 255);
+        assert_eq!(lists(events(&mut owner)), [of(1, &[255, 0])]);
+        // The room of the evicted text is free: nothing else goes.
+        command(&mut owner, send_to_carol(9001));
+        assert!(lists(events(&mut owner)).is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_own_send_that_evicts_its_own_unread_text_sends_its_list_again() {
+        let mut history = History::default();
+        let records: Vec<Record> = (1..=1000)
+            .filter_map(|number| history.insert_incoming(BOB_TALK, mid(number), 0, body("in")))
+            .collect();
+        let mut owner = owner_with(records).await;
+        let send = Action::SendText {
+            address_id: AddressId::new(1).into(),
+            contact_id: BOB.into(),
+            message_id: mid(2000).into(),
+            text: bridge::MessageText::new("out").expect("the text is valid"),
+        };
+        command(&mut owner, send);
+        assert_eq!(lists(events(&mut owner)), [of(1, &[999, 0])]);
     }
 }

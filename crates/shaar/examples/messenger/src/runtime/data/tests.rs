@@ -613,3 +613,31 @@ fn an_evicted_text_is_no_longer_unread() {
     }
     assert_eq!(history.unread(CONV), MAX_CONVERSATION_MESSAGES);
 }
+
+#[test]
+fn eviction_names_only_a_conversation_that_lost_an_unread_text() {
+    let mut history = History::default();
+    let most = MAX_CONVERSATION_MESSAGES as u64;
+    for number in 0..most {
+        receive(&mut history, CONV, number, text("in"));
+    }
+    assert!(history.take_uncounted().is_empty());
+    send(&mut history, CONV, most, text("out")).unwrap();
+    assert_eq!(Vec::from_iter(history.take_uncounted()), [CONV]);
+    assert!(history.take_uncounted().is_empty(), "taken once");
+    // A read text that goes changes no count.
+    history.read_up_to(CONV, id(most - 1));
+    receive(&mut history, CONV, most + 1, text("in"));
+    assert!(history.take_uncounted().is_empty());
+
+    // The bound of all conversations: the one that gives way is named, not the sender.
+    let mut history = History::default();
+    for conversation in 1..=8 {
+        for number in 0..256 {
+            let number = conversation * 1000 + number;
+            receive(&mut history, conv(conversation), number, even()).unwrap();
+        }
+    }
+    send(&mut history, conv(9), 9000, text("a")).unwrap();
+    assert_eq!(Vec::from_iter(history.take_uncounted()), [conv(1)]);
+}
