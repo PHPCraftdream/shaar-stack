@@ -1,8 +1,57 @@
 # Public SDK API (`shaar` crate)
 
-Start with [a program with its own key and contacts](#a-program-with-its-own-key-and-contacts). The sections after it are the reference, and every bound is in one [table](#bounds).
+Start with [step 0, the build setup](#step-0-set-up-the-build): nothing compiles from a fresh checkout without it. Then read [a program with its own key and contacts](#a-program-with-its-own-key-and-contacts), or, for a Client that knows only the Server's key, [the two-program walkthrough](#a-client-that-knows-only-the-servers-key). The other sections are the reference, and every bound is in one [table](#bounds).
 
 The crate is `publish = false` and lives in this workspace. Add it as a path dependency of a crate in the same workspace; a detached consumer workspace additionally needs the product root's patch entries and the prepared source trees (see the [recipe](#appendix-detached-direct-consumer-checkout)). The supported embedding surface is the facade described in "The facade (crate root)" plus the lower layers documented in the sections below (`shaar::identity` with `provision`, `shaar::config`, `shaar::network` and `shaar::startup`); signatures are taken from the source. The `pub` names listed in the deliberate [allowlist](#appendix-root-declarations) are exactly the public root declarations of `crates/shaar/src/lib.rs` (four public modules and 85 root re-exports); the structural checker compares the two on every CI run. `AllowAction` and `allowlist_command` are public only for the workspace products and are `#[doc(hidden)]`. The CLI commands, diagnostic formatters and NAT/port-measurement helpers remain public for the workspace products; they are not part of the supported embedding surface. Exceptions from the facade, still supported: `LogSink` is a supported facade alias, and signature companions such as `StreamHandler` and `YggStartFailure` are supported because they occur in the public signatures of the composed roles. The two binaries are the reference callers: `crates/shaar-server/src/main.rs`, `crates/shaar-client/src/main.rs`, and the public-API integration tests `crates/shaar/tests/sdk_network.rs`.
+
+## Step 0: set up the build
+
+Do this before you write code: first [prepare the sources](#prepare-the-sources), then set up your crate with the [consumer recipe](#appendix-detached-direct-consumer-checkout). Know what that recipe changes before you use it on an application you already have:
+
+- **It overwrites your lock.** `cp ../shaar-stack/Cargo.lock Cargo.lock` replaces the application's `Cargo.lock`.
+- **It pins `tokio` and patches your whole workspace.** `shaar` requires `tokio` exactly `=1.54.1`, so every crate built together with it must accept that version. The `[patch.crates-io]` table redirects those crates for every member of your workspace, not only for the crate that uses `shaar`.
+- **Its lock check accepts only the bare fixture.** `lock_check.py` rejects every package that is not in the product lock, including your other dependencies and your own workspace crates. It does not check a real application.
+
+No procedure for merging into an existing application is tested. If you keep your own lock, the versions Cargo resolves may differ from the reviewed set.
+
+### Prepare the sources
+
+Some dependencies are patched copies that are built under `target/` from pinned archives. You need:
+
+- A Git clone of this repository (the script below reads `.git`).
+- Python 3.11 or newer (`tomllib`); CI uses 3.11. Use `python3` where `python` is another version.
+- Rust 1.99.1, the toolchain CI uses; the repository has no `rust-toolchain` file, and other versions are not tested: `rustup toolchain install 1.99.1 --profile minimal --component rustfmt,clippy`.
+- A C compiler and linker for your target (some dependencies compile C code). The consumer recipe is tested on the GitHub Ubuntu and Windows runner images.
+- The 16 archives below, downloaded by you into one directory outside the checkout. The script downloads nothing. It finds each file by its pinned SHA-256, but the name must end in `.crate` or `.tar.gz`, so save the two GitHub archives under the names given.
+
+The authoritative URLs are the `curl` lines of [`action.yml`](../../.github/actions/prepare-sources/action.yml):
+
+| Save as | URL |
+|---|---|
+| `adapter-source.tar.gz` | `https://codeload.github.com/n0-computer/iroh-address-lookups/tar.gz/0f5f547cc65514e4537d4e66f776319ea8e30a2e` |
+| `yggdrasil-ng.tar.gz` | `https://codeload.github.com/Revertron/Yggdrasil-ng/tar.gz/c9a54f1587bb133a06072596484c972a336db0d2` |
+| `n0-mainline-0.7.0.crate` | `https://static.crates.io/crates/n0-mainline/n0-mainline-0.7.0.crate` |
+| `n0-future-0.3.2.crate` | `https://static.crates.io/crates/n0-future/n0-future-0.3.2.crate` |
+| `serde_bencode-0.2.4.crate` | `https://static.crates.io/crates/serde_bencode/serde_bencode-0.2.4.crate` |
+| `iroh-dns-1.3.0.crate` | `https://static.crates.io/crates/iroh-dns/iroh-dns-1.3.0.crate` |
+| `multibase-0.9.3.crate` | `https://static.crates.io/crates/multibase/multibase-0.9.3.crate` |
+| `noq-proto-1.3.0.crate` | `https://static.crates.io/crates/noq-proto/noq-proto-1.3.0.crate` |
+| `iroh-1.3.0.crate` | `https://static.crates.io/crates/iroh/iroh-1.3.0.crate` |
+| `noq-1.3.0.crate` | `https://static.crates.io/crates/noq/noq-1.3.0.crate` |
+| `simple-dns-0.12.0.crate` | `https://static.crates.io/crates/simple-dns/simple-dns-0.12.0.crate` |
+| `libp2p-relay-0.22.0.crate` | `https://static.crates.io/crates/libp2p-relay/libp2p-relay-0.22.0.crate` |
+| `libp2p-swarm-0.48.0.crate` | `https://static.crates.io/crates/libp2p-swarm/libp2p-swarm-0.48.0.crate` |
+| `libp2p-dns-0.45.0.crate` | `https://static.crates.io/crates/libp2p-dns/libp2p-dns-0.45.0.crate` |
+| `hickory-resolver-0.26.3.crate` | `https://static.crates.io/crates/hickory-resolver/hickory-resolver-0.26.3.crate` |
+| `libp2p-kad-0.49.0.crate` | `https://static.crates.io/crates/libp2p-kad/libp2p-kad-0.49.0.crate` |
+
+Then, from the root of the checkout:
+
+```sh
+python -I .github/actions/prepare-sources/local_prepare.py --archives ../shaar-archives
+```
+
+It exits nonzero and names each missing or mismatched archive with its expected SHA-256. It never overwrites a prepared tree: if it reports a stale one, remove or move that tree yourself and run it again. The other registry dependencies are fetched by Cargo as usual.
 
 ## A program with its own key and contacts
 
@@ -93,6 +142,8 @@ async fn start(builder: ServerBuilder, directory: &Directory) -> Result<Peer, Fa
 ### 4. Dial a contact
 
 The Direct shape has no lookup: the application keeps the address of each key, and the ports of a loopback run change at every start.
+
+`Peer::connect` does not return a stream: it returns an `OpenedStream`, which holds the stream and the path that opened it. Take the stream with `into_stream()` (or borrow it with `stream_mut()`) before any I/O.
 
 ```rust
 fn target(&self, key: PeerKey) -> Result<PeerTarget, Failure> {
@@ -348,6 +399,97 @@ The example shows the Direct shape; the composed shape below has not been run wi
 - An [`AddressRegistry`](#several-addresses-in-one-program) holds several listening Servers and dials from none. A program whose addresses also dial keeps one `Peer` for each and its own table of them.
 
 
+## A Client that knows only the Server's key
+
+Two programs: the Server publishes its address record under its key, and the Client is given that key and no address. Each admits or names the other by its public key, so exchange the two keys first. Both need `.network(..)`: a builder without it has the Direct shape, where a Client must be given `server_address` and no record is published or looked up.
+
+Three things differ from the Direct shape:
+
+- **`start()` and plain `connect()` succeed although the Server is unreachable or refuses the key.** `start()` returns once the Client's loopback listener is bound, and `connect()` opens only that local connection. `connect_with_path()` waits for the Server's acknowledgement: a refusal is `SdkError::Forward(ForwardError::AccessDenied)`. While there is no route it waits, so give it a timeout.
+- **`publish_address` is `Off` by default.** The record then lacks the NAT-observed public address, so a Client on another network has no public address to dial directly. `Plain` adds it, readable by anyone who knows the Server's key; `Encrypted` seals the record with an [address key](#encrypted-address-publication-with-an-in-memory-key).
+- **The record is not published yet when `start()` returns.** On a serving Server `control().resume()` returns `Ok` once it is.
+
+CI does not compile these two programs, and no CI run executes them on the public network. They need the `tokio` features `macros`, `rt-multi-thread`, `time` and `io-util`, which the [consumer manifest](#appendix-detached-direct-consumer-checkout) enables; put them in `src/bin/server.rs` and `src/bin/client.rs`. Run the Client once without an argument to get its key, start the Server with that key, then run the Client with the Server's key.
+
+```rust
+use std::error::Error;
+
+use shaar::config::PublishAddress;
+use shaar::identity::Identity;
+use shaar::{AllowList, Network, PeerKey, Server, ServiceStream};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn Error>> {
+    // Argument: the Client's public key, 64 hex digits.
+    let client_key: PeerKey = std::env::args().nth(1).ok_or("pass the Client's key")?.parse()?;
+    let identity = Identity::load_or_create("server.key").await?;
+    let server = Server::builder(identity)
+        .allow(AllowList::new([client_key])?)
+        .network(Network::Public)
+        .publish_address(PublishAddress::Plain)
+        .handler(|_: PeerKey, mut stream: ServiceStream| async move {
+            let mut request = Vec::new();
+            let read = (&mut stream).take(4096).read_to_end(&mut request).await;
+            if read.is_ok() && stream.write_all(&request).await.is_ok() {
+                // A stream dropped without a shutdown is reset.
+                let _ = stream.shutdown().await;
+            }
+        })
+        .build()?;
+    println!("server key: {}", server.address());
+    let mut server = server.start().await?;
+    server.control().resume().await?; // waits for the record
+    println!("published");
+    server.wait().await?;
+    Ok(())
+}
+```
+
+```rust
+use std::error::Error;
+use std::time::Duration;
+
+use shaar::identity::Identity;
+use shaar::{Client, Network, PeerKey};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn Error>> {
+    let identity = Identity::load_or_create("client.key").await?;
+    println!("client key: {}", PeerKey::of(&identity));
+    // Argument: the Server's public key.
+    let Some(server) = std::env::args().nth(1) else {
+        return Ok(());
+    };
+    let client = Client::builder(identity, server.parse()?)
+        .network(Network::Public)
+        .build()?
+        .start()
+        .await?; // says nothing about the Server yet
+
+    let exchange = async {
+        let limit = Duration::from_secs(60);
+        let opened = tokio::time::timeout(limit, client.connect_with_path()).await??;
+        println!("path: {}", opened.path().as_str());
+        let mut stream = opened.into_stream();
+        stream.write_all(b"ping").await?;
+        stream.shutdown().await?;
+        let mut reply = Vec::new();
+        stream.read_to_end(&mut reply).await?;
+        if reply != b"ping" {
+            return Err("the reply differs".into());
+        }
+        Ok::<(), Box<dyn Error>>(())
+    }
+    .await;
+
+    // First the Client's own outcome: it says why a Client that ended did so.
+    client.shutdown().await?;
+    exchange
+}
+```
+
 ## SDK shutdown and thread footprint
 
 A cancelled `start()` future is not proof that its role has stopped or been joined. For a running handle, use `request_stop()` then `wait()` when you need a resumable, joined stop; `shutdown().await` is also available as documented for each handle. Roles do NOT each own a dedicated thread or runtime: every started role runs through ONE process-wide shared generation — a single supervisor thread, a single host thread and one shared serving runtime whose configured-total layout comes from the SDK generation sizing function and defaults to the machine's parallelism when unset. The bootstrap/control runtime which calls into a configured CLI serving run remains alive but idle while that call joins the dedicated serving thread; it is not absent during the wait. This separate CLI runtime is not the SDK shared generation's default serving pool. One small process-wide supervisor thread remains parked even after all roles end; it does not mean a role is still running. A sinkless `Server::run` serves on the caller's runtime, and a declared `program_threads` total makes it fail typed before anything starts.
@@ -388,7 +530,7 @@ let mut stream = running_client.connect().await?;      // AsyncRead + AsyncWrite
 | `AddressRegistry` | The Servers of one program, one per key, under one budget. It listens only. See [Several addresses in one program](#several-addresses-in-one-program). |
 | `Rotator` / `RotationHost` / `JournalSeal` | Moves chosen contacts of an address to new keys from a journal file, plain or sealed by the program. See [the rotation driver](#the-rotation-driver-rotator). |
 | `ProgramBudget` | Program-wide totals of streams and threads, shared by key weights. See [Program-wide stream budget](#program-wide-stream-budget). |
-| `Peer::start(server)` / `Peer::start_with_limit(server, destinations)` / `Peer` | Starts the supplied `Server` through the shared generation and keeps its identity privately (the second form sets the [destination limit](#bounds)); returns a `Peer` with `address()`, `local_addr()` (same meaning and `Option<SocketAddr>` shape as `RunningServer::local_addr`), `server_control()`, `resolve(&self, PeerKey) -> Result<Vec<PeerTarget>, SdkError>`, `connect(&self, PeerTarget)`, `watch_path(&self, PeerKey)` (see [Messenger](#messenger-peer)), `forget(&self, PeerKey)`, `ask_rotation(&self, PeerTarget)` and `accept_rotation(&self, &VerifiedRotation, old, target)` (see [Rotating the contacts of an address](#rotating-the-contacts-of-an-address)), synchronous idempotent `request_stop()`, and resumable `wait()`. It dials and listens: how it opens, fails and stops is in [Messenger](#messenger-peer). |
+| `Peer::start(server)` / `Peer::start_with_limit(server, destinations)` / `Peer` | Starts the supplied `Server` through the shared generation and keeps its identity privately (the second form sets the [destination limit](#bounds)); returns a `Peer` with `address()`, `local_addr()` (same meaning and `Option<SocketAddr>` shape as `RunningServer::local_addr`), `server_control()`, `resolve(&self, PeerKey) -> Result<Vec<PeerTarget>, SdkError>`, `connect(&self, PeerTarget) -> Result<OpenedStream, SdkError>` (take the stream with `into_stream()`), `watch_path(&self, PeerKey)` (see [Messenger](#messenger-peer)), `forget(&self, PeerKey)`, `ask_rotation(&self, PeerTarget)` and `accept_rotation(&self, &VerifiedRotation, old, target)` (see [Rotating the contacts of an address](#rotating-the-contacts-of-an-address)), synchronous idempotent `request_stop()`, and resumable `wait()`. It dials and listens: how it opens, fails and stops is in [Messenger](#messenger-peer). |
 | `PeerTarget` | One destination: `PeerTarget::direct(PeerKey, SocketAddr)` or `From<(PeerKey, SocketAddr)>` (a Direct target with a stored address), or `PeerTarget::by_key(PeerKey)` (a key-only target accepted only by a composed Peer), with `key()` and `address() -> Option<SocketAddr>` (`None` for a key-only target). The same key reuses the existing lane; the first registered target wins. |
 | `PeerError` | The one typed carrier for Peer outcomes: `PeerError::LimitReached { limit }`, `PeerError::NotComposed` (a Direct Peer has no Mainline lookup), `PeerError::NotFound` (the key has no published address record), `PeerError::LookupFailed` (the lookup ended without an answer) and `PeerError::PeerDown` (a Direct destination could not be reached; Display `the destination peer could not be reached`; when: [Messenger](#messenger-peer)). The destination limit is produced before a destination Client is built or started. |
 | `SdkError::Peer(PeerError)` | The facade variant that carries a `PeerError`, so a Peer precondition refusal or a Direct destination that went away is told apart from a failed open. Its Display is `peer: ...`, and the typed error is available as `source()`. |
@@ -517,6 +659,7 @@ pending `finish_send` returns at once: guard its `select!` branch with
 ```rust
 use shaar::identity::Identity;
 use shaar::{AllowList, Framed, PeerKey, Server, ServiceStream};
+use tokio::io::AsyncWriteExt;
 
 let server = Server::builder(Identity::generate())
     .allow(AllowList::new([client_key])?)
@@ -526,9 +669,11 @@ let server = Server::builder(Identity::generate())
         let mut message = Vec::new();
         while let Ok(true) = framed.recv_into(&mut message).await {
             if framed.send(&message).await.is_err() {
-                break;
+                return;
             }
         }
+        // A stream dropped without a shutdown is reset.
+        let _ = framed.into_inner().shutdown().await;
     })
     .build()?
     .start()
@@ -1405,7 +1550,8 @@ let server = Server::builder(identity)
     .handler(|peer: PeerKey, stream: ServiceStream| async move { /* serve */ })
     .build()?;
 let mut peer = Peer::start(server).await?;
-let opened = peer.connect(PeerTarget::by_key(peer_key)).await?;
+let opened = peer.connect(PeerTarget::by_key(peer_key)).await?; // an `OpenedStream`
+let mut stream = opened.into_stream(); // AsyncRead + AsyncWrite
 ```
 
 Network defaults: bootstrap entries of `network.mainline.bootstrap` may be `host:port`; the composed
@@ -1519,7 +1665,9 @@ with it and the Client opens the record with the same key. Generate it once on
 the Server, store it or export it as text, and hand the text to Clients.
 
 ```rust
+use shaar::config::PublishAddress;
 use shaar::identity::AddressKey;
+use shaar::{Client, Network, Server};
 
 // Server side, first run: create a fresh key file (never overwrites).
 let key = AddressKey::generate();
@@ -1680,7 +1828,7 @@ The bounds an embedding program can meet, in this one table. "Setting" names wha
 
 ## Appendix: detached Direct consumer checkout
 
-This recipe assumes the product checkout is at `../shaar-stack`, with its source trees prepared under `target/` (CI does it with the prepare-sources action; on a machine that holds the pinned archives, `.github/actions/prepare-sources/local_prepare.py` runs the same prepare-only recipes offline), and an independent consumer application is at `../shaar-sdk-consumer`. The consumer has its own workspace and lockfile; it is not a member of the product workspace. The consumer manifest is not hand-written: the product root `Cargo.toml` owns the `[patch.crates-io]` table that redirects crates-io dependencies to the prepared source trees under `target/`, and the consumer workspace must carry the same patch entries rebased to its own location, plus a `shaar` path dependency on the product's `crates/shaar` and the pinned `tokio` declaration. Generate it by running, from the product checkout root:
+Read [step 0](#step-0-set-up-the-build) first: it names what this recipe changes. The recipe assumes the product checkout is at `../shaar-stack`, with its [source trees prepared](#prepare-the-sources) under `target/` (CI does it with the prepare-sources action), and an independent consumer application is at `../shaar-sdk-consumer`. The consumer has its own workspace and lockfile; it is not a member of the product workspace. The consumer manifest is not hand-written: the product root `Cargo.toml` owns the `[patch.crates-io]` table that redirects crates-io dependencies to the prepared source trees under `target/`, and the consumer workspace must carry the same patch entries rebased to its own location, plus a `shaar` path dependency on the product's `crates/shaar` and the pinned `tokio` declaration. Generate it by running, from the product checkout root:
 
 ```sh
 python -I .github/actions/prepare-sources/sdk-consumer/render_consumer_manifest.py Cargo.toml ../shaar-sdk-consumer/Cargo.toml
