@@ -99,12 +99,14 @@ async function webViewVersion() {
 
 function launch(local) {
   const env = { ...process.env };
-  const replaced = ['LOCALAPPDATA', 'WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS', 'WEBVIEW2_USER_DATA_FOLDER'];
+  const replaced = ['LOCALAPPDATA', 'SHAAR_WINDOW_TEST_ARGUMENTS',
+    'WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS', 'WEBVIEW2_USER_DATA_FOLDER'];
   for (const name of Object.keys(env)) {
     if (replaced.includes(name.toUpperCase())) delete env[name];
   }
   env.LOCALAPPDATA = local;
-  env.WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = BROWSER_ARGUMENTS;
+  // Read by the debug build: the loader's variable is ignored beside the library's arguments.
+  env.SHAAR_WINDOW_TEST_ARGUMENTS = BROWSER_ARGUMENTS;
   app = spawn(BINARY, [], { env, stdio: ['ignore', 'inherit', 'pipe'] });
   app.on('error', (error) => {
     spawnFailure = error;

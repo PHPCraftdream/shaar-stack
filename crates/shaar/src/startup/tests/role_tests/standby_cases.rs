@@ -549,10 +549,8 @@ async fn idle_policy_progress_restores_native_without_disturbing_active_streams(
                 _ => None,
             })
             .expect("owner actually starts a post-exhaustion maintenance attempt");
-        assert!(
-            first_maintenance_ms >= exhaustion_ms.saturating_add(policy.backoff_cap),
-            "first maintenance dial started before retained backoff-cap cooldown"
-        );
+        // The served record answers the pending lookup, which dials at once: no cap here.
+        assert!(first_maintenance_ms >= exhaustion_ms, "early maintenance");
         let RoleEvent::NativeOwner {
             observation: NativeObservation::Accepted { at: accepted_ms, .. },
             observed_at: accepted_at,

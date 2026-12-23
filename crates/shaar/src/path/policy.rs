@@ -3,8 +3,9 @@
 //! The path policy: a deterministic state machine over injected monotonic time.
 //!
 //! State is a fixed-size struct. Ordinary retries are bounded by `max_attempts`;
-//! standby maintenance probes wait for the capped cooldown after each failure, and
-//! the ordinary budget refills only after the native path stayed up for `stable_hold`.
+//! standby maintenance probes wait for the capped cooldown after each failure unless the
+//! dialer announces that it is ready (`Event::Expedite`), and the ordinary budget refills
+//! only after the native path stayed up for `stable_hold`.
 //! Once a native link was lost, taking payload back from a usable backup waits that hold too.
 //! Native still takes it at once within the loss grace, with no active path or a dead backup.
 //! Identical evidence changes nothing, so it can never restart a switching cycle.

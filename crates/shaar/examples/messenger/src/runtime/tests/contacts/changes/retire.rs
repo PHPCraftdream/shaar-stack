@@ -598,26 +598,27 @@ async fn an_acceptance_that_overtook_a_block_is_cut_and_the_move_waits_for_the_u
 /// a rotation forgotten before the advance's answer is read, is taken off again.
 #[tokio::test]
 async fn an_advance_that_ends_after_a_block_takes_back_what_it_admitted() {
-    block_beside_an_advance(false).await;
+    block_beside_an_advance(125, false).await;
 }
 
 /// An advance started while the journal does not have a block yet would admit the contact.
 #[tokio::test]
 async fn no_advance_starts_while_a_block_is_not_in_the_journal() {
-    block_beside_an_advance(true).await;
+    block_beside_an_advance(126, true).await;
 }
 
 /// A block applied after the start of an advance, or `block_first` before it.
-async fn block_beside_an_advance(block_first: bool) {
+/// `case` names its keys, which the process gives to one host at a time.
+async fn block_beside_an_advance(case: u8, block_first: bool) {
     let folder = Folder::new();
     let directory = Directory::default();
     let file = folder.0.join("rotations");
     let net = SdkNet::direct(directory.clone()).with_rotations(file, Plain);
     let rotations = opened(&net).await;
-    let contact = key(125, 11);
-    let source = start(&net, 125, 1, &[contact]).await;
-    let target = start(&net, 125, 2, &[contact]).await;
-    let peer = raw_peer(125, 11, source.key).await;
+    let contact = key(case, 11);
+    let source = start(&net, case, 1, &[contact]).await;
+    let target = start(&net, case, 2, &[contact]).await;
+    let peer = raw_peer(case, 11, source.key).await;
     let change = plan(source.key, contact, target.key);
     let id = within(rotations.begin(change, WINDOW))
         .await

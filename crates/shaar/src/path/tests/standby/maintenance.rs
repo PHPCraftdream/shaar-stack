@@ -173,9 +173,13 @@ fn backward_observation_time_is_clamped_before_updating_link_evidence() {
         policy.step(10, Event::NativeUp { generation: 1 }),
         Decision::Use(PathKind::Native)
     );
+    // The loss asks for the first attempt at once.
     assert_eq!(
         policy.step(10, Event::NativeDown { generation: 1 }),
-        Decision::Wait
+        Decision::AttemptNative {
+            attempt: 1,
+            deadline: 40
+        }
     );
     assert_eq!(
         policy.step(30, Event::Tick),
