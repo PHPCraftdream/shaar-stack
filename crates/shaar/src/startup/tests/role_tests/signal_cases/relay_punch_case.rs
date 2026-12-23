@@ -228,7 +228,6 @@ async fn a_pinned_relay_composition_punches_a_direct_session_over_the_carrier() 
         probe_claim_free(RELAY_PUNCH_SERVICE, "service identity claim released").await;
         probe_claim_free(RELAY_PUNCH_CLIENT, "client identity claim released").await;
         probe_claim_free(RELAY_PUNCH_TRANSIT, "transit identity claim released").await;
-        set_punch_candidates_for_tests(server_native.port(), Vec::new());
     })
     .await
     .expect("relay punch role acceptance completes within its budget");

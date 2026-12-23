@@ -8,6 +8,7 @@ mod responder_tests;
 #[path = "fixture/wire.rs"]
 mod wire;
 
+use crate::network::signaling::ports::recv_past_reset;
 use std::net::SocketAddr;
 
 pub(crate) use wire::{CapturedPut, LoopbackPeer};

@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 //! One-client loopback UDP gate for real silent native packet loss.
 
+use crate::network::signaling::ports::recv_past_reset;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -142,7 +143,7 @@ impl NativeGate {
                 tokio::select! {
                     biased;
                     _ = &mut stopped => break,
-                    received = front.recv_from(&mut from_client) => {
+                    received = recv_past_reset(&front, &mut from_client) => {
                         let (size, source) = received.unwrap_or_else(|error| {
                             gate.fail("c2s", &error, address);
                             panic!("gate receives client packet: {error:?}")
@@ -162,7 +163,7 @@ impl NativeGate {
                             gate.client_passed.fetch_add(1, Ordering::SeqCst);
                         }
                     }
-                    received = back.recv_from(&mut from_server) => {
+                    received = recv_past_reset(&back, &mut from_server) => {
                         let (size, source) = received.unwrap_or_else(|error| {
                             gate.fail("s2c", &error, back_address);
                             panic!("gate receives server packet: {error:?}")
@@ -221,5 +222,52 @@ impl NativeGate {
     pub(crate) async fn stop(self) -> (usize, usize) {
         let _ = self.stop.send(());
         self.task.await.expect("gate task joins")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    /// Regression: on Windows a reply forwarded to the closed port of a client came back as an
+    /// error of the next receive, and the relay panicked while a case closed its two ends.
+    #[tokio::test]
+    async fn a_client_that_closed_first_does_not_end_the_relay() {
+        let upstream = UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("the upstream binds");
+        let gate = NativeGate::start(upstream.local_addr().expect("its address")).await;
+        let client = UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("the client binds");
+        client
+            .send_to(b"a", gate.address)
+            .await
+            .expect("the client sends");
+        let mut packet = [0_u8; 8];
+        let (_, relay) = upstream
+            .recv_from(&mut packet)
+            .await
+            .expect("the upstream hears the client");
+        drop(client);
+        let handle = gate.handle();
+        // The relay reads its front before its back, so the report of the first reply is read
+        // before the second reply passes.
+        for passed in 1..=2 {
+            upstream
+                .send_to(b"b", relay)
+                .await
+                .expect("the upstream replies");
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while handle.snapshot().server_passed < passed {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the relay forwards the reply");
+        }
+        assert_eq!(gate.stop().await, (3, 0));
     }
 }
