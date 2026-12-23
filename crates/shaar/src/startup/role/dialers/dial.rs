@@ -258,6 +258,7 @@ impl<P: NativePort> Dialer for NativeDialer<P> {
         // unchanged typed end of the attempt, so the fallback budget is intact.
         // A lane without time left takes no epoch: each one walks its own slice of the ports.
         let mut offered = false;
+        let peer = self.peer;
         if let Some(link) = self.punch.as_mut()
             && (self.lane.is_none() || Instant::now() < deadline)
         {
