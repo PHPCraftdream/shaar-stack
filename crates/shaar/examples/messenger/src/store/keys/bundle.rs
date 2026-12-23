@@ -13,9 +13,7 @@ use shaar::identity::{Identity, KeyCost};
 use zeroize::Zeroizing;
 
 use crate::core::contacts::{MAX_CONTACTS_PER_ADDRESS, MAX_KEYS_PER_CONTACT};
-use crate::core::state::{
-    Bundle, BundleAddress, BundleContact, MAX_ADDRESSES, MAX_CUT_MARKS,
-};
+use crate::core::state::{Bundle, BundleAddress, BundleContact, MAX_ADDRESSES, MAX_CUT_MARKS};
 use crate::core::{DISPLAY_NAME_MAX, DisplayName};
 use crate::store::journal::codec::{Key, Mark, Seq, Text, Trust, Wiped};
 use crate::store::seal::{self, NONCE_LEN, TAG_LEN};
@@ -112,11 +110,7 @@ struct Cut {
 }
 
 /// The sealed file of `bundle` under `password`. Blocks: it derives the key.
-pub fn seal_bundle(
-    bundle: &Bundle,
-    password: &str,
-    cost: KeyCost,
-) -> Result<Vec<u8>, BundleError> {
+pub fn seal_bundle(bundle: &Bundle, password: &str, cost: KeyCost) -> Result<Vec<u8>, BundleError> {
     let secrets = bundle
         .addresses
         .iter()
