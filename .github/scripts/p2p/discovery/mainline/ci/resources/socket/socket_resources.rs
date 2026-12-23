@@ -43,7 +43,9 @@ mod tests {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         let targets: Vec<_> = (0..8u8).map(|value| crate::Id::from([value; 20])).collect();
         for target in targets.iter().copied() {
-            resources.register_owned_put_deadline(target, deadline).unwrap();
+            resources
+                .register_owned_put_deadline(target, deadline)
+                .unwrap();
         }
         let ninth = crate::Id::from([8; 20]);
         assert_eq!(
@@ -52,7 +54,9 @@ mod tests {
         );
         assert_eq!(resources.owned_put_deadline(ninth), None);
         resources.retire_owned_put_deadline(targets[0]);
-        resources.register_owned_put_deadline(ninth, deadline).unwrap();
+        resources
+            .register_owned_put_deadline(ninth, deadline)
+            .unwrap();
         assert_eq!(resources.owned_put_deadline(ninth), Some(deadline));
     }
 }
@@ -92,7 +96,8 @@ pub(crate) struct SocketResources {
     departures: u64,
     rpc: HashMap<u32, RpcOwner>,
     per_operation: HashMap<OperationId, usize>,
-    deadlines: HashMap<OperationId, (tokio::time::Instant, u8)>,
+    /// Deadline, admitted GET rounds and answered requests (wrapping) of each operation.
+    deadlines: HashMap<OperationId, (tokio::time::Instant, u8, u8)>,
     put_deadlines: HashMap<crate::Id, tokio::time::Instant>,
     /// GET requests of owned walks for the overlap diagnostic; `None` unless it is on.
     walks: Option<Box<crate::resource::WalkTracker>>,
@@ -129,7 +134,7 @@ impl SocketResources {
         if self.deadlines.len() >= 8 {
             return Err(ResourceError::OperationLimit);
         }
-        self.deadlines.insert(operation, (deadline, 0));
+        self.deadlines.insert(operation, (deadline, 0, 0));
         Ok(())
     }
 
@@ -161,7 +166,7 @@ impl SocketResources {
         operation: OperationId,
         deadline: tokio::time::Instant,
     ) -> Result<(), ResourceError> {
-        let Some((current, _)) = self.deadlines.get_mut(&operation) else {
+        let Some((current, ..)) = self.deadlines.get_mut(&operation) else {
             return Err(ResourceError::DeadlineExceeded);
         };
         *current = (*current).max(deadline);
@@ -171,21 +176,27 @@ impl SocketResources {
     pub(crate) fn owned_deadline(&self, operation: OperationId) -> Option<tokio::time::Instant> {
         self.deadlines
             .get(&operation)
-            .map(|(deadline, _)| *deadline)
+            .map(|(deadline, ..)| *deadline)
     }
 
     pub(crate) fn owned_get_rounds(&self, operation: OperationId) -> u8 {
         self.deadlines
             .get(&operation)
-            .map(|(_, rounds)| *rounds)
+            .map(|(_, rounds, _)| *rounds)
             .unwrap_or(0)
+    }
+
+    pub(crate) fn owned_get_answers(&self, operation: OperationId) -> u8 {
+        self.deadlines
+            .get(&operation)
+            .map_or(0, |(.., answers)| *answers)
     }
 
     pub(crate) fn admit_owned_get_round(
         &mut self,
         operation: OperationId,
     ) -> Result<u8, ResourceError> {
-        let Some((_, rounds)) = self.deadlines.get_mut(&operation) else {
+        let Some((_, rounds, _)) = self.deadlines.get_mut(&operation) else {
             return Err(ResourceError::DeadlineExceeded);
         };
         if *rounds >= OWNED_GET_ROUNDS {
@@ -388,6 +399,11 @@ impl SocketResources {
         let Some(owner) = self.rpc.remove(&tid) else {
             return false;
         };
+        if outcome == OUTCOME_ANSWERED {
+            if let Some((.., answers)) = self.deadlines.get_mut(&owner.operation) {
+                *answers = answers.wrapping_add(1);
+            }
+        }
         if let Some(sent) = owner.sent_index {
             debug!(sent = ?sent, kind = ?outcome, "Owned pace outcome");
             #[cfg(test)]
@@ -423,7 +439,11 @@ impl SocketResources {
         self.rpc
             .iter()
             .filter_map(|(&tid, owner)| {
-                let timeout = if owner.record_get { record_get_timeout } else { timeout };
+                let timeout = if owner.record_get {
+                    record_get_timeout
+                } else {
+                    timeout
+                };
                 (!owner.queued
                     && owner
                         .sent_at
@@ -444,8 +464,14 @@ impl SocketResources {
                 if owner.queued {
                     return None;
                 }
-                let timeout = if owner.record_get { record_get_timeout } else { timeout };
-                owner.sent_at.and_then(|sent_at| sent_at.checked_add(timeout))
+                let timeout = if owner.record_get {
+                    record_get_timeout
+                } else {
+                    timeout
+                };
+                owner
+                    .sent_at
+                    .and_then(|sent_at| sent_at.checked_add(timeout))
             })
             .min()
     }
@@ -537,6 +563,13 @@ impl SocketResources {
 }
 
 impl super::KrpcSocket {
+    /// Requests of `operation` answered so far (wrapping).
+    pub(crate) fn owned_get_answers(&self, operation: OperationId) -> u8 {
+        self.owned
+            .as_ref()
+            .map_or(0, |owned| owned.resources.owned_get_answers(operation))
+    }
+
     /// How long `request` may stay unanswered before the socket drops it: the RTT-derived timeout
     /// (capped at 2 s), raised to the owned record GET floor for a remote record GET.
     pub(crate) fn owned_request_timeout(
@@ -567,7 +600,9 @@ impl super::KrpcSocket {
             if timeout == record_get_timeout {
                 owned.resources.expired(timeout)
             } else {
-                owned.resources.expired_classified(timeout, record_get_timeout)
+                owned
+                    .resources
+                    .expired_classified(timeout, record_get_timeout)
             }
         });
         for tid in expired {
@@ -606,9 +641,14 @@ impl super::KrpcSocket {
         table_size: u16,
     ) {
         if let Some(owned) = self.owned.as_mut() {
-            owned
-                .resources
-                .trace_reseed(operation, decision, reason, round, initial_shortlist, table_size);
+            owned.resources.trace_reseed(
+                operation,
+                decision,
+                reason,
+                round,
+                initial_shortlist,
+                table_size,
+            );
         }
     }
 

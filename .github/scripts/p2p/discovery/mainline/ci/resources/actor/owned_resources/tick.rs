@@ -68,6 +68,8 @@ impl Actor {
             } else {
                 None
             };
+            // A PUT on the walk makes it a publication walk, which repeats no silent round.
+            query.set_owned_publication(self.core.put_queries.contains_key(id));
             query.visit_closest(&mut self.socket);
             if let Some((operation, rounds_before)) = deferred {
                 if self.socket.owned_get_rounds(operation) > rounds_before {
@@ -162,7 +164,10 @@ impl Actor {
                 }
                 if let Some(error) = reservation_error {
                     drop(leases);
-                    let tids = self.core.put_queries.remove(&target)
+                    let tids = self
+                        .core
+                        .put_queries
+                        .remove(&target)
                         .map(|put| put.transaction_ids().to_vec())
                         .unwrap_or_default();
                     self.socket.cancel_owned_transactions(&tids);
@@ -286,8 +291,9 @@ impl Actor {
                     // not at this park decision, so handling completion late cannot extend it.
                     let entry_window = query.owned_entry() + std::time::Duration::from_secs(10);
                     let park_deadline = original.min(entry_window);
-                    let rounds_left = usize::from(self.socket.owned_get_rounds(operation))
-                        < usize::from(query.owned_effective_round_cap(&self.socket));
+                    let rounds_left = !query.owned_silent_ended()
+                        && usize::from(self.socket.owned_get_rounds(operation))
+                            < usize::from(query.owned_effective_round_cap(&self.socket));
                     let deadline_future = self
                         .socket
                         .owned_deadline(operation)
@@ -343,9 +349,10 @@ impl Actor {
                                 // of the already re-seeded walk finish silently; a marker
                                 // alone (a park that never offered) reports `already-used`
                                 // once, at the finish (finding 10).
-                                let attempted = self.owned_resources.as_ref().is_none_or(
-                                    |owner| owner.reseed_offer_attempted(operation),
-                                );
+                                let attempted = self
+                                    .owned_resources
+                                    .as_ref()
+                                    .is_none_or(|owner| owner.reseed_offer_attempted(operation));
                                 if !attempted {
                                     self.trace_owned_reseed(
                                         operation,
@@ -368,16 +375,18 @@ impl Actor {
                                 .reseed_parks
                                 .contains_key(id)
                         };
-                        let table_ready = self.core.routing_table.size()
-                            >= super::reseed::RESEED_TABLE_THRESHOLD;
+                        let table_ready =
+                            self.core.routing_table.size() >= super::reseed::RESEED_TABLE_THRESHOLD;
                         let cutoff = now >= entry_window;
                         // The `any` scan runs only when neither the table threshold
                         // nor the window cutoff has already released the walk.
                         let other_working = !table_ready
                             && !cutoff
-                            && self.core.iterative_queries.iter().any(|(id, other)| {
-                                !parked(id) && !other.is_done(&self.socket)
-                            });
+                            && self
+                                .core
+                                .iterative_queries
+                                .iter()
+                                .any(|(id, other)| !parked(id) && !other.is_done(&self.socket));
                         let ready_now = table_ready || !other_working;
                         let offer_now = ready_now || cutoff;
                         if offer_now {
@@ -560,7 +569,10 @@ impl Actor {
             self.expire_owned_operations_at(now);
         }
         for (target, error) in retry_errors {
-            let tids = self.core.put_queries.remove(&target)
+            let tids = self
+                .core
+                .put_queries
+                .remove(&target)
                 .map(|query| query.transaction_ids().to_vec())
                 .unwrap_or_default();
             self.socket.cancel_owned_transactions(&tids);
@@ -596,7 +608,10 @@ impl Actor {
             })
             .collect();
         for (target, result, tids) in done_put {
-            let tids = self.core.put_queries.remove(&target)
+            let tids = self
+                .core
+                .put_queries
+                .remove(&target)
                 .map(|query| query.transaction_ids().to_vec())
                 .unwrap_or(tids);
             self.socket.cancel_owned_transactions(&tids);

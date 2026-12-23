@@ -103,6 +103,8 @@ pub(super) fn traced_actor(bootstrap: std::net::SocketAddrV4) -> Actor {
 
 #[path = "reseed_tests/protocol_tests.rs"]
 mod protocol_tests;
+#[path = "reseed_tests/silent_tests.rs"]
+mod silent_tests;
 #[path = "reseed_tests/warm_tests.rs"]
 mod warm_tests;
 

@@ -57,7 +57,7 @@ After #246 handoff, add private runtime owner and integrate existing address, co
 | Protected keys / winner | 64 keys; 1104-byte full winner | Preserve watermark/conflicts; no eviction. |
 | Addresses / time | 4 addresses; DNS <=1000 bytes/full packet <=1104 bytes; TTL is not freshness authority | Validate limits before storage/dial. |
 
-Ops queue payloads are fixed controls and bounded. No successful commit at or after 10s; cleanup is separate, with no attempt after cancellation. At most six GET rounds (three before leaf FIX-3d; three for the own-ID maintenance lookup) and three PUT attempts total, not retries after an initial attempt; coalesce missed ticks and wait for the next 60s tick on exhaustion. Normal-clock local publisher behind previous remote sequence fails until catch-up; terminal rollback never auto-resumes. No lock across await; no detached tasks. Acceptance caps are PROPOSED, pending feasibility and parent review.
+Ops queue payloads are fixed controls and bounded. No successful commit at or after 10s; cleanup is separate, with no attempt after cancellation. At most six GET rounds (three before leaf FIX-3d; three for the own-ID maintenance lookup; a silent round of a record GET is repeated outside this count, at most twice per walk, see the contract; written, not yet run) and three PUT attempts total, not retries after an initial attempt; coalesce missed ticks and wait for the next 60s tick on exhaustion. Normal-clock local publisher behind previous remote sequence fails until catch-up; terminal rollback never auto-resumes. No lock across await; no detached tasks. Acceptance caps are PROPOSED, pending feasibility and parent review.
 
 ## Ordering, evidence and acceptance
 
