@@ -45,7 +45,8 @@ first=$(python -I "$integrate" align --app-lock "$app/Cargo.lock")
 grep -qx 'cargo update -p tokio@1\.53\.0 --precise 1\.54\.1' <<<"$first"
 commands=$first
 for _ in 1 2 3; do
-    (cd "$app" && bash -euxo pipefail <<<"$commands")
+    # As the guide says: every command runs; a refused one is answered by the next round.
+    (cd "$app" && bash -uxo pipefail <<<"$commands") || true
     commands=$(python -I "$integrate" align --app-lock "$app/Cargo.lock")
     [ -n "$commands" ] || break
 done
