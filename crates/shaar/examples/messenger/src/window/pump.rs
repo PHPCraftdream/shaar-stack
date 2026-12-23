@@ -3,10 +3,15 @@
 
 use std::io;
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot};
 
 use crate::runtime::RuntimeHandle;
+
+/// Longest wait for the runtime to shut down. The runtime cuts its sessions after 4 s; the
+/// rest is for the hosts to stop. A closed window must not stay as a process that holds keys.
+pub const SHUTDOWN_BOUND: Duration = Duration::from_secs(10);
 
 /// Why [`pump`] returned.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -19,7 +24,8 @@ pub enum Ended {
 
 /// Hands the events of `runtime` to `deliver`, one at a time: the next one is taken after
 /// `delivered` reports the last one. Ends when `stop` is sent or dropped, when `deliver`
-/// answers `false` or when `delivered` closes, and shuts the runtime down before it returns.
+/// answers `false` or when `delivered` closes, and shuts the runtime down before it returns,
+/// waiting no longer than [`SHUTDOWN_BOUND`].
 pub async fn pump(
     mut runtime: RuntimeHandle,
     mut deliver: impl FnMut(String) -> bool,
@@ -44,8 +50,19 @@ pub async fn pump(
             }
         }
     };
-    runtime.shutdown().await;
+    shut_down(runtime).await;
     ended
+}
+
+/// Shuts `runtime` down, giving up after [`SHUTDOWN_BOUND`]; what is left then ends with the
+/// tokio runtime or the process.
+pub async fn shut_down(runtime: RuntimeHandle) {
+    if tokio::time::timeout(SHUTDOWN_BOUND, runtime.shutdown())
+        .await
+        .is_err()
+    {
+        eprintln!("shaar-messenger: the shutdown took too long and was given up");
+    }
 }
 
 /// The thread of the runtime. Dropping it asks the thread to stop and waits until it ended,

@@ -8,8 +8,8 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use super::assets::{CONTENT_SECURITY_POLICY, HEADERS, respond};
 use super::guard::{START_URL, accepts_message, is_page};
-use super::pump::{Ended, RuntimeThread, pump};
-use super::{NoPicker, SystemClock};
+use super::pump::{Ended, RuntimeThread, SHUTDOWN_BOUND, pump};
+use super::{NoPicker, SystemClock, web_profile};
 use crate::bridge::MAX_MESSAGE_BYTES;
 use crate::runtime::data::{
     Journal, MemoryJournal, MemoryKeys, Record, Revision, Saved, StoreError,
@@ -152,6 +152,8 @@ fn a_message_is_bounded_and_comes_from_the_page() {
 struct Finished {
     inner: MemoryJournal,
     finished: Arc<AtomicBool>,
+    /// The journal never lets go, as a host that does not stop.
+    stuck: bool,
 }
 
 impl Journal for Finished {
@@ -168,16 +170,24 @@ impl Journal for Finished {
     }
 
     async fn finish(self) {
+        if self.stuck {
+            std::future::pending::<()>().await;
+        }
         self.finished.store(true, Ordering::Release);
     }
 }
 
 /// A runtime with no address, so nothing of it touches a network.
 fn runtime() -> (RuntimeHandle, Arc<AtomicBool>) {
+    runtime_with(false)
+}
+
+fn runtime_with(stuck: bool) -> (RuntimeHandle, Arc<AtomicBool>) {
     let finished = Arc::new(AtomicBool::new(false));
     let journal = Finished {
         inner: MemoryJournal::default(),
         finished: Arc::clone(&finished),
+        stuck,
     };
     let handle = Runtime::start(
         SdkNet::public(),
@@ -234,6 +244,35 @@ async fn a_window_that_takes_no_event_ends_the_runtime() {
     let ended = pump(handle, |_| false, delivered, stopped).await;
     assert_eq!(ended, Ended::Window);
     assert!(finished.load(Ordering::Acquire));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_shutdown_that_hangs_is_given_up_at_the_bound() {
+    let (handle, finished) = runtime_with(true);
+    let (_done, delivered) = mpsc::channel(1);
+    let (stop, stopped) = oneshot::channel();
+    drop(stop);
+    let began = tokio::time::Instant::now();
+    let ended = pump(handle, |_| true, delivered, stopped).await;
+    assert_eq!(ended, Ended::Window);
+    let waited = began.elapsed();
+    assert!(waited >= SHUTDOWN_BOUND, "{waited:?}");
+    assert!(
+        waited < SHUTDOWN_BOUND + Duration::from_secs(1),
+        "{waited:?}"
+    );
+    assert!(!finished.load(Ordering::Acquire));
+}
+
+#[test]
+fn the_web_profile_is_under_the_local_data_folder_or_nowhere() {
+    let local = std::env::temp_dir();
+    let profile = web_profile(Some(local.clone().into_os_string())).expect("a profile");
+    assert!(profile.starts_with(&local));
+    assert_ne!(profile, local);
+    for missing in [None, Some("".into()), Some("relative".into())] {
+        assert_eq!(web_profile(missing), None);
+    }
 }
 
 #[test]

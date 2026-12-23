@@ -16,10 +16,21 @@ mod tests;
 #[cfg(windows)]
 pub use shell::run;
 
+use std::ffi::OsString;
 use std::io::Read;
+use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::runtime::data::{Clock, PicturePicker};
+
+/// Where the web view keeps its profile: under `local`, the local application data folder of
+/// the user. `None` when that is not an absolute path, so that no profile is made elsewhere.
+pub fn web_profile(local: Option<OsString>) -> Option<PathBuf> {
+    let local = PathBuf::from(local?);
+    local
+        .is_absolute()
+        .then(|| local.join("shaar").join("messenger-web"))
+}
 
 /// The wall clock of the machine.
 #[derive(Clone, Copy, Debug, Default)]

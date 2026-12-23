@@ -10,12 +10,12 @@ use tao::window::WindowBuilder;
 use tokio::sync::{mpsc, oneshot};
 use wry::http::header::{CONTENT_TYPE, HeaderName, HeaderValue};
 use wry::http::{Request, Response, StatusCode};
-use wry::{NewWindowResponse, WebView, WebViewBuilder, WebViewBuilderExtWindows};
+use wry::{NewWindowResponse, WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows};
 
 use super::assets::{self, Reply};
 use super::guard::{self, SCHEME, START_URL};
-use super::pump::{RuntimeThread, pump};
-use super::{NoPicker, SystemClock};
+use super::pump::{RuntimeThread, pump, shut_down};
+use super::{NoPicker, SystemClock, web_profile};
 use crate::runtime::data::{MemoryJournal, MemoryKeys};
 use crate::runtime::net::SdkNet;
 use crate::runtime::{CommandSender, Pictures, Runtime};
@@ -40,6 +40,9 @@ impl Drop for EndNotice {
 
 /// Opens the window and returns once it is closed and the runtime is shut down.
 pub fn run() -> Result<(), &'static str> {
+    // Without it WebView2 would make its profile beside the executable.
+    let profile = web_profile(std::env::var_os("LOCALAPPDATA"))
+        .ok_or("no local application data folder: set LOCALAPPDATA")?;
     let mut events = EventLoopBuilder::<Signal>::with_user_event().build();
     let window = WindowBuilder::new()
         .with_title("Shaar Messenger")
@@ -57,7 +60,9 @@ pub fn run() -> Result<(), &'static str> {
         .map_err(|_| "the runtime thread could not be started")?;
     let (commands, pictures) = started.recv().map_err(|_| "the runtime did not start")?;
 
-    let view = WebViewBuilder::new()
+    // Outlives the web view.
+    let mut context = WebContext::new(Some(profile));
+    let view = WebViewBuilder::new_with_web_context(&mut context)
         .with_custom_protocol(SCHEME.to_owned(), move |_, request| {
             answer(&request, &pictures)
         })
@@ -72,7 +77,7 @@ pub fn run() -> Result<(), &'static str> {
         .build(&window)
         .map_err(|_| "the web view could not be created: is the WebView2 runtime installed?")?;
 
-    let mut failed = false;
+    let mut failure = None;
     events.run_return(|event, _, flow| {
         *flow = ControlFlow::Wait;
         match event {
@@ -84,9 +89,16 @@ pub fn run() -> Result<(), &'static str> {
                 window.set_visible(false);
                 *flow = ControlFlow::Exit;
             }
-            Event::UserEvent(Signal::Deliver(text)) => deliver(&view, &text, &done),
+            Event::UserEvent(Signal::Deliver(text)) => {
+                if !deliver(&view, &text, &done) {
+                    // A window without its web view is dead.
+                    failure = Some("the web view stopped working");
+                    window.set_visible(false);
+                    *flow = ControlFlow::Exit;
+                }
+            }
             Event::UserEvent(Signal::Ended) => {
-                failed = true;
+                failure = Some("the runtime ended unexpectedly");
                 *flow = ControlFlow::Exit;
             }
             _ => {}
@@ -94,11 +106,7 @@ pub fn run() -> Result<(), &'static str> {
     });
     drop(view);
     drop(runtime);
-    if failed {
-        Err("the runtime ended unexpectedly")
-    } else {
-        Ok(())
-    }
+    failure.map_or(Ok(()), Err)
 }
 
 /// The body of the runtime thread.
@@ -127,25 +135,25 @@ fn serve(
             .send((runtime.commands(), runtime.pictures()))
             .is_err()
         {
-            runtime.shutdown().await;
+            shut_down(runtime).await;
             return;
         }
         let send = move |text| proxy.send_event(Signal::Deliver(text)).is_ok();
         pump(runtime, send, delivered, stop).await;
     });
+    // A blocking call of a given-up shutdown is not waited for.
+    tokio.shutdown_background();
 }
 
-/// Runs one event in the page; `done` hears of it when the web view has run it.
-fn deliver(view: &WebView, text: &str, done: &mpsc::Sender<()>) {
+/// Runs one event in the page; `done` hears of it when the web view has run it. `false` when
+/// the web view takes no script.
+fn deliver(view: &WebView, text: &str, done: &mpsc::Sender<()>) -> bool {
     let script = format!("window.shaarBridge&&window.shaarBridge.receive({text})");
     let ran = done.clone();
-    let asked = view.evaluate_script_with_callback(&script, move |_| {
+    view.evaluate_script_with_callback(&script, move |_| {
         let _ = ran.try_send(());
-    });
-    if asked.is_err() {
-        eprintln!("shaar-messenger: an event did not reach the page");
-        let _ = done.try_send(());
-    }
+    })
+    .is_ok()
 }
 
 fn receive(request: Request<String>, commands: &CommandSender) {
