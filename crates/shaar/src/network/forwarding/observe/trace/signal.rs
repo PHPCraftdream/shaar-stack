@@ -20,6 +20,9 @@ use crate::network::signaling::{punch, spray};
 const COPIES: u8 = 3;
 /// A side takes a new round no sooner than this, so a peer cannot renew the budget at will.
 const ROUND_GAP: Duration = Duration::from_millis(500);
+/// A round held this long is over: a new run of the peer counts its rounds from 1 again, on a
+/// link that lives on.
+const ROUND_TTL: Duration = Duration::from_secs(30);
 
 /// Numbers the links of this process, to tell their lines apart without naming the peer.
 static LINKS: AtomicU32 = AtomicU32::new(1);
@@ -118,10 +121,9 @@ impl SignalLog {
         let now = Instant::now();
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let held = &mut state.rounds[usize::from(!offering)];
-        let at = match held
-            .iter()
-            .position(|round| round.is_some_and(|round| round.epoch == epoch))
-        {
+        let live =
+            |round: Round| round.epoch == epoch && now.duration_since(round.opened) < ROUND_TTL;
+        let at = match held.iter().position(|round| round.is_some_and(live)) {
             Some(at) => at,
             None => {
                 if held[0].is_some_and(|round| now.duration_since(round.opened) < ROUND_GAP) {
@@ -336,6 +338,10 @@ mod tests {
             1 + 27,
             "a late answer of the previous round is logged"
         );
+        // The same number after a long time is a new run of the peer, with its own lines.
+        tokio::time::advance(ROUND_TTL).await;
+        all(1);
+        assert_eq!(count(), 1 + 39);
         install_sink(None);
     }
 }
