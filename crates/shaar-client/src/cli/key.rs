@@ -12,7 +12,7 @@ use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
 use shaar::identity::{
     DEFAULT_KEY_COST, KeyCost, NEW_PASSWORD_ENV, PasswordSources, change_key_password, decrypt_key,
     encrypt_key, export_key, import_address_key, import_key, obtain_new_password, obtain_password,
-    read_key_text,
+    read_key_text, refuse_key_text_path,
 };
 
 /// The cost options of `key encrypt` and `key password`; `None` keeps the default.
@@ -225,6 +225,8 @@ pub(super) async fn import_address(
     key_file: &Path,
     from: Option<PathBuf>,
 ) -> Result<Vec<String>, String> {
+    // Before the standard input is read or prompted for.
+    refuse_key_text_path(key_file)?;
     import_address_key(key_file, &read_text(from).await?).await
 }
 

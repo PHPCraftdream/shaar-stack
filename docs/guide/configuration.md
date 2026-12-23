@@ -5,7 +5,7 @@ Both binaries read one ktav 0.9 file. Syntax notes that matter here:
 - `key: value` is a plain scalar; `key:: value` is a literal string (needed when the value starts with `[`, for example an IPv6 socket address such as `bind:: [::1]:0`). The examples use `::` for file paths.
 - `## text` starts a comment line. Objects use `{ ... }`, lists use `[ ... ]` with one entry per line.
 - Unknown fields are rejected everywhere (`deny_unknown_fields`), also inside `network`. A file larger than 1 MiB (`MAX_CONFIG_BYTES`) is rejected before parsing.
-- Relative `key_file` and `allowlist_path` values are resolved against the **process working directory**, not against the directory of the config file.
+- Relative `key_file`, `allowlist_path` and `address_key_file` values are resolved against the **process working directory**, not against the directory of the config file.
 
 Every example below is a separate file in [`examples/`](examples/). The test module `crates/shaar/src/config/network/guide_examples_tests.rs` loads these five ktav examples verbatim and checks the field values and the validation messages quoted on this page. Written and executed are separate facts: see [limits-and-evidence.md](limits-and-evidence.md) for the CI run.
 

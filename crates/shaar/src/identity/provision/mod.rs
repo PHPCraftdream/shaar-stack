@@ -35,7 +35,7 @@ pub use admin::{
 };
 pub use key::{
     change_key_password, decrypt_key, encrypt_key, export_address_key, export_key,
-    import_address_key, import_key, read_key_text,
+    import_address_key, import_key, read_key_text, refuse_key_text_path,
 };
 pub use network::{NetworkChoice, public_network_text};
 pub use password::{

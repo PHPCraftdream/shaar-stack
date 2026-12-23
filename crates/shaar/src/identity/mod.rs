@@ -35,8 +35,8 @@ pub use provision::{
     export_key, first_run_summary_lines, import_address_key, import_key, install_password_sources,
     installed_password_sources, key_load_message, load_unlocked, load_unlocked_default,
     obtain_new_password, obtain_password, path_as_config_value, provision, provision_with,
-    public_network_text, read_key_text, resolve_data_dir, role_dir, set_config_network,
-    set_config_value, unset_config_key, write_replacing,
+    public_network_text, read_key_text, refuse_key_text_path, resolve_data_dir, role_dir,
+    set_config_network, set_config_value, unset_config_key, write_replacing,
 };
 pub(crate) use store::open_private_new;
 pub use store::seal::{Cost as KeyCost, DEFAULT_COST as DEFAULT_KEY_COST};

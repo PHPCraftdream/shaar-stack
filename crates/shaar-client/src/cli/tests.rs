@@ -484,6 +484,17 @@ async fn an_address_key_text_becomes_a_new_key_file_and_other_texts_do_not() {
     assert_eq!(std::fs::metadata(&path).unwrap().len(), 32);
     let again = run(&import).await.unwrap_err();
     assert!(again.contains("not overwritten"), "{again}");
+    // A text in place of the path is refused before the text is read.
+    let text = shaar::identity::AddressKey::generate()
+        .export_text()
+        .unwrap();
+    let missing = run(&["address-key", "import", &text, "--from", "no-such-file"])
+        .await
+        .unwrap_err();
+    assert!(
+        missing.contains("never taken from an argument"),
+        "{missing}"
+    );
     let identity = shaar::identity::Identity::generate().export_text();
     std::fs::write(from, identity.unwrap().as_bytes()).unwrap();
     std::fs::remove_file(&path).unwrap();

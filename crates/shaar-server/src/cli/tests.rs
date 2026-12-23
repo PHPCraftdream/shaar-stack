@@ -403,7 +403,8 @@ async fn address_key_new_creates_a_key_and_never_overwrites() {
     let again = run(&["address-key", "new", &path]).await.unwrap_err();
     assert!(again.starts_with("address key: "), "{again}");
     assert_eq!(std::fs::metadata(&path).unwrap().len(), 32);
-    let shown = run(&["address-key", "export", &path, "--print-secret"]).await;
+    let export = ["address-key", "export", &path, "--print-secret", "--dir"];
+    let shown = run(&[&export[..], &[fixture.dir()]].concat()).await;
     assert_eq!(shown.unwrap().len(), 1);
 }
 

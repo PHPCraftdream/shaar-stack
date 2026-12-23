@@ -3,16 +3,19 @@
 //! The same rules as the identity-key commands: the text is shown only on request and is never
 //! taken from an argument.
 
+use std::io::ErrorKind;
 use std::path::Path;
 
 use super::describe;
+use crate::config::DEFAULT_KEY_FILE;
 use crate::identity::store;
 use crate::identity::{AddressKey, Identity, IdentityError};
 
 const WHAT: &str = "the address key file";
 
-// A key text typed where a path belongs would otherwise become a file name or be echoed.
-fn refuse_text_as_path(path: &Path) -> Result<(), String> {
+/// Refuses a key text given where a path belongs: it would become a file name or be echoed.
+/// Call it before anything else is read.
+pub fn refuse_key_text_path(path: &Path) -> Result<(), String> {
     let is_text = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -30,17 +33,46 @@ fn file_error(error: &IdentityError) -> String {
     format!("address key file: {}", describe(error, WHAT))
 }
 
+// Both kinds of key file are 32 raw bytes: exporting an identity file as an address key would
+// hand the identity to every Client. An encrypted identity cannot be compared.
+fn refuse_identity_key(key_file: &Path, identity_key_file: Option<&Path>) -> Result<(), String> {
+    const REFUSED: &str = "this is the identity key, not an address key: it is never exported as one (make one with `address-key new`)";
+    let named_as_identity = key_file
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case(DEFAULT_KEY_FILE));
+    if named_as_identity {
+        return Err(REFUSED.to_owned());
+    }
+    let key = store::load_blocking(key_file).map_err(|error| file_error(&error))?;
+    let beside = key_file.with_file_name(DEFAULT_KEY_FILE);
+    for identity in std::iter::once(beside.as_path()).chain(identity_key_file) {
+        match store::load_blocking(identity) {
+            Ok(seed) if *seed == *key => return Err(REFUSED.to_owned()),
+            Ok(_) | Err(IdentityError::PasswordRequired) => {}
+            Err(IdentityError::Io(error)) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!(
+                    "cannot compare with the identity key file: {error}"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Exports the address key in `key_file` as text: to a new owner-only file `out`, and/or as the
-/// returned line when `print_secret`. With neither the command refuses.
+/// returned line when `print_secret`. With neither the command refuses. A file named as the
+/// identity key file, or equal to the one beside it or to `identity_key_file`, is refused.
 /// cancel-safe: NO — a running file write may finish after the waiter is dropped.
 pub async fn export_address_key(
     key_file: &Path,
+    identity_key_file: Option<&Path>,
     out: Option<&Path>,
     print_secret: bool,
 ) -> Result<Vec<String>, String> {
-    refuse_text_as_path(key_file)?;
+    refuse_key_text_path(key_file)?;
     if let Some(out) = out {
-        refuse_text_as_path(out)?;
+        refuse_key_text_path(out)?;
     } else if !print_secret {
         return Err(
             "the text is the key itself: choose --out FILE to write it to a new private file, or --print-secret to show it"
@@ -50,6 +82,13 @@ pub async fn export_address_key(
     let key = AddressKey::load(key_file)
         .await
         .map_err(|error| file_error(&error))?;
+    let (path, identity) = (
+        key_file.to_path_buf(),
+        identity_key_file.map(Path::to_path_buf),
+    );
+    tokio::task::spawn_blocking(move || refuse_identity_key(&path, identity.as_deref()))
+        .await
+        .map_err(|error| format!("address key file: {error}"))??;
     let text = key
         .export_text()
         .map_err(|error| format!("key text: {error}"))?;
@@ -75,7 +114,7 @@ pub async fn export_address_key(
 /// `text`; an existing file is never overwritten and any other text creates nothing.
 /// cancel-safe: NO — a running file write may finish after the waiter is dropped.
 pub async fn import_address_key(key_file: &Path, text: &str) -> Result<Vec<String>, String> {
-    refuse_text_as_path(key_file)?;
+    refuse_key_text_path(key_file)?;
     let key = AddressKey::import_text(text).map_err(|error| format!("import: {error}"))?;
     if let Some(parent) = key_file
         .parent()
@@ -90,7 +129,8 @@ pub async fn import_address_key(key_file: &Path, text: &str) -> Result<Vec<Strin
         .map_err(|error| format!("import: {}", describe(&error, WHAT)))?;
     Ok(vec![
         format!("imported: {}", key_file.display()),
-        "set `address_key_file` to this file in the Client's configuration".to_owned(),
+        "set `address_key_file` to the absolute path of this file in the Client's configuration"
+            .to_owned(),
     ])
 }
 
@@ -142,7 +182,7 @@ mod tests {
         let dir = Fixture::new();
         let (server, text) = key_in(&dir).await;
         let out = dir.join("address.txt");
-        let lines = export_address_key(&server, Some(&out), false)
+        let lines = export_address_key(&server, None, Some(&out), false)
             .await
             .unwrap();
         assert_eq!(lines, [format!("written: {}", out.display())]);
@@ -162,13 +202,15 @@ mod tests {
     async fn the_address_key_is_shown_only_on_request_and_nothing_is_overwritten() {
         let dir = Fixture::new();
         let (key, text) = key_in(&dir).await;
-        let refused = export_address_key(&key, None, false).await.unwrap_err();
+        let refused = export_address_key(&key, None, None, false)
+            .await
+            .unwrap_err();
         assert!(refused.contains("--print-secret"), "{refused}");
-        let shown = export_address_key(&key, None, true).await.unwrap();
+        let shown = export_address_key(&key, None, None, true).await.unwrap();
         assert_eq!(shown, [text.clone()]);
         let taken = dir.join("taken.txt");
         std::fs::write(&taken, "keep").unwrap();
-        let error = export_address_key(&key, Some(&taken), false)
+        let error = export_address_key(&key, None, Some(&taken), false)
             .await
             .unwrap_err();
         assert!(error.contains("not overwritten"), "{error}");
@@ -178,7 +220,7 @@ mod tests {
         let error = import_address_key(&key, &other).await.unwrap_err();
         assert!(error.contains("not overwritten"), "{error}");
         assert_eq!(std::fs::read(&key).unwrap(), before);
-        let absent = export_address_key(&dir.join("absent"), None, true)
+        let absent = export_address_key(&dir.join("absent"), None, None, true)
             .await
             .unwrap_err();
         assert!(absent.starts_with("address key file: "), "{absent}");
@@ -202,7 +244,7 @@ mod tests {
         let misplaced = dir.join(&text);
         for error in [
             import_address_key(&misplaced, &text).await.unwrap_err(),
-            export_address_key(&misplaced, None, true)
+            export_address_key(&misplaced, None, None, true)
                 .await
                 .unwrap_err(),
         ] {
@@ -210,5 +252,49 @@ mod tests {
             assert!(!error.contains(&text[..8]), "{error}");
         }
         assert!(!misplaced.exists());
+    }
+
+    #[tokio::test]
+    async fn the_out_file_is_owner_only_and_the_text_may_also_be_shown() {
+        let dir = Fixture::new();
+        let (key, text) = key_in(&dir).await;
+        let out = dir.join("address.txt");
+        let lines = export_address_key(&key, None, Some(&out), true)
+            .await
+            .unwrap();
+        assert_eq!(lines, [format!("written: {}", out.display()), text.clone()]);
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), text);
+        // The loader checks the permissions before the size, so only the size may fail.
+        let loaded = store::load_blocking(&out);
+        assert!(matches!(loaded, Err(IdentityError::InvalidFormat)));
+    }
+
+    #[tokio::test]
+    async fn an_identity_key_file_is_never_exported_as_an_address_key() {
+        let dir = Fixture::new();
+        let identity = dir.join(DEFAULT_KEY_FILE);
+        Identity::create_new(&identity).await.expect("identity");
+        let elsewhere = Fixture::new();
+        let custom = elsewhere.join("server.identity");
+        Identity::create_new(&custom).await.expect("identity");
+        let copy = dir.join("copy.key");
+        let seed = store::load_blocking(&identity).unwrap();
+        store::create_new_blocking(&copy, &seed).unwrap();
+        let out = dir.join("never.txt");
+        for (key, configured) in [
+            (&identity, None),
+            (&copy, None),
+            (&custom, Some(custom.as_path())),
+        ] {
+            let error = export_address_key(key, configured, Some(&out), true)
+                .await
+                .unwrap_err();
+            assert!(error.contains("identity key"), "{error}");
+            assert!(!out.exists());
+        }
+        let (address, _) = key_in(&dir).await;
+        export_address_key(&address, Some(&custom), None, true)
+            .await
+            .expect("a real address key beside an identity");
     }
 }

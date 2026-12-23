@@ -18,7 +18,7 @@ mod address;
 #[cfg(test)]
 mod tests;
 
-pub use address::{export_address_key, import_address_key};
+pub use address::{export_address_key, import_address_key, refuse_key_text_path};
 
 /// The most bytes read for a key text: it takes at most 64 characters.
 const MAX_INPUT: u64 = 256;

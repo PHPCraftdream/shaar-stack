@@ -70,6 +70,7 @@ pub(crate) enum Invocation {
     },
     /// `address-key export`: the address key as text, for a Client.
     AddressKeyExport {
+        place: Place,
         path: PathBuf,
         out: Option<PathBuf>,
         print_secret: bool,
@@ -217,7 +218,7 @@ pub(crate) fn command_named(program: &'static str) -> Command {
                                 .required(true),
                         ),
                 )
-                .subcommand(key::address_export_command()),
+                .subcommand(place_args(key::address_export_command(), false)),
         )
         .subcommand(place_args(key::command(), true))
         .subcommand(place_args(
@@ -319,6 +320,7 @@ pub(crate) fn parse_named(
                 .expect("path is required");
             match action {
                 "export" => Invocation::AddressKeyExport {
+                    place: place_of(args),
                     path,
                     out: args.get_one::<PathBuf>("out").cloned(),
                     print_secret: args.get_flag("print-secret"),
@@ -447,10 +449,14 @@ pub(crate) async fn execute(
             ])
         }
         Invocation::AddressKeyExport {
+            place,
             path,
             out,
             print_secret,
-        } => export_address_key(&path, out.as_deref(), print_secret).await,
+        } => {
+            let (identity, _) = file_paths(&place).await?;
+            export_address_key(&path, Some(&identity), out.as_deref(), print_secret).await
+        }
         Invocation::Key { place, command } => key::run(&file_paths(&place).await?.0, command).await,
         Invocation::Allow { place, action } => {
             let (_, allowlist) = file_paths(&place).await?;
