@@ -37,7 +37,8 @@ grep -q 'does not depend on shaar' "$app/before.txt"
 # Step 1: paste the fragment.
 python -I "$integrate" fragment --app "$app" >>"$app/Cargo.toml"
 
-# From here Cargo may pick only downloaded crates, so no version younger than the tested ones.
+# From here nothing is downloaded. Cargo may still pick a newer version from its index; the
+# steps below move it back to the tested one, and the lock check refuses what is left.
 export CARGO_NET_OFFLINE=true
 
 # Step 2: run what `align` prints until it prints nothing.
