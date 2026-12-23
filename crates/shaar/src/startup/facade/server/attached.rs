@@ -4,7 +4,7 @@
 //! channel. Native paths, punched over the Server's punch desk where it runs
 //! one, and the Yggdrasil standby over the Server's payload endpoint where it
 //! holds one: no second composition, endpoint, mapping keeper, Mainline node,
-//! registration of its own, birthday trial or relay.
+//! registration of its own or relay. The birthday trial follows a failed punch (PDN-4).
 
 #![forbid(unsafe_code)]
 

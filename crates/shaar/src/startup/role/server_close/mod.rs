@@ -27,7 +27,7 @@ pub(crate) use punch::{
     forget_punch_candidates_for_tests, punch_candidates_for_tests, set_punch_candidates_for_tests,
 };
 // The dialer side of the punch desk, for the lanes.
-pub(in crate::startup) use punch::{DeskClaim, DeskHandle, DeskLink};
+pub(in crate::startup) use punch::{DeskClaim, DeskHandle, DeskLink, Offer, TrialBook};
 
 use tokio::sync::watch;
 use tokio::task::JoinSet;

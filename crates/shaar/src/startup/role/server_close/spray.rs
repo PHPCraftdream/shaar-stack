@@ -30,6 +30,7 @@ use crate::network::{
 };
 use crate::startup::facade::WorkLane;
 use crate::startup::resources::SharedResources;
+use crate::startup::role::server_close::TrialBook;
 
 /// What the responder needs from the world, so the cases can stand in for it.
 pub(super) trait Ground: Send + 'static {
@@ -58,6 +59,12 @@ pub(super) trait Ground: Send + 'static {
         true
     }
 
+    /// Why an Offer of `peer` is not to be answered because of this device's own trials
+    /// toward it; with `book` an admitted one is entered as this pair's trial.
+    fn contest(&self, _peer: [u8; 32], _book: bool) -> Option<&'static str> {
+        None
+    }
+
     /// The hard side of an agreement with `peer`, to its end; a hit is dialed back to the peer.
     fn run_hard(
         &self,
@@ -77,6 +84,8 @@ pub(super) struct Real {
     /// The authenticated signaling key of the one peer this responder serves: the easy side's
     /// accept is bound to it, so a hit cannot hand over another allowlisted identity.
     pub(super) peer: PublicKey,
+    /// The composition's trial book and own key; `None` where no lane can offer.
+    pub(super) pairs: Option<(TrialBook, [u8; 32])>,
 }
 
 impl Ground for Real {
@@ -112,6 +121,11 @@ impl Ground for Real {
                     .await;
             }
         })
+    }
+
+    fn contest(&self, peer: [u8; 32], book: bool) -> Option<&'static str> {
+        let (pairs, own) = self.pairs.as_ref()?;
+        pairs.may_answer(*own, peer, book, Instant::now())
     }
 
     fn public_ip(&self) -> Option<Ipv4Addr> {
@@ -288,12 +302,21 @@ impl<G: Ground> Spray<G> {
             self.drop_offer("busy");
             return true;
         }
+        // Asked before the socket costs a ping, and again as the Answer goes out.
+        if let Some(reason) = self.ground.contest(peer, false) {
+            self.drop_offer(reason);
+            return true;
+        }
         let Some((port, endpoint)) = self.ground.open().await else {
             self.drop_offer("endpoint");
             return true;
         };
         // Refused during that wait: no cooldown, no cached Answer, the socket is dropped.
         if !self.ground.admitted() {
+            return true;
+        }
+        if let Some(reason) = self.ground.contest(peer, true) {
+            self.drop_offer(reason);
             return true;
         }
         let side = Side {
@@ -365,6 +388,10 @@ impl<G: Ground> Spray<G> {
             self.drop_offer("address");
             return true;
         };
+        if let Some(reason) = self.ground.contest(peer, true) {
+            self.drop_offer(reason);
+            return true;
+        }
         let side = Side {
             role: Role::Hard,
             address: SocketAddrV4::new(ip, 0),

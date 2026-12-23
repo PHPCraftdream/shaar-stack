@@ -2,7 +2,9 @@
 //! have failed, a hard Client offers the trial to the Server over its punch link and, on an Answer,
 //! hands its side to a detached task; the dial goes on at once and its result is not touched. One
 //! Offer per peer per 600 s, so the exchange costs the dial its window (3 s) at most once in ten
-//! minutes, and the trial of 20 s never overlaps another.
+//! minutes, and the trial of 20 s never overlaps another. A lane's trial (leaf PDN-4) is
+//! the same round under the bounds of its composition ([`LaneOffers`]), with its task and
+//! mailbox owned by the lane.
 
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
@@ -24,6 +26,7 @@ use crate::network::signaling::spray::{
 };
 use crate::network::{Handover, HitDirection, HitSink, Session};
 use crate::startup::resources::SharedResources;
+use crate::startup::role::client::route_link::LaneOffers;
 
 /// What the dial needs from the world, so the cases can stand in for it.
 pub(in crate::startup::role) trait Ground: Send + 'static {
@@ -116,22 +119,33 @@ impl Ground for Real {
 /// How long after an Offer that nobody answered the next may go out (leaf BDAY-5c): a Server that
 /// does not know its role yet drops the Offer without a word, and it learns the role within a few
 /// walks of its own.
-const RETRY_GAP: Duration = Duration::from_secs(15);
+pub(in crate::startup::role) const RETRY_GAP: Duration = Duration::from_secs(15);
 /// Offers in a row that nobody answered, after which the pause of ten minutes holds as before.
-const MAX_SILENT: u8 = 4;
+pub(in crate::startup::role) const MAX_SILENT: u8 = 4;
 
-/// The dial's state for the trial: the cooldown per peer, the mailbox on which the session of a hit
-/// reaches the next dial, the reason of the last skipped Offer that was already printed, and the
-/// Offers in a row that nobody answered with the time before which the next must not go out.
+/// What holds an Offer back.
+enum Bounds {
+    /// The Client's one dialer: the cooldown per peer, and the Offers in a row that nobody
+    /// answered with the time before which the next must not go out.
+    Own {
+        cooldown: Cooldown,
+        silent: u8,
+        retry_at: Option<Instant>,
+    },
+    /// A lane: its composition's book, which outlasts this dialer.
+    Lane(LaneOffers),
+}
+
+/// The dial's state for the trial: its bounds, the mailbox on which the session of a hit
+/// reaches the next dial (a lane's is with its bounds) and the reason of the last skipped Offer
+/// that was already printed.
 pub(in crate::startup::role) struct SprayDial<G: Ground> {
     ground: G,
-    cooldown: Cooldown,
+    bounds: Bounds,
     mailbox: Option<tokio::sync::mpsc::Receiver<Session>>,
     /// A session that [`Self::ready`] took off the mailbox and the next dial has not taken yet.
     held: Option<Session>,
     noted: Option<&'static str>,
-    silent: u8,
-    retry_at: Option<Instant>,
 }
 
 /// The operator line of one Offer round (leaf BDAY-5a): how it ended, the time the dial had left
@@ -163,14 +177,26 @@ impl SprayDial<Real> {
 
 impl<G: Ground> SprayDial<G> {
     pub(in crate::startup::role) fn new(ground: G) -> Self {
+        let bounds = Bounds::Own {
+            cooldown: Cooldown::new(),
+            silent: 0,
+            retry_at: None,
+        };
+        Self::bounded(ground, bounds)
+    }
+
+    /// The trial of an attached lane.
+    pub(in crate::startup::role) fn for_lane(ground: G, offers: LaneOffers) -> Self {
+        Self::bounded(ground, Bounds::Lane(offers))
+    }
+
+    fn bounded(ground: G, bounds: Bounds) -> Self {
         Self {
             ground,
-            cooldown: Cooldown::new(),
+            bounds,
             mailbox: None,
             held: None,
             noted: None,
-            silent: 0,
-            retry_at: None,
         }
     }
 
@@ -209,6 +235,9 @@ impl<G: Ground> SprayDial<G> {
         if let Some(session) = self.held.take().filter(Session::is_open) {
             return Some(session);
         }
+        if let Bounds::Lane(lane) = &self.bounds {
+            return lane.trials.take();
+        }
         let mailbox = self.mailbox.as_mut()?;
         while let Ok(session) = mailbox.try_recv() {
             if session.is_open() {
@@ -225,11 +254,13 @@ impl<G: Ground> SprayDial<G> {
         if self.held.as_ref().is_some_and(Session::is_open) {
             return;
         }
-        let Some(mailbox) = self.mailbox.as_mut() else {
-            return std::future::pending().await;
-        };
         loop {
-            match mailbox.recv().await {
+            let next = match (&self.bounds, self.mailbox.as_mut()) {
+                (Bounds::Lane(lane), _) => lane.trials.recv().await,
+                (_, Some(mailbox)) => mailbox.recv().await,
+                (_, None) => None,
+            };
+            match next {
                 Some(session) if session.is_open() => {
                     self.held = Some(session);
                     return;
@@ -283,15 +314,30 @@ impl<G: Ground> SprayDial<G> {
             self.skip("time", left);
             return false;
         }
-        if self.retry_at.is_some_and(|at| Instant::now() < at) {
-            self.skip("retry", left);
-            return false;
-        }
+        // A lane takes its composition's one slot here, before an easy side costs anything.
+        let offer = match &self.bounds {
+            Bounds::Own { retry_at, .. } => {
+                if retry_at.is_some_and(|at| Instant::now() < at) {
+                    self.skip("retry", left);
+                    return false;
+                }
+                None
+            }
+            Bounds::Lane(lane) => match lane.begin(peer) {
+                Ok(offer) => Some(offer),
+                Err(reason) => {
+                    self.skip(reason, left);
+                    return false;
+                }
+            },
+        };
         // An easy side opens a socket and pings for its endpoint first, so a peer that would refuse
         // the Offer anyway is checked before that costs anything.
         let mut port = None;
         if role == Role::Easy {
-            if self.cooldown.check(peer, epoch, Instant::now()) != Admit::Fresh {
+            if let Bounds::Own { cooldown, .. } = &self.bounds
+                && cooldown.check(peer, epoch, Instant::now()) != Admit::Fresh
+            {
                 return false;
             }
             let Some((socket, endpoint)) = self.ground.open().await else {
@@ -304,7 +350,9 @@ impl<G: Ground> SprayDial<G> {
             }
             port = Some((socket, endpoint));
         }
-        if self.cooldown.admit(peer, epoch, Instant::now()) != Admit::Fresh {
+        if let Bounds::Own { cooldown, .. } = &mut self.bounds
+            && cooldown.admit(peer, epoch, Instant::now()) != Admit::Fresh
+        {
             return false;
         }
         let (side, port) = match (port, ip) {
@@ -337,32 +385,63 @@ impl<G: Ground> SprayDial<G> {
         };
         crate::network::observe::emit(offer_line(outcome, left, began.elapsed(), Some(role)));
         let Some(agreement) = agreement else {
-            self.silent += 1;
-            if self.silent < MAX_SILENT {
-                // Nobody answered, so no trial started and none is held against the peer: the next
-                // Offer may go out after the gap.
-                self.cooldown.forget(peer);
-                self.retry_at = Some(Instant::now() + RETRY_GAP);
-            } else {
-                self.silent = 0;
-                self.retry_at = None;
+            if let Some(offer) = offer {
+                offer.unanswered();
+            } else if let Bounds::Own {
+                cooldown,
+                silent,
+                retry_at,
+            } = &mut self.bounds
+            {
+                *silent += 1;
+                if *silent < MAX_SILENT {
+                    // Nobody answered, so no trial started and none is held against the peer:
+                    // the next Offer may go out after the gap.
+                    cooldown.forget(peer);
+                    *retry_at = Some(Instant::now() + RETRY_GAP);
+                } else {
+                    *silent = 0;
+                    *retry_at = None;
+                }
             }
             return false;
         };
-        self.silent = 0;
-        self.retry_at = None;
-        // SDK-owned detached trial task: the sink context is captured so its
-        // hit-delivery line routes to this role; the dial never joins the trial
-        // and the client's joined close aborts the composition that ends it.
+        if let Bounds::Own {
+            silent, retry_at, ..
+        } = &mut self.bounds
+        {
+            *silent = 0;
+            *retry_at = None;
+        }
+        // The captured sink context routes the hit-delivery line to this role.
         let context = SinkContext::capture();
-        match port {
-            Some(port) => tokio::spawn(
-                context
-                    .clone()
-                    .wrap_gated(self.ground.run_easy(agreement, port), WorkLane::Worker),
-            ),
-            None => tokio::spawn(context.wrap_gated(self.ground.run(agreement), WorkLane::Worker)),
+        let run = match port {
+            Some(port) => self.ground.run_easy(agreement, port),
+            None => self.ground.run(agreement),
         };
+        match &self.bounds {
+            // SDK-owned detached trial task: the dial never joins it and the client's
+            // joined close aborts the composition that ends it.
+            Bounds::Own { .. } => {
+                tokio::spawn(context.wrap_gated(run, WorkLane::Worker));
+            }
+            // The lane's task: it holds the slot and ends with the lane, the pause or
+            // the removal of the key.
+            Bounds::Lane(lane) => {
+                let slot = offer.and_then(|offer| offer.answered());
+                let revoked = lane.revoked(peer);
+                let trial = async move {
+                    let _slot = slot;
+                    tokio::select! {
+                        biased;
+                        () = revoked => {}
+                        () = run => {}
+                    }
+                };
+                lane.trials
+                    .spawn(context.wrap_gated(trial, WorkLane::Worker));
+            }
+        }
         true
     }
 

@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 use std::future::{Future, poll_fn};
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -18,7 +18,7 @@ use shaar_ygg::{PeerDatagrams, YggBridge};
 use tokio::sync::{Notify, mpsc};
 
 use super::super::spray::{Ground, Memory};
-use super::{BATCH_CHANNEL_CAPACITY, rechecked, responder, run_batches};
+use super::{BATCH_CHANNEL_CAPACITY, TrialBook, rechecked, responder, run_batches};
 use crate::identity::PeerKey;
 use crate::network::observe;
 use crate::network::signaling::punch::{
@@ -27,6 +27,8 @@ use crate::network::signaling::punch::{
 };
 use crate::network::signaling::spray;
 use crate::network::{Allowlist, FALLBACK_PLACES};
+use crate::startup::role::client::route_link::{LaneTrials, TrialKit};
+use crate::startup::role::client::spray::{Real, SprayDial};
 
 /// The most links, the size of a bridge's control table.
 const MAX_LINKS: usize = FALLBACK_PLACES;
@@ -90,6 +92,10 @@ struct Page {
 struct Shared {
     state: Mutex<State>,
     changed: Notify,
+    /// The trials of the composition's pairs, both directions.
+    book: TrialBook,
+    /// What a lane's trial needs; set with the responders.
+    kit: OnceLock<TrialKit>,
 }
 
 /// The handle of one desk; clones share it. Its lock covers short state only and
@@ -105,6 +111,14 @@ impl DeskHandle {
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(in crate::startup) fn book(&self) -> TrialBook {
+        self.shared.book.clone()
+    }
+
+    pub(in crate::startup::role) fn arm(&self, kit: TrialKit) {
+        let _ = self.shared.kit.set(kit);
     }
 
     /// The owner task, run until it is aborted: it alone opens and closes the
@@ -370,6 +384,7 @@ impl DeskHandle {
         DeskClaim {
             desk: self.clone(),
             peer,
+            trials: LaneTrials::new(),
         }
     }
 }
@@ -378,6 +393,8 @@ impl DeskHandle {
 pub(in crate::startup) struct DeskClaim {
     desk: DeskHandle,
     peer: [u8; 32],
+    /// The dial-side trials of this hold, ended with it.
+    trials: LaneTrials,
 }
 
 impl DeskClaim {
@@ -396,12 +413,18 @@ impl DeskClaim {
             desk: self.desk.clone(),
             peer: self.peer,
             answers,
+            trials: self.trials.clone(),
         }
+    }
+
+    pub(in crate::startup) fn trials(&self) -> LaneTrials {
+        self.trials.clone()
     }
 }
 
 impl Drop for DeskClaim {
     fn drop(&mut self) {
+        self.trials.abort();
         let mut state = self.desk.state();
         if let Some(at) = state.claims.iter().position(|c| c.peer == self.peer) {
             state.claims[at].holders -= 1;
@@ -420,9 +443,16 @@ pub(in crate::startup) struct DeskLink {
     desk: DeskHandle,
     peer: [u8; 32],
     answers: mpsc::Receiver<Vec<u8>>,
+    trials: LaneTrials,
 }
 
 impl DeskLink {
+    /// The birthday trial of a lane over this link; `None` before the responders started.
+    pub(in crate::startup::role) fn spray(&self, peer: PublicKey) -> Option<SprayDial<Real>> {
+        let kit = self.desk.shared.kit.get()?;
+        Some(kit.dial(peer, self.desk.book(), self.trials.clone()))
+    }
+
     /// The epoch of the next punch attempt with this key; it rises across links.
     pub(in crate::startup::role) fn next_epoch(&self) -> u32 {
         self.desk.page(self.peer, |page| {

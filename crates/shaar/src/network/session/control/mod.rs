@@ -13,7 +13,6 @@ use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use iroh::endpoint::{Connection, ConnectionError, VarInt};
@@ -74,37 +73,42 @@ pub(crate) const CONTROL_CONNECTIONS: usize = 2 * CONTROL_SLOTS;
 /// running.
 #[derive(Clone)]
 pub(crate) struct AdmissionGate {
-    open: Arc<AtomicBool>,
+    open: Arc<watch::Sender<bool>>,
 }
 
 impl AdmissionGate {
     /// A gate that admits new sessions.
     pub(crate) fn new() -> Self {
         Self {
-            open: Arc::new(AtomicBool::new(true)),
+            open: Arc::new(watch::Sender::new(true)),
         }
     }
 
     /// A gate closed at birth: refuses new sessions until it is opened.
     pub(crate) fn closed() -> Self {
         Self {
-            open: Arc::new(AtomicBool::new(false)),
+            open: Arc::new(watch::Sender::new(false)),
         }
     }
 
     /// Closes admission of new sessions; idempotent.
     pub(crate) fn close(&self) {
-        self.open.store(false, Ordering::Release);
+        self.open.send_replace(false);
     }
 
     /// Reopens admission of new sessions; idempotent.
     pub(crate) fn open(&self) {
-        self.open.store(true, Ordering::Release);
+        self.open.send_replace(true);
     }
 
     /// Whether new sessions are currently admitted.
     pub(crate) fn is_open(&self) -> bool {
-        self.open.load(Ordering::Acquire)
+        *self.open.borrow()
+    }
+
+    /// Marked at every close and open, for what runs only while the gate is open.
+    pub(crate) fn changes(&self) -> watch::Receiver<bool> {
+        self.open.subscribe()
     }
 }
 
@@ -166,6 +170,11 @@ impl ControlContext {
     /// Whether at least one control slot is free right now.
     pub(crate) fn has_capacity(&self) -> bool {
         self.slots.has_capacity()
+    }
+
+    /// The admission gate of this Server.
+    pub(crate) fn gate(&self) -> AdmissionGate {
+        self.gate.clone()
     }
 }
 

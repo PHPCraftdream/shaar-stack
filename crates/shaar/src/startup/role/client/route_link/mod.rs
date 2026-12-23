@@ -23,10 +23,13 @@ use crate::network::{
     Session, SignaledEndpoint, YggDial, YggEndpoint,
 };
 use crate::path::{DialError, Dialer, PathKind, Route, StandbyError, StandbyOwner};
+use crate::startup::role::client::spray::{Real, SprayDial};
 use crate::startup::role::server_close::DeskLink;
 
 mod lane;
+mod trial;
 pub(crate) use lane::{LaneAddresses, LaneDial, PhaseRefusals, Refreshes};
+pub(in crate::startup) use trial::{LaneOffers, LaneTrials, TrialKit};
 
 /// The native socket a `NativeDialer` works over: the Client's own endpoint, or the dial
 /// handle that a live Server lends to its attached role, which has no signaling carrier.
@@ -128,6 +131,14 @@ pub(in crate::startup::role) enum DialLink {
 }
 
 impl DialLink {
+    /// The birthday trial that a lane's link carries; the Client has its own.
+    pub(in crate::startup::role) fn lane_spray(&self, peer: PublicKey) -> Option<SprayDial<Real>> {
+        match self {
+            Self::Own(_) => None,
+            Self::Desk(link) => link.spray(peer),
+        }
+    }
+
     /// The epoch and scan state of the next attempt: the desk keeps them for a lane's peer,
     /// the Client counts its own.
     pub(in crate::startup::role) fn next_round(
@@ -226,6 +237,30 @@ pub(in crate::startup::role) async fn punch_round<P: NativePort>(
 impl From<RuntimeError> for DialError {
     fn from(_: RuntimeError) -> Self {
         DialError
+    }
+}
+
+/// Resolves once a hit waits for the next dial or a lane's record arrived after an attempt
+/// without it; never without either. cancel-safe: YES — both halves are.
+pub(in crate::startup::role) async fn woken(
+    spray: Option<&mut SprayDial<Real>>,
+    lane: Option<&mut LaneDial>,
+) {
+    let hit = async {
+        match spray {
+            Some(spray) => spray.ready().await,
+            None => std::future::pending().await,
+        }
+    };
+    let record = async {
+        match lane {
+            Some(lane) => lane.record_arrived().await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        () = hit => {}
+        () = record => {}
     }
 }
 

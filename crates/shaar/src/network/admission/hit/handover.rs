@@ -299,6 +299,15 @@ pub(crate) struct HitSink {
 }
 
 impl HitSink {
+    /// A sink whose sessions go to a mailbox that outlives it.
+    pub(crate) fn over(handover: Handover, sessions: tokio::sync::mpsc::Sender<Session>) -> Self {
+        Self {
+            handover: Arc::new(handover),
+            sessions,
+            controls: None,
+        }
+    }
+
     /// The sink and the receiver that the role reads the sessions of its hits from.
     pub(crate) fn channel(handover: Handover) -> (Self, tokio::sync::mpsc::Receiver<Session>) {
         let (sessions, receiver) = tokio::sync::mpsc::channel(1);

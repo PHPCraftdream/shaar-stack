@@ -20,7 +20,7 @@
 //! addresses as Direct targets. A key-only target resolves the record once
 //! through that composition and dials its candidate addresses natively through
 //! the live Server's native stack, punching over the Server's punch desk where
-//! it runs one (relay-less, with Yggdrasil), with no birthday trial or relay
+//! it runs one (relay-less, with Yggdrasil) and then the birthday trial, with no relay
 //! negotiation; where the Server holds a Yggdrasil payload endpoint (`standby`),
 //! the lane stands by over it while the native path is missing. A
 //! Direct Peer has no network object, so [`Peer::resolve`] and a key-only target answer

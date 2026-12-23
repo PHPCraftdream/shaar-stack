@@ -31,7 +31,7 @@ use crate::startup::resources::{HeldLookup, SharedResources};
 use crate::startup::role::server_close::DeskLink;
 
 use super::client::candidates::{candidate_is_local, dial_candidate_list, without_failed};
-use super::client::route_link::{DialLink, negotiation_target, punch_round};
+use super::client::route_link::{DialLink, negotiation_target, punch_round, woken};
 pub(crate) use super::client::route_link::{
     ErasedClientOwner, LaneAddresses, LaneDial, LaneYgg, MissingYggDialer, NativePort, RouteLink,
     YggDialer,
@@ -106,7 +106,7 @@ pub(crate) struct NativeDialer<P: NativePort = Arc<SignaledEndpoint>> {
     punch_epoch: u32,
     scan_epoch: ScanEpoch,
     /// The birthday trial offered after the honest punch rounds failed (leaf BDAY-1b);
-    /// the attached role has none.
+    /// a lane has one over a punch link (PDN-4).
     spray: Option<super::client::spray::SprayDial<super::client::spray::Real>>,
     lease: Option<RelayLease>,
     /// Shared OBS-1 resolve observation written after every route decision.
@@ -151,8 +151,8 @@ impl NativeDialer {
 }
 
 impl<P: NativePort> NativeDialer<P> {
-    /// The attached role's dialer over the port its Server lends: the lane's addresses and
-    /// its punch link only, with no relay, birthday trial or hit handover.
+    /// The attached role's dialer over the port its Server lends: the lane's addresses, its
+    /// punch link and the birthday trial that rides it, with no relay.
     pub(in crate::startup::role) fn attached(
         dial: P,
         peer: PublicKey,
@@ -171,6 +171,7 @@ impl<P: NativePort> NativeDialer<P> {
         );
         dialer.lane = Some(lane);
         dialer.punch = punch.map(DialLink::Desk);
+        dialer.spray = dialer.punch.as_ref().and_then(|l| l.lane_spray(peer));
         dialer
     }
 
@@ -381,6 +382,10 @@ impl<P: NativePort> Dialer for NativeDialer<P> {
                     )),
                 );
             }
+            // A lane's peer is reached: the lookup its failed attempts asked for is not due.
+            if let Some(lane) = &self.lane {
+                lane.phase().ended(true);
+            }
             return Ok(session);
         }
         // A hit session that was just lost may come back over its own socket (leaf RESUME-1): one
@@ -564,11 +569,13 @@ impl<P: NativePort> Dialer for NativeDialer<P> {
             }
             // The honest rounds opened no path: offer the birthday trial (leaf BDAY-1b) when the
             // round got an Answer back (leaf BDAY-1c). Only the exchange runs here, bounded by the
-            // deadline of the dial; the trial is a detached task. Only the Client's own link
-            // carries it.
-            if let (Some(spray), DialLink::Own(channel)) = (self.spray.as_mut(), link) {
+            // deadline of the dial; the trial is its own task.
+            if self.spray.is_none() {
+                self.spray = link.lane_spray(peer);
+            }
+            if let Some(spray) = self.spray.as_mut() {
                 spray
-                    .attempt(channel, *peer.as_bytes(), epoch, deadline, reason)
+                    .attempt(link, *peer.as_bytes(), epoch, deadline, reason)
                     .await;
             }
         }
@@ -631,11 +638,7 @@ impl<P: NativePort> Dialer for NativeDialer<P> {
     /// arrived after an attempt without it (PDN-3): the owner dials at once, not after its
     /// backoff. cancel-safe: yes — the session and the lane's mark change only as this resolves.
     async fn ready(&mut self) {
-        match (&mut self.spray, &mut self.lane) {
-            (Some(spray), _) => spray.ready().await,
-            (None, Some(lane)) => lane.record_arrived().await,
-            (None, None) => std::future::pending().await,
-        }
+        woken(self.spray.as_mut(), self.lane.as_mut()).await;
     }
 
     /// Observes payload-path loss even while signaling keeps the connection alive.

@@ -146,7 +146,10 @@ async fn two_lanes_that_allow_each_other_punch_at_once_and_echo_on_native() {
         lane,
         None,
     );
-    assert!(!dialer.has_trial(), "a lane runs no birthday trial");
+    assert!(
+        !dialer.has_trial(),
+        "a lane without a punch link runs no birthday trial"
+    );
     drop(dialer);
     let mut to_b = started(stack_a, key_a, key_b, vec![silent_address]).await;
     let mut to_a = started(stack_b, key_b, key_a, vec![silent_address]).await;

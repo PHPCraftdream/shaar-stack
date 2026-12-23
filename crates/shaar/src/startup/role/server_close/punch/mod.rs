@@ -6,8 +6,10 @@
 //! one. Present only for relay-less compositions, where the punch desk owns the
 //! control registrations; with relay fields the server behavior is unchanged.
 
+mod book;
 mod desk;
 
+pub(in crate::startup) use book::{Offer, TrialBook};
 pub(in crate::startup) use desk::{DeskClaim, DeskHandle, DeskLink};
 
 use std::net::{SocketAddr, SocketAddrV4};
@@ -20,7 +22,7 @@ use iroh_base::PublicKey;
 use tokio::sync::mpsc;
 
 use super::spray::{Ground, Memory, Pace, Real, Spray};
-use crate::identity::Identity;
+use crate::identity::{Identity, PeerKey};
 use crate::network::observe::SinkContext;
 use crate::network::signaling::punch::{
     self, Kind, OfferBatch, PunchLink, PunchMessage, SendError,
@@ -28,6 +30,7 @@ use crate::network::signaling::punch::{
 use crate::network::signaling::spray::{Agreement, KnownNodes, Role};
 use crate::network::{Allowlist, Handover, HitSink, Limits};
 use crate::startup::facade::WorkLane;
+use crate::startup::role::client::route_link::TrialKit;
 use crate::startup::role::server::ServerParts;
 
 /// Bounded batch backlog; a full channel skips the batch, never queues
@@ -178,7 +181,13 @@ pub(in crate::startup::role) fn spawn_responders(
         }
     }
     if parts.relay_addr.is_none() {
-        spawn_responder(parts, allowlist, Some(sink));
+        let own = *PeerKey::of(identity).as_bytes();
+        spawn_responder(parts, allowlist, Some(sink), own);
+        if let Some(desk) = &parts.desk
+            && let Some(kit) = TrialKit::of(parts, identity, allowlist, limits)
+        {
+            desk.arm(kit);
+        }
     } else {
         super::carrier_punch::spawn_carrier_responder(parts, allowlist, Some(sink));
     }
@@ -272,6 +281,10 @@ impl<G: Ground> Ground for Gated<G> {
         self.admits()
     }
 
+    fn contest(&self, peer: [u8; 32], book: bool) -> Option<&'static str> {
+        self.inner.contest(peer, book)
+    }
+
     fn public_ip(&self) -> Option<std::net::Ipv4Addr> {
         self.inner.public_ip()
     }
@@ -310,6 +323,7 @@ fn spawn_responder(
     parts: &mut ServerParts,
     allowlist: &crate::network::Allowlist,
     sink: Option<HitSink>,
+    own: [u8; 32],
 ) {
     // A composition with a desk retained its bridge.
     let Some(desk) = parts.desk.clone() else {
@@ -326,7 +340,8 @@ fn spawn_responder(
         .expect("server holds the native endpoint while live")
         .local_addr();
     let provider = candidate_provider(local, parts.resources.clone());
-    let ground = real_ground(sink, parts.resources.clone(), parts.nodes.clone());
+    let pairs = Some((desk.book(), own));
+    let ground = real_ground(sink, parts.resources.clone(), parts.nodes.clone(), pairs);
     // Slotless probe capability (Finding 3): a cloneable handle over the same
     // native socket — no admission slot, no allowlist, no `Session` built;
     // the accept loop keeps exclusive `&mut` ownership of the endpoint.
@@ -360,12 +375,14 @@ fn real_ground(
     sink: Option<HitSink>,
     resources: crate::startup::resources::SharedResources,
     nodes: KnownNodes,
+    pairs: Option<(TrialBook, [u8; 32])>,
 ) -> impl Fn(PublicKey) -> Real + Send + 'static {
     move |peer| Real {
         sink: sink.clone(),
         resources: resources.clone(),
         nodes: nodes.clone(),
         peer,
+        pairs: pairs.clone(),
     }
 }
 
@@ -384,7 +401,7 @@ pub(super) async fn drive_links<L, P>(
     P: Fn() -> Vec<SocketAddr> + Clone + Send + 'static,
 {
     let burst = move |batch| probe_batch(probes.clone(), batch);
-    let ground = real_ground(sink, resources, nodes);
+    let ground = real_ground(sink, resources, nodes, None);
     drive_workers(channels, provider, members, ground, burst).await;
 }
 
@@ -646,3 +663,5 @@ where
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod trial_tests;
