@@ -39,8 +39,8 @@ const BATCH_CHANNEL_CAPACITY: usize = 4;
 static PUNCH_CANDIDATES_FOR_TESTS: std::sync::Mutex<Vec<(u16, Vec<SocketAddr>)>> =
     std::sync::Mutex::new(Vec::new());
 
-/// Test seam: injects the externally mapped candidates an Answer should
-/// carry for the server bound to `port`; the exchange and probes stay production code.
+/// Test seam: injects the externally mapped candidates an Answer should carry for the server
+/// bound to `port`; the exchange and probes stay production code. Set it after the bind.
 #[cfg(test)]
 pub(crate) fn set_punch_candidates_for_tests(port: u16, candidates: Vec<SocketAddr>) {
     let mut seams = PUNCH_CANDIDATES_FOR_TESTS
@@ -50,8 +50,18 @@ pub(crate) fn set_punch_candidates_for_tests(port: u16, candidates: Vec<SocketAd
     seams.push((port, candidates));
 }
 
+/// Native endpoints take the ports of one fixed set (leaf SET-1b), so Servers of different cases
+/// share ports: a newly bound endpoint drops what was injected for an earlier holder of its port.
 #[cfg(test)]
-fn punch_candidates_for_tests(port: u16) -> Option<Vec<SocketAddr>> {
+pub(crate) fn forget_punch_candidates_for_tests(port: u16) {
+    PUNCH_CANDIDATES_FOR_TESTS
+        .lock()
+        .expect("punch test candidates lock")
+        .retain(|(bound, _)| *bound != port);
+}
+
+#[cfg(test)]
+pub(crate) fn punch_candidates_for_tests(port: u16) -> Option<Vec<SocketAddr>> {
     PUNCH_CANDIDATES_FOR_TESTS
         .lock()
         .expect("punch test candidates lock")

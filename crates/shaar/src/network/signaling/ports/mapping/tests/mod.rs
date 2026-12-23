@@ -1,6 +1,7 @@
 //! Tests of the mapping client against a fake gateway on the loopback.
 
 use super::*;
+use crate::network::signaling::ports::recv_past_reset;
 use std::sync::{Arc, Mutex};
 use std::time::Instant as StdInstant;
 
@@ -40,7 +41,7 @@ pub(crate) async fn fake(
     let task = tokio::spawn(async move {
         let mut buffer = [0_u8; 128];
         loop {
-            let Ok((length, from)) = socket.recv_from(&mut buffer).await else {
+            let Ok((length, from)) = recv_past_reset(&socket, &mut buffer).await else {
                 return;
             };
             let request = buffer[..length].to_vec();

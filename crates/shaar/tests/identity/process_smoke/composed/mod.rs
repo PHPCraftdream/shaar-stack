@@ -25,6 +25,20 @@ mod resources;
 #[path = "../../../../../../.github/actions/prepare-sources/sdk-consumer/support/driver.rs"]
 mod sdk_consumer;
 
+/// What `mainline_fixture` receives through: this test crate has no access to the one of the
+/// library. Windows reports a datagram sent to a closed port on a later receive.
+async fn recv_past_reset(
+    socket: &UdpSocket,
+    buffer: &mut [u8],
+) -> std::io::Result<(usize, std::net::SocketAddr)> {
+    loop {
+        match socket.recv_from(buffer).await {
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+            received => return received,
+        }
+    }
+}
+
 // Role is inherited from the parent module (Client / Server with prefix support).
 
 #[derive(Clone, Copy)]

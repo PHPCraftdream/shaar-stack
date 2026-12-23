@@ -1,6 +1,7 @@
 //! A gateway on the loopback that speaks UPnP for the tests: an SSDP responder, a description
 //! server and a SOAP endpoint, with a log of what it was asked.
 
+use crate::network::signaling::ports::recv_past_reset;
 use std::{
     net::{Ipv4Addr, SocketAddr},
     sync::{Arc, Mutex},
@@ -269,7 +270,7 @@ pub(crate) async fn start(script: Script) -> Fake {
     let ssdp_endpoint = endpoint;
     let search = tokio::spawn(async move {
         let mut buffer = [0_u8; 1500];
-        while let Ok((length, from)) = udp.recv_from(&mut buffer).await {
+        while let Ok((length, from)) = recv_past_reset(&udp, &mut buffer).await {
             if !buffer[..length].starts_with(b"M-SEARCH") {
                 continue;
             }

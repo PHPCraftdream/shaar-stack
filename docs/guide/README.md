@@ -1,6 +1,6 @@
 # Sha'ar Stack guide: from keys to a TCP connection
 
-Sha'ar forwards one local TCP port of a client to one fixed loopback TCP service of a server. Both sides are identified by Ed25519 keys; the client pins the server key and the server admits only allowlisted client keys.
+Sha'ar forwards one local TCP port of a client to one fixed loopback TCP service of a server; a program that embeds the Server through the [SDK](sdk-api.md) may hand the streams to its own in-process handler instead. Both sides are identified by Ed25519 keys; the client pins the server key and the server admits only allowlisted client keys.
 
 | Page | Content |
 |---|---|
@@ -84,4 +84,4 @@ Same keys and allowlist (at most 256 entries; hole punching and Yggdrasil fallba
 
 ## Tests that keep this guide honest
 
-`crates/shaar/src/startup/facade/tests/guide.rs` compiles and runs `sdk-example.rs` and the program the SDK walkthrough quotes, `crates/shaar/examples/contacts.rs` (written, not yet run); `crates/shaar/src/config/network/guide_examples_tests.rs` loads the five `.ktav` examples verbatim and asserts their values and the quoted validation messages; `crates/shaar-server/src/tests/allowlist.rs` parses `allowlist.txt` with the production parser; `crates/shaar/tests/sdk_network.rs` compiles `keygen.rs` and calls its `create_key` and `show_key` functions; `crates/shaar/src/identity/provision/tests.rs` covers the provisioning layer; binary first-run tests exercise the two binaries' first-run flows, and the ignored process case `process_smoke::startup::real_first_run_bootstrap_without_arguments` is run by CI's process-feedback job. The CI impact map (`.github/ci/policy.py`) selects them when an example changes.
+`crates/shaar/src/startup/facade/tests/guide.rs` compiles and runs `sdk-example.rs` and the program the SDK walkthrough quotes, `crates/shaar/examples/contacts.rs`; `crates/shaar/src/config/network/guide_examples_tests.rs` loads the five `.ktav` examples verbatim and asserts their values and the quoted validation messages; `crates/shaar-server/src/tests/allowlist.rs` parses `allowlist.txt` with the production parser; `crates/shaar/tests/sdk_network.rs` compiles `keygen.rs` and calls its `create_key` and `show_key` functions; `crates/shaar/src/identity/provision/tests.rs` covers the provisioning layer; binary first-run tests exercise the two binaries' first-run flows, and the ignored process case `process_smoke::startup::real_first_run_bootstrap_without_arguments` is run by CI's process-feedback job. The CI impact map (`.github/ci/policy.py`) selects them when an example changes.

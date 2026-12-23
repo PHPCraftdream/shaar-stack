@@ -1,5 +1,6 @@
 //! Driver tests of the chain step against fake gateways on the loopback.
 
+use crate::network::signaling::ports::recv_past_reset;
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{Arc, Mutex},
@@ -144,7 +145,7 @@ async fn fake(reply_of: impl Fn(&[u8]) -> Vec<Vec<u8>> + Send + 'static, spoof: 
     let task = tokio::spawn(async move {
         let mut buffer = [0_u8; 128];
         loop {
-            let Ok((length, from)) = socket.recv_from(&mut buffer).await else {
+            let Ok((length, from)) = recv_past_reset(&socket, &mut buffer).await else {
                 return;
             };
             let request = buffer[..length].to_vec();

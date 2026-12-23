@@ -1,7 +1,9 @@
 # SDK-MESSENGER-1 design record (2026-12-20)
 
-Status: design only, nothing is built. Written by a read-only lane from the code of `main` at `e7475ce6`
-(no command was run, no test was executed). Every name under section 4 is a PROPOSAL; no code shows it today.
+Status: design record; the work it designs is delivered, under other names in places (item 142 of
+[v1 focus](../../v1-focus.md)). It was written by a read-only lane from the code of `main` at `e7475ce6`
+(no command was run, no test was executed). The observations and the names under section 4 are those of that date and
+are not a description of the current code; see `docs/guide/sdk-api.md`.
 Scenario step advanced: 6 of the end-to-end scenario (an embedded Server hands the stream to one in-process handler),
 for a program that is also a Client toward several peers by key alone. Owner words: row of 2026-12-14, point 3,
 of the [decision log](../../north-star.md). The engineer spot-checked the central claims against the code:

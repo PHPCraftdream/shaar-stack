@@ -6,7 +6,7 @@ The crate is `publish = false` and lives in this workspace. Add it as a path dep
 
 ## A program with its own key and contacts
 
-[`examples/contacts.rs`](../../crates/shaar/examples/contacts.rs) is a whole program on the public API: an owner with the contacts Bob and Carol moves Bob, and only Bob, to a new key, then every program stops and comes back from its state directory. It uses the Direct shape on loopback. The snippets below are excerpts of it; the small helpers they call (`blocking`, `save`, `load`, `check`, `lock` and the `Directory` table) are in the same file. Written, not yet run: neither its library test nor the detached `cargo run --example contacts -- contacts-state` (a directory that does not exist yet) has run in CI.
+[`examples/contacts.rs`](../../crates/shaar/examples/contacts.rs) is a whole program on the public API: an owner with the contacts Bob and Carol moves Bob, and only Bob, to a new key, then every program stops and comes back from its state directory. It uses the Direct shape on loopback. The snippets below are excerpts of it; the small helpers they call (`blocking`, `save`, `load`, `check`, `lock` and the `Directory` table) are in the same file. CI has run it on Linux and Windows, both as a library test and with `cargo run --example contacts -- contacts-state` (a directory that does not exist yet) from the detached consumer workspace.
 
 ### 1. Identity and state directory
 
@@ -117,7 +117,7 @@ async fn greet(from: &Peer, to: PeerTarget) -> Result<(), Failure> {
 
 A composed Peer needs no such table: `PeerTarget::by_key(key)` (see [Messenger](#messenger-peer)). A destination holds one of the Peer's [destination places](#bounds) until `peer.forget(key)`.
 
-**Adding and removing a contact at run time** (not part of the example). `peer.server_control().allow_key(key)` admits a key and `remove_key(key, SessionClose::CloseLive)` removes it and closes its sessions (see [Server control](#server-control)). Both change the running Server only: write the contact file too, because a restart starts from it. On a Server with a network a key added at run time ranks last for a [fallback place](#fallback-places): it gets hole punching and Yggdrasil standby if one is free. On the lane this program dials the contact with, `remove_key` takes the Yggdrasil standby from new streams and, with `CloseLive`, closes the session that the lane dialed over Yggdrasil; its native session stays, and `peer.forget(key)` ends the lane (written, not yet run).
+**Adding and removing a contact at run time** (not part of the example). `peer.server_control().allow_key(key)` admits a key and `remove_key(key, SessionClose::CloseLive)` removes it and closes its sessions (see [Server control](#server-control)). Both change the running Server only: write the contact file too, because a restart starts from it. On a Server with a network a key added at run time ranks last for a [fallback place](#fallback-places): it gets hole punching and Yggdrasil standby if one is free. On the lane this program dials the contact with, `remove_key` takes the Yggdrasil standby from new streams and, with `CloseLive`, closes the session that the lane dialed over Yggdrasil; its native session stays (that part: written, not yet run), and `peer.forget(key)` ends the lane.
 
 A contact that is refused gets the typed denial, also when the close of its session arrives before the open:
 
@@ -436,8 +436,6 @@ The resource use of many live addresses that join the DHT and Yggdrasil has not 
 
 ### Router mapping
 
-Written, not yet run.
-
 `ServerBuilder::router_mapping()` makes a Server with a network ask the home router (the gateway
 the system names) to forward the UDP port of its native endpoint, by PCP, NAT-PMP, then UPnP, with
 the same keeper as the command line. It is off unless called, on every builder: a program that
@@ -648,7 +646,7 @@ is final and later calls change nothing.
   overtook a resume, `State(ServingState)` while still `Starting`, and
   `Publication(PublicationFailure)` with `Closed`, `Timeout`, `Failed` or
   `NoAddress`) and never carries internals.
-- Written, not yet run: `pause` also holds the Server, one that was `Paused` already (a
+- `pause` also holds the Server, one that was `Paused` already (a
   start-paused one) included, and `resume` lifts the hold. The publish gate of a
   [`Rotator`](#the-rotation-driver-rotator) opens a Server that was only started paused and
   never a held one.
@@ -711,8 +709,6 @@ nothing](#removal-at-once), though its relay carrier link still comes up.
 
 #### Fallback places
 
-Written, not yet run.
-
 A Server with a network allows up to 256 keys, as a Direct Server does, but it
 serves hole punching, Yggdrasil standby and the relay-pinned signaling carrier
 to at most **16** of them: the keys that hold a *place*. The places go to the
@@ -729,7 +725,7 @@ rotation offered to it ranks itself last, which counts at the next start.
 
 On a relay-less Server with Yggdrasil, hole punching and the birthday trial
 **follow the table** as it changes, and in `standby` so do the Yggdrasil payload
-bindings (written, not yet run), with or without a pinned relay. A key added
+bindings, with or without a pinned relay. A key added
 while the Server runs ranks last: it displaces nobody and gets them at once when
 a place is free. A removed or refused key frees its place for the next key in
 rank, and reopening a refused key puts it back at its rank. A contact that
@@ -739,7 +735,8 @@ the key loses its place or is refused: it goes a second after the last one has
 closed. With a pinned relay, the carrier and its punch channels are built
 once, from the places at the start: a start key that held a place and is removed
 and allowed again in the same run keeps those; a key added while the Server runs
-gets none of them.
+gets none of them (the removed and added cases with a pinned relay: written, not
+yet run).
 
 A key **without a place** connects over native QUIC only, so only when the
 Server's address is reachable directly (a public address or a router mapping); the
@@ -756,7 +753,7 @@ is not told: its Yggdrasil dial meets silence and times out. With all 16 binding
 in use, a newly dialed key gets none and its lane stays native. A
 [rotation request](#rotating-the-contacts-of-an-address) over the standby holds a
 binding the same way for its own duration, whether or not the key is allowed, and
-admits nothing through it (written, not yet run).
+admits nothing through it.
 
 A restart hands out the places again from the new start list and drops the live
 sessions; the application decides when. A Server started with an empty list in
@@ -767,15 +764,13 @@ on either outcome.
 
 #### Removal at once
 
-Written, not yet run.
-
 After `remove_key` or `set_access(key, KeyAccess::Refused)` has returned, the key
 gets no punch or trial Answer, no new probe burst or trial (a queued one is
 dropped as it would start) and no Yggdrasil probe reply. A relay-less Server also
 drops the key's punch worker shortly after the call, which aborts its running
 birthday trial and frees its place. A burst already running keeps probing to its
 own bound, as does a trial on a Server with a pinned relay, and the session of a
-trial hit is refused. In `standby` (written, not yet run) a session kept by
+trial hit is refused. In `standby` a session kept by
 `KeepLive`, or running under a `Refused` key, goes on over Yggdrasil too: the
 key's payload binding stays until its last connection has closed, and a new dial
 over it is denied meanwhile. The binding then goes, after a second in which the
@@ -784,7 +779,8 @@ was made may still leave. On a Server with a pinned relay the key's relay carrie
 link still comes up, because the carrier admits the peers it was built with; every
 handshake on that link is refused. Allowing the key again serves it again:
 punching by the places as they then stand, the rest through what was built at the
-start.
+start. (The relay carrier link and the allowing again on a pinned relay: written,
+not yet run.)
 
 A paused Server looks to a client like an unknown or removed key: it refuses new
 sessions with the same access-denied close code and adds no wire message, ALPN
@@ -826,7 +822,7 @@ Client holds two (native and Yggdrasil) and for a moment three, the third being
 a hit session that nothing has taken yet; a Direct Client holds one. So two
 `standby` Clients or eight Direct Clients of one key fit. A `Peer` that
 dials by key also holds two while its standby session outlives the return to
-native (written, not yet run).
+native.
 
 A session that lost its network keeps its place until the Server ends it,
 normally at its idle timeout (5 s for native and hit sessions, the transport
@@ -882,8 +878,7 @@ retry) and `Accepted` (the contact already moved; an offer never moves it back).
 The state lives in memory. After a restart, give each recorded rotation back with
 `ServerBuilder::restore_rotation(contact, offer, phase)`; the contact must be in the allow
 list. `remove_key` drops the rotation of the key, with either `SessionClose`, so removing and
-adding a key again resets it (a `Rotator` puts its record back with `reapply`; written, not yet
-run). `set_access(key, KeyAccess::Refused)` keeps it. A clock set
+adding a key again resets it (a `Rotator` puts its record back with `reapply`). `set_access(key, KeyAccess::Refused)` keeps it. A clock set
 back does not fail a start: a restored offer whose window ends more than 30 days ahead is
 shortened to 30 days, and the window of a `Moved` contact is not looked at.
 
@@ -939,7 +934,7 @@ Both calls use the routes of `connect` (a socket of their own for a Direct targe
 Server's native stack for a key-only one), take no data session slot and leave lanes and their
 streams alone. They never punch.
 
-**Over the Yggdrasil standby** (written, not yet run). Where the Server runs Yggdrasil in
+**Over the Yggdrasil standby.** Where the Server runs Yggdrasil in
 `standby`, a key-only control request also goes over Yggdrasil once the native path has failed
 or has had 10 s, so a key change goes through while direct is blocked. The native path, the
 record lookup included, goes on as it would without a standby, and the first answer or denial
@@ -993,8 +988,6 @@ the Server may keep the contact's control slot for a few seconds.
 
 #### The rotation driver (`Rotator`)
 
-Written, not yet run: no build or test of it has been executed.
-
 `Rotator` moves chosen contacts of a source address to new keys and records every step. It
 replaces the calls above for a program: the hook, `offer_rotation` and `restore_rotation`.
 
@@ -1037,7 +1030,7 @@ The calls:
 - `advance(id).await` asks for the target of every group, admits the group's contacts on it and
   passes the publish gate: `resume` of the target, at most 60 s (longer than the publisher's
   own bound of 45 s), `Ok` only when its record is published (a refresh that fails later is not
-  seen). Written, not yet run: the gate opens a target that was only started paused. One that a
+  seen). The gate opens a target that was only started paused. One that a
   call of `ServerControl::pause` holds stays paused, also when the call came after the host's
   answer, and its group fails with `GroupFailure::Gate(ControlError::State(ServingState::Paused))`
   until the program resumes it. Only when every group passed, all offers are
@@ -1056,13 +1049,13 @@ The calls:
   `remove_key` on the source, and kept out by `attach` at every later start. It does not concern
   the target: a contact that had moved is shown as `ContactProgress::MovedCut` and stays one of
   its target's contacts; one cut while only offered is `Cut`.
-- `lift_cut(id, contact).await` (written, not yet run) undoes the cut of one contact that was
+- `lift_cut(id, contact).await` undoes the cut of one contact that was
   only offered: its entry becomes `Cancelled`, `attach` keeps the key in the list again and
   `begin` takes the contact for a new move, while the rest of the rotation, its moved contacts
   included, stays as it is. It admits nobody and offers nothing: the program decides about its
   own list and calls `allow_key` on a running source. A contact that is not cut stays as it is.
   The cut of a moved contact (`MovedCut`) is final: `RotatorError::ContactNotActive`.
-- `reapply(source, &contacts).await` (written, not yet run) gives the running Server of `source`
+- `reapply(source, &contacts).await` gives the running Server of `source`
   what the journal records of `contacts`: the open offer, or the move. The move of a contact
   that was cut after it moved (`MovedCut`) is given back too: a key the program admits again has
   not moved back. Call it after `allow_key` on a running source: `remove_key` dropped the
@@ -1115,8 +1108,6 @@ not applied to that start (the acceptance of a cancelled contact is still refuse
 
 ##### A sealed journal
 
-Written, not yet run.
-
 The journal names the source key, the keys of the new addresses and the contacts, so it tells
 which addresses belong together. A program that encrypts its own state seals it too:
 `Rotator::open_sealed(path, host, seal)` takes a `JournalSeal` of the program, with
@@ -1144,9 +1135,9 @@ distinct destination), and one `request_stop()` followed by `wait()` joins the S
 destination Client. Streams carry raw bytes; the optional `Framed` helper adds whole-message
 framing (see [Framing messages](#framing-messages)).
 
-A messenger connect is admitted by the REMOTE Server, which admits only the keys it was
-built with: each side must put the other side's key in its own allowlist
-(`Server::builder(..).allow(..)`). A composed Server refuses to start when its own key
+A messenger connect is admitted by the REMOTE Server, which admits only the keys in its allow
+list: each side must put the other side's key there, at start with `Server::builder(..).allow(..)`
+or at run time with [`allow_key`](#server-control). A composed Server refuses to start when its own key
 appears among its allowed application peers, reporting `identity role conflict:
 application identity collides with a distinct required role`.
 
@@ -1178,7 +1169,7 @@ private or local address, 3 s per attempt, up to 6 attempts with a backoff of 50
 lane keeps the session it found, watches it and dials a lost path again; once the attempts are spent,
 or after a refusal, it dials no more until the next open.
 
-**A peer that moved** (written, not yet run). A lane looks the record up again when its native path
+**A peer that moved.** A lane looks the record up again when its native path
 is lost and while its attempts reach nothing, so it follows a destination that published a new
 address, without a `forget` or a new `Peer`. A link or an attempt that the destination denied asks
 for nothing. The attempts after the answer dial the new addresses. A lane on standby keeps
@@ -1218,7 +1209,7 @@ newest one and one superseded, whose paths were lost) and releases each as soon 
 third one gives up an ended session first, else the oldest, whose streams are cut. Those held
 sessions come on top of the slot of a dial.
 
-Where the Server pins no relay and runs Yggdrasil, this leg also punches (written, not yet run).
+Where the Server pins no relay and runs Yggdrasil, this leg also punches.
 After the direct candidates of an attempt have failed, the lane exchanges an Offer and an Answer with
 the destination over Yggdrasil control datagrams and dials what answered, still a native QUIC path.
 The destination must allow this key and holds a punch link for it only when this key has a place
@@ -1231,13 +1222,12 @@ A silent public address takes a whole attempt, so a punching lane leaves the pub
 just failed out of its next attempt and punches in it; the attempt after that dials them again, as does
 the first one after a lost path.
 
-Where the Server runs Yggdrasil in `standby`, this leg also has the Yggdrasil standby (written, not
-yet run). The lane asks for the payload binding of the destination for as long as it lives, also
+Where the Server runs Yggdrasil in `standby`, this leg also has the Yggdrasil standby. The lane asks for the payload binding of the destination for as long as it lives, also
 without a [fallback place](#fallback-places), and dials the destination over it only while the native
 path is missing: after a native attempt has failed (so a first open waits for that attempt, at most
 3 s) or the native link is lost. It never dials the standby beside a first native attempt. An open
 then reports `StreamPath::YggdrasilStandby`. An open whose native link dies under it is made again
-over the standby (written, not yet run): the destination may then see one stream without data, and
+over the standby: the destination may then see one stream without data, and
 with neither path the open waits up to its 20 s bound. Once native carries payload again (up for 5 s), new
 opens report `Native`, the lane stops standing by and no open stream moves; the standby session, with
 its session slot, stays until its last stream is gone. A stream that was shut down and dropped still
@@ -1249,7 +1239,7 @@ may still be dialed natively. Removing or refusing the destination takes the sta
 streams; what already runs over it goes on until it ends, or `remove_key` with `CloseLive` closes it,
 as it does every session that this Server dialed over Yggdrasil.
 
-**Watching the path** (written, not yet run). `peer.watch_path(key)` returns
+**Watching the path.** `peer.watch_path(key)` returns
 `Option<tokio::sync::watch::Receiver<Option<StreamPath>>>`: which path a new stream to `key` would
 take now, without opening one. It is `None` without a key-only lane for `key` (no lane yet, a
 Direct lane, a forgotten one) and once the Peer or its Server was asked to stop; ask after a
@@ -1271,7 +1261,7 @@ if let Some(mut paths) = peer.watch_path(key) {
 }
 ```
 
-**The first dial does not wait for the record** (written, not yet run). Where the lane can stand by,
+**The first dial does not wait for the record.** Where the lane can stand by,
 it is built at once and its lookup runs beside it, as the ordinary Client's does: the standby is
 dialed beside the first native attempt, which waits for the record at most 1 s where it can punch
 and 3 s otherwise. The direct path has priority: the standby carries nothing until native is up, or
@@ -1318,7 +1308,7 @@ a timeout, connection, handshake or native-path failure, or when its established
 role has ended (the peer closed it or the path was lost). An allowlist denial is never `PeerDown`:
 it stays the typed `SdkError::Network(NetworkError::AccessDenied)` or `PeerMismatch`. A session
 that was closed as denied ends the lane too, so the open that meets it and the ones queued behind
-it answer the denial and the next `connect` dials again (written, not yet run). Nor are
+it answer the denial and the next `connect` dials again. Nor are
 `LimitReached`, `NotComposed`, `NotFound`, `LookupFailed`, a stopped Peer or a closed Server
 (`SdkError::Closed`) `PeerDown`. A key-only destination keeps its lane: the attached role dials a
 lost path again, at the latest at the next open, and its failures stay `SdkError::Forward(..)`.
@@ -1338,7 +1328,7 @@ it takes no new opens and is asked to stop, and it may keep its slot until a lat
 `connect` while it builds a lane frees the slot unless another call holds the same destination. A
 lane that can stand by is built at once: a first open given up before its lane has a route, while
 no record is known, ends that lane too, and its place is taken back when another destination needs
-it (written, not yet run).
+it.
 
 `Peer::wait` is cancel-safe to resume and returns the Server outcome; destination Client outcomes
 are joined but not surfaced, except that a destination control task that panicked is reported as
@@ -1357,7 +1347,8 @@ the stop, stops and joins its destination Client. No outcome is observed. Prefer
 `request_stop()` plus `wait()` for a joined, observable stop.
 
 Outbound targets are never added to the inbound allowlist: a Server
-admits only the keys it was built with. `Peer`, `PeerTarget`, `PeerError`, `MAX_PEERS` and
+admits only the keys it was built with and those added with [`allow_key`](#server-control), less
+the removed and refused ones. `Peer`, `PeerTarget`, `PeerError`, `MAX_PEERS` and
 `HARD_PEER_LIMIT` are root re-exports (and stay reachable at `shaar::startup::facade`). See the
 `messenger` function in [`sdk-example.rs`](sdk-example.rs) for the one build/start, N connects,
 one stop/join shape (it uses the Direct shape).
@@ -1613,7 +1604,7 @@ The bounds an embedding program can meet, in this one table. "Setting" names wha
 
 | Bound | Value | Setting | At the bound |
 |---|---|---|---|
-| Destinations of a `Peer` | 16, at most 32 (written, not yet run) | `Peer::start_with_limit` | `PeerError::LimitReached { limit }` |
+| Destinations of a `Peer` | 16, at most 32 | `Peer::start_with_limit` | `PeerError::LimitReached { limit }` |
 | Live addresses of an `AddressRegistry` | 8, at most 32 | `with_live_limit` | `AddressError::LiveLimit` |
 | Ended registry entries kept | 32 | — | the lowest ids are dropped |
 | Live Servers of one key in a process | 1 | — | `AddressError::KeyInUse` |
@@ -1631,7 +1622,7 @@ The bounds an embedding program can meet, in this one table. "Setting" names wha
 | Queued opens of one `Peer` lane | 8 | — | the open waits |
 | Held sessions of one by-key lane | 2, the standby included | — | the oldest is given up and its streams are cut |
 | Rotation requests of one `Peer` at once | 4 | — | the request waits |
-| Rotation request by key with a Yggdrasil standby: native path alone; end of the standby | 10 s; 20 s (written, not yet run) | the caller's own timeout around the call | Yggdrasil starts beside the native path, which keeps its own bounds; the lookup's `PeerError` if the lookup gave no candidate and Yggdrasil reached nobody |
+| Rotation request by key with a Yggdrasil standby: native path alone; end of the standby | 10 s; 20 s | the caller's own timeout around the call | Yggdrasil starts beside the native path, which keeps its own bounds; the lookup's `PeerError` if the lookup gave no candidate and Yggdrasil reached nobody |
 | By-key record lookup; route wait; Direct connect | 30 s; 20 s; 3 attempts of 12 s | the caller's own timeout around the call | `PeerError::LookupFailed`; `ForwardError::Deadline`; a `Peer` answers `PeerDown` |
 | Local forwards and queued opens of a `RunningClient` | 16; 8 | — | waits |
 | Server event channel | 16 | — | `Lagged`; `state()` stays right |
@@ -1663,9 +1654,9 @@ cargo build --locked
 cargo run --locked
 ```
 
-The first build is intentionally unlocked so Cargo can add the consumer root package to the copied product lock. The checker requires every non-root consumer package to match the product lock's name, version, source and checksum, and confirms the root depends on `shaar`; the consumer-only root is ignored. **CI acceptance scope:** this fixture covers only public-facade Direct loopback with an in-process handler and an exact byte exchange. It does not verify composed networking, discovery, external service forwarding, or publication/install from a registry. The fixture's lockfile is CI-generated and is not checked in.
+The first build is intentionally unlocked so Cargo can add the consumer root package to the copied product lock. The checker requires every non-root consumer package to match the product lock's name, version, source and checksum, and confirms the root depends on `shaar`; the consumer-only root is ignored. **CI acceptance scope:** the program above covers only public-facade Direct loopback with an in-process handler and an exact byte exchange. It does not verify composed networking, discovery, external service forwarding, or publication/install from a registry; the composed example of the next paragraph is a separate case of the same fixture. The fixture's lockfile is CI-generated and is not checked in.
 
-The runnable example [`examples/composed.rs`](../../.github/actions/prepare-sources/sdk-consumer/examples/composed.rs) of the CI fixture, together with its product-side driver, is designed to verify composed discovery: that a detached application using the public facade can discover and reach its in-process handler through a controlled Mainline record. Evidence is claimed only conditionally: for a candidate whose CI run prints the exact receipt `SDK_CONSUMER_COMPOSED_OK` on BOTH Ubuntu and Windows. Until such a run is printed on both platforms, no composed-discovery evidence is claimed by this paragraph. The same composed example also exercises `connect_with_path()` and, after a verified exact exchange, reports the payload path on the exact line `SDK_CONSUMER_COMPOSED_PATH=native` (this fixture's Client uses `Fallback::Signal`, so the only possible path is native). Raw `ServerRole`/`ClientRole` use from a third-party crate remains unverified.
+The runnable example [`examples/composed.rs`](../../.github/actions/prepare-sources/sdk-consumer/examples/composed.rs) of the CI fixture, together with its product-side driver, is designed to verify composed discovery: that a detached application using the public facade can discover and reach its in-process handler through a controlled Mainline record. Evidence is claimed only for a candidate whose CI run prints the exact receipt `SDK_CONSUMER_COMPOSED_OK` on BOTH Ubuntu and Windows; CI run 51108188583 (source `d0a5beb3`) printed it on both. The same composed example also exercises `connect_with_path()` and, after a verified exact exchange, reports the payload path on the exact line `SDK_CONSUMER_COMPOSED_PATH=native` (this fixture's Client uses `Fallback::Signal`, so the only possible path is native). Raw `ServerRole`/`ClientRole` use from a third-party crate remains unverified.
 
 ## Appendix: root declarations
 

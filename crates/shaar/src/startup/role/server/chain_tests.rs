@@ -6,6 +6,7 @@
 //! seam the production walk uses, and the outer step reaches its fake through the
 //! test-only `AttemptBudget::contact` field.
 
+use crate::network::signaling::ports::recv_past_reset;
 use std::{
     future::ready,
     net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
@@ -124,7 +125,7 @@ async fn recorder(tag: &'static str, log: Log) -> Recorder {
     let task = tokio::spawn(async move {
         let mut buffer = [0_u8; 128];
         loop {
-            let Ok((length, from)) = socket.recv_from(&mut buffer).await else {
+            let Ok((length, from)) = recv_past_reset(&socket, &mut buffer).await else {
                 return;
             };
             let request = &buffer[..length];

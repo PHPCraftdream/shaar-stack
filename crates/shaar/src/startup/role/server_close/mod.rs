@@ -19,11 +19,13 @@ pub(super) use close::{
 };
 #[cfg(test)]
 pub(crate) use punch::request_production_hit_sink_capture_for_tests;
-#[cfg(test)]
-pub(crate) use punch::set_punch_candidates_for_tests;
 pub(super) use punch::spawn_responders;
 #[cfg(test)]
 pub(crate) use punch::take_production_hit_sink_for_tests;
+#[cfg(test)]
+pub(crate) use punch::{
+    forget_punch_candidates_for_tests, punch_candidates_for_tests, set_punch_candidates_for_tests,
+};
 // The dialer side of the punch desk, for the lanes.
 pub(in crate::startup) use punch::{DeskClaim, DeskHandle, DeskLink};
 
