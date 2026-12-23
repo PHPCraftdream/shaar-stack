@@ -207,6 +207,8 @@ impl<E: Env> Owner<E> {
                 return self.end_import(reply, Err(error));
             }
         };
+        // Cut marks alone change the model too, and must be saved.
+        let changed = self.model != merged.model;
         self.model = merged.model;
         // A key that no address took, such as one of a skipped address.
         for label in labels.iter().flatten() {
@@ -219,7 +221,7 @@ impl<E: Env> Owner<E> {
             contacts: merged.contacts.len(),
             skipped: merged.skipped,
         };
-        if merged.addresses.is_empty() && merged.contacts.is_empty() {
+        if !changed {
             return self.end_import(reply, Ok(report));
         }
         self.lifecycle.next_id = merged.next.address;

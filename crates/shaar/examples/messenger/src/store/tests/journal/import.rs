@@ -12,8 +12,8 @@ fn key(number: u32) -> PeerKey {
     PeerKey::of(&Identity::from_seed(seed))
 }
 
-/// A model whose changes are above one frame: 1000 contacts of 16 keys.
-fn large() -> Snapshot {
+/// An imported model of `contacts` contacts of 16 keys; 1000 of them are above one frame.
+fn imported_model(contacts: u64) -> Snapshot {
     let keys: Vec<PeerKey> = (0..4000).map(key).collect();
     let mut snapshot = model(&[]);
     snapshot.key_limit = MAX_KEYS_PER_CONTACT;
@@ -27,7 +27,7 @@ fn large() -> Snapshot {
             wanted: RunState::Stopped,
         });
     }
-    for number in 0..1000_u64 {
+    for number in 0..contacts {
         let at = (number % 250) as usize * 16;
         let held = keys[at..at + 16].to_vec();
         snapshot.contacts.push(ContactSnapshot {
@@ -53,7 +53,7 @@ async fn an_import_above_one_frame_is_saved_and_later_changes_follow_it() {
     let journal = store.journal().unwrap();
     let mut durable = journal.durable();
     let first = journal.append(vec![message(1, 1, "before")]);
-    let imported = large();
+    let imported = imported_model(1000);
     let second = journal.append(vec![Record::Import(imported.clone())]);
     let mut renamed = imported.clone();
     renamed.addresses[0].label = name("Renamed");
@@ -90,7 +90,8 @@ async fn an_import_that_would_remove_is_refused_and_changes_nothing() {
 
 #[tokio::test]
 async fn a_stop_at_any_step_of_an_import_leaves_the_old_model_or_the_new() {
-    let imported = large();
+    // The steps do not depend on the size, and every stop reads the model back four times.
+    let imported = imported_model(8);
     let mut ended = false;
     for step in 0..200 {
         let disk = MemoryDisk::new();

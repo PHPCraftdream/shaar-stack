@@ -260,3 +260,45 @@ async fn an_import_is_answered_only_once_it_is_saved() {
     assert_eq!(done, Err(KeysError::Failed));
     assert!(lock(&third.app.keys.deleted).is_empty(), "it may be saved");
 }
+
+/// The file that an installation over `keys` and `model` exports under `pw`.
+async fn exported(keys: &Arc<TestKeys>, model: &Model) -> Vec<u8> {
+    let journal = Arc::<TestJournal>::default();
+    save(&journal, model);
+    let installation = Installation::over(Arc::clone(keys), journal).await;
+    assert_eq!(installation.export("pw").await, Ok(()));
+    let file = lock(&installation.picker.saved)[0].clone();
+    file
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_import_that_only_adds_a_cut_mark_is_saved() {
+    let keys = Arc::<TestKeys>::default();
+    let mut model = saved_addresses(&keys, &[(1, "Home", RunState::Stopped)]).await;
+    let plain = exported(&keys, &model).await;
+    let (_, gone) = keys.memory.create().await.expect("the key is made");
+    let gone = PeerKey::of(&gone);
+    let cut = Command::CutKey {
+        address: state::AddressId::new(1),
+        key: gone,
+    };
+    model.apply(cut).expect("the command is taken");
+    let marked = exported(&keys, &model).await;
+
+    let second = Installation::empty().await;
+    let one_address = ImportReport {
+        addresses: 1,
+        contacts: 0,
+        skipped: 0,
+    };
+    assert_eq!(second.import(&plain, "pw").await, Ok(one_address));
+    let nothing_new = ImportReport {
+        addresses: 0,
+        contacts: 0,
+        skipped: 0,
+    };
+    assert_eq!(second.import(&marked, "pw").await, Ok(nothing_new));
+    let got = second.model().await;
+    let address = got.addresses().next().expect("an address").id();
+    assert!(got.cut_state(address, gone).is_some(), "the mark is saved");
+}
