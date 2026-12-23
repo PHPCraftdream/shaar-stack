@@ -530,8 +530,10 @@ def audit_consumer_lock(product_bytes: bytes, consumer_bytes: bytes, *, projecti
         for field in ("name", "version", "source", "checksum"):
             if package.get(field) != original.get(field):
                 raise ValueError(f"consumer lock identity drift in {field}: {identity}")
-        old_edges = lock_edges(identity, original, product_names)
-        new_edges = lock_edges(identity, package, consumer_names)
+        old_text, new_text = set(original.get("dependencies", [])), set(package.get("dependencies", []))
+        # An unchanged string is the same edge; a changed one is resolved to its package.
+        old_edges = lock_edges(identity, old_text - new_text, product_names)
+        new_edges = lock_edges(identity, new_text - old_text, consumer_names)
         if not new_edges.keys() <= old_edges.keys():
             raise ValueError(f"consumer lock adds dependency edges: {identity}")
         for target in sorted(old_edges.keys() - new_edges.keys()):

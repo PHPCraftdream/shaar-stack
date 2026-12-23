@@ -34,12 +34,12 @@ def pq_s1_lock_records(registry: str) -> dict:
             for name, version, checksum, deps in PQ_S1_RETAINED}
 
 
-def lock_edges(identity: tuple, package: dict, names: dict) -> dict:
+def lock_edges(identity: tuple, dependencies, names: dict) -> dict:
     """Map the package each dependency string names in its own lock to that string.
 
     `names` indexes the identities of that lock by package name."""
     edges = {}
-    for dependency in package.get("dependencies", []):
+    for dependency in sorted(dependencies):
         fields = dependency.split()
         found = [key for key in names.get(fields[0] if fields else "", ())
                  if (len(fields) < 2 or key[1] == fields[1])
