@@ -332,7 +332,8 @@ impl<E: Env> Owner<E> {
             })) => {
                 let found = self.model.contact(contact);
                 let live = found.is_some_and(|found| found.keys().is_live(key));
-                if !live && self.offered_to_try(contact) == Some(key) {
+                // A walk of before a key change probes nothing: the probe would count as fresh.
+                if !stale && !live && self.offered_to_try(contact) == Some(key) {
                     // Only a greeting under the offered key says that the move stands.
                     self.probe(contact, address, key, Some(stream));
                 } else {
