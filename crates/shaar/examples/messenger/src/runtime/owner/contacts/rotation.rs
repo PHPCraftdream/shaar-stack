@@ -446,7 +446,7 @@ impl<E: Env> Owner<E> {
             .copied()
             .filter(|&key| !self.model.is_cut(source, key))
             .collect();
-        self.shut_everywhere(source, &lifted);
+        self.shut_out(source, &lifted);
     }
 
     /// The journal's attach left the keys it records as cut out of the start of the host of
@@ -567,10 +567,17 @@ impl<E: Env> Owner<E> {
             }
             return;
         }
+        let starting = self.changes.start.as_deref().unwrap_or_default();
+        let waits = reconcile(&self.model, &self.changes.facts, starting).keeps_out(id);
         let advance = self.changes.advances.entry(id).or_default();
         advance.due = None;
         if advance.running {
             advance.again = true;
+            return;
+        }
+        // A block or a removal that the journal does not have yet goes there first.
+        if waits {
+            advance.due = Some(later(&mut advance.delay));
             return;
         }
         advance.running = true;

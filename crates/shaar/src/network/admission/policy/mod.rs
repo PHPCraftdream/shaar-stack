@@ -1,7 +1,10 @@
 use std::{
     fmt,
     net::{IpAddr, SocketAddr},
-    sync::{Arc, RwLock},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use iroh::endpoint::{Connection, IncomingAddr, VarInt};
@@ -26,6 +29,10 @@ pub(crate) use places::FALLBACK_PLACES;
 
 /// The most keys one table holds.
 const MAX_KEYS: usize = 256;
+
+/// Numbers the removals of every table of the process, so that a step that read its facts
+/// earlier can tell whether a key was removed since.
+static REMOVALS: AtomicU64 = AtomicU64::new(0);
 
 /// The access state of one key in a live allowlist table.
 ///
@@ -74,9 +81,9 @@ pub(in crate::network) struct Table {
     /// The rank of the next added entry.
     next_rank: u64,
     capacity: usize,
-    /// The keys that a removal took out and no `allow` brought back, oldest first and at
-    /// most `capacity`.
-    removed: Vec<PeerKey>,
+    /// The latest removals that no `allow` undid, numbered by [`REMOVALS`], oldest first
+    /// and at most `capacity`.
+    removed: Vec<(u64, PeerKey)>,
     pub(in crate::network) own: Option<PeerKey>,
     reserved: Option<PeerId>,
     pub(in crate::network) rotations: Rotations,
@@ -281,22 +288,37 @@ impl Allowlist {
     /// key and the pinned relay peer are refused; a full table is
     /// [`AccessError::Full`] with the limit.
     pub(crate) fn allow(&self, key: PeerKey) -> Result<(), AccessError> {
-        self.insert(key, true).map(|_| ())
+        self.insert(key, None).map(|_| ())
     }
 
-    /// [`Self::allow`] for an admission that the program did not call for itself: a key that
-    /// [`Self::remove`] took out and no `allow` brought back stays out, and is `false`.
-    pub(crate) fn allow_unless_removed(&self, key: PeerKey) -> Result<bool, AccessError> {
-        self.insert(key, false)
+    /// The number of the latest removal of any table, to read before the facts that
+    /// [`Self::allow_unless_removed`] acts on.
+    pub(crate) fn removal_mark() -> u64 {
+        REMOVALS.load(Ordering::SeqCst)
     }
 
-    fn insert(&self, key: PeerKey, asked: bool) -> Result<bool, AccessError> {
+    /// [`Self::allow`] for a step that acts on facts read at `since`: a key that
+    /// [`Self::remove`] took out after that, and no `allow` brought back, stays out, and is
+    /// `false`.
+    pub(crate) fn allow_unless_removed(
+        &self,
+        key: PeerKey,
+        since: u64,
+    ) -> Result<bool, AccessError> {
+        self.insert(key, Some(since))
+    }
+
+    fn insert(&self, key: PeerKey, since: Option<u64>) -> Result<bool, AccessError> {
         let mut table = self
             .table
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard(&table, &key)?;
-        if !asked && table.removed.contains(&key) {
+        let removed_since = |at: u64| {
+            let mut removed = table.removed.iter();
+            removed.any(|&(number, gone)| gone == key && number > at)
+        };
+        if since.is_some_and(removed_since) {
             return Ok(false);
         }
         if let Err(at) = table.entries.binary_search_by(|entry| entry.key.cmp(&key)) {
@@ -311,7 +333,7 @@ impl Allowlist {
             table.entries.insert(at, Entry { key, access, rank });
             table.changed();
         }
-        table.removed.retain(|removed| *removed != key);
+        table.removed.retain(|&(_, removed)| removed != key);
         Ok(true)
     }
 
@@ -333,11 +355,12 @@ impl Allowlist {
                 table.changed();
             }
             table.rotations.remove(&key);
-            table.removed.retain(|removed| *removed != key);
+            table.removed.retain(|&(_, removed)| removed != key);
             if table.removed.len() >= table.capacity.max(1) {
                 table.removed.remove(0);
             }
-            table.removed.push(key);
+            let number = REMOVALS.fetch_add(1, Ordering::SeqCst) + 1;
+            table.removed.push((number, key));
             if close_live {
                 let mut live = table.sessions.take_of(&key);
                 live.extend(table.dialed.take_of(&key));

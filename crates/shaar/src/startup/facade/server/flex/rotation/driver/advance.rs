@@ -11,6 +11,7 @@ use super::super::run::{RotationId, Status, target_label};
 use super::{GroupFailure, Rotator, RotatorError, TargetFailure, TargetRequest, TargetServer};
 use crate::identity::PeerKey;
 use crate::native_discovery::runtime::owner::PUBLISH_BOUND;
+use crate::network::Allowlist;
 
 /// The longest wait for the host's Server of one group.
 pub(super) const TARGET_BOUND: Duration = Duration::from_secs(60);
@@ -61,6 +62,8 @@ impl Rotator {
     /// cancel-safe: NO — the offers may be recorded; repeat the call.
     pub async fn advance(&self, id: [u8; 16]) -> Result<(), RotatorError> {
         let _claim = self.board.claim(id).ok_or(RotatorError::Busy)?;
+        // Read before the journal: what the program removes from here on stays out.
+        let since = Allowlist::removal_mark();
         let journal = self.handle.snapshot().await?;
         let outline = journal.outline(id).ok_or(RotatorError::UnknownRotation)?;
         let now = (self.board.clock)();
@@ -113,7 +116,10 @@ impl Rotator {
             .map(|&(contact, _)| contact)
             .collect();
         taken.insert(outline.source);
-        let served = join_all(wanted.iter().map(|wanted| self.serve(id, wanted, &taken))).await;
+        let serving = wanted
+            .iter()
+            .map(|wanted| self.serve(id, wanted, &taken, since));
+        let served = join_all(serving).await;
 
         let mut targets: Vec<Option<PeerKey>> =
             outline.groups.iter().map(|group| group.target).collect();
@@ -151,6 +157,7 @@ impl Rotator {
         id: RotationId,
         wanted: &Wanted,
         taken: &HashSet<PeerKey>,
+        since: u64,
     ) -> Result<TargetServer, GroupFailure> {
         let request = TargetRequest {
             label: target_label(&id, wanted.group),
@@ -171,10 +178,9 @@ impl Rotator {
             return Err(GroupFailure::WrongKey);
         }
         for &contact in &wanted.admit {
-            // The statuses were read before this: a key removed since must stay out.
             let admitted = server
                 .control
-                .allow_unremoved_key(contact)
+                .allow_key_unless_removed(contact, since)
                 .map_err(GroupFailure::Access)?;
             // Admitting a key that the program refused does not reopen it.
             if !admitted || !table.contains(&contact) {

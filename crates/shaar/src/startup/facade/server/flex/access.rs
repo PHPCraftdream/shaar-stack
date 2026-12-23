@@ -100,13 +100,19 @@ impl ServerControl {
         self.cell.allowlist().allow(key).map_err(AccessError::from)
     }
 
-    /// [`Self::allow_key`] for the rotation driver, which admits from a record that it read
-    /// earlier: a key that [`Self::remove_key`] took out and no `allow_key` brought back
-    /// stays out, and is `false`.
-    pub(crate) fn allow_unremoved_key(&self, key: PeerKey) -> Result<bool, AccessError> {
+    /// [`Self::allow_key`] for the rotation driver, which admits from a journal that it read
+    /// at the removal mark `since`: a key that [`Self::remove_key`] took out after that stays
+    /// out, and is `false`.
+    pub(crate) fn allow_key_unless_removed(
+        &self,
+        key: PeerKey,
+        since: u64,
+    ) -> Result<bool, AccessError> {
         self.open_table()?;
         let table = self.cell.allowlist();
-        table.allow_unless_removed(key).map_err(AccessError::from)
+        table
+            .allow_unless_removed(key, since)
+            .map_err(AccessError::from)
     }
 
     /// Removes `key` from the live table (Active or Refused), idempotently:
@@ -122,10 +128,11 @@ impl ServerControl {
     /// `CloseLive` ends the transport: a handler that is still running sees its
     /// streams fail, but code of the application that touches no stream is not
     /// interrupted. A later [`Self::allow_key`] admits the key again, also for
-    /// a handshake that began before the removal. A key rotation never brings a
-    /// removed key back by itself: its group fails with `GroupFailure::Refused`
-    /// until the program allows the key or cancels the contact (a table keeps
-    /// the latest removed keys, as many as it holds keys). A relay-less Server drops the
+    /// a handshake that began before the removal. A rotation advance that runs
+    /// while the key is removed from a running target does not bring it back:
+    /// its group fails with `GroupFailure::Refused`. A later advance, or a new
+    /// Server built from the start list, admits it again while the journal still
+    /// offers it: to keep a contact out of a rotation, cancel or cut it there. A relay-less Server drops the
     /// key's punch worker, and with it a running trial, shortly after the call.
     /// A session kept with `KeepLive` goes on over Yggdrasil too: the key's
     /// payload binding stays until its last connection has closed, then goes
