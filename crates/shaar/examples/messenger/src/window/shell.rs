@@ -74,9 +74,10 @@ pub fn run() -> Result<(), &'static str> {
     let picker = DialogPicker {
         owner: window.hwnd(),
     };
-    let runtime =
-        RuntimeThread::spawn(move |stop| serve(picker, proxy, gate, &shared, asked, delivered, stop))
-            .map_err(|_| "the runtime thread could not be started")?;
+    let runtime = RuntimeThread::spawn(move |stop| {
+        serve(picker, proxy, gate, &shared, asked, delivered, stop)
+    })
+    .map_err(|_| "the runtime thread could not be started")?;
     let pictured = Arc::clone(&opened);
 
     // Outlives the web view.

@@ -341,7 +341,14 @@ fn a_device_or_a_pipe_is_refused_before_it_is_opened() {
         let mut file = picked(Ok(Some(PathBuf::from(name)))).expect("not a cancel");
         assert!(file.read(&mut [0]).is_err(), "{name}");
     }
-    for name in [r"C:\a.png", r"\\?\C:\a.png", r"\\host\share\a.png", "a.png"] {
+    let guid = r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\a.png";
+    for name in [
+        r"C:\a.png",
+        r"\\?\C:\a.png",
+        guid,
+        r"\\host\share\a.png",
+        "a.png",
+    ] {
         assert!(
             !super::names_a_device(Path::new(name)).expect(name),
             "{name}"

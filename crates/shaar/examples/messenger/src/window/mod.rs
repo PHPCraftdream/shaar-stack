@@ -137,7 +137,9 @@ fn names_a_device(path: &Path) -> io::Result<bool> {
         return Ok(false);
     };
     Ok(match prefix.kind() {
-        Prefix::DeviceNS(_) | Prefix::Verbatim(_) => true,
+        Prefix::DeviceNS(_) => true,
+        // A volume by its GUID is an ordinary disk; `\\?\pipe` and the like are not.
+        Prefix::Verbatim(name) => !name.to_string_lossy().starts_with("Volume{"),
         Prefix::UNC(_, share) | Prefix::VerbatimUNC(_, share) => {
             share.eq_ignore_ascii_case("pipe") || share.eq_ignore_ascii_case("mailslot")
         }
