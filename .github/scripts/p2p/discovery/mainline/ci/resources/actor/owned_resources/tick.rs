@@ -484,24 +484,13 @@ impl Actor {
             if let Some(owner) = self.owned_resources.as_mut() {
                 owner.response_operations.remove(&operation);
                 if let Some(waiters) = owner.completions.remove(&target) {
-                    for waiter in waiters {
-                        let now = tokio::time::Instant::now();
-                        let result = if now < waiter.deadline
-                            && self
-                                .socket
-                                .owned_deadline(operation)
-                                .is_none_or(|deadline| now < deadline)
-                        {
-                            Ok(OwnedQueryCompletion {
-                                items: Arc::clone(&items),
-                                network_completed,
-                                result_lease: Some(Arc::clone(&waiter.lease)),
-                            })
-                        } else {
-                            Err(ResourceError::DeadlineExceeded)
-                        };
-                        let _ = waiter.sender.send(result);
-                    }
+                    super::maintenance::deliver_completion(
+                        waiters,
+                        self.socket.owned_deadline(operation),
+                        &items,
+                        network_completed,
+                        false,
+                    );
                 }
                 // The walk finished: retire the per-walk trace metadata unconditionally,
                 // whether or not a shared PUT keeps the operation live. The operation
@@ -545,6 +534,7 @@ impl Actor {
                 return;
             }
         }
+        self.hand_over_owned_walks_at(tokio::time::Instant::now());
         let now = tokio::time::Instant::now();
         let mut retry_deadline = false;
         let mut retry_errors: Vec<(Id, PutError)> = Vec::new();

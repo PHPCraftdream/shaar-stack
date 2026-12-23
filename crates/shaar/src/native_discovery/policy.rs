@@ -519,7 +519,7 @@ impl PolicyOwner {
     pub(super) fn authorized_peer_count(&self) -> usize {
         self.peers.len()
     }
-    #[cfg(test)]
+    /// Drops the cache lease of `key`; its replay watermark and conflict flag stay.
     pub(super) fn expire_cache(&mut self, key: EndpointId) {
         if let Some(peer) = self.peers.get_mut(&key) {
             peer.cache_deadline = None;

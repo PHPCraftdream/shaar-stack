@@ -6,8 +6,8 @@
 //! not use up the round budget; the same nodes are asked again, at most
 //! `MAX_SILENT_REPEATS` times per walk. After that a silent round is an ordinary round.
 //! Publication walks, maintenance and a walk that holds an item are not repeated, nor is a
-//! round whose repeat leaves no time for the remaining rounds before the deadline (the items
-//! of an expired operation are lost). A walk sends at most (6 rounds + 2 repeats) x 16 = 128
+//! round whose repeat leaves no time for the remaining rounds before the deadline: a walk
+//! that finds nothing is to end as completed (a miss), not as expired. A walk sends at most (6 rounds + 2 repeats) x 16 = 128
 //! GET requests.
 
 use std::net::SocketAddrV4;

@@ -204,6 +204,9 @@ impl ResolverState {
         // verification or scheduling delay can never admit an age-expired
         // immediate result or shift the cache deadline.
         let query = CompletedQuery::new(QuerySource::Network, policy_clock(sample), records);
+        let partial = completion
+            .as_ref()
+            .is_some_and(OwnedQueryCompletion::is_partial);
         // Preparation is transactional: neither the decode above nor the
         // policy preparation mutates winner or cache-deadline state.
         let prepared = self
@@ -252,6 +255,11 @@ impl ResolverState {
                 return Err(ResolveError::Policy(RecordError::CacheExpired));
             }
         };
+        // A partial walk is no proof that its record is the newest: it raises the replay
+        // watermark but leaves nothing to answer later lookups from.
+        if partial {
+            self.policy.expire_cache(key);
+        }
         Ok(ResolvedAddresses {
             addresses,
             _completion: completion,
@@ -373,7 +381,10 @@ async fn reflexive_probe(
         _ = &mut *stop => return None,
         _ = tokio::time::sleep_until(bound) => Lookup::Bounded,
         done = handle.resolve_mutable(target) => match done {
-            Ok(completion) if completion.network_completed() => Lookup::Completed,
+            // A partial walk is not evidence that the lookup found no vote.
+            Ok(completion) if completion.network_completed() && !completion.is_partial() => {
+                Lookup::Completed
+            }
             Ok(_) => Lookup::Incomplete,
             Err(error) => Lookup::Failed(error),
         },

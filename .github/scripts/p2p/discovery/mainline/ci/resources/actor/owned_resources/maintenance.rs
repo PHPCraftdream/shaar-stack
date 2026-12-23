@@ -4,7 +4,123 @@
 
 use super::*;
 
+/// A walk that holds a record hands it over this long before its deadline: at the deadline
+/// the caller has already given up and the resolver accepts nothing.
+const HANDOVER_MARGIN: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Answers every waiter of a finished walk; one past its own or the operation deadline gets
+/// `DeadlineExceeded`.
+pub(super) fn deliver_completion(
+    waiters: Vec<OwnedWaiter>,
+    operation_deadline: Option<tokio::time::Instant>,
+    items: &Arc<[crate::MutableItem]>,
+    network_completed: bool,
+    partial: bool,
+) {
+    for waiter in waiters {
+        let now = tokio::time::Instant::now();
+        let result =
+            if now < waiter.deadline && operation_deadline.is_none_or(|deadline| now < deadline) {
+                Ok(OwnedQueryCompletion {
+                    items: Arc::clone(items),
+                    network_completed,
+                    partial,
+                    result_lease: Some(Arc::clone(&waiter.lease)),
+                })
+            } else {
+                Err(ResourceError::DeadlineExceeded)
+            };
+        let _ = waiter.sender.send(result);
+    }
+}
+
 impl Actor {
+    /// The operation, hand-over instant and deadline of a record GET that holds a record. A
+    /// walk that a PUT shares (its sequence read), maintenance and failed walks have none.
+    fn owned_handover_at(
+        &self,
+        target: &Id,
+        query: &IterativeQuery,
+    ) -> Option<(OperationId, tokio::time::Instant, tokio::time::Instant)> {
+        let owner = self.owned_resources.as_ref()?;
+        let operation = *owner.operations.get(target)?;
+        let eligible = matches!(query.request.request_type, RequestTypeSpecific::GetValue(_))
+            && owner.maintenance != Some(operation)
+            && *target != *self.core.routing_table.id()
+            && !self.core.put_queries.contains_key(target)
+            && !owner.active_puts.contains_key(target)
+            && !owner.reseed_parks.contains_key(target)
+            && query.owner_error().is_none()
+            && query
+                .responses()
+                .iter()
+                .any(|response| matches!(response, crate::core::Response::Mutable(_)));
+        if !eligible {
+            return None;
+        }
+        let deadline = self.socket.owned_deadline(operation)?;
+        Some((operation, deadline.checked_sub(HANDOVER_MARGIN)?, deadline))
+    }
+
+    /// Ends the walks that are about to expire while they hold a record, and delivers what
+    /// they hold marked as partial. Runs after the finished walks of the tick were completed.
+    pub(super) fn hand_over_owned_walks_at(&mut self, now: tokio::time::Instant) {
+        let due: Vec<(Id, OperationId, tokio::time::Instant)> = self
+            .core
+            .iterative_queries
+            .iter()
+            .filter_map(|(target, query)| {
+                let (operation, at, deadline) = self.owned_handover_at(target, query)?;
+                (at <= now && now < deadline).then_some((*target, operation, deadline))
+            })
+            .collect();
+        for (target, operation, deadline) in due {
+            let Some(mut query) = self.core.iterative_queries.remove(&target) else {
+                continue;
+            };
+            // Releases the requests in flight while the walk is still open.
+            self.socket.request_cancel_owned_operation(operation);
+            if self.reseed_trace_on(operation) {
+                self.trace_owned_reseed(
+                    operation,
+                    ReseedDecision::Skipped("deadline"),
+                    ReseedReason::Deadline,
+                );
+            }
+            let items: Arc<[crate::MutableItem]> = query
+                .take_owned_responses()
+                .into_iter()
+                .filter_map(|response| match response {
+                    crate::core::Response::Mutable(item) => Some(item),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .into();
+            let network_completed = query.owned_network_completed();
+            self.socket.finish_owned_walk(
+                operation,
+                crate::resource::Status::Done,
+                network_completed,
+                items.len(),
+            );
+            self.socket.retire_owned_deadline(operation);
+            if let Some(address) = query.best_address() {
+                self.core.public_address = Some(address);
+            }
+            tracing::debug!(items = items.len(), "Owned GET handed over");
+            let Some(owner) = self.owned_resources.as_mut() else {
+                continue;
+            };
+            owner.operations.remove(&target);
+            owner.response_operations.remove(&operation);
+            owner.retire_reseed_trace(operation);
+            owner.retire_reseed_marker(operation);
+            if let Some(waiters) = owner.completions.remove(&target) {
+                deliver_completion(waiters, Some(deadline), &items, network_completed, true);
+            }
+        }
+    }
+
     pub(crate) fn owned_note_response(&mut self, transaction_id: u32) {
         let accepted = self.socket.owned_response_operation();
         let routing_error = self.core.routing_table.owner_error();
@@ -275,6 +391,9 @@ impl Actor {
                     .filter_map(|query| query.owned_next_round()),
             )
             .chain(owner.reseed_parks.values().map(|park| park.deadline))
+            .chain(self.core.iterative_queries.iter().filter_map(|(target, query)| {
+                self.owned_handover_at(target, query).map(|(_, at, _)| at)
+            }))
             .chain(
                 self.core
                     .put_queries

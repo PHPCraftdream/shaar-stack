@@ -145,6 +145,7 @@ impl RuntimeOwner {
                 }
             }
         };
+        let partial = matches!(&result, Ok(completion) if completion.is_partial());
         let mut dht_outcome = self.complete_dht(key, result, deadline).await;
         // The one end reading, at most once, taken only for the exact policy cache
         // miss and only here — after the receipt and its policy processing, before
@@ -177,8 +178,11 @@ impl RuntimeOwner {
             }
         }
         match (dht_outcome, reads) {
-            (Err(miss @ (RuntimeError::Resolve(_) | RuntimeError::Resource(_))), Some(reads))
-                if !reads.is_empty() =>
+            (Err(miss), Some(reads))
+                if !reads.is_empty()
+                    && (matches!(miss, RuntimeError::Resolve(_) | RuntimeError::Resource(_))
+                        // A refused partial walk ended early: the relays keep their time.
+                        || (partial && matches!(miss, RuntimeError::DeadlineExceeded))) =>
             {
                 self.await_relays(key, reads, miss, deadline).await
             }
@@ -210,10 +214,16 @@ impl RuntimeOwner {
         if tokio::time::Instant::now() >= deadline {
             return Err(RuntimeError::DeadlineExceeded);
         }
+        let partial = completion.is_partial();
         self.resolver
             .complete(key, completion, sample, deadline)
             .await
             .map_err(|error| match error {
+                ResolveError::Policy(RecordError::ClockFault) => RuntimeError::Resolve(error),
+                // A walk cut by its deadline that fails validation ends as the deadline does.
+                ResolveError::Policy(_) | ResolveError::Decode(_) if partial => {
+                    RuntimeError::DeadlineExceeded
+                }
                 ResolveError::DeadlineExceeded => RuntimeError::DeadlineExceeded,
                 other => RuntimeError::Resolve(other),
             })

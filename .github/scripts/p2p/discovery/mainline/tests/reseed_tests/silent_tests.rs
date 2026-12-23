@@ -2,17 +2,18 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #![forbid(unsafe_code)]
 
-//! Silent rounds of a record GET: a round with no reply is asked again, twice per walk, inside the deadline.
+//! Silent rounds of a record GET (asked again, twice per walk) and the hand-over of a walk
+//! that holds a record at its deadline.
 
 use std::net::SocketAddrV4;
 use std::time::Duration;
 
 use crate::actor::Actor;
 use crate::common::{
-    ErrorSpecific, Id, Message, MessageType, Node, PutImmutableRequestArguments,
+    ErrorSpecific, Id, Message, MessageType, MutableItem, Node, PutImmutableRequestArguments,
     PutRequestSpecific, ResponseSpecific,
 };
-use crate::resource::{FreshnessHint, RequestReply};
+use crate::resource::{FreshnessHint, RequestReply, ResourceError};
 
 use super::{
     actor, admit_mode, admit_plain, answer, captured_peer, captured_peers, empty_get_response,
@@ -314,4 +315,103 @@ async fn silent_round_after_an_item(hint: Option<FreshnessHint>) {
     assert_eq!(owner.owned_walk_operation(&walk), None);
     assert!(quiet(&other));
     assert_eq!(wait_completion(charged).await.items().len(), 1);
+}
+
+/// The bootstrap refers to `other`, with `found` beside the referral; `other` stays silent.
+/// Its request (900 ms at least) outlives the 800 ms walks of these cases.
+async fn ask_the_silent_node(
+    owner: &mut Actor,
+    walk: &Id,
+    bootstrap: &tokio::net::UdpSocket,
+    other: (&tokio::net::UdpSocket, SocketAddrV4),
+    found: Option<&MutableItem>,
+) {
+    let first = wait_request(bootstrap).await;
+    let next = node(0xA1, other.1);
+    let mut reply = match found {
+        Some(record) => record_get_response(first.transaction_id, record),
+        None => referral_get_response(first.transaction_id, &next),
+    };
+    if let MessageType::Response(ResponseSpecific::GetMutable(arguments)) = &mut reply.message_type
+    {
+        arguments.nodes = Some(vec![next].into_boxed_slice());
+    }
+    answer(bootstrap, owner, reply).await;
+    step(owner, walk).await;
+    wait_request(other.0).await;
+}
+
+async fn advance_and_step(owner: &mut Actor, walk: &Id, millis: u64) {
+    tokio::time::advance(Duration::from_millis(millis)).await;
+    step(owner, walk).await;
+}
+
+#[tokio::test]
+async fn a_walk_holding_a_record_hands_it_over_before_the_deadline() {
+    let _clock = super::super::owned_resources::reseed::paused_clock();
+    let (bootstrap, bootstrap_address) = captured_peer();
+    let (other, other_address) = captured_peer();
+    let mut owner = actor(bootstrap_address);
+    let record = item(b"held at the deadline");
+    let walk = item_target(&record);
+    let start = tokio::time::Instant::now();
+    let charged = admit_mode(&mut owner, walk, Duration::from_millis(800), false);
+    owner.socket.flush_owned().await;
+    let other = (&other, other_address);
+    ask_the_silent_node(&mut owner, &walk, &bootstrap, other, Some(&record)).await;
+    assert!(owner.owned_walk_active(&walk), "not handed over early");
+    let wake = owner.owned_next_deadline().expect("armed wake");
+    assert!(wake <= start + Duration::from_millis(550));
+    advance_and_step(&mut owner, &walk, 560).await;
+    assert_eq!(owner.owned_walk_operation(&walk), None);
+    let done = wait_completion(charged).await;
+    assert!(done.is_partial() && done.network_completed());
+    assert_eq!(done.items().len(), 1);
+}
+
+#[tokio::test]
+async fn a_walk_holding_nothing_at_the_deadline_expires() {
+    let _clock = super::super::owned_resources::reseed::paused_clock();
+    let (bootstrap, bootstrap_address) = captured_peer();
+    let (other, other_address) = captured_peer();
+    let mut owner = actor(bootstrap_address);
+    let walk = target(67);
+    let charged = admit_mode(&mut owner, walk, Duration::from_millis(800), false);
+    owner.socket.flush_owned().await;
+    let other = (&other, other_address);
+    ask_the_silent_node(&mut owner, &walk, &bootstrap, other, None).await;
+    advance_and_step(&mut owner, &walk, 560).await;
+    assert!(owner.owned_walk_active(&walk));
+    advance_and_step(&mut owner, &walk, 250).await;
+    assert_eq!(owner.owned_walk_operation(&walk), None);
+    let reply = charged.await.expect("waiter is answered");
+    assert!(matches!(reply, Err(ResourceError::DeadlineExceeded)));
+}
+
+/// The walk is also a PUT's sequence read: a waiter that shares it gets no partial result.
+#[tokio::test]
+async fn a_publication_walk_holding_a_record_is_not_handed_over() {
+    let _clock = super::super::owned_resources::reseed::paused_clock();
+    let (bootstrap, bootstrap_address) = captured_peer();
+    let (other, other_address) = captured_peer();
+    let mut owner = actor(bootstrap_address);
+    let record = item(b"held by a publisher");
+    let walk = item_target(&record);
+    let request = PutRequestSpecific::PutImmutable(PutImmutableRequestArguments {
+        target: walk,
+        v: vec![1, 2, 3].into_boxed_slice(),
+    });
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(800);
+    owner
+        .owned_put_until(request, None, deadline)
+        .expect("owned PUT admitted");
+    let charged = admit_mode(&mut owner, walk, Duration::from_millis(800), false);
+    owner.socket.flush_owned().await;
+    let other = (&other, other_address);
+    ask_the_silent_node(&mut owner, &walk, &bootstrap, other, Some(&record)).await;
+    advance_and_step(&mut owner, &walk, 560).await;
+    assert!(owner.owned_walk_active(&walk));
+    advance_and_step(&mut owner, &walk, 250).await;
+    let reply = charged.await.expect("waiter is answered");
+    assert!(matches!(reply, Err(ResourceError::DeadlineExceeded)));
 }
