@@ -523,3 +523,19 @@ async fn a_rebuilt_lane_reads_no_denial_that_an_earlier_one_left() {
     );
     assert!(!dial.denial().take());
 }
+
+#[tokio::test(start_paused = true)]
+async fn asking_whether_an_offer_could_go_out_takes_nothing() {
+    let book = TrialBook::default();
+    let (peer, other) = ([1; 32], [2; 32]);
+    let now = Instant::now();
+    assert!(book.could_offer(peer, now));
+    assert!(book.is_free(), "no slot is taken");
+    let offer = book.offer(peer, now).expect("the slot is free");
+    // One slot for the composition.
+    assert!(!book.could_offer(peer, now));
+    assert!(!book.could_offer(other, now));
+    offer.unanswered();
+    assert!(!book.could_offer(peer, now), "the retry gap");
+    assert!(book.could_offer(other, now));
+}

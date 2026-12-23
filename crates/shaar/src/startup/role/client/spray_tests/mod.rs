@@ -130,6 +130,8 @@ impl Ground for Fake {
 
     async fn open(&mut self) -> Option<((), SocketAddrV4)> {
         self.opened.fetch_add(1, Ordering::SeqCst);
+        // Held while the open runs, so the cases see it dropped.
+        let _running = Arc::clone(&self.opened);
         tokio::time::sleep(self.slow).await;
         self.endpoint.map(|endpoint| ((), endpoint))
     }

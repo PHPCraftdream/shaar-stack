@@ -267,20 +267,31 @@ impl<P: NativePort> Dialer for NativeDialer<P> {
                 events.record(super::super::RoleEvent::BirthdayPunch);
                 events.record_trace("punch-entry", None);
             }
-            let round = link.next_round(&mut self.punch_epoch, &self.scan_epoch);
-            let epoch = round.0;
-            let (punched, reason) = punch_round(
+            let turn = link.next_round(&mut self.punch_epoch, &self.scan_epoch);
+            let epoch = turn.0;
+            if self.spray.is_none() {
+                self.spray = link.lane_spray(peer);
+            }
+            let exchange = punch_round(
                 link,
                 self.endpoint.clone(),
                 slot.clone(),
                 peer,
-                round,
+                turn,
                 self.resources.punch_address(),
                 deadline,
                 refusals.as_ref(),
                 &self.denial,
-            )
-            .await;
+            );
+            // An easy side opens its trial socket while the round runs.
+            let ((punched, reason), early) = match self.spray.as_mut() {
+                Some(spray) => {
+                    spray
+                        .beside(*peer.as_bytes(), epoch, deadline, exchange)
+                        .await
+                }
+                None => (exchange.await, None),
+            };
             if let Some(session) = punched {
                 #[cfg(test)]
                 if let Some(events) = &self.events {
@@ -301,12 +312,9 @@ impl<P: NativePort> Dialer for NativeDialer<P> {
             // The honest rounds opened no path: offer the birthday trial (leaf BDAY-1b) when the
             // round got an Answer back (leaf BDAY-1c). Only the exchange runs here, bounded by the
             // deadline of the dial; the trial is its own task.
-            if self.spray.is_none() {
-                self.spray = link.lane_spray(peer);
-            }
             if let Some(spray) = self.spray.as_mut() {
                 offered = spray
-                    .attempt(link, *peer.as_bytes(), epoch, deadline, reason)
+                    .attempt_with(link, *peer.as_bytes(), epoch, deadline, reason, early)
                     .await;
             }
         }

@@ -102,6 +102,11 @@ impl LaneOffers {
         self.book.offer(peer, tokio::time::Instant::now())
     }
 
+    /// Whether [`Self::begin`] would go through now; nothing is taken.
+    pub(in crate::startup::role) fn could_begin(&self, peer: [u8; 32]) -> bool {
+        self.serves(peer) && self.book.could_offer(peer, tokio::time::Instant::now())
+    }
+
     /// Whether the Server serves and admits `peer` now.
     pub(in crate::startup::role) fn serves(&self, peer: [u8; 32]) -> bool {
         self.gate.is_open() && self.members.contains_bytes(&peer)

@@ -87,6 +87,15 @@ impl TrialBook {
         self.pairs.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Whether [`Self::offer`] would take the slot for `peer` now; nothing is taken or entered,
+    /// so a full book is not seen here.
+    pub(in crate::startup::role) fn could_offer(&self, peer: [u8; 32], now: Instant) -> bool {
+        let pairs = self.pairs();
+        let free = |pair: &Pair| !pair.offering && !pair.held(now) && pair.trial(now).is_none();
+        self.slot.available_permits() > 0
+            && pairs.iter().find(|pair| pair.peer == peer).is_none_or(free)
+    }
+
     /// Takes the composition's one slot for an Offer to `peer`, or says why none goes out.
     pub(in crate::startup::role) fn offer(
         &self,

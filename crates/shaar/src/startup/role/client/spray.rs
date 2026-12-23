@@ -8,7 +8,7 @@
 
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::time::Duration;
 
 use iroh_base::PublicKey;
@@ -143,6 +143,10 @@ pub(in crate::startup::role) const MAX_SILENT: u8 = 4;
 /// The line of an answered Offer whose trial does not start: the pair already had one, the
 /// lane has ended, or the Server paused or stopped admitting the key during the exchange.
 const NOT_STARTED: &str = "shaar: spray offer outcome=not-started";
+
+/// The spray socket opened beside a punch round: `None` when no open finished there,
+/// `Some(None)` when its endpoint could not be learned.
+pub(in crate::startup::role) type Early<P> = Option<Option<(P, SocketAddrV4)>>;
 
 /// What holds an Offer back.
 enum Bounds {
@@ -336,11 +340,83 @@ impl<G: Ground> SprayDial<G> {
         }
     }
 
-    /// Offers the trial over `link` and starts this side when it is answered. `reason` is why the
-    /// honest punch round that just failed ended: the Offer goes out only after `Probe`, the round
-    /// in which an Answer came back, so the control link carries both ways (leaf BDAY-1c); after
-    /// any other reason nothing is sent, nothing is waited for and nothing is booked. It also goes
-    /// out only when at least [`MIN_EXCHANGE`] is left to `deadline`: the Server starts its trial on
+    /// Runs the punch `round` and, when this device already knows it is the easy side, opens
+    /// the spray socket beside it, so that the Offer does not wait for the discovery after the
+    /// round. A round that made a session or ended without an Answer drops the socket, open or
+    /// opening, as does a cancellation; the discovery pings are then spent for nothing.
+    /// Nothing is booked here.
+    /// cancel-safe: NO — as `round`; the socket itself is released with this future.
+    pub(in crate::startup::role) async fn beside<T>(
+        &mut self,
+        peer: [u8; 32],
+        epoch: u32,
+        deadline: Instant,
+        round: impl Future<Output = (Option<T>, EndReason)>,
+    ) -> ((Option<T>, EndReason), Early<G::Port>) {
+        if !self.opens_early(peer, epoch, deadline) {
+            return (round.await, None);
+        }
+        let mut round = pin!(round);
+        let mut open = pin!(self.ground.open());
+        let mut early = None;
+        let ended = loop {
+            tokio::select! {
+                biased;
+                opened = &mut open, if early.is_none() => early = Some(opened),
+                ended = &mut round => break ended,
+            }
+        };
+        if ended.0.is_some() || ended.1 != EndReason::Probe {
+            return (ended, None);
+        }
+        // An open still running is waited for only while an Offer can still follow it.
+        if early.is_none() && deadline.saturating_duration_since(Instant::now()) >= MIN_EXCHANGE {
+            early = Some(open.await);
+        }
+        (ended, early)
+    }
+
+    /// Whether an easy side's Offer to `peer` could go out as things stand now.
+    fn opens_early(&self, peer: [u8; 32], epoch: u32, deadline: Instant) -> bool {
+        let now = Instant::now();
+        if self.ground.role() != Some(Role::Easy)
+            || deadline.saturating_duration_since(now) < MIN_EXCHANGE
+        {
+            return false;
+        }
+        match &self.bounds {
+            Bounds::Own {
+                cooldown, retry_at, ..
+            } => {
+                !retry_at.is_some_and(|at| now < at)
+                    && cooldown.check(peer, epoch, now) == Admit::Fresh
+            }
+            // Read only: a slot taken here could turn another lane's Offer away.
+            Bounds::Lane(lane) => lane.could_begin(peer),
+        }
+    }
+
+    /// [`Self::attempt_with`] with no socket opened beforehand, for the cases.
+    #[cfg(test)]
+    pub(in crate::startup::role) async fn attempt<L: PunchLink + Send>(
+        &mut self,
+        link: &mut L,
+        peer: [u8; 32],
+        epoch: u32,
+        deadline: Instant,
+        reason: EndReason,
+    ) -> bool {
+        self.attempt_with(link, peer, epoch, deadline, reason, None)
+            .await
+    }
+
+    /// Offers the trial over `link` and starts this side when it is answered. `early` is what
+    /// [`Self::beside`] opened for this round; an easy side without it opens its socket here.
+    /// `reason` is why the honest punch round that just failed ended: the Offer goes out only
+    /// after `Probe`, the round in which an Answer came back, so the control link carries both
+    /// ways (leaf BDAY-1c); after any other reason nothing is sent, nothing is waited for and
+    /// nothing is booked. It also goes out only when at least [`MIN_EXCHANGE`] is left to
+    /// `deadline`: the Server starts its trial on
     /// the first copy of the Offer, and the dial is cut at `deadline`, so an Offer sent into less
     /// would leave the Server spraying alone and the cooldown booked (leaf BDAY-5a); nothing is
     /// sent or booked then, and the next round tries again. `false` when no trial started: that
@@ -352,13 +428,14 @@ impl<G: Ground> SprayDial<G> {
     /// the [`MAX_SILENT`]th silent Offer in a row keeps it for ten minutes, so a silent peer costs
     /// the dial its window four times and then once in ten minutes, not at every dial (leaf
     /// BDAY-5c). One operator line says how a round that could have offered ended.
-    pub(in crate::startup::role) async fn attempt<L: PunchLink + Send>(
+    pub(in crate::startup::role) async fn attempt_with<L: PunchLink + Send>(
         &mut self,
         link: &mut L,
         peer: [u8; 32],
         epoch: u32,
         deadline: Instant,
         reason: EndReason,
+        early: Early<G::Port>,
     ) -> bool {
         if reason != EndReason::Probe {
             return false;
@@ -405,7 +482,11 @@ impl<G: Ground> SprayDial<G> {
             {
                 return false;
             }
-            let Some((socket, endpoint)) = self.ground.open().await else {
+            let opened = match early {
+                Some(opened) => opened,
+                None => self.ground.open().await,
+            };
+            let Some((socket, endpoint)) = opened else {
                 self.skip("endpoint", left);
                 return false;
             };
