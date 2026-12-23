@@ -207,7 +207,7 @@ mod tests {
             .unwrap_err();
         assert!(refused.contains("--print-secret"), "{refused}");
         let shown = export_address_key(&key, None, None, true).await.unwrap();
-        assert_eq!(shown, [text.clone()]);
+        assert_eq!(shown, std::slice::from_ref(&text));
         let taken = dir.join("taken.txt");
         std::fs::write(&taken, "keep").unwrap();
         let error = export_address_key(&key, None, Some(&taken), false)
