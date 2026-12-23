@@ -19,7 +19,7 @@ mod overlap_tests;
 const LIBRARY: &str = "n0_mainline";
 
 /// The library messages worth a line, with the label each one prints under.
-const MESSAGES: [(&str, &str); 12] = [
+const MESSAGES: [(&str, &str); 13] = [
     ("Owned GET finished", "get-finished"),
     ("Owned GET failed", "get-failed"),
     ("Owned GET dropped", "get-dropped"),
@@ -28,6 +28,7 @@ const MESSAGES: [(&str, &str); 12] = [
     ("PutQuery Done successfully", "put-done"),
     ("Put Query: failed", "put-failed"),
     ("Owned GET round", "get-round"),
+    ("Owned GET repeat", "get-repeat"),
     ("Owned GET deadline", "get-deadline"),
     ("Owned pace", "pace"),
     ("Owned pace outcome", "pace-outcome"),

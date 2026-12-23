@@ -112,7 +112,7 @@ impl IterativeQuery {
         self.owned_next_round = None;
         self.silent.repeats += 1;
         self.silent.mark = socket.owned_get_answers(operation);
-        debug!(round = ?self.owned_rounds, candidates = ?self.silent.asked.len(), room = ?socket.owned_rpc_room(operation), timeout_ms = ?socket.owned_request_timeout(&self.request).as_millis(), "Owned GET round");
+        debug!(round = ?self.owned_rounds, candidates = ?self.silent.asked.len(), room = ?socket.owned_rpc_room(operation), timeout_ms = ?socket.owned_request_timeout(&self.request).as_millis(), "Owned GET repeat");
         // These nodes stay in the visited set: they are asked again here and nowhere else.
         self.inflight_requests.clear();
         for &address in &self.silent.asked {
