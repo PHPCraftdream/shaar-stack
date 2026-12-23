@@ -5,7 +5,8 @@ Usage: python -I recipe_inputs.py ROOT --record TREE [--record TREE ...] SCRIPT 
 
 Runs SCRIPT as `__main__` under an audit hook and, only if it succeeds, writes into
 every TREE the digests of all files under ROOT it opened: the recipe itself, imported
-helpers, patch sources, locks and pinned manifests. `target/` and archives are not
+helpers, patch sources, locks and pinned manifests. The arguments (archive paths
+masked) are recorded too. `target/` and archives are not
 inputs (archive pins live in the recipe scripts). No list is maintained by hand.
 """
 from __future__ import annotations
@@ -25,7 +26,12 @@ def digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def stale_reason(root: Path, trees: tuple[str, ...]) -> str | None:
+def arguments(argv) -> list[str]:
+    """Recipe arguments as recorded: where the archives lie is not an input."""
+    return ["<archive>" if word.endswith(ARCHIVE_SUFFIXES) else word for word in argv]
+
+
+def stale_reason(root: Path, trees: tuple[str, ...], argv: list[str]) -> str | None:
     """None: nothing prepared yet. "": made from the current inputs. Else why not."""
     present = [tree for tree in trees if os.path.lexists(root / tree)]
     if not present:
@@ -37,6 +43,8 @@ def stale_reason(root: Path, trees: tuple[str, ...]) -> str | None:
         try:
             record = json.loads((root / tree / RECORD).read_text(encoding="utf-8"))
             inputs = dict(record["inputs"])
+            if record["argv"] != arguments(argv):
+                changed.add("recipe arguments")
         except (OSError, ValueError, KeyError, TypeError):
             inputs = {}
         if not inputs:
@@ -88,7 +96,7 @@ def main(argv: list[str]) -> None:
         if exit_.code not in (None, 0):
             raise
     inputs = {name: digest(Path(root, name)) for name in sorted(opened) if Path(root, name).is_file()}
-    text = json.dumps({"inputs": inputs}, indent=2) + "\n"
+    text = json.dumps({"argv": arguments(rest), "inputs": inputs}, indent=2) + "\n"
     for tree in trees:
         (tree / RECORD).write_text(text, encoding="utf-8")
 

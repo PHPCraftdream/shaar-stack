@@ -157,6 +157,11 @@ def recorded(recipe, argv):
     return [*argv[:2], tracer, str(ROOT), *records, *argv[2:]]
 
 
+def expected_argv(recipe):
+    """`command` without the interpreter, with natural archive names (needs no archives)."""
+    return command(recipe, {name: name for rec, _, name, _, _ in PINS if rec == recipe})[2:]
+
+
 def primary_checkout(root: Path) -> Path:
     """Primary checkout from `.git` (dir => root itself, file => gitdir -> commondir)."""
     git = root / ".git"
@@ -231,7 +236,7 @@ def main() -> int:
     digests = scan(directory, args.recursive)
     failed = False
     for recipe, trees in DESTINATIONS.items():
-        stale = recipe_inputs.stale_reason(ROOT, trees)
+        stale = recipe_inputs.stale_reason(ROOT, trees, expected_argv(recipe))
         if stale:
             failed = True
             print(f"{recipe}: stale tree {', '.join(trees)}: {stale}. "

@@ -1,7 +1,10 @@
 """Guards that run on every push: the lock pin, the licence graph and the local source trees."""
 
+import contextlib
 import importlib.util
+import io
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -9,6 +12,7 @@ import sys
 import tempfile
 import tomllib
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[3]
 SPEC = importlib.util.spec_from_file_location(
@@ -19,6 +23,12 @@ SOURCE = ROOT / ".github/actions/prepare-sources/recipe_inputs.py"
 INPUTS_SPEC = importlib.util.spec_from_file_location("recipe_inputs", SOURCE)
 INPUTS = importlib.util.module_from_spec(INPUTS_SPEC)
 INPUTS_SPEC.loader.exec_module(INPUTS)
+
+LOCAL_SOURCE = SOURCE.with_name("local_prepare.py")
+LOCAL_SPEC = importlib.util.spec_from_file_location("local_prepare", LOCAL_SOURCE)
+LOCAL = importlib.util.module_from_spec(LOCAL_SPEC)
+with patch.object(sys, "path", list(sys.path)), patch.object(sys, "dont_write_bytecode", True):
+    LOCAL_SPEC.loader.exec_module(LOCAL)
 
 TREES = ("target/one", "target/two")
 RECIPE = """import sys
@@ -52,9 +62,9 @@ class PrepareRecordTests(unittest.TestCase):
         return subprocess.run([sys.executable, "-I", str(SOURCE), str(self.root), *records,
                                "recipes/prepare.py", *arguments], cwd=self.root, capture_output=True, text=True)
 
-    def reason(self):
+    def reason(self, argv=("recipes/prepare.py", *TREES)):
         before = snapshot(self.root)
-        reason = INPUTS.stale_reason(self.root, TREES)
+        reason = INPUTS.stale_reason(self.root, TREES, list(argv))
         self.assertEqual(snapshot(self.root), before)
         return reason
 
@@ -63,6 +73,12 @@ class PrepareRecordTests(unittest.TestCase):
         result = self.prepare(*TREES)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.reason(), "")
+
+    def test_other_recipe_arguments_refuse(self):
+        self.assertEqual(self.prepare(*TREES, "--archive", "here/a.crate").returncode, 0)
+        argv = ["recipes/prepare.py", *TREES, "--archive", "elsewhere/a.crate"]
+        self.assertEqual(self.reason(argv), "")
+        self.assertEqual(self.reason([*argv, "--lock"]), "recipe inputs changed: recipe arguments")
 
     def test_a_changed_or_removed_input_refuses(self):
         self.assertEqual(self.prepare(*TREES).returncode, 0)
@@ -151,6 +167,33 @@ class LicenceGraphTests(unittest.TestCase):
                     for name in WINDOW_LIBRARIES & set(tables.get(kind, {})):
                         holders.add((name, scope, kind))
         self.assertEqual(holders, {(name, "cfg(windows)", "dependencies") for name in WINDOW_LIBRARIES})
+
+
+class LocalPrepareTests(unittest.TestCase):
+
+    def test_the_recipe_runs_under_the_recorder(self):
+        argv = LOCAL.recorded("relay", ["python", "-I", "recipe.py", "--flag"])
+        self.assertEqual(argv, ["python", "-I", str(SOURCE), str(LOCAL.ROOT), "--record", "target/p2p/relay",
+                                "--record", "target/p2p/swarm", "recipe.py", "--flag"])
+
+    def test_a_stale_tree_fails_the_run_and_stays(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            for name in (".git", "archives", "target/ygg"):
+                (root / name).mkdir(parents=True)
+            (root / "target/ygg/old.rs").write_text("old", encoding="utf-8")
+            before, output, cwd = snapshot(root), io.StringIO(), os.getcwd()
+            arguments = ["local_prepare.py", "--archives", str(root / "archives")]
+            try:
+                with patch.object(LOCAL, "ROOT", root), patch.object(sys, "argv", arguments), \
+                        patch.object(LOCAL.subprocess, "run") as run, contextlib.redirect_stdout(output):
+                    status = LOCAL.main()
+            finally:
+                os.chdir(cwd)
+            self.assertEqual(status, 1)
+            self.assertIn("ygg: stale tree target/ygg: unknown origin", output.getvalue())
+            run.assert_not_called()
+            self.assertEqual(snapshot(root), before)
 
 
 class OwnedDnsLockPinTests(unittest.TestCase):
