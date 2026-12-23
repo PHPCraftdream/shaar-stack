@@ -233,6 +233,8 @@ PROOFS = (
     (".github/probes/ygg/", "ygg"),
     (".github/probes/public-smoke/", "ci_policy"),
     (".github/probes/iroh-paths/carrier/", "carrier_frames"),
+    # The noq-proto cases the backend step installs into the prepared protocol archive.
+    (".github/probes/iroh-paths/gate/bridge/support/native_retention.rs", "backend"),
     (".github/probes/iroh-paths/gate/bridge/support/packet_identity.py", "carrier_frames"),
     (".github/scripts/p2p/carrier-wire-proof/", "carrier"),
     (".github/scripts/p2p/relay/", "relay"),

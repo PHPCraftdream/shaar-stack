@@ -7,6 +7,7 @@ use std::sync::atomic::Ordering;
 use tokio::time::Instant;
 
 use super::super::standby_tests::block::GateSnapshot;
+use super::totals::render_totals;
 use super::{AcceptLog, Checkpoint, LegTrace, PathRow, Side, elapsed_ms};
 
 pub(super) fn render_rows(rows: &[PathRow], out: &mut String) {
@@ -59,6 +60,10 @@ pub(super) fn render_checkpoint(checkpoint: &Checkpoint, out: &mut String) {
     render_reason(checkpoint.server_close.as_deref(), out);
     out.push_str(",\"initial_close_reason\":");
     render_reason(checkpoint.initial_close.as_deref(), out);
+    out.push_str(",\"client_totals\":");
+    render_totals(checkpoint.client_totals, out);
+    out.push_str(",\"server_totals\":");
+    render_totals(checkpoint.server_totals, out);
     out.push('}');
 }
 
