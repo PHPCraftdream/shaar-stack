@@ -123,8 +123,8 @@ pub(in crate::startup::role) const RETRY_GAP: Duration = Duration::from_secs(15)
 /// Offers in a row that nobody answered, after which the pause of ten minutes holds as before.
 pub(in crate::startup::role) const MAX_SILENT: u8 = 4;
 
-/// The line of an answered Offer whose trial does not start: the lane has ended, or the Server
-/// paused or stopped admitting the key during the exchange.
+/// The line of an answered Offer whose trial does not start: the pair already had one, the
+/// lane has ended, or the Server paused or stopped admitting the key during the exchange.
 const NOT_STARTED: &str = "shaar: spray offer outcome=not-started";
 
 /// What holds an Offer back.

@@ -110,13 +110,6 @@ impl Answering for Scripted {
         Some(PUBLIC_IP)
     }
 
-    fn superseded(&self, peer: [u8; 32]) -> Run {
-        match &self.pairs {
-            Some((pairs, _)) => Box::pin(pairs.superseded(peer)),
-            None => Box::pin(std::future::pending()),
-        }
-    }
-
     fn contest(&self, peer: [u8; 32], book: bool) -> Option<&'static str> {
         let (pairs, own) = self.pairs.as_ref()?;
         pairs.may_answer(*own, peer, book, Instant::now())

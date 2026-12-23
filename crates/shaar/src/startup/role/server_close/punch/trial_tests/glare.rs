@@ -124,6 +124,17 @@ async fn two_peers_that_offer_at_once_run_one_trial_that_reaches_the_offering_la
     offers_at_once(Role::Easy, false).await;
 }
 
+/// A lane's trial that counts how often it was built.
+fn counted() -> (Script, Arc<AtomicUsize>) {
+    let starts = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&starts);
+    let script: Script = Arc::new(move || {
+        count.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async {})
+    });
+    (script, starts)
+}
+
 /// The contact sends its own Offer to our responder, and then answers ours.
 struct OfferingAnswerer {
     responder: Spray<Scripted>,
@@ -157,7 +168,7 @@ async fn a_contact_that_offers_and_answers_gets_one_trial() {
     let book = TrialBook::default();
     let allowed = members(&[contact]);
     let gate = AdmissionGate::new();
-    let (lane_script, lane_ended) = endless();
+    let (lane_script, lane_starts) = counted();
     let mut dial = lane(&book, &allowed, &gate, LaneTrials::new(), lane_script);
     let (half, half_ended) = endless();
     let mut answers = Scripted::new(Role::Easy, half);
@@ -171,19 +182,20 @@ async fn a_contact_that_offers_and_answers_gets_one_trial() {
             inbound: mpsc::unbounded_channel().1,
         },
     };
-    assert!(attempt(&mut dial, &mut link, contact, 1).await);
-    until(|| half_ended.load(Ordering::SeqCst)).await;
+    assert!(!attempt(&mut dial, &mut link, contact, 1).await);
+    until(|| book.is_free()).await;
     assert_eq!(answers.starts(), 1, "the contact's Offer was answered");
+    assert_eq!(lane_starts.load(Ordering::SeqCst), 0, "no second trial");
     assert!(
-        !lane_ended.load(Ordering::SeqCst),
-        "one trial remains: our own"
+        !half_ended.load(Ordering::SeqCst),
+        "the answered half runs on"
     );
 }
 
-/// The lower key drops the higher one's Offer, never reads its Answer and then answers a later
-/// copy of that Offer.
+/// The known limit. The lower key drops the higher one's Offer, never reads its Answer and then
+/// answers a later copy of that Offer.
 #[tokio::test(start_paused = true)]
-async fn a_lost_answer_after_a_glare_still_leaves_one_trial() {
+async fn a_lost_answer_after_a_glare_gives_the_pair_no_second_trial_for_ten_minutes() {
     let (one, two) = (
         *public(&identity(1)).as_bytes(),
         *public(&identity(2)).as_bytes(),
@@ -199,7 +211,7 @@ async fn a_lost_answer_after_a_glare_still_leaves_one_trial() {
         LaneTrials::new(),
         script,
     );
-    let (script, high_lane_ended) = endless();
+    let (script, high_lane_starts) = counted();
     let mut high_dial = lane(
         &high_book,
         &members(&[low]),
@@ -210,10 +222,10 @@ async fn a_lost_answer_after_a_glare_still_leaves_one_trial() {
     // `lane` offers as the hard side, so the answering halves are easy.
     let (script, _) = endless();
     let mut low_answers = Scripted::new(Role::Easy, script);
-    low_answers.pairs = Some((low_book, low));
-    let (script, high_half_ended) = endless();
+    low_answers.pairs = Some((low_book.clone(), low));
+    let (script, _) = endless();
     let mut high_answers = Scripted::new(Role::Easy, script);
-    high_answers.pairs = Some((high_book, high));
+    high_answers.pairs = Some((high_book.clone(), high));
     let mut low_responder = Spray::new(low_answers.clone());
     let mut high_responder = Spray::new(high_answers.clone());
 
@@ -263,9 +275,15 @@ async fn a_lost_answer_after_a_glare_still_leaves_one_trial() {
     };
     let (low_began, high_began, ()) = tokio::join!(low_offer, high_offer, exchange);
     assert!(!low_began, "its Offer got no Answer");
-    assert!(high_began, "the answered Offer takes over");
-    until(|| high_half_ended.load(Ordering::SeqCst)).await;
-    assert!(!high_lane_ended.load(Ordering::SeqCst));
+    assert!(!high_began, "its half already had the pair's trial");
+    assert_eq!(high_lane_starts.load(Ordering::SeqCst), 0);
     let starts = (low_answers.starts(), high_answers.starts());
     assert_eq!(starts, (1, 1), "each side answered one Offer");
+    advance(MIN_INTERVAL - Duration::from_secs(5)).await;
+    for (book, peer) in [(&low_book, high), (&high_book, low)] {
+        let refused = book.offer(peer, Instant::now()).err();
+        assert_eq!(refused, Some("cooldown"));
+    }
+    advance(Duration::from_secs(5)).await;
+    assert!(low_book.offer(high, Instant::now()).is_ok());
 }
