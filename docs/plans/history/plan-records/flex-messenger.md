@@ -178,7 +178,7 @@ open) and its native clipboard needs `clipboard-win` and `error-code` (BSL-1.0, 
 the same two crates unconditionally; Slint's licences are not allowed; `tauri` 2 pulls five MPL-2.0 crates (`cssparser`,
 `cssparser-macros`, `dtoa-short`, `selectors`, `option-ext`).
 
-Proposed, and not built yet (the messenger package depends on neither crate): the system web view driven directly by `wry` 0.58.2 (2026-11-26) with `tao` 0.38.0 (2026-11-24), without a
+Proposed; the window is not built yet. The messenger package declares both crates for Windows only (2026-12-23): the system web view driven directly by `wry` 0.58.2 (2026-11-26) with `tao` 0.38.0 (2026-11-24), without a
 framework. An approximate walk of the crates.io dependency data for Windows x86_64 found 78 crates, every licence inside the
 allow list and every version older than 7 days; the exact locked graph, notices and advisories are proved by the first
 application leaf in CI. The same interface may serve Android through its system web view. NOT verified: presence of the
