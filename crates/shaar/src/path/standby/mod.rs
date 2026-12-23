@@ -192,6 +192,16 @@ where
         self.standby && (!self.on_demand || (self.native.link.is_none() && self.native_missing))
     }
 
+    /// Whether either side holds a link that its own test accepts.
+    pub(crate) fn holds(
+        &self,
+        native: impl FnOnce(&D::Link) -> bool,
+        fallback: impl FnOnce(&F::Link) -> bool,
+    ) -> bool {
+        self.native.link.as_deref().is_some_and(native)
+            || self.fallback.link.as_deref().is_some_and(fallback)
+    }
+
     /// Whether the fallback holds a link or a task of it runs, so that it may hold a session
     /// slot.
     pub(crate) fn standby_in_use(&self) -> bool {

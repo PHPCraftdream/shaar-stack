@@ -44,6 +44,10 @@ pub(super) struct World {
     pub(super) users: RefCell<Vec<watch::Receiver<()>>>,
     /// Set: opening a stream is never answered.
     pub(super) mute: Cell<bool>,
+    /// Set: every link counts as one that fell silent.
+    pub(super) silent: Cell<bool>,
+    /// Set: the dialer has been denied, until its owner closes it.
+    pub(super) key_denied: Cell<bool>,
 }
 
 impl World {
@@ -62,6 +66,8 @@ impl World {
             paths: watch::channel(None).0,
             users: RefCell::default(),
             mute: Cell::new(false),
+            silent: Cell::new(false),
+            key_denied: Cell::new(false),
         })
     }
 
@@ -123,6 +129,10 @@ impl LaneLink for FakeLink {
 
     fn is_denied(&self) -> bool {
         self.number <= self.world.denied.get()
+    }
+
+    fn fell_silent(&self) -> bool {
+        self.world.silent.get() || (!self.is_open() && !self.is_denied())
     }
 
     async fn ended(&self) {
@@ -193,7 +203,12 @@ impl Dialer for FakeDialer {
         }
     }
 
+    fn denied(&self) -> bool {
+        self.0.key_denied.get()
+    }
+
     async fn close(&mut self) -> Result<(), DialError> {
+        self.0.key_denied.set(false);
         self.0.closes.send_modify(|closes| *closes += 1);
         Ok(())
     }

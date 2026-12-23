@@ -27,10 +27,12 @@ use crate::startup::role::client::spray::{Real, SprayDial};
 use crate::startup::role::server_close::DeskLink;
 
 mod denial;
+mod held;
 mod lane;
 mod relay;
 mod trial;
 pub(in crate::startup) use denial::Denial;
+pub(in crate::startup::role) use held::{HELD_SESSIONS, Held, LaneLink, LaneStream, state_of};
 pub(crate) use lane::{LaneAddresses, LaneDial, PhaseRefusals, Refreshes};
 pub(in crate::startup::role) use relay::{negotiated, reserve_once};
 pub(in crate::startup) use trial::{LaneOffers, LaneTrials, TrialKit};

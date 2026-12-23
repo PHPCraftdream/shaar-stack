@@ -21,9 +21,7 @@ async fn the_path_watch_reports_none_once_the_lane_gives_its_owner_up() {
         assert_eq!(*paths.borrow_and_update(), None, "no owner yet");
         assert_eq!(open(&opens).await, Ok((1, PathKind::Native)));
         assert_eq!(*paths.borrow_and_update(), Some(StreamPath::Native));
-        script
-            .refusals
-            .send_replace(Some(NetworkError::AccessDenied));
+        script.refusals.send_replace(Some(NetworkError::Closed));
         let told = tokio::time::timeout(std::time::Duration::from_secs(5), paths.changed()).await;
         told.expect("told in time").expect("the lane lives");
         assert_eq!(*paths.borrow_and_update(), None);
@@ -556,6 +554,8 @@ async fn a_link_given_up_is_let_go_before_the_next_route_is_awaited() {
 async fn a_refusal_noted_while_an_open_is_pending_answers_it() {
     let (native, standby) = (World::new(Next::Link), World::new(Next::Link));
     let script = Rc::clone(&native);
+    // The standby's link is closed from the start, so no open link outlives the denial.
+    standby.close_link(1);
     with_standby_lane(&native, &standby, |opens| async move {
         assert_eq!(answered(&opens).await, Ok((1, PathKind::Native)));
         script.next.set(Next::Refuse(NetworkError::AccessDenied));
@@ -564,6 +564,48 @@ async fn a_refusal_noted_while_an_open_is_pending_answers_it() {
         assert_eq!(answered(&opens).await, Err(ForwardError::AccessDenied));
         // Noted by the attempt at the first backoff, answered as the open is given up.
         assert_grace(before.elapsed(), "refused");
+    })
+    .await;
+}
+
+/// Turns red if a denial of one path drops the owner that holds the other one's open link.
+#[tokio::test(start_paused = true)]
+async fn a_denial_beside_an_open_standby_link_keeps_the_owner() {
+    let (native, standby) = (World::new(Next::Link), World::new(Next::Link));
+    let (script, side) = (Rc::clone(&native), Rc::clone(&standby));
+    with_standby_lane(&native, &standby, |opens| async move {
+        assert_eq!(answered(&opens).await, Ok((1, PathKind::Native)));
+        script.next.set(Next::Refuse(NetworkError::AccessDenied));
+        script.lose_paths();
+        assert_eq!(answered(&opens).await, Ok((1, PathKind::Yggdrasil)));
+        // The native path is redialed and refused under the standby's stream.
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert!(script.dials() > 1, "the native path was refused again");
+        assert_eq!((script.closes(), side.closes()), (0, 0));
+        assert_eq!(answered(&opens).await, Ok((1, PathKind::Yggdrasil)));
+    })
+    .await;
+}
+
+/// Turns red if an open on a silent native link answers that link's error when the kept owner
+/// is already denied, instead of dialing with a new owner.
+#[tokio::test(start_paused = true)]
+async fn an_open_on_a_silent_link_of_a_denied_owner_is_made_again_with_a_new_one() {
+    let (native, standby) = (World::new(Next::Link), World::new(Next::Link));
+    let (script, side) = (Rc::clone(&native), Rc::clone(&standby));
+    with_standby_lane(&native, &standby, |opens| async move {
+        assert_eq!(answered(&opens).await, Ok((1, PathKind::Native)));
+        side.key_denied.set(true);
+        script.mute.set(true);
+        let falling = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            script.mute.set(false);
+            script.silent.set(true);
+            script.lose_paths();
+        };
+        let (answer, ()) = tokio::join!(answered(&opens), falling);
+        assert_eq!(answer, Ok((2, PathKind::Native)));
+        assert_eq!(side.closes(), 1, "the denied owner was closed");
     })
     .await;
 }
