@@ -566,7 +566,7 @@ async fn the_config_check_accepts_an_encrypted_key_unopened_and_refuses_a_damage
     std::fs::write(&allowed, "# nobody yet\n").unwrap();
     let path = dir.join("server.ktav");
     let config = format!(
-        "key_file:: {}\nallowlist_path:: {}\n",
+        "target: 127.0.0.1:8080\nkey_file:: {}\nallowlist_path:: {}\n",
         key.display(),
         allowed.display()
     );
