@@ -30,6 +30,7 @@ struct Control {
     endpoint: Endpoint,
     server: PeerKey,
     address: SocketAddr,
+    table: Allowlist,
 }
 
 impl Control {
@@ -55,10 +56,21 @@ impl Control {
                 .expect("the client endpoint binds"),
             server: server.address(),
             address,
+            table: server.control().cell.allowlist().clone(),
         }
     }
 
     async fn send(&self, request: &Request) -> Result<Answer, NetworkError> {
+        // A Server holds the slot of an answered connection until it sees it closed, and
+        // closes a contact that comes back sooner for capacity (the SDK's client asks
+        // again). Wait for the slot here.
+        timeout(WAIT, async {
+            while self.table.live_control_count() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the previous control connection is released in time");
         let exchange = raw_exchange(
             self.endpoint.raw_endpoint(),
             self.server,
@@ -448,13 +460,19 @@ async fn a_composed_server_rotates_a_contact_the_same_way() {
         .expect("offered");
     assert_eq!(contact.proof().await.new(), current.target);
     let accept = acceptance(&rot_identity(0x21), server_key, &current);
-    let (answer, ()) = tokio::join!(contact.send(&accept), async {
-        let (_, _, reply) = timeout(WAIT, runs.recv())
-            .await
-            .expect("the hook runs in time")
-            .expect("the hook runs");
+    // An answer that comes without the hook names why the hook did not run.
+    let answer = {
+        let sent = contact.send(&accept);
+        tokio::pin!(sent);
+        let (_, _, reply) = tokio::select! {
+            run = timeout(WAIT, runs.recv()) => {
+                run.expect("the hook runs in time").expect("the hook runs")
+            }
+            early = &mut sent => panic!("answered without the hook: {early:?}"),
+        };
         reply.send(true).expect("the hook waits");
-    });
+        sent.await
+    };
     assert_eq!(answer, Ok(Answer::Accepted));
     assert_data_refused(rot_identity(0x21), &server).await;
 
