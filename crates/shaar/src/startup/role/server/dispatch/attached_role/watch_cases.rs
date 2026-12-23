@@ -624,7 +624,7 @@ async fn an_open_that_outlives_the_paths_of_a_denied_owner_is_made_again_when_th
             tokio::time::sleep(Duration::from_secs(1)).await;
             script.mute.set(false);
             script.lose_paths();
-            // Past the loss grace: the owner has reported its denial by now.
+            // The owner reported its denial when the paths went; the link is still open.
             tokio::time::sleep(Duration::from_secs(5)).await;
             assert_eq!(script.dials(), 1, "the open link is not given up yet");
             script.dead.set(1);
