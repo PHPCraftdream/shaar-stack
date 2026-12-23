@@ -191,8 +191,9 @@ where
             // Cut for the punch: not a failure, it gets the whole deadline later.
             Err(_) if cuts => {
                 cut.push(address);
+                // The one cut of a link episode is spent by a public candidate only.
                 if let Some(flag) = punch_cut.as_deref_mut() {
-                    *flag = true;
+                    *flag |= !candidate_is_local(address);
                 }
             }
             // A timeout or a refusal: this candidate is done, the others go on.
