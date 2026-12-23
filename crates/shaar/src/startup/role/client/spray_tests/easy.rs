@@ -107,12 +107,17 @@ async fn a_second_epoch_inside_the_cooldown_opens_no_socket() {
 async fn an_easy_client_that_cannot_learn_its_endpoint_offers_nothing_and_books_nothing() {
     let (mut dial, mut started, opened) = easy_dial(None);
     let mut link = Link::new(Peer::Hard);
-    for _ in 0..2 {
+    // A second round of the same dial pings nothing; the next dial does.
+    for opens in [1, 1, 2] {
+        if opens == 2 {
+            dial.new_dial();
+        }
         assert!(
             !dial
                 .attempt(&mut link, PEER, 1, later(), EndReason::Probe)
                 .await
         );
+        assert_eq!(opened.load(Ordering::SeqCst), opens);
     }
     assert!(link.offers().is_empty());
     assert_eq!(
@@ -219,6 +224,19 @@ async fn an_unknown_role_is_learned_beside_the_round_and_the_offer_goes_at_its_e
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_unknown_role_holds_the_round_no_longer_than_one_lost_ping() {
+    let (mut ground, _started, opened) = slow_ground(None, Some(EASY));
+    ground.slow = Duration::from_secs(3);
+    let mut dial = SprayDial::new(ground);
+    let began = Instant::now();
+    dial.beside(PEER, 1, later(), punched(100, None, EndReason::Probe))
+        .await;
+    assert_eq!(began.elapsed(), Duration::from_millis(800));
+    settle().await;
+    assert_eq!(Arc::strong_count(&opened), 3, "the discovery goes on");
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_unknown_role_that_the_discovery_does_not_show_offers_nothing() {
     let (ground, _started, opened) = slow_ground(None, Some(EASY));
     let mut dial = SprayDial::new(ground);
@@ -277,14 +295,16 @@ async fn a_discovery_that_outlasts_the_dial_is_left_running_for_the_next_one() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_kept_socket_serves_a_later_dial_for_twenty_seconds_and_no_longer() {
-    for (age, opens) in [(19, 1), (21, 2)] {
+async fn a_kept_socket_serves_a_later_dial_only_while_it_outlasts_a_round() {
+    // Twenty seconds of life, five of them kept in reserve for the round.
+    for (age, opens) in [(14, 1), (16, 2)] {
         let (ground, _started, opened) = slow_ground(Some(Role::Easy), Some(EASY));
         let mut dial = SprayDial::new(ground);
         dial.beside(PEER, 1, later(), punched(600, None, EndReason::NoAnswer))
             .await;
         // The discovery ended at 450 ms of the round's 600.
         tokio::time::advance(Duration::from_secs(age)).await;
+        dial.new_dial();
         dial.beside(PEER, 2, later(), punched(600, None, EndReason::NoAnswer))
             .await;
         assert_eq!(opened.load(Ordering::SeqCst), opens, "{age} s");

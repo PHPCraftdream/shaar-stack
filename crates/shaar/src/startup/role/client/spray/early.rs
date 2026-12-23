@@ -17,6 +17,10 @@ use crate::startup::facade::WorkLane;
 /// How long a learned endpoint is used: the mapping of an idle socket does not last.
 const KEEP: Duration = Duration::from_secs(20);
 
+/// A socket that would expire within this is not carried into a new dial: its first round could
+/// outlast it.
+const ROUND_MARGIN: Duration = Duration::from_secs(5);
+
 /// A socket whose endpoint is known, and since when.
 struct Ready<P> {
     port: P,
@@ -63,6 +67,10 @@ impl<P: Send + 'static> Early<P> {
     /// A new dial begins: what is held counts as its discovery.
     pub(super) fn new_dial(&mut self) {
         self.settle();
+        let expiring = |ready: &Ready<P>| ready.since.elapsed() + ROUND_MARGIN > KEEP;
+        if self.ready.as_ref().is_some_and(expiring) {
+            self.ready = None;
+        }
         self.spent = self.holds();
     }
 

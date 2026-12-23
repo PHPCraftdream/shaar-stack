@@ -382,6 +382,9 @@ impl<P: NativePort> Dialer for NativeDialer<P> {
     /// cancel-safe: NO — handshakes may complete after cancellation; the
     /// abandoned link closes on drop and the candidate list stays consistent.
     async fn dial(&mut self, deadline: Instant) -> Result<Self::Link, DialError> {
+        if let Some(spray) = &mut self.spray {
+            spray.new_dial();
+        }
         let session = self.search(deadline).await?;
         // With a link in hand the trial socket is not needed.
         if let Some(spray) = &mut self.spray {

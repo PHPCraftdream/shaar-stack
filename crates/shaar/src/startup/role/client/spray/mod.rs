@@ -29,6 +29,9 @@ use crate::startup::resources::SharedResources;
 use crate::startup::role::client::route_link::LaneOffers;
 
 mod early;
+
+/// How long a round that ended with a probe waits for a discovery whose role is unknown.
+const UNKNOWN_ROLE_WAIT: std::time::Duration = std::time::Duration::from_millis(700);
 use early::Early;
 
 /// The opening of a spray socket, as a future that runs on its own.
@@ -253,6 +256,11 @@ impl<G: Ground> SprayDial<G> {
         self.ground.role().or_else(|| self.early.hint())
     }
 
+    /// A dial begins: it gets at most one discovery, and what is kept counts as it.
+    pub(in crate::startup::role) fn new_dial(&mut self) {
+        self.early.new_dial();
+    }
+
     /// Drops the discovery and its socket, for a link in hand, a lost one or the close.
     pub(in crate::startup::role) fn discard_early(&mut self) {
         self.early.discard();
@@ -379,8 +387,9 @@ impl<G: Ground> SprayDial<G> {
         deadline: Instant,
         round: impl Future<Output = (Option<T>, EndReason)>,
     ) -> (Option<T>, EndReason) {
-        self.early.new_dial();
+        self.early.settle();
         if !self.early.holds()
+            && !self.early.spent()
             && let Some(right) = self.early_right(peer, epoch, deadline)
         {
             let opening = self.ground.open();
@@ -395,6 +404,11 @@ impl<G: Ground> SprayDial<G> {
             && let Some(until) = deadline.checked_sub(MIN_EXCHANGE)
             && until > Instant::now()
         {
+            // An unknown role holds the round only as long as one lost ping costs.
+            let until = match self.ground.role() {
+                Some(_) => until,
+                None => until.min(Instant::now() + UNKNOWN_ROLE_WAIT),
+            };
             self.early.wait(until).await;
         }
         ended
@@ -409,8 +423,7 @@ impl<G: Ground> SprayDial<G> {
         deadline: Instant,
     ) -> Option<Option<OwnedSemaphorePermit>> {
         let now = Instant::now();
-        if self.role() == Some(Role::Hard)
-            || deadline.saturating_duration_since(now) < MIN_EXCHANGE
+        if self.role() == Some(Role::Hard) || deadline.saturating_duration_since(now) < MIN_EXCHANGE
         {
             return None;
         }
@@ -502,6 +515,7 @@ impl<G: Ground> SprayDial<G> {
             if !self.early.holds() && !self.early.spent() {
                 let opening = self.ground.open();
                 self.early.start(opening, None);
+                self.early.spend();
             }
             if let Some(until) = deadline.checked_sub(MIN_EXCHANGE) {
                 self.early.wait(until).await;
