@@ -18,7 +18,7 @@ use tokio::time::timeout;
 
 use crate::identity::PeerKey;
 use crate::network::observe::{SinkContext, SinkHandle};
-use crate::network::{AdmissionSlots, Allowlist, Limits};
+use crate::network::{AdmissionSlots, Allowlist, Limits, NetworkError};
 use crate::path::{AdapterRegistryBuilder, PathKind};
 use crate::startup::role::RoleEvent;
 use crate::startup::role::RoleEventLog;
@@ -32,8 +32,7 @@ use crate::startup::role::server::serve::drive_loop;
 use super::tests::{
     AlwaysReadyAdapter, GateFlag, ScriptedAdapter, WAIT, client_endpoint, echo_target, exchange,
     fixture_parts, gated_pending_handshake, marked, pong_handler, probing_handshake,
-    refusal_receipt, shared_endpoint, standby_role_config, stop_echo_target, transit_listener,
-    yielding_handshake,
+    shared_endpoint, standby_role_config, stop_echo_target, transit_listener, yielding_handshake,
 };
 use super::{returned_adapters, spawn_acceptors};
 
@@ -435,10 +434,13 @@ async fn bounded_refusal_lines() {
         });
         let mut run = std::pin::pin!(context.clone().wrap_scope(role.run(&mut shutdown)));
         let traffic = async {
-            // A denial may already end the dial; either way the loop handled it.
-            if let Ok(session) = client.connect(server_key, address).await {
-                let _ = refusal_receipt(&session).await;
-            }
+            // The key is allowlisted, so a typed denial is the closed gate's: the attempt
+            // reached the loop. It may end the dial itself or the session after it.
+            let denial = match client.connect(server_key, address).await {
+                Ok(session) => session.closed().await,
+                Err(error) => error,
+            };
+            assert_eq!(denial, NetworkError::AccessDenied);
             let refused = |event: &RoleEvent| matches!(event, RoleEvent::OverlayRefused(_));
             loop {
                 let seen = events.snapshot();

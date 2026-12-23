@@ -1,4 +1,7 @@
+use std::sync::Mutex;
+
 use super::*;
+use crate::network::{Allowlist, Endpoint, Limits, NetworkError};
 
 #[tokio::test]
 async fn a_fixed_target_echoes_the_exact_bytes() {
@@ -159,4 +162,57 @@ async fn a_handler_replacement_still_serves_admitted_clients() {
         .await
         .expect("server shuts down in time")
         .unwrap();
+}
+
+/// Turns red if the direct accept loop (`facade/server/mod.rs`) prints refusals outside
+/// its bound of 8 lines per 10 s, or loses the count of the suppressed ones at close.
+#[tokio::test]
+async fn the_direct_loop_bounds_the_lines_of_refused_dials() {
+    const DIALS: u64 = 20;
+    let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink = Arc::clone(&lines);
+    let server = server_builder()
+        .handler(pong_handler(Arc::new(AtomicUsize::new(0))))
+        .log_sink(move |line: &str| sink.lock().unwrap().push(line.to_owned()))
+        .build()
+        .unwrap();
+    let server = timeout(WAIT, server.start()).await.unwrap().unwrap();
+    let address = server.local_addr().unwrap();
+    // Client seed 3 is not allowlisted. 32 slots hold every dial even before any drains.
+    let outsider = Endpoint::bind(
+        &identity(3),
+        loopback(),
+        Allowlist::new(&[server.address()]).unwrap(),
+        Limits::new(32).unwrap(),
+    )
+    .await
+    .unwrap();
+    let started = tokio::time::Instant::now();
+    for _ in 0..DIALS {
+        // A typed denial proves the loop's side answered this attempt.
+        let denial = timeout(WAIT, async {
+            match outsider.connect(server.address(), address).await {
+                Ok(session) => session.closed().await,
+                Err(error) => error,
+            }
+        })
+        .await
+        .expect("the dial is answered");
+        assert_eq!(denial, NetworkError::AccessDenied);
+    }
+    timeout(WAIT, server.shutdown()).await.unwrap().unwrap();
+    let windows = 1 + started.elapsed().as_secs() / 10;
+    outsider.close().await;
+    let lines = lines.lock().unwrap().clone();
+    let printed = lines
+        .iter()
+        .filter(|line| *line == "shaar: rejected/failed session: peer is not allowed")
+        .count() as u64;
+    let suppressed: u64 = lines
+        .iter()
+        .filter_map(|line| line.strip_prefix("shaar: refused-session lines suppressed="))
+        .map(|count| count.parse::<u64>().unwrap())
+        .sum();
+    assert!((1..=8 * windows).contains(&printed), "{lines:?}");
+    assert_eq!(printed + suppressed, DIALS, "{lines:?}");
 }
