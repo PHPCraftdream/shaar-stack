@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use iroh_base::{EndpointId, PublicKey};
 use shaar_p2p::{RelayAddr, RelayLease};
-use tokio::time::{Instant, timeout_at};
+use tokio::time::Instant;
 
 use crate::native_discovery::runtime::owner::ResolvedAddresses;
 use crate::network::observe::{
@@ -25,13 +25,15 @@ use crate::network::observe::{
 };
 use crate::network::signaling::punch::ScanEpoch;
 use crate::network::signaling::{RelayOperations, punch, spray};
-use crate::network::{Session, SignaledEndpoint};
+use crate::network::{NetworkError, Session, SignaledEndpoint};
 use crate::path::{DialError, Dialer};
 use crate::startup::resources::{HeldLookup, SharedResources};
 use crate::startup::role::server_close::DeskLink;
 
 use super::client::candidates::{candidate_is_local, dial_candidate_list, without_failed};
-use super::client::route_link::{DialLink, negotiation_target, punch_round, woken};
+use super::client::route_link::{
+    Denial, DialLink, negotiated, negotiation_target, punch_round, reserve_once, woken,
+};
 pub(crate) use super::client::route_link::{
     ErasedClientOwner, LaneAddresses, LaneDial, LaneYgg, MissingYggDialer, NativePort, RouteLink,
     YggDialer,
@@ -44,6 +46,9 @@ mod dial_order_tests;
 #[cfg(test)]
 #[path = "client/spray_tests/birthday_handover_tests.rs"]
 mod birthday_handover_tests;
+#[cfg(test)]
+#[path = "client/route_link/denial_tests.rs"]
+mod denial_tests;
 #[cfg(test)]
 #[path = "../tests/lease_tests.rs"]
 mod lease_tests;
@@ -115,6 +120,8 @@ pub(crate) struct NativeDialer<P: NativePort = Arc<SignaledEndpoint>> {
     hint_count: usize,
     /// Set only for the attached role.
     lane: Option<LaneDial>,
+    /// A denial that a candidate, punch, relay or resume dial or a link received.
+    denial: Denial,
     #[cfg(test)]
     events: Option<super::RoleEventLog>,
 }
@@ -217,6 +224,7 @@ impl<P: NativePort> NativeDialer<P> {
             note,
             hint_count: 0,
             lane: None,
+            denial: Denial::default(),
             #[cfg(test)]
             events,
         }
@@ -309,25 +317,6 @@ impl<P: NativePort> NativeDialer<P> {
         let _ = self.note.send(Some(observation));
         Ok(observation)
     }
-
-    /// Resolves the negotiation target and reserves the configured relay
-    /// exactly once per dialer lifetime over the retained ops handle. With
-    /// no configured relay there is no negotiation target (L0). The lease is
-    /// owned here and released in [`Dialer::close`]; the address itself comes
-    /// from the validated signaling settings, never from the lease
-    /// (`RelayLease::relay` consumes the lease).
-    async fn ensure_relay(&mut self, relay_addr: RelayAddr) -> Result<(), DialError> {
-        if self.lease.is_some() {
-            return Ok(());
-        }
-        let Some((_, ops)) = self.relay.as_ref() else {
-            return Err(DialError);
-        };
-        let ops = ops.clone();
-        let lease = ops.reserve(relay_addr).await.map_err(|_| DialError)?;
-        self.lease = Some(lease);
-        Ok(())
-    }
 }
 
 impl<P: NativePort> Dialer for NativeDialer<P> {
@@ -351,7 +340,7 @@ impl<P: NativePort> Dialer for NativeDialer<P> {
     /// cancel-safe: NO — handshakes may complete after cancellation; the
     /// abandoned link closes on drop and the candidate list stays consistent.
     async fn dial(&mut self, deadline: Instant) -> Result<Self::Link, DialError> {
-        if Instant::now() >= deadline || self.lane.as_ref().is_some_and(|lane| lane.denied) {
+        if Instant::now() >= deadline || self.denied() {
             return Err(DialError);
         }
         // A session that a birthday-trial hit made (leaf BDAY-2c-3) is the answer of this attempt:
@@ -417,6 +406,11 @@ impl<P: NativePort> Dialer for NativeDialer<P> {
                         .open(crate::network::HitDirection::Dial(self.peer), window)
                         .await;
                     report.finish(opened.as_ref().map(|_| ()).map_err(|token| *token));
+                    // The token of a handover that the peer denied.
+                    if opened.as_ref().err() == Some(&"access-denied") {
+                        self.denial.note(NetworkError::AccessDenied);
+                        return Err(DialError);
+                    }
                     if let Ok(session) = opened {
                         emit(client_route(
                             RoutePath::Native,
@@ -470,6 +464,7 @@ impl<P: NativePort> Dialer for NativeDialer<P> {
         let endpoint = self.endpoint.clone();
         let refusals = self.lane.as_ref().map(LaneDial::phase);
         let (told, shared) = (refusals.clone(), slot.clone());
+        let denial = self.denial.clone();
         let peer = self.peer;
         let listed = self.candidates.len();
         let local = self
@@ -497,10 +492,14 @@ impl<P: NativePort> Dialer for NativeDialer<P> {
                 let endpoint = endpoint.clone();
                 let refusals = told.clone();
                 let slot = shared.clone();
+                let denial = denial.clone();
                 async move {
                     let connected = endpoint.dial_native(&slot, peer, address).await;
-                    if let (Some(refusals), Err(error)) = (&refusals, &connected) {
-                        refusals.candidate(*error);
+                    if let Err(error) = &connected {
+                        denial.note(*error);
+                        if let Some(refusals) = &refusals {
+                            refusals.candidate(*error);
+                        }
                     }
                     connected
                 }
@@ -554,6 +553,7 @@ impl<P: NativePort> Dialer for NativeDialer<P> {
                 self.resources.punch_address(),
                 deadline,
                 refusals.as_ref(),
+                &self.denial,
             )
             .await;
             if let Some(session) = punched {
@@ -568,6 +568,10 @@ impl<P: NativePort> Dialer for NativeDialer<P> {
                     elapsed_ms(started),
                 ));
                 return Ok(session);
+            }
+            // A denied key is offered no trial and no relay.
+            if self.denial.is_set() {
+                return Err(DialError);
             }
             // The honest rounds opened no path: offer the birthday trial (leaf BDAY-1b) when the
             // round got an Answer back (leaf BDAY-1c). Only the exchange runs here, bounded by the
@@ -592,7 +596,7 @@ impl<P: NativePort> Dialer for NativeDialer<P> {
         let Some(relay) = negotiation_target(&self.relay) else {
             return Err(DialError);
         };
-        self.ensure_relay(relay).await?;
+        reserve_once(&self.relay, &mut self.lease, relay).await?;
         // A relay is set only beside an endpoint with a signaling carrier.
         let Some(endpoint) = self.endpoint.carrier() else {
             return Err(DialError);
@@ -608,28 +612,21 @@ impl<P: NativePort> Dialer for NativeDialer<P> {
             deadline,
             self.scan_epoch.clone(),
         );
-        match timeout_at(deadline, dial).await {
-            Ok(Ok(session)) => {
-                // A Custom negotiation connection is not yet a Native payload route.
-                match timeout_at(deadline, session.native_ready()).await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(_)) | Err(_) => return Err(DialError),
-                }
-
-                #[cfg(test)]
-                if let Some(events) = &self.events {
-                    events.capture_native(&session);
-                }
-                emit(client_route(
-                    RoutePath::Native,
-                    observation,
-                    elapsed_ms(started),
-                ));
-                Ok(session)
-            }
-            Ok(Err(_)) => Err(DialError),
-            Err(_) => Err(DialError),
+        let session = negotiated(dial, deadline, &self.denial).await?;
+        #[cfg(test)]
+        if let Some(events) = &self.events {
+            events.capture_native(&session);
         }
+        emit(client_route(
+            RoutePath::Native,
+            observation,
+            elapsed_ms(started),
+        ));
+        Ok(session)
+    }
+
+    fn denied(&self) -> bool {
+        self.denial.is_set() || self.lane.as_ref().is_some_and(|lane| lane.denied)
     }
 
     fn informed(&self) -> bool {
@@ -651,6 +648,9 @@ impl<P: NativePort> Dialer for NativeDialer<P> {
         // no longer name it (leaf RESUME-2).
         let kept = link.hit_resume();
         link.native_lost().await;
+        if link.is_denied() {
+            self.denial.note(NetworkError::AccessDenied);
+        }
         if let Some(lane) = &mut self.lane {
             lane.lost(link.is_denied());
         }

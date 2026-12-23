@@ -17,7 +17,7 @@ pub(super) const LIMIT: usize = 8;
 /// The bound of a wait that a close frame ends. A lost one leaves it to the idle timeout of
 /// a Yggdrasil session, about 30 s, so the bound is above it; a large transfer of a debug
 /// build has it too.
-const LONG: Duration = WAIT.saturating_mul(3);
+pub(super) const LONG: Duration = WAIT.saturating_mul(3);
 
 /// The seeds of this file alone: an Yggdrasil key is used once in the test process.
 pub(super) fn seed(tag: u8) -> [u8; 32] {

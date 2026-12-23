@@ -673,18 +673,18 @@ where
     }
 }
 
-/// What an open answers when its owner can give no route; `None` is a closed lane.
+/// The answer of an open whose owner has no route; `None` is a closed lane.
 fn owner_error(spent: StandbyError) -> Option<ForwardError> {
     match spent {
         StandbyError::Exhausted | StandbyError::Unavailable => Some(ForwardError::PathUnavailable),
+        StandbyError::Denied => Some(ForwardError::AccessDenied),
         StandbyError::Closed => None,
     }
 }
 
-/// Maps the native dial's typed failure to the tracked-open forwarding error:
-/// a denial stays a denial, a deadline a deadline, a full pool a
-/// stream-capacity refusal, and every other failure (a key mismatch included:
-/// the address does not lead to the expected peer) is unavailable.
+/// Maps the native dial's typed failure to the tracked-open forwarding error: a denial stays a
+/// denial, a deadline a deadline, a full pool a stream-capacity refusal, and every other failure
+/// (a key mismatch included: the address does not lead to the expected peer) is unavailable.
 fn forward_error(error: NetworkError) -> ForwardError {
     match error {
         NetworkError::AccessDenied => ForwardError::AccessDenied,

@@ -118,10 +118,7 @@ async fn disallowed_key_causes_zero_target_connections_and_allowed_key_succeeds(
         let server_bridge = server_role
             .ygg_bridge_for_tests()
             .expect("started server retains its Ygg bridge");
-        let (queued_before_denial, dropped_before_denial) = (
-            server_bridge.queued_datagrams(),
-            server_bridge.dropped_datagrams(),
-        );
+        let queued_before_denial = server_bridge.queued_datagrams();
         assert_eq!(queued_before_denial, 0, "no carrier traffic precedes denial");
 
         // Keep one server run waiter live across both client phases. Its actual
@@ -206,12 +203,6 @@ async fn disallowed_key_causes_zero_target_connections_and_allowed_key_succeeds(
             .await
             .expect("denied client's PUT is ACKed");
 
-            // Retain the denied client's lifetime sender observation before run;
-            // the same server's dropped-envelope counter below independently
-            // confirms the unauthorized carrier attempt reached its registry.
-            let denied_bridge = denied_role
-                .ygg_bridge_for_tests()
-                .expect("started denied client retains its bridge");
             {
                 let mut denied_shutdown = std::pin::pin!(async move {
                     let _ = denied_stop_rx.await;
@@ -250,8 +241,8 @@ async fn disallowed_key_causes_zero_target_connections_and_allowed_key_succeeds(
                 .await
                 .expect("denied role completes within budget");
                 assert!(
-                    matches!(denied_result, Err(StartupError::Exhausted)),
-                    "denial preserves truthful attempt exhaustion: {denied_result:?}"
+                    matches!(denied_result, Err(StartupError::AccessDenied)),
+                    "the denial ends the role: {denied_result:?}"
                 );
                 assert_eq!(echo.count(), 0, "denied key never reaches fixed target");
             }
@@ -269,12 +260,8 @@ async fn disallowed_key_causes_zero_target_connections_and_allowed_key_succeeds(
             .await
             .expect("denied joined shutdown completes");
             assert!(
-                matches!(denied_close, Err(StartupError::Exhausted)),
-                "denied joined shutdown returns the retained typed exhaustion error"
-            );
-            assert!(
-                denied_bridge.carrier_submitted_datagrams() > 0,
-                "denied client invoked carrier sends before terminal Exhausted"
+                matches!(denied_close, Err(StartupError::AccessDenied)),
+                "denied joined shutdown returns the retained typed denial"
             );
             assert!(
                 server_log
@@ -282,12 +269,6 @@ async fn disallowed_key_causes_zero_target_connections_and_allowed_key_succeeds(
                     .is_some(),
                 "server recorded real typed native AdmissionDenied: {:?}",
                 server_log.snapshot()
-            );
-            let dropped_after_denial = server_bridge.dropped_datagrams();
-            assert!(
-                dropped_after_denial > dropped_before_denial,
-                "unauthorized valid carrier envelopes were rejected by the same server registry: \
-                 before={dropped_before_denial} after={dropped_after_denial}"
             );
             assert_eq!(
                 server_bridge.queued_datagrams(),

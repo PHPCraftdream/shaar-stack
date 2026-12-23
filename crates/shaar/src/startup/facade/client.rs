@@ -368,6 +368,10 @@ async fn composed(
     };
     let secondary = role.shutdown().await.err();
     match (primary.take(), secondary) {
+        // A denial is the same error in both shapes.
+        (Some(crate::startup::StartupError::AccessDenied), _) => {
+            Err(SdkError::Network(NetworkError::AccessDenied))
+        }
         (Some(error), _) | (None, Some(error)) => Err(SdkError::Startup(error)),
         (None, None) => Ok(()),
     }

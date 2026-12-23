@@ -161,6 +161,8 @@ pub enum StartupError {
     InvalidPolicy,
     /// No usable path remained within the attempt budget.
     Exhausted,
+    /// The Server denied this key: nothing more is dialed.
+    AccessDenied,
     /// The pinned-relay destination reservation could not be established at
     /// startup. Names the stage only; never relay addresses or upstream text.
     RelayReserve,
@@ -213,6 +215,7 @@ impl fmt::Display for StartupError {
             Self::Listener => write!(f, "local listener bind failed"),
             Self::InvalidPolicy => write!(f, "path policy configuration rejected"),
             Self::Exhausted => write!(f, "no usable path remained within the attempt budget"),
+            Self::AccessDenied => write!(f, "the Server denied this key"),
             Self::RelayReserve => write!(f, "relay reservation failed at startup"),
             Self::AddressKey => write!(f, "address key file could not be loaded"),
             Self::BootstrapUnresolved => write!(

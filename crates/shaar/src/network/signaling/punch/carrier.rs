@@ -6,7 +6,15 @@
 //! data, and the candidates are probed over direct QUIC exactly as in the Yggdrasil exchange.
 //! The peer of every message is the authenticated link's peer, never a claim of the bytes.
 
-use std::{future::Future, net::IpAddr, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    net::IpAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use iroh_base::PublicKey;
 use libp2p_identity::PeerId;
@@ -212,13 +220,16 @@ pub(crate) async fn connect_via_punched(
     let punch_deadline = now + deadline.saturating_duration_since(now) / 2;
     let candidates = local_candidates(endpoint.local_addr(), reflexive);
     let dialer = Arc::clone(endpoint);
+    let denied = Arc::new(AtomicBool::new(false));
+    let noted = Arc::clone(&denied);
     let punched = client_attempt(
         link,
         move |address| {
             let endpoint = Arc::clone(&dialer);
             let scan_epoch = scan_epoch.clone();
+            let noted = Arc::clone(&noted);
             async move {
-                scan_then_connect(
+                let connected = scan_then_connect(
                     address,
                     peer.as_bytes(),
                     scan_epoch.ring(epoch),
@@ -228,7 +239,11 @@ pub(crate) async fn connect_via_punched(
                     },
                     |dial_address| endpoint.connect(peer, dial_address),
                 )
-                .await
+                .await;
+                if matches!(connected, Err(NetworkError::AccessDenied)) {
+                    noted.store(true, Ordering::Release);
+                }
+                connected
             }
         },
         candidates,
@@ -243,6 +258,8 @@ pub(crate) async fn connect_via_punched(
             PUNCHED_FOR_TESTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(session)
         }
+        // A denied key is not negotiated for again.
+        None if denied.load(Ordering::Acquire) => Err(NetworkError::AccessDenied),
         None => endpoint.connect_linked(peer).await,
     }
 }

@@ -69,6 +69,8 @@ pub(crate) enum StandbyError {
     Unavailable,
     /// The owner is closed.
     Closed,
+    /// The peer denied the key: nothing more is dialed.
+    Denied,
 }
 
 /// The connection that carries payload now, as an owned lease.

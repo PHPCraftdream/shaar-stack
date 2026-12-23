@@ -357,6 +357,36 @@ async fn a_denial_before_the_path_setup_is_the_answer_of_the_dial() {
     .expect("bounded denied finalization fixture");
 }
 
+/// The denial is observed before the readiness wait starts, so no timing decides the order.
+#[tokio::test(flavor = "current_thread")]
+async fn a_denial_before_native_readiness_is_the_answer_of_the_wait() {
+    tokio::time::timeout(Duration::from_secs(25), async {
+        let mut fixture = Fixture::start().await;
+        let (connection, inbound, admission) = fixture.handshake().await;
+        let address = fixture.server.local_addr();
+        let session = fixture
+            .client
+            .finish_connect(
+                connection,
+                admission,
+                fixture.server.id(),
+                IncomingAddr::Ip(address),
+            )
+            .await
+            .expect("the session is published");
+        inbound.deny();
+        let _ = session.closed().await;
+        assert!(matches!(
+            session.native_ready().await,
+            Err(NetworkError::AccessDenied)
+        ));
+        drop(session);
+        fixture.close().await;
+    })
+    .await
+    .expect("bounded denied readiness fixture");
+}
+
 /// cancel-safe: NO — the test explicitly drops an admitted public connect future.
 async fn early_handshake(cancel: bool) {
     tokio::time::timeout(Duration::from_secs(25), async {
