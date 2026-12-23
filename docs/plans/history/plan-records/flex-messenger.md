@@ -179,7 +179,7 @@ the same two crates unconditionally; Slint's licences are not allowed; `tauri` 2
 `cssparser-macros`, `dtoa-short`, `selectors`, `option-ext`).
 
 Proposed; the window is not built yet. The messenger package declares both crates for Windows only (2026-12-23): the system web view driven directly by `wry` 0.58.2 (2026-11-26) with `tao` 0.38.0 (2026-11-24), without a
-framework. An approximate walk of the crates.io dependency data for Windows x86_64 found 78 crates, every licence inside the
+framework. Locked on 2026-12-23: 0.58.2 of 2026-11-26 and 0.38.0 of 2026-11-24 add 93 packages, none yanked, the newest of 2026-12-16; `dom_query` is held at 0.30.0 and `field-offset` at 0.3.6 by the 7-day quarantine. The full list with dates is in the commit that changed the lock. An approximate walk of the crates.io dependency data for Windows x86_64 found 78 crates, every licence inside the
 allow list and every version older than 7 days; the exact locked graph, notices and advisories are proved by the first
 application leaf in CI. The same interface may serve Android through its system web view. NOT verified: presence of the
 WebView2 runtime on every Windows 10 machine, camera permission in the web view, Hebrew editing in practice.
