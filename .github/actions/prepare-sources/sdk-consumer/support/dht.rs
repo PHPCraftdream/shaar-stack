@@ -208,19 +208,24 @@ pub(crate) fn canonical(ip: IpAddr) -> IpAddr {
 /// `Err` — fail closed, no loopback seeding (the gate accepts loopback
 /// directly). Linux parses only the address immediately after an exact
 /// `inet`/`inet6` token per `ip -o addr show` line; Windows parses each
-/// nonempty whole line of expanded `Get-NetIPAddress` IPAddress values.
+/// nonempty whole line, one unicast address of the .NET `NetworkInterface`
+/// list. That reads IP Helper; the `Get-NetIPAddress` cmdlet goes through WMI
+/// and once took the whole scenario budget on a loaded runner.
 pub(crate) async fn owned_addresses(deadline: Instant) -> Result<HashSet<IpAddr>, String> {
     let mut owned = HashSet::new();
     let mut command = Command::new(if cfg!(windows) { "powershell" } else { "ip" });
     command.kill_on_drop(true);
     if cfg!(windows) {
-        // Cmdlet errors must fail the process: `ErrorActionPreference = 'Stop'`
-        // sends any Get-NetIPAddress/module failure to `exit 1`, which the
-        // status gate treats as failure; success = one address per line.
+        // Any failure must fail the process: `ErrorActionPreference = 'Stop'`
+        // sends it to `exit 1`, which the status gate treats as failure;
+        // success = one address per line.
         command.args([
             "-NoProfile",
             "-Command",
-            "$ErrorActionPreference = 'Stop'; try { Get-NetIPAddress | Select-Object -ExpandProperty IPAddress } catch { exit 1 }",
+            "$ErrorActionPreference = 'Stop'; try { \
+             [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() \
+             | ForEach-Object { $_.GetIPProperties().UnicastAddresses } \
+             | ForEach-Object { $_.Address.IPAddressToString } } catch { exit 1 }",
         ]);
     } else {
         command.args(["-o", "addr", "show"]);

@@ -1,4 +1,4 @@
-"""Guards that run on every push: the lock pin, the licence graph and the local source trees."""
+"""Guards that run on every push: lock pin, licence graph, local source trees, runner inventory."""
 
 import contextlib
 import importlib.util
@@ -194,6 +194,16 @@ class LocalPrepareTests(unittest.TestCase):
             self.assertIn("ygg: stale tree target/ygg: unknown origin", output.getvalue())
             run.assert_not_called()
             self.assertEqual(snapshot(root), before)
+
+
+class ConsumerInventoryTests(unittest.TestCase):
+
+    def test_the_windows_inventory_does_not_go_through_wmi(self):
+        source = read(".github/actions/prepare-sources/sdk-consumer/support/dht.rs")
+        code = "\n".join(line for line in source.splitlines() if not line.lstrip().startswith("//"))
+        self.assertIn("NetworkInterface]::GetAllNetworkInterfaces()", code)
+        for cmdlet in ("Get-Net", "Get-CimInstance", "Get-WmiObject"):
+            self.assertNotIn(cmdlet, code)
 
 
 class OwnedDnsLockPinTests(unittest.TestCase):
