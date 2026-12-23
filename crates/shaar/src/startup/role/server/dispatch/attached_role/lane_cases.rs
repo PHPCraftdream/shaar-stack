@@ -5,7 +5,7 @@
 
 use tokio::net::UdpSocket;
 
-use crate::network::{KeyAccess, NetworkError};
+use crate::network::KeyAccess;
 use crate::path::Dialer;
 use crate::startup::facade::{OpenedStream, RunningServer, SessionClose};
 use crate::startup::role::dialers::LaneYgg;
@@ -427,7 +427,6 @@ async fn a_lane_fallback_that_the_peer_denies_dials_no_more() {
                 denied.lost(&session).await;
             }
             assert!(denied.denied());
-            assert_eq!(*told.borrow(), Some(NetworkError::AccessDenied));
             drop(session);
         };
         driving(run_a.as_mut(), driving(run_b.as_mut(), case)).await;

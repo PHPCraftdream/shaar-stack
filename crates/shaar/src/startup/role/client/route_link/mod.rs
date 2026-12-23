@@ -509,7 +509,6 @@ impl Dialer for LaneYgg {
             // The peer's denial only: a key that this Server does not admit is refused here.
             Ok(Err(NetworkError::AccessDenied)) if dial.admits(PeerKey::from_iroh(self.peer)) => {
                 self.denied = true;
-                self.refusals.send_replace(Some(NetworkError::AccessDenied));
                 Err(DialError)
             }
             Ok(Err(_)) | Err(_) => Err(DialError),

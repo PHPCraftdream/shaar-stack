@@ -63,8 +63,8 @@ pub(crate) trait Dialer {
         std::future::pending::<()>().await;
     }
 
-    /// Whether the peer has denied this dialer's key, in a dial or on a link: a standby owner
-    /// then makes no further dial through any of its dialers.
+    /// Whether the peer has denied this dialer's key, in a dial or on a link: it dials no more,
+    /// and a standby owner that holds no link ends.
     fn denied(&self) -> bool {
         false
     }

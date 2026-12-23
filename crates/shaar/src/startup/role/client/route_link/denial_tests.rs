@@ -218,6 +218,8 @@ struct Side {
     answer: Result<(), NetworkError>,
     denial: Denial,
     dials: Arc<AtomicUsize>,
+    /// Loses the link that it holds.
+    lose: Arc<tokio::sync::Notify>,
 }
 
 impl Side {
@@ -226,6 +228,7 @@ impl Side {
             answer,
             denial: Denial::default(),
             dials: Arc::default(),
+            lose: Arc::default(),
         }
     }
 }
@@ -234,6 +237,9 @@ impl Dialer for Side {
     type Link = ();
 
     async fn dial(&mut self, _: Instant) -> Result<(), DialError> {
+        if self.denial.is_set() {
+            return Err(DialError);
+        }
         self.dials.fetch_add(1, Ordering::SeqCst);
         self.answer.map_err(|error| {
             self.denial.note(error);
@@ -246,7 +252,7 @@ impl Dialer for Side {
     }
 
     async fn lost(&mut self, _: &()) {
-        std::future::pending().await
+        self.lose.notified().await;
     }
 
     async fn close(&mut self) -> Result<(), DialError> {
@@ -289,5 +295,25 @@ async fn a_denial_of_the_fallback_ends_the_owner() {
         PolicyConfig::default(),
     )
     .expect("the default path policy is valid");
+    assert_eq!(owner.follow().await, Err(StandbyError::Denied));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_held_link_outlives_a_denial_of_the_other_side() {
+    let native = Side::new(Ok(()));
+    let fallback = Side::new(Err(NetworkError::AccessDenied));
+    let (lose, dials) = (Arc::clone(&native.lose), Arc::clone(&fallback.dials));
+    let mut owner = StandbyOwner::new(native, fallback, Mode::Standby, PolicyConfig::default())
+        .expect("the default path policy is valid");
+    assert_eq!(owner.follow().await, Ok(PathKind::Native));
+    // The clock is paused: it moves only once the owner has nothing left to do.
+    assert!(tokio::time::timeout(BOUND, owner.follow()).await.is_err());
+    assert_eq!(
+        dials.load(Ordering::SeqCst),
+        1,
+        "a denied dialer is not asked again"
+    );
+    assert!(owner.route().is_some());
+    lose.notify_one();
     assert_eq!(owner.follow().await, Err(StandbyError::Denied));
 }
