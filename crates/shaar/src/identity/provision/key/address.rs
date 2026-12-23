@@ -49,10 +49,15 @@ fn refuse_identity_key(key_file: &Path, identity_key_file: Option<&Path>) -> Res
         match store::load_blocking(identity) {
             Ok(seed) if *seed == *key => return Err(REFUSED.to_owned()),
             Ok(_) | Err(IdentityError::PasswordRequired) => {}
-            Err(IdentityError::Io(error)) if error.kind() == ErrorKind::NotFound => {}
+            // A relative configured path resolves against this command's directory, which may
+            // not be the Server's: not finding it there proves nothing.
+            Err(IdentityError::Io(error))
+                if error.kind() == ErrorKind::NotFound
+                    && (identity.is_absolute() || identity_key_file != Some(identity)) => {}
             Err(error) => {
                 return Err(format!(
-                    "cannot compare with the identity key file: {error}"
+                    "cannot compare with the identity key file {}: {error} (a relative path is resolved against the current directory)",
+                    identity.display()
                 ));
             }
         }
@@ -296,5 +301,10 @@ mod tests {
         export_address_key(&address, Some(&custom), None, true)
             .await
             .expect("a real address key beside an identity");
+        let missing = Path::new("no-such-directory/server.identity");
+        let error = export_address_key(&address, Some(missing), None, true)
+            .await
+            .unwrap_err();
+        assert!(error.contains("cannot compare"), "{error}");
     }
 }
