@@ -17,7 +17,7 @@ use wry::{NewWindowResponse, WebContext, WebView, WebViewBuilder, WebViewBuilder
 use zeroize::Zeroizing;
 
 use super::assets::{self, Reply};
-use super::guard::{self, SCHEME, START_URL};
+use super::guard::{self, Route, SCHEME, START_URL};
 use super::pump::{RuntimeThread, pump, shut_down};
 use super::unlock::{self, Gate, Parts, Reply as VaultReply};
 use super::{DialogPicker, SystemClock, state_folder, web_profile};
@@ -196,21 +196,18 @@ fn receive(
     // May hold the password: wiped on drop. No message here names it.
     let text = Zeroizing::new(request.into_body());
     let open = opened.get();
-    if text.starts_with(unlock::PREFIX) {
-        if !guard::accepts_vault_message(&source, &text) {
-            eprintln!("shaar-messenger: a message of the web view was refused");
-        } else if open.is_none() {
+    match (guard::route(&source, &text, open.is_some()), open) {
+        (Route::Gate, _) => {
             if ask.try_send(text).is_err() {
                 eprintln!("shaar-messenger: a request to open the store was dropped");
             }
-        } else if text.as_str() == unlock::STATUS {
-            // A reloaded page asks again. Refused only when the loop is gone.
+        }
+        (Route::Reopened, _) => {
+            // Refused only when the loop is gone.
             let _ = proxy.send_event(Signal::Vault(VaultReply::OPENED.script()));
         }
-        return;
-    }
-    match open {
-        Some((commands, _)) if guard::accepts_message(&source, &text) => {
+        (Route::Ignored, _) => {}
+        (Route::Command, Some((commands, _))) => {
             // A command holds no password: the runtime takes its own copy.
             if commands.submit(text.as_str().to_owned()).is_err() {
                 eprintln!("shaar-messenger: a command was dropped, the runtime takes no more");

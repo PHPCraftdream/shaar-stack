@@ -10,7 +10,9 @@ use tokio::sync::{mpsc, oneshot, watch};
 use zeroize::Zeroizing;
 
 use super::assets::{CONTENT_SECURITY_POLICY, HEADERS, respond};
-use super::guard::{MAX_VAULT_BYTES, START_URL, accepts_message, accepts_vault_message, is_page};
+use super::guard::{
+    MAX_VAULT_BYTES, Route, START_URL, accepts_message, accepts_vault_message, is_page, route,
+};
 use super::pump::{Ended, RuntimeThread, SHUTDOWN_BOUND, pump};
 use super::unlock::{
     self, Gate, MAX_DELAY, Parts, Problem, RESET_WORD, Reply as VaultReply, Screen, Step,
@@ -562,6 +564,66 @@ async fn a_wrong_password_is_answered_late_and_a_stop_ends_the_gate() {
     assert!(began.elapsed() >= Duration::from_secs(1));
     drop(stop);
     assert!(!waiting.await.expect("gate"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_during_the_delay_ends_the_gate_without_a_reply() {
+    let folder = protected();
+    let gate = folder.gate();
+    let (ask, mut asked) = mpsc::channel(1);
+    let (stop, mut stopped) = oneshot::channel();
+    let (replies, mut told) = mpsc::unbounded_channel();
+    let waiting = tokio::spawn(async move {
+        let send = move |reply| replies.send(reply).is_ok();
+        unlock::open(gate, &mut asked, &mut stopped, send)
+            .await
+            .is_some()
+    });
+    let began = tokio::time::Instant::now();
+    let wrong = Zeroizing::new("vault:unlock\nwrong".to_owned());
+    ask.send(wrong).await.expect("gate");
+    // Room again: the gate took the message and, on this one thread, now waits out the delay.
+    drop(ask.reserve().await.expect("gate"));
+    drop(stop);
+    assert!(!waiting.await.expect("gate"));
+    assert_eq!(told.recv().await, None);
+    assert!(began.elapsed() < Duration::from_secs(1));
+}
+
+#[test]
+fn a_password_is_not_answered_by_a_store_without_one() {
+    let folder = Folder::new();
+    // Another instance made it while this one still showed the creation or the password.
+    let step = folder.gate().handle("vault:create_open");
+    close(step.parts.expect("opened"));
+    for message in ["vault:create\nright", UNLOCK] {
+        let step = folder.gate().handle(message);
+        shows(&step, Screen::Stopped, Some(Problem::Unprotected));
+    }
+    // Asked again, it opens as what it is.
+    let step = folder.gate().handle(unlock::STATUS);
+    shows(&step, Screen::Opened, None);
+    close(step.parts.expect("opened"));
+}
+
+#[test]
+fn a_message_goes_to_the_gate_until_the_store_is_open_and_then_to_the_runtime() {
+    let elsewhere = "https://example.org/";
+    for (text, before, after) in [
+        (unlock::STATUS, Route::Gate, Route::Reopened),
+        (UNLOCK, Route::Gate, Route::Ignored),
+        (PAGE_READY, Route::Refused, Route::Command),
+        ("x", Route::Refused, Route::Refused),
+    ] {
+        assert_eq!(route(START_URL, text, false), before, "{before:?}");
+        assert_eq!(route(START_URL, text, true), after, "{after:?}");
+        for open in [false, true] {
+            assert_eq!(route(elsewhere, text, open), Route::Refused);
+        }
+    }
+    let long = format!("{:x<1$}", unlock::PREFIX, MAX_VAULT_BYTES + 1);
+    assert_eq!(route(START_URL, &long, false), Route::Refused);
+    assert_eq!(route(START_URL, &long, true), Route::Refused);
 }
 
 #[test]

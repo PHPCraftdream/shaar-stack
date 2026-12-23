@@ -12,6 +12,7 @@ const PROBLEM_KEYS = {
   'empty': 'vault.error.empty',
   'mismatch': 'vault.error.mismatch',
   'unconfirmed': 'vault.error.unconfirmed',
+  'unprotected': 'vault.error.unprotected',
   'in_use': 'vault.error.in_use',
   'damaged': 'vault.error.damaged',
   'newer': 'vault.error.newer',
@@ -32,6 +33,8 @@ export function createGate(root, onOpen) {
   let open = false;
   // The screen that starting over was asked from: 'unlock' or 'stopped'.
   let from = 'unlock';
+  // What that screen said of the data: 'damaged' or nothing.
+  let kept = '';
 
   function send(verb, argument) {
     const ipc = window.ipc;
@@ -49,7 +52,10 @@ export function createGate(root, onOpen) {
   }
 
   function show(next, code = '') {
-    if (next === 'reset' && view !== 'reset') from = view;
+    if (next === 'reset' && view !== 'reset') {
+      from = view;
+      kept = problem === 'damaged' ? problem : '';
+    }
     view = next;
     problem = code;
     draw();
@@ -138,12 +144,14 @@ export function createGate(root, onOpen) {
       else send('unlock', value);
     };
     onEnter(password.input, submit);
+    // For damaged data starting over is no matter of a forgotten password.
+    const reset = problem === 'damaged' ? t('vault.reset.title') : t('vault.unlock.forgot');
     return {
       title: t('vault.unlock.title'),
       children: [
         password.field,
         action('unlock', t('vault.unlock.action'), 'primary', submit),
-        action('forgot', t('vault.unlock.forgot'), 'ghost', () => show('reset')),
+        action('forgot', reset, 'ghost', () => show('reset')),
       ],
       input: password.input,
     };
@@ -161,7 +169,7 @@ export function createGate(root, onOpen) {
       children: [
         warningPanel(t('vault.reset.warning')),
         typed.field,
-        action('back', t('common.back'), 'secondary', () => show(from, from === 'stopped' ? 'damaged' : '')),
+        action('back', t('common.back'), 'secondary', () => show(from, kept)),
         action('reset', t('vault.reset.action'), 'danger', submit),
       ],
       input: typed.input,

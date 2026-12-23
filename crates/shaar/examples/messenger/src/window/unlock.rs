@@ -47,6 +47,8 @@ pub enum Problem {
     Wrong,
     Empty,
     Unconfirmed,
+    /// A password was given for a store that turned out to have none.
+    Unprotected,
     InUse,
     Damaged,
     Newer,
@@ -102,6 +104,7 @@ impl Reply {
             Problem::Wrong => "wrong",
             Problem::Empty => "empty",
             Problem::Unconfirmed => "unconfirmed",
+            Problem::Unprotected => "unprotected",
             Problem::InUse => "in_use",
             Problem::Damaged => "damaged",
             Problem::Newer => "newer",
@@ -194,6 +197,13 @@ impl Gate {
             Err(OpenError::Unconfirmed) => {
                 opened(Store::unlock(self.disk(), password), Screen::Stopped)
             }
+            // Another instance made the store meanwhile: one without the password that was
+            // just chosen is not opened unasked.
+            Err(OpenError::Exists)
+                if password.is_some() && matches!(inspect(&self.disk()), Ok(State::Open)) =>
+            {
+                Step::show(Screen::Stopped, Some(Problem::Unprotected))
+            }
             Err(OpenError::Exists) => self.status(),
             made => opened(made, Screen::Create),
         }
@@ -204,7 +214,8 @@ impl Gate {
             return Step::show(Screen::Unlock, Some(Problem::Empty));
         }
         match Store::unlock(self.disk(), Some(password)) {
-            Err(OpenError::Absent | OpenError::NoPassword) => self.status(),
+            Err(OpenError::Absent) => self.status(),
+            Err(OpenError::NoPassword) => Step::show(Screen::Stopped, Some(Problem::Unprotected)),
             Err(OpenError::WrongPassword) => {
                 let doubled = 1_u64 << self.wrong.min(5);
                 self.wrong = self.wrong.saturating_add(1);

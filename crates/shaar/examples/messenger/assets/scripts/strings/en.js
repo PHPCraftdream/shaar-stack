@@ -234,6 +234,7 @@ export const en = {
   'vault.error.empty': 'Enter a password.',
   'vault.error.mismatch': 'The two passwords differ.',
   'vault.error.unconfirmed': 'The confirmation does not match.',
+  'vault.error.unprotected': 'The data here is saved without a password, so yours was not used. Retry opens it without one.',
   'vault.error.in_use': 'Another window of the messenger is using this data. Close it first.',
   'vault.error.damaged': 'The saved data is damaged or incomplete. Nothing was changed.',
   'vault.error.newer': 'A newer version of the messenger saved this data. Nothing was changed.',

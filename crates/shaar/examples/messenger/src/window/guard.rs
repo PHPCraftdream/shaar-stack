@@ -1,7 +1,7 @@
 //! What the window lets the web view do: where it may navigate and which messages of the page
 //! reach the runtime.
 
-use super::unlock::PREFIX;
+use super::unlock::{PREFIX, STATUS};
 use crate::bridge::MAX_MESSAGE_BYTES;
 
 /// Longest message of the password gate.
@@ -34,4 +34,35 @@ pub fn accepts_message(source: &str, text: &str) -> bool {
 /// prefix of the gate and short.
 pub fn accepts_vault_message(source: &str, text: &str) -> bool {
     is_page(source) && text.len() <= MAX_VAULT_BYTES && text.starts_with(PREFIX)
+}
+
+/// Where a message of the web view goes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Route {
+    /// To the password gate.
+    Gate,
+    /// A reloaded page asks for the screen of a store that is open: answered at once.
+    Reopened,
+    /// A late message of the gate: nothing to do.
+    Ignored,
+    /// To the runtime.
+    Command,
+    Refused,
+}
+
+/// The route of a message; `open` once the store is open and the runtime runs. A message with
+/// the prefix of the gate never reaches the runtime.
+pub fn route(source: &str, text: &str, open: bool) -> Route {
+    if text.starts_with(PREFIX) {
+        match (accepts_vault_message(source, text), open) {
+            (false, _) => Route::Refused,
+            (true, false) => Route::Gate,
+            (true, true) if text == STATUS => Route::Reopened,
+            (true, true) => Route::Ignored,
+        }
+    } else if open && accepts_message(source, text) {
+        Route::Command
+    } else {
+        Route::Refused
+    }
 }

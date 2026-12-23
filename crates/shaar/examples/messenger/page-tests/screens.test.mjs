@@ -299,3 +299,16 @@ test('damaged data can be set aside with the same typed word', (context) => {
   tell('create');
   assert.ok(byFocus(root, 'vault:repeat'));
 });
+
+test('damaged data behind a password names the start over, also after back', (context) => {
+  const { root, tell, press, problem } = gate(context);
+  const offer = () => byFocus(root, 'vault:forgot').textContent;
+  tell('unlock');
+  assert.equal(offer(), t('vault.unlock.forgot'));
+  tell('unlock', 'damaged');
+  assert.equal(offer(), t('vault.reset.title'));
+  press('forgot');
+  press('back');
+  assert.equal(problem(), t('vault.error.damaged'));
+  assert.equal(offer(), t('vault.reset.title'));
+});
