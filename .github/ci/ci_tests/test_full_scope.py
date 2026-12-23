@@ -51,8 +51,7 @@ class FullScopeTests(unittest.TestCase):
         for package, manifest in POLICY.NESTED.items():
             selected = " ".join(RUN.package_arguments(POLICY.target(package)))
             self.assertNotIn("[features]", (ROOT / manifest).read_text(encoding="utf-8"))
-            # The core's lint keeps the target of the targeted rounds: its test targets were never linted.
-            for name, verb, scope in (("cargo clippy", "clippy", "--lib -- -D warnings"),
+            for name, verb, scope in (("cargo clippy", "clippy", "--all-targets -- -D warnings"),
                                       ("cargo test", "test", '--no-fail-fast >>"$log" 2>&1 || status=$?')):
                 with self.subTest(package=package, verb=verb):
                     self.assertIn(f"cargo {verb} --locked --target-dir target {selected} {scope}\n", step(name))
