@@ -2,19 +2,17 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #![forbid(unsafe_code)]
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use iroh_base::TransportAddr;
 use tokio::sync::{mpsc, oneshot};
 
 use super::super::owner::{Command, PUBLISH_BOUND, RuntimeError, bounded_replace};
-use super::super::publisher::{PublicationStatus, PublishError};
+use super::super::publisher::PublicationStatus;
+use super::super::publisher::fault::ClockLatch;
 
 #[derive(Clone)]
 pub(crate) struct PublicationHandle {
     pub(super) commands: mpsc::Sender<Command>,
-    pub(super) clock_fault: Arc<AtomicBool>,
+    pub(super) clock_fault: ClockLatch,
 }
 
 impl PublicationHandle {
@@ -39,12 +37,7 @@ impl PublicationHandle {
         admitted: Option<oneshot::Sender<()>>,
     ) -> Result<(), RuntimeError> {
         let result = self.send_replacement(snapshot, deadline, admitted).await;
-        if matches!(
-            result,
-            Err(RuntimeError::Clock | RuntimeError::Publish(PublishError::ClockFault))
-        ) {
-            self.clock_fault.store(true, Ordering::Release);
-        }
+        self.clock_fault.note(&result);
         result
     }
 
@@ -54,8 +47,8 @@ impl PublicationHandle {
         deadline: tokio::time::Instant,
         admitted: Option<oneshot::Sender<()>>,
     ) -> Result<(), RuntimeError> {
-        if self.clock_fault.load(Ordering::Acquire) {
-            return Err(RuntimeError::Publish(PublishError::ClockFault));
+        if let Some(error) = self.clock_fault.error() {
+            return Err(error);
         }
         let (reply, response) = oneshot::channel();
         tokio::time::timeout_at(
@@ -70,17 +63,10 @@ impl PublicationHandle {
         .await
         .map_err(|_| RuntimeError::DeadlineExceeded)?
         .map_err(|_| RuntimeError::Closed)?;
-        let result = tokio::time::timeout_at(deadline, response)
+        tokio::time::timeout_at(deadline, response)
             .await
             .map_err(|_| RuntimeError::DeadlineExceeded)?
-            .map_err(|_| RuntimeError::Closed)?;
-        if matches!(
-            result,
-            Err(RuntimeError::Clock | RuntimeError::Publish(PublishError::ClockFault))
-        ) {
-            self.clock_fault.store(true, Ordering::Release);
-        }
-        result
+            .map_err(|_| RuntimeError::Closed)?
     }
 
     pub(crate) async fn query_publication_status(&self) -> Option<PublicationStatus> {

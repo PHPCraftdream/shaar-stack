@@ -12,6 +12,7 @@ use iroh_dns::endpoint_info::{EndpointData, EndpointInfo, UserData};
 use std::net::SocketAddr;
 use std::time::Duration;
 
+pub(crate) mod fault;
 pub(crate) mod relay;
 pub(crate) mod warm_cache;
 
