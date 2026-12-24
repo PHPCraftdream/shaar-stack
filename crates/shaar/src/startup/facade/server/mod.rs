@@ -28,17 +28,19 @@ use super::{
 };
 use crate::config::{PublishAddress, ServerConfig};
 use crate::identity::{AddressKey, Identity};
-use crate::network::observe::{LogSink, SinkContext, SinkHandle};
+use crate::network::observe::{self, LogSink, SinkContext, SinkHandle};
 use crate::network::ports::mapping::RouterMapping;
 use crate::network::{
     Accepted, Allowlist, ControlContext, ControlSlots, Endpoint, ForwardError, Limits,
     NetworkError, RefusalLines, RotationAnswers, ServeReport, ServiceStream, spawn_control,
 };
+use crate::path::PathKind;
 use crate::startup::resources::SharedResources;
 use crate::startup::role::server::dispatch::attached::AttachedStack;
 use crate::startup::role::server::dispatch::{
     AdmissionGate, AdmittedSession, Dispatcher, ServicePlan, admit_bounded,
 };
+use crate::startup::role::server_close::reap_session;
 use crate::startup::{RoleOptions, ServerRole, StartupError, StreamHandler};
 use std::num::NonZeroU32;
 
@@ -528,7 +530,7 @@ async fn accept_loop(
             biased;
             () = shutdown.as_mut() => break Ok(()),
             () = RefusalLines::wait(due) => refusals.flush(),
-            joined = sessions.join_next(), if sessions.len() >= MAX_SESSIONS => {
+            joined = sessions.join_next(), if !sessions.is_empty() => {
                 if let Some(Err(error)) = joined.map(reaped) {
                     break Err(error);
                 }
@@ -541,6 +543,7 @@ async fn accept_loop(
                     if let Some(admitted) =
                         admit_bounded(dispatcher, session, &mut refusals)
                     {
+                        observe::emit(observe::server_route(observe::RoutePath::Native));
                         spawn_admitted(&mut sessions, admitted, dispatcher, &stop_rx)
                     }
                 }
@@ -548,9 +551,7 @@ async fn accept_loop(
                     spawn_control(&mut controls, control, stop_rx.clone())
                 }
                 Err(NetworkError::Closed) => break Err(SdkError::Network(NetworkError::Closed)),
-                // A rejected or failed admission never ends the Server. This direct shape names
-                // every reason; the composed one (`role/server/serve.rs`) does not for a native
-                // AccessDenied or Capacity, a Yggdrasil Capacity or any overlay failure.
+                // A rejected or failed admission never ends the Server.
                 Err(error) => refusals.refused(&error.rejected_line()),
             },
             _ = controls.join_next(), if !controls.is_empty() => {},
@@ -568,13 +569,16 @@ async fn accept_loop(
     outcome.and(drained)
 }
 
-/// A finished session task: only a broken worker ends the Server.
+/// A finished session task: its session line; only a broken worker ends the Server.
 fn reaped(joined: Result<SessionResult, tokio::task::JoinError>) -> Result<(), SdkError> {
-    let failure = SdkError::Forward(ForwardError::TaskFailure);
-    match joined {
-        Ok(Err(ForwardError::TaskFailure)) | Err(_) => Err(failure),
-        Ok(_) => Ok(()),
+    let failed = match joined {
+        Ok(result) => reap_session(&(PathKind::Native, result)),
+        Err(_) => true,
+    };
+    if failed {
+        return Err(SdkError::Forward(ForwardError::TaskFailure));
     }
+    Ok(())
 }
 
 fn spawn_admitted(

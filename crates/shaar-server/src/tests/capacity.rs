@@ -274,7 +274,7 @@ fn file_config_two_servers_share_a_weighted_quota_direct_shape() {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     // One spawned child is bounded at ninety seconds and killed past it.
-    crate::test_support::run_bounded_child(
+    super::run_bounded_child(
         &mut command,
         QUOTA_CHILD,
         std::time::Duration::from_secs(90),

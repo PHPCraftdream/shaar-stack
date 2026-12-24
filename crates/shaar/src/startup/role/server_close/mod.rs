@@ -56,7 +56,7 @@ pub(super) async fn stopped(mut stop: watch::Receiver<bool>) {
 
 /// Emits the stable OBS-1 session line for one reaped session and answers
 /// whether the outcome is fatal for the serving role (a task failure is).
-pub(in crate::startup::role) fn reap_session(
+pub(in crate::startup) fn reap_session(
     outcome: &(PathKind, Result<ServeReport, ForwardError>),
 ) -> bool {
     let (kind, result) = outcome;

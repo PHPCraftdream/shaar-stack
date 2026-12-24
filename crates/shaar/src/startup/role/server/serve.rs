@@ -218,21 +218,21 @@ pub(super) async fn drive_loop(
                     });
                     break;
                 }
-                Err(NetworkError::AccessDenied) => {
+                Err(error @ NetworkError::AccessDenied) => {
                     #[cfg(test)]
                     emit(
                         parts.events.as_ref(),
                         RoleEvent::AdmissionDenied(PathKind::Native),
                     );
-                    parts.refusals.refused("shaar: rejected/failed session");
+                    parts.refusals.refused(&error.rejected_line());
                 }
-                Err(NetworkError::Capacity) => {
+                Err(error @ NetworkError::Capacity) => {
                     #[cfg(test)]
                     emit(
                         parts.events.as_ref(),
                         RoleEvent::AdmissionCapacity(PathKind::Native),
                     );
-                    parts.refusals.refused("shaar: rejected/failed session");
+                    parts.refusals.refused(&error.rejected_line());
                 }
                 // Single rejected/failed admission attempt; the loop serves on.
                 Err(error) => parts.refusals.refused(&error.rejected_line()),
@@ -266,13 +266,13 @@ pub(super) async fn drive_loop(
                 }
                 Ok(Accepted::Control(control)) => spawn_control(parts, control),
                 Err(NetworkError::Closed) => parts.ygg_down = true,
-                Err(NetworkError::Capacity) => {
+                Err(error @ NetworkError::Capacity) => {
                     #[cfg(test)]
                     emit(
                         parts.events.as_ref(),
                         RoleEvent::AdmissionCapacity(PathKind::Yggdrasil),
                     );
-                    parts.refusals.refused("shaar: rejected/failed session");
+                    parts.refusals.refused(&error.rejected_line());
                 }
                 Err(error) => parts.refusals.refused(&error.rejected_line()),
             },

@@ -6,7 +6,7 @@ use std::{
 
 use shaar::identity::Identity;
 
-use crate::test_support::read_allowlist;
+use crate::load_allowlist;
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 fn file(text: &str) -> PathBuf {
@@ -67,7 +67,7 @@ fn key_line(seed: u16) -> String {
 async fn empty_and_comment_only_files_produce_an_empty_allowlist() {
     for text in ["", "\n  \n# no admitted peers\n  # still empty\n"] {
         let path = file(text);
-        let result = read_allowlist(&path).await;
+        let result = load_allowlist(&path).await;
         fs::remove_file(path).unwrap();
         assert!(result.unwrap().is_empty());
     }
@@ -76,17 +76,20 @@ async fn empty_and_comment_only_files_produce_an_empty_allowlist() {
 #[tokio::test]
 async fn rejects_malformed_key() {
     let path = file(&format!("{}\n", "zz".repeat(32)));
-    assert!(read_allowlist(&path).await.unwrap_err().contains("line 1"));
+    assert!(load_allowlist(&path).await.unwrap_err().contains("line 1"));
     fs::remove_file(path).unwrap();
 }
 
 #[tokio::test]
 async fn accepts_exactly_256_and_rejects_257_entries() {
     let accepted = file(&(0..256).map(key_line).collect::<String>());
-    assert_eq!(read_allowlist(&accepted).await.unwrap().len(), 256);
+    assert_eq!(load_allowlist(&accepted).await.unwrap().len(), 256);
     fs::remove_file(accepted).unwrap();
     let rejected = file(&(0..257).map(key_line).collect::<String>());
-    assert!(read_allowlist(&rejected).await.unwrap_err().contains("256"));
+    assert_eq!(
+        load_allowlist(&rejected).await.unwrap_err(),
+        "allowlist exceeds 256 entries"
+    );
     fs::remove_file(rejected).unwrap();
 }
 
@@ -96,9 +99,10 @@ const GUIDE_ALLOWLIST: &str = include_str!("../../../../docs/guide/examples/allo
 #[tokio::test]
 async fn documented_example_allowlist_is_accepted_verbatim() {
     let path = file(GUIDE_ALLOWLIST);
-    let keys = read_allowlist(&path).await.unwrap();
+    let keys = load_allowlist(&path).await.unwrap();
     fs::remove_file(path).unwrap();
     let hex: Vec<String> = keys
+        .keys()
         .iter()
         .map(|key| key.as_bytes().iter().map(|b| format!("{b:02x}")).collect())
         .collect();
@@ -129,17 +133,17 @@ async fn documented_allowlist_error_messages() {
     ];
     for (text, expected) in cases {
         let path = file(&text);
-        let error = read_allowlist(&path).await.unwrap_err();
+        let error = load_allowlist(&path).await.unwrap_err();
         fs::remove_file(path).unwrap();
         assert_eq!(error, expected);
     }
     let oversized = file(&"#".repeat(256 * 66 + 1));
-    let error = read_allowlist(&oversized).await.unwrap_err();
+    let error = load_allowlist(&oversized).await.unwrap_err();
     fs::remove_file(oversized).unwrap();
     assert_eq!(error, "allowlist file exceeds 16896 bytes");
     let missing = std::env::temp_dir().join("shaar-guide-no-such-allowlist");
     assert_eq!(
-        read_allowlist(&missing).await.unwrap_err(),
+        load_allowlist(&missing).await.unwrap_err(),
         "could not read allowlist"
     );
 }

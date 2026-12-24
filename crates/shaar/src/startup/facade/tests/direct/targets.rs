@@ -219,3 +219,70 @@ async fn the_direct_loop_bounds_the_lines_of_refused_dials() {
     assert!((1..=8 * windows).contains(&printed), "{lines:?}");
     assert_eq!(printed + suppressed, DIALS, "{lines:?}");
 }
+
+/// Turns red if the direct accept loop loses the route and session lines of the command-line
+/// Server, reports an end only at its next accept, or gives a refused dial a route line.
+#[tokio::test]
+async fn the_direct_loop_reports_the_route_and_end_of_admitted_sessions_only() {
+    const ROUTE: &str = "shaar-server: route path=native";
+    const ENDED: &str = "shaar-server: session path=native result=";
+    let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink = Arc::clone(&lines);
+    let server = server_builder()
+        .handler(pong_handler(Arc::new(AtomicUsize::new(0))))
+        .log_sink(move |line: &str| sink.lock().unwrap().push(line.to_owned()))
+        .build()
+        .unwrap();
+    let server = timeout(WAIT, server.start()).await.unwrap().unwrap();
+    let count = |prefix: &str| {
+        let lines = lines.lock().unwrap();
+        lines.iter().filter(|line| line.starts_with(prefix)).count()
+    };
+
+    // A refused dial: its bounded line, no route and no session line.
+    let outsider = Endpoint::bind(
+        &identity(3),
+        loopback(),
+        Allowlist::new(&[server.address()]).unwrap(),
+        Limits::new(1).unwrap(),
+    )
+    .await
+    .unwrap();
+    let denial = timeout(WAIT, async {
+        let address = server.local_addr().unwrap();
+        match outsider.connect(server.address(), address).await {
+            Ok(session) => session.closed().await,
+            Err(error) => error,
+        }
+    })
+    .await
+    .expect("the dial is answered");
+    assert_eq!(denial, NetworkError::AccessDenied);
+    outsider.close().await;
+
+    let client = client_of(2, &server).await.unwrap();
+    exchange(&client, b"one").await;
+    timeout(WAIT, client.shutdown()).await.unwrap().unwrap();
+    // The end is reported while the Server is idle, not at its next event.
+    timeout(WAIT, async {
+        while count(ENDED) == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the session line arrives");
+    assert_eq!(count(ROUTE), 1);
+    assert_eq!(count(&format!("{ENDED}ok bytes_in=")), 1);
+    assert_eq!(
+        count("shaar: rejected/failed session: peer is not allowed"),
+        1
+    );
+
+    // A session still open at the stop is reported by the drain.
+    let client = client_of(2, &server).await.unwrap();
+    exchange(&client, b"two").await;
+    timeout(WAIT, server.shutdown()).await.unwrap().unwrap();
+    assert_eq!(count(ROUTE), 2, "{:?}", lines.lock().unwrap());
+    assert_eq!(count(ENDED), 2, "{:?}", lines.lock().unwrap());
+    drop(client);
+}
