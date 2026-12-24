@@ -252,6 +252,8 @@ PROTO_LIMIT_SWAPS = {
             return Err(TransportError::INTERNAL_ERROR("too many gaps in crypto stream buffer"));
         }
 """),
+        ("let Some(cid_state) = self.local_cid_state.get(&issued.path_id) else {",
+         "let Some(cid_state) = self.local_cid_state.get_mut(&issued.path_id) else {"),
         ("""            let retire_prior_to = cid_state.retire_prior_to();
 
             let cid_path_id = match is_multipath_negotiated {
