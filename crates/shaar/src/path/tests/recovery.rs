@@ -93,6 +93,7 @@ fn config() -> PolicyConfig {
         attempt_timeout: 30,
         backoff_base: 5,
         backoff_cap: 20,
+        maintenance_cap: 20,
         max_attempts: 3,
         stable_hold: 50,
     }

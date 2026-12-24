@@ -183,6 +183,12 @@ where
         self
     }
 
+    /// Tells the policy of a new application stream; the next `follow` acts on it.
+    pub(crate) fn stream_opened(&mut self) {
+        let now = self.millis(Instant::now());
+        self.policy.stream_opened(now);
+    }
+
     /// Whether the owner has a fallback to carry payload (`Mode::Standby`).
     pub(crate) fn has_standby(&self) -> bool {
         self.standby

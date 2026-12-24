@@ -266,6 +266,11 @@ pub(super) async fn run_parts(
                 &mut parts.openings,
             ),
                 if parts.lease.is_some() && parts.workers.len() < MAX_FORWARDS => {
+                // A new stream may shorten the wait for the next direct attempt.
+                if matches!(ingress, Ingress::Tcp(Ok(_)) | Ingress::Tracked(Some(_))) {
+                    let owner = parts.owner.as_mut().expect("live parts retain the path owner");
+                    owner.stream_opened();
+                }
                 match ingress {
                     Ingress::Tcp(accepted) => match accepted {
                         Ok((stream, _)) => {

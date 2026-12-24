@@ -374,3 +374,23 @@ async fn shutdown_joins_active_maintenance_and_stops_scheduling() {
     assert_eq!(rig.native_dials().len(), 4);
     assert_eq!(rig.closes(), ["native closed", "fallback closed"]);
 }
+
+/// Turns red if the owner does not pass a new stream to the policy, or if the grown pause
+/// outlasts it.
+#[tokio::test(start_paused = true)]
+async fn a_new_stream_brings_the_grown_maintenance_attempt_forward() {
+    let config = PolicyConfig {
+        maintenance_cap: 1_000,
+        ..config()
+    };
+    let mut rig = rig(&[], &[Dial::Up(None)], Mode::Standby, config);
+    assert_eq!(rig.owner.follow().await, Ok(PathKind::Yggdrasil));
+    // Exhausted at 15; maintenance at 35, 75, 155, 315 and 635, the next at 1275.
+    assert!(cancelled_after(700, rig.owner.follow()).await);
+    assert_eq!(rig.native_dials().len(), 8);
+    assert_eq!(rig.native_dials().last(), Some(&(635, 665)));
+    rig.owner.stream_opened();
+    assert!(cancelled_after(1, rig.owner.follow()).await);
+    assert_eq!(rig.native_dials().last(), Some(&(700, 730)));
+    assert_eq!(rig.native_dials().len(), 9);
+}

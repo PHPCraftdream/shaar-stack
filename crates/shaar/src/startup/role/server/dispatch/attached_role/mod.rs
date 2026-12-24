@@ -358,6 +358,10 @@ where
     if refused || stale {
         discard(owner, paths).await;
     }
+    // A new stream may shorten the wait of a kept owner for its next direct attempt.
+    if let Some(live) = owner.as_mut() {
+        live.stream_opened();
+    }
     let deadline = Instant::now() + DIAL_BUDGET;
     // The native link that the last open of this call was given up on.
     let mut left = None;

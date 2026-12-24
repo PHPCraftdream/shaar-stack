@@ -6,6 +6,7 @@
 
 mod negotiation;
 mod owner;
+mod pacing;
 mod recovery;
 mod standby;
 mod traces;
@@ -133,6 +134,13 @@ fn every_zero_parameter_is_rejected_by_name() {
                 ..base
             },
             "backoff_cap",
+        ),
+        (
+            PolicyConfig {
+                maintenance_cap: 0,
+                ..base
+            },
+            "maintenance_cap",
         ),
         (
             PolicyConfig {
