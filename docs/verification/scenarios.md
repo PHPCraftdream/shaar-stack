@@ -445,9 +445,13 @@ Hot-path complexity: per forwarded byte the SDK adds no per-packet work on Nativ
 (copy loop and QUIC only); admission and allowlist lookups are O(log n) with n at
 most 256; per-session state is O(1). Worst-case memory is bounded by transport
 windows: per session 1 MiB receive plus 1 MiB send, per stream 256 KiB receive
-window, 16 streams, so at most 32 sessions times 2 MiB = 64 MiB of QUIC window plus
-about 8 MiB of copy buffers and the Ygg queues (at most 32 datagrams sending and
-256 receiving, each up to the carrier MTU). These are bounds, not measurements.
+window, 16 streams. The window bounds payload, not memory: stream reassembly may
+retain up to 2.5 times the buffered bytes plus 32 KiB per stream (about 3 MiB per
+session) and at most 2,049 chunk entries per stream (under 4 MiB of metadata per
+session). So a session stays under 8 MiB of QUIC buffers and 32 sessions under
+256 MiB, plus about 8 MiB of copy buffers and the Ygg queues (at most 32 datagrams
+sending and 256 receiving, each up to the carrier MTU). These are bounds derived
+from the code, not measurements.
 
 ### 11.2 Budgets (proposed 2026-11-12, approved 2026-11-14 as provisional ceilings)
 

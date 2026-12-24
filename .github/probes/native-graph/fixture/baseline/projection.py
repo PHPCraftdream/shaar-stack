@@ -12,7 +12,8 @@ import tomllib
 SOURCE_LESS_PATCHES = {("n0-future", "0.3.2"), ("serde_bencode", "0.2.4"), ("noq", "1.3.0")}
 NOQ_FEATURES = ["rustls"]
 NOQ_GATE_FEATURE = "shaar-native-gate"
-NOQ_RECIPE = ("actor_shutdown.rs", "ingress_budget.rs", "policy.py", "runtime.py")
+NOQ_RECIPE = ("actor_shutdown.rs", "limits/ingress_budget.rs", "limits/proto_memory.py",
+              "policy.py", "runtime.py")
 
 
 def _tree_digest(root: Path) -> str:

@@ -58,7 +58,7 @@ def main():
         raise ValueError("iroh archive does not match reviewed lock checksum")
     if not (args.noq_source / "Cargo.toml").is_file():
         raise ValueError("prepared Noq source is missing")
-    owned_budget = Path(__file__).resolve().parents[4] / "scripts/backend/ingress_budget.rs"
+    owned_budget = Path(__file__).resolve().parents[4] / "scripts/backend/limits/ingress_budget.rs"
     if (args.runtime_source / "src/ingress_budget.rs").read_bytes() != owned_budget.read_bytes():
         raise ValueError("prepared Noq runtime budget mismatch")
     args.destination.mkdir(parents=True, exist_ok=False)

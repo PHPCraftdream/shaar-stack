@@ -9,6 +9,7 @@ import tomllib
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from limits import proto_memory  # noqa: E402
 import policy  # noqa: E402
 import runtime  # noqa: E402
 
@@ -58,6 +59,7 @@ def prepare(archives, lock_path, destination):
     policy.native_cid_events(roots["noq-proto"])
     policy.native_path_retention(roots["noq-proto"])
     policy.endpoint_capacity(roots["noq-proto"])
+    proto_memory.apply(roots["noq-proto"])
     policy.listener_limits(roots["iroh"])
     policy.connection_limit_bridge(roots["iroh"])
     policy.joined_actor_shutdown(roots["iroh"])
@@ -73,8 +75,9 @@ def prepare(archives, lock_path, destination):
     runtime.native_packet_gate(roots["iroh"])
     provenance = {"version": VERSION, "archives": PACKAGES,
                   "patch_sha256": hashlib.sha256(Path(policy.__file__).read_bytes()).hexdigest(),
-                  "patch_sources": {name: hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest()
-                                    for name in ("policy.py", "runtime.py", "ingress_budget.rs", "actor_shutdown.rs")},
+                  "patch_sources": {name: hashlib.sha256((Path(__file__).parent / name).read_bytes()).hexdigest()
+                                    for name in ("policy.py", "runtime.py", "actor_shutdown.rs",
+                                                 "limits/ingress_budget.rs", "limits/proto_memory.py")},
                   "fixture_instrumentation": True,
                   "fixture_feature": runtime.NATIVE_GATE_FEATURE,
                   "fixture_feature_default_enabled": False,
