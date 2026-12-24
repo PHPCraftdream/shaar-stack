@@ -27,7 +27,7 @@ use n0_mainline::OwnedDhtHandle;
 
 use super::merge::{Fresh, merge};
 use super::policy::AddressPolicy;
-use super::{LoadStatus, Stored, candidates, default_path, read_cache, write_cache};
+use super::{LoadStatus, MAX_AGE_SECS, Stored, candidates, default_path, read_cache, write_cache};
 
 /// The cold read is dropped when it does not finish within this bound;
 /// the actor then starts cold (never applied late).
@@ -135,7 +135,7 @@ pub(crate) async fn warm_candidates(dir: &Path) -> Vec<SocketAddrV4> {
         spin_if_slow_read_for_test(&armed_dir);
         read_cache(&read_path, now, PERSIST_POLICY)
     });
-    let loaded = match tokio::time::timeout(READ_BOUND, read).await {
+    let mut loaded = match tokio::time::timeout(READ_BOUND, read).await {
         Ok(Ok(loaded)) => loaded,
         Ok(Err(_)) => {
             if !READ_FAULT_LOGGED.swap(true, Ordering::Relaxed) {
@@ -161,6 +161,10 @@ pub(crate) async fn warm_candidates(dir: &Path) -> Vec<SocketAddrV4> {
             "warm cache dropped policy-rejected entries on load"
         );
     }
+    // The loader refuses future dates only; an old entry is no node to start from.
+    loaded
+        .entries
+        .retain(|stored| now.saturating_sub(stored.verified_at_secs) <= MAX_AGE_SECS);
     let addresses = candidates(&loaded);
     prime(path, loaded.entries).await;
     addresses

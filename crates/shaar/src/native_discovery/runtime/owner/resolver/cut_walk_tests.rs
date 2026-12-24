@@ -156,9 +156,25 @@ async fn a_new_record_is_delivered_early_and_only_once() {
         let deadline = Instant::now() + Duration::from_secs(8);
         let (in_settle_time, result) = {
             let mut lookup = std::pin::pin!(owner.resolve_fresh_until(key, deadline));
-            let (source, transaction) = tokio::select! {
-                held = peer.capture_get(target) => held,
-                result = &mut lookup => panic!("ended before its GET: {result:?}"),
+            // The clock moves here too: a walk may wait for a timer before its first request.
+            let (source, transaction) = {
+                let mut captured = std::pin::pin!(peer.capture_get(target));
+                let mut waited = 0;
+                loop {
+                    assert!(waited < 800, "early={early}: no GET within 4 s");
+                    waited += 1;
+                    tokio::select! {
+                        biased;
+                        held = &mut captured => break held,
+                        result = &mut lookup => {
+                            panic!("early={early}: ended before its GET: {result:?}")
+                        }
+                        () = async {
+                            handle.info().await.expect("actor alive");
+                            tokio::time::advance(Duration::from_millis(5)).await;
+                        } => {}
+                    }
+                }
             };
             peer.reply_get_and_refer(source, &transaction, &item, &next)
                 .await;
