@@ -60,15 +60,10 @@ async fn terminal_driver_paths_join_and_release_listeners_with_external_handles(
             let observed = handle.links();
             match mode {
                 0 => {
-                    owner.core.closing.insert(
-                        peer,
-                        Closing {
-                            deadline: tokio::time::Instant::now(),
-                            reply: None,
-                        },
-                    );
+                    let listener = owner.core.native_listener;
+                    assert!(owner.core.swarm.remove_listener(listener));
                     let error = owner.run(std::future::pending()).await.unwrap_err();
-                    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+                    assert_eq!(error.to_string(), "carrier listener closed");
                     assert!(handle.commands.is_closed());
                     drop(incoming);
                 }

@@ -23,6 +23,7 @@ This page separates source-verified limits, what ran in GitHub CI, local device 
 ### Relay (libp2p)
 
 - The relay is signaling only: it never carries application bytes (**Verified** in the controlled fixtures by an oracle that requires zero application STREAM/DATAGRAM frames on relay and custom paths).
+- A running Server does not reserve a lost relay reservation again: restart it to reserve the relay anew.
 - The relay is optional (leaf L0, 2026-11-14 owner decision: DHT and Yggdrasil are the only helper infrastructure). With `network.signaling.relay` and `relay_address` both present, the Server reserves the relay at startup and the Client reaches relay negotiation after its direct candidates. With neither field present, composed startup skips reservation and the Client uses its native and Yggdrasil standby paths: native is preferred when usable, while in standby Yggdrasil may dial concurrently and become usable first. Exactly one field is a configuration error naming the missing field. This repository contains no relay program. Only owned test relays were used in CI. A bounded public relay-less smoke (run 43671098240) completed one exact exchange whose Yggdrasil-standby route was inferred by exclusion; it does not establish general public relay or relay-less reliability. **Unverified**: public Amino relays, production relay capacity/rate limits and outages beyond the owned-fixture case.
 
 ### Encrypted address (opt-in)

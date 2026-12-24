@@ -264,6 +264,7 @@ The SDK sink receives in-scope lines emitted on sink-installed SDK threads; it e
 shaar: punch registration unavailable
 shaar: local accept failed
 shaar: ygg pump stopped
+shaar: signaling carrier stopped
 shaar: ygg accept parked
 shaar: ygg accept completed
 shaar: rejected/failed session
@@ -283,6 +284,10 @@ shaar-server: pkarr relay mirror off reason=client
 shaar: ygg phase=<core-ready|first-send|first-recv> t_ms=<MS> unix_ms=<MS>
 shaar: ygg phase=<peer-up|peer-down> peer=<I> up=<N> t_ms=<MS> unix_ms=<MS>
 ```
+
+`shaar: signaling carrier stopped` means the libp2p signaling carrier ended on an error while the role
+was running; direct QUIC is not affected, signaling through libp2p stays off until a restart, and the
+error itself is reported when the role closes.
 
 Relay indices are zero-based. Read `result` tokens: `found`, `rejected`, `not-found`,
 `too-large`, `rate-limited`, `server-error`, `status-<CODE>`, `timeout`, `network`; write `result`

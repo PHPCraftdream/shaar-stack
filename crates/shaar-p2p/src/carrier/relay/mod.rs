@@ -424,10 +424,12 @@ impl State {
         let now = Instant::now();
         self.records
             .values()
-            .map(|record| match record.phase {
-                Phase::Pending | Phase::Stopping => record.deadline,
-                Phase::Failed => record.forget_at,
-                Phase::Active => record.expiry.unwrap_or(record.deadline),
+            .filter_map(|record| match record.phase {
+                Phase::Pending => Some(record.deadline),
+                // Only a release waiter has anything to expire here.
+                Phase::Stopping => record.released.as_ref().map(|_| record.deadline),
+                Phase::Failed => Some(record.forget_at),
+                Phase::Active => Some(record.expiry.unwrap_or(record.deadline)),
             })
             .chain(
                 self.targets

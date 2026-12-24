@@ -5,7 +5,7 @@ use shaar_p2p::{Carrier, CarrierHandle, SignalingPump, SignalingTransport};
 use tokio::{sync::oneshot, task::JoinHandle};
 
 use super::{DiscoveryConfig, bind_signaling, bind_signaling_with_discovery};
-use crate::network::observe::SinkContext;
+use crate::network::observe::{SinkContext, emit_str};
 use crate::startup::facade::WorkLane;
 use crate::{identity::Identity, network::NetworkError};
 
@@ -104,8 +104,9 @@ async fn coordinate(
 ) -> io::Result<()> {
     tokio::pin!(carrier, pump);
     let (mut carrier_result, mut pump_result) = (None, None);
+    let mut requested = false;
     tokio::select! {
-        _ = &mut stop => {},
+        _ = &mut stop => requested = true,
         result = &mut carrier => carrier_result = Some(result),
         result = &mut pump => pump_result = Some(result),
     }
@@ -115,6 +116,10 @@ async fn coordinate(
         Some(result) => result,
         None => carrier.await,
     };
+    // A dying carrier may complete the pump first, so judge after both arms.
+    if !requested && carrier_result.is_err() {
+        emit_str("shaar: signaling carrier stopped");
+    }
     let pump_result = match pump_result {
         Some(result) => result,
         None => pump.await,
@@ -151,6 +156,7 @@ impl CoordinatorFixture {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::network::observe::SinkHandle;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[tokio::test(flavor = "current_thread")]
@@ -204,6 +210,55 @@ mod tests {
         })
         .await
         .expect("coordinator child result ordering deadline");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_carrier_that_ends_under_a_live_role_is_reported_once() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            // (stop requested first, carrier fails, expected lines)
+            for (stopping, fails, expected) in
+                [(false, true, 1), (false, false, 0), (true, true, 0)]
+            {
+                let count = Arc::new(AtomicUsize::new(0));
+                let seen = count.clone();
+                let sink = SinkHandle::new(move |line: &str| {
+                    assert_eq!(line, "shaar: signaling carrier stopped");
+                    seen.fetch_add(1, Ordering::SeqCst);
+                });
+                let (stop, stopped) = oneshot::channel();
+                let (carrier_stop, carrier_stopped) = oneshot::channel();
+                let (pump_stop, pump_stopped) = oneshot::channel();
+                let carrier = async move {
+                    if stopping {
+                        carrier_stopped.await.unwrap();
+                    }
+                    if fails {
+                        Err(io::ErrorKind::TimedOut.into())
+                    } else {
+                        Ok(())
+                    }
+                };
+                let pump = async move {
+                    let _ = pump_stopped.await;
+                    Ok(())
+                };
+                // A dropped sender would also read as a stop request.
+                let held = if stopping {
+                    stop.send(()).unwrap();
+                    None
+                } else {
+                    Some(stop)
+                };
+                let result = SinkContext::from_sink(sink)
+                    .wrap(coordinate(carrier, pump, stopped, carrier_stop, pump_stop))
+                    .await;
+                drop(held);
+                assert_eq!(result.is_err(), fails);
+                assert_eq!(count.load(Ordering::SeqCst), expected);
+            }
+        })
+        .await
+        .expect("carrier end report deadline");
     }
 
     struct Destroyed(Option<oneshot::Sender<()>>);
