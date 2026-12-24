@@ -3,11 +3,11 @@
 
 # Private native discovery leaf
 
-This private SDK implementation verifies pkarr signed packets for the caller-supplied exact `EndpointId`, strictly validates a bounded native DNS/TXT profile, and transfers verified observations into the bounded in-memory `PolicyOwner`. It does not implement publication, DHT networking, dialing, actor ownership, cancellation, refresh, shutdown, or consumer integration; no P09/runtime-readiness claim is made.
+This private SDK implementation verifies pkarr signed packets for the caller-supplied exact `EndpointId`, strictly validates a bounded native DNS/TXT profile, and transfers verified observations into the bounded in-memory `PolicyOwner` (`codec.rs`, `policy.rs`, `address.rs`). Publication, lookup, refresh and shutdown live in `runtime/`.
 
-## Pending actor boundary
+## Wiring
 
-The private address validator, signed decoder, and policy owner remain compiled in production but are not yet connected to the P09 actor. Production-only, item-scoped `dead_code` expectations mark the current pending boundary; `cfg(test)` profiles retain normal dead-code diagnostics. Keep expectations on diagnosed items only so newly unused items remain visible. Remove an item's expectation when actor wiring makes it live; do not treat these expectations as P09 integration or runtime-readiness evidence.
+The resolver in `runtime/owner/resolver/` uses the checked decoder and the policy types. Some items are still used by tests only and carry item-scoped `dead_code` expectations in production builds (their reason strings still name the earlier pending P09 wiring). Keep expectations on diagnosed items only so newly unused items remain visible, and remove one when its item becomes live.
 
 ## Upstream APIs and strict profile
 
@@ -24,5 +24,3 @@ The parser repair is prepared from the exact SHA-256-pinned simple-dns archive b
 Policy retains at most 64 expected keys; greatest sequence, full signed winner bytes and conflict state survive cache expiry. Freshness/future limits are 300s/30s, and cache receipt is monotonic and at most 30s. Checked timestamp/deadline arithmetic and bounded record/address batch validation precede admission.
 
 The checked-decoder metadata accessor is private; policy tests verify its admission lookup behavior through decoded observations only. No independent known-answer signed-record vector is present; RFC 8032 public-key derivation is not signed-record evidence.
-
-No local Cargo/rustc/compiler, builds, tests, Python, network, source execution, project preparation or smoke run was performed. Publication/withdrawal/refresh/cancellation, actual network-work provenance, DHT ownership, operation caps/deadlines, shutdown/join, socket rebind, dial suppression and consumer integration remain deferred and unclaimed.

@@ -232,7 +232,7 @@
   max-inline-size: 100%;
   padding-block: 0.45rem;
   padding-inline: 0.6rem;
-  border: 1px solid var(--border);
+  border: 1px solid var(--field-border);
   border-radius: var(--radius);
   background: var(--bg-elevated);
   color: var(--text);

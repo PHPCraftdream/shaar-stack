@@ -365,14 +365,16 @@ test('a changed message does not move the later ones', async (context) => {
   const list = byClass(root, 'messages');
   const before = list.childNodes.slice();
   list.inserted.length = 0;
+  const stateNode = byClass(before[1], 'message-state');
   state.applyEvent(page('delivered'));
   const after = list.childNodes;
   assert.equal(after.length, 4);
-  assert.ok(after[1] !== before[1], 'the changed message is drawn anew');
   // Booleans and names only: a diff of two node graphs would not fit in memory.
-  assert.deepEqual(after.map((node, at) => node === before[at]), [true, false, true, true]);
-  const moved = list.inserted.map((node) => after.indexOf(node));
-  assert.deepEqual(moved, [1], 'only the changed message is put into the list');
+  assert.deepEqual(after.map((node, at) => node === before[at]), [true, true, true, true]);
+  assert.equal(list.inserted.length, 0, 'nothing is put into the log again');
+  assert.ok(byClass(before[1], 'message-state') === stateNode, 'only the state text changes');
+  assert.equal(stateNode.textContent, t('state.message.delivered'));
+  assert.equal(before[1].dataset.state, 'delivered');
 });
 
 function gate(context) {

@@ -202,7 +202,7 @@ control)
   operation), including drops/delays/garbage from the relay.
 - Expected: path degradation, bounded retry with backoff, no panic and no memory growth.
 - Oracle: attempt log (finite number), resource metrics. Stage: CI-integration.
-- **Status:** partly shown. `exhausted_native_budget_keeps_ygg_usable_then_total_outage_is_unavailable`; composed outage cases on owned fixtures. Missing: injected delays and garbage from the relay with resource metrics.
+- **Status:** partly shown. `exhausted_native_budget_keeps_ygg_usable_then_total_outage_is_unavailable`; composed outage cases on owned fixtures (`tests/identity/process_smoke/composed/outage.rs`). Missing: injected delays and garbage from the relay with resource metrics.
 
 ## Data path (P03 — blocking experiment)
 
@@ -231,7 +231,7 @@ prove absence of STREAM on the wire. With an insufficient oracle, P03 under I5 r
 - Steps: breaking the direct path in an active session (fake injection); runs in signal/standby.
 - Expected: the session switches to Ygg standby or tears down; zero STREAM through the relay.
 - Oracle: decoded-frames oracle against the actual egress path. Stage: P03.
-- **Status:** not shown with the frame oracle. Outage cases check where the payload goes, not the frames.
+- **Status:** not shown with the frame oracle. Outage cases (`exhausted_native_budget_keeps_ygg_usable_then_total_outage_is_unavailable`, `a_total_outage_is_unavailable_and_a_recovering_fallback_ends_it`) check where the payload goes, not the frames.
 
 **SEC-PATH-03 — relay after reconnect** (I5)
 - Steps: recovery after the break; all reconnect sub-phases; runs in signal/standby.
@@ -299,7 +299,7 @@ prove absence of STREAM on the wire. With an insufficient oracle, P03 under I5 r
   operations determine the runnable subset; (c) platform/tool limitations
   are documented.
 - Oracle: each level's reports in CI/rig artifacts. Stage: P01/P07 review + CI.
-- **Status:** partly shown. FFI unit tests in `crates/shaar-platform` (ACL, file dialog, trace). Not shown: a recorded ownership review, Miri, sanitizer runs.
+- **Status:** partly shown. FFI unit tests in `crates/shaar-platform`: ACL (`private_dacl_is_installed_before_first_byte`), file dialog (`a_multithreaded_thread_is_refused_and_left_as_it_was`), trace (`parse_control_extracts_offender`). Not shown: a recorded ownership review, Miri, sanitizer runs.
 
 ## Supply chain and CI (P02+)
 
@@ -313,7 +313,7 @@ is not used. A security review of that crate as resolved is not recorded. See
 - Expected: everything pinned and compliant with the list; any divergence — build failure.
 - Oracle: verification report in CI artifacts. Explicitly: pin ≠ security proof — pinning narrows
   the surface, it does not replace verification. Stage: CI (P02+).
-- **Status:** partly shown. `--locked` builds, the advisory and licence actions, the notice guards. Missing: a provenance review of every dependency.
+- **Status:** partly shown. `--locked` builds, the advisory and licence actions (`.github/actions/dependency-advisories`, `.github/actions/dependency-license`), the notice guards. Missing: a provenance review of every dependency.
 
 **SEC-SUP-02 — minimal workflow permissions** (I10)
 - Steps: YAML verification of all workflow files: top-level `permissions: { contents: read }`,
@@ -329,7 +329,7 @@ is not used. A security review of that crate as resolved is not recorded. See
   to secrets.
 - Oracle: static verification of workflow files in CI; report in artifacts.
   Stage: CI (P02+).
-- **Status:** partly shown. No workflow uses repository secrets (read from the files); the public-smoke contract test forbids them in its workflow. Missing: one check over all workflow files.
+- **Status:** partly shown. No workflow uses repository secrets (read from the files); the public-smoke contract test (`.github/probes/public-smoke/tests/test_contract.py`) forbids them in its workflow. Missing: one check over all workflow files.
 
 ## Loopback invariants
 

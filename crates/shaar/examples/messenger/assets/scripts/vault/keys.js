@@ -3,7 +3,7 @@
 // password, a newline between them.
 import { getState } from '../state.js';
 import { t } from '../strings/index.js';
-import { clear, el, loadingPanel, showModal, warningPanel } from '../dom.js';
+import { clear, el, loadingPanel, showModal, uniqueId, warningPanel } from '../dom.js';
 import { action, onEnter, passwordBox } from './fields.js';
 
 const PROBLEM_KEYS = {
@@ -31,6 +31,7 @@ const note = (text) => el('p', { class: 'hint-text', text });
 
 export function createKeysBackup(host) {
   let dialog = null;
+  const titleId = uniqueId('dialog-title');
   // 'menu', 'export', 'import' or 'done'.
   let view = 'menu';
   let boxes = [];
@@ -176,7 +177,7 @@ export function createKeysBackup(host) {
       ? el('p', { class: 'field-error', role: 'alert', text: t(PROBLEM_KEYS[problem] || 'keys.error.failed') })
       : null;
     dialog.appendChild(el('div', { class: 'dialog-body' }, [
-      el('h2', { class: 'dialog-title', text: t('keys.title') }),
+      el('h2', { id: titleId, class: 'dialog-title', text: t('keys.title') }),
       error,
       ...content.children,
     ]));
@@ -187,7 +188,7 @@ export function createKeysBackup(host) {
     if (dialog) return;
     view = 'menu';
     problem = '';
-    dialog = el('dialog', { class: 'dialog' });
+    dialog = el('dialog', { class: 'dialog', 'aria-labelledby': titleId });
     dialog.addEventListener('cancel', (event) => {
       event.preventDefault();
       close();
