@@ -360,7 +360,7 @@ def scan_punch(text, role):
 # The lookup and info tokens are optional so that an older binary's line still parses.
 REFLEXIVE_LINE = re.compile(
     r"^shaar: reflexive window outcome=(skipped|empty|observed|exposed)"
-    r"(?: lookup=(ok|incomplete|bounded|failed:[A-Za-z]{1,40}) info=(some|none|failed))?"
+    r"(?: lookup=(ok|incomplete|bounded|shared|failed:[A-Za-z]{1,40}) info=(some|none|failed))?"
     r" elapsed_ms=([0-9]{1,10})$")
 OFFER_LINE = re.compile(r"^shaar: server punch offer candidates=([0-9]{1,3}) answer=(sent|none|refused)$")
 

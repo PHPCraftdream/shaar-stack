@@ -257,7 +257,9 @@ impl RuntimeOwner {
     ) -> std::io::Result<Self> {
         // The library's query counters reach the operator trace through a scoped dispatcher
         // passed to the library; no global subscriber is installed (leaf SDK-TRACING-HOST-1).
-        let dht_trace = crate::network::observe::dht_trace_dispatch();
+        // It also signals every finished walk with votes to the reflexive loop.
+        let (walk_tx, walks) = watch::channel(());
+        let dht_trace = crate::network::observe::dht_trace_dispatch(walk_tx);
         // The bounded warm-cache read runs BEFORE the actor is created
         // (leaf DHT-WARM-1 B2); a read slower than the bound starts cold.
         let (mut warm, warm_nodes) =
@@ -294,6 +296,7 @@ impl RuntimeOwner {
                     },
                     reflexive_stop_receiver,
                     fast_reflexive,
+                    walks,
                 )
                 .with_subscriber(dht_trace.clone()),
                 WorkLane::Worker,
