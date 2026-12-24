@@ -239,6 +239,8 @@ async fn a_panicking_role_still_drains_its_cleanup_queue_before_the_joined_ack_c
         Ok(JoinResult::Panicked),
         "the join follows the drained close and reports the panic"
     );
+    // The receipt was taken above, so its result is handed back to the wait.
+    running.join_taken = Some(JoinResult::Panicked);
     let outcome = tokio::time::timeout(WAIT, running.wait())
         .await
         .expect("the joined wait resolves once the gate opens");

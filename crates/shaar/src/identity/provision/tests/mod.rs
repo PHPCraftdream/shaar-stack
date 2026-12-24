@@ -597,6 +597,7 @@ async fn a_failed_config_write_leaves_no_file_and_spares_an_existing_one() {
 
     let written = write_if_missing(path.clone(), "whole\n").await;
     assert!(matches!(written, Ok(FileState::Created)));
-    create_filled(path.clone(), half).await.unwrap_err();
+    let kept = create_filled(path.clone(), half).await;
+    assert!(matches!(kept, Ok(FileState::Kept)));
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "whole\n");
 }
