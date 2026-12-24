@@ -121,7 +121,7 @@ pub(crate) async fn maintain(
     mut stop: oneshot::Receiver<()>,
     (mut install, mut chain_install): Installs,
     mut votes: Option<watch::Receiver<Option<std::net::IpAddr>>>,
-    mut withheld: bool,
+    (mut withheld, publishes): (bool, bool),
     (restart, renewed): (Option<Restart>, watch::Sender<Option<Reflexive>>),
 ) {
     let mut publisher: PublicationHandle = owner.publication_handle();
@@ -145,6 +145,7 @@ pub(crate) async fn maintain(
         chain.as_ref(),
         publish_mode,
     ));
+    publication.disable_unless(publishes);
     if withheld {
         publication.withhold();
     }
@@ -339,7 +340,7 @@ pub(crate) async fn maintain(
             }
             Event::Command(Some(MaintenanceCommand::Resume(reply, _))) => {
                 resume_waiters.retain(|waiter| !waiter.is_closed());
-                if withheld {
+                if withheld && publishes {
                     withheld = false;
                     withdrawn = false;
                     publish = None;

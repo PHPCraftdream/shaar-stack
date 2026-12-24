@@ -106,9 +106,8 @@ async fn key_only_client_resolves_the_signed_publication_and_forwards_a_byte() {
         let item =
             admit_and_capture(&mut service_peer, &mut server, &server_log, ROLE_BUDGET).await;
 
-        // Client role: its own initial PUT on the client peer and the
-        // listener-ready event are concurrently observed (the fixture also
-        // acknowledges the PUT); NO record server is armed yet, so nothing
+        // Client role: started (it publishes nothing) and awaited until the
+        // listener is ready; NO record server is armed yet, so nothing
         // can answer the client's upcoming GET in advance. Keep the admitted
         // server role continuously driven while client arming waits.
         let (client_stop, mut client, client_log, listener_address) = tokio::select! {
@@ -299,7 +298,7 @@ async fn pinned_relay_negotiation_carries_native_payload_with_zero_relay_payload
             admit_and_capture(&mut service_peer, &mut server, &server_log, ROLE_BUDGET).await;
 
         // Client role armed inline (silent bootstrap: arm_client_on_peer's
-        // PUT-capture loop cannot be used against a blackhole peer); the
+        // start needs a peer that answers, which a blackhole is not); the
         // listener-ready event is awaited while driving the pinned future.
         let (client_stop, client_stop_rx) = oneshot::channel();
         let (mut client_log, _unused_client_log) = role_logs();

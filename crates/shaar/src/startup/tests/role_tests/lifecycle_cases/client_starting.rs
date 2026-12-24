@@ -52,28 +52,24 @@ pub(super) async fn shutdown_client_while_starting<S>(
         .after_bridge
         .expect("rollback client post-bridge gate is armed");
 
-    let (source, transaction) = {
+    {
         let mut start = std::pin::pin!(role.start());
-        let mut capture = std::pin::pin!(peer.capture_put_record());
-        let mut gate_seen = false;
-        let mut put = None;
+        // A plain Client publishes nothing; its peer only answers until the gate.
+        let mut published = std::pin::pin!(peer.capture_put_record());
         tokio::time::timeout(CANCEL_BUDGET, async {
-            while !gate_seen || put.is_none() {
-                tokio::select! {
-                    result = &mut *outer_server => panic!(
-                        "outer server stopped while rollback client starts: {result:?}"),
-                    result = &mut start => panic!(
-                        "rollback client start escaped its closed gate: {result:?}"),
-                    result = &mut entered, if !gate_seen => {
-                        result.expect("rollback client entered after-bridge gate");
-                        gate_seen = true;
-                    }
-                    captured = &mut capture, if put.is_none() => put = Some(captured),
+            tokio::select! {
+                result = &mut *outer_server => panic!(
+                    "outer server stopped while rollback client starts: {result:?}"),
+                result = &mut start => panic!(
+                    "rollback client start escaped its closed gate: {result:?}"),
+                result = &mut entered => {
+                    result.expect("rollback client entered after-bridge gate");
                 }
+                _ = &mut published => panic!("a plain Client published a record"),
             }
         })
         .await
-        .expect("rollback client gate entry and initial PUT are observed");
+        .expect("rollback client gate entry is observed");
         let one_poll = std::future::poll_fn(|cx| match start.as_mut().poll(cx) {
             Poll::Pending => Poll::Ready(()),
             Poll::Ready(result) => panic!(
@@ -89,19 +85,7 @@ pub(super) async fn shutdown_client_while_starting<S>(
         })
         .await
         .expect("one actual rollback client start poll is Pending before waiter storage ends");
-        let (source, transaction, _signed, _item) = put.expect("rollback client PUT captured");
-        (source, transaction)
-    };
-
-    tokio::time::timeout(CANCEL_BUDGET, async {
-        tokio::select! {
-            result = &mut *outer_server => panic!(
-                "outer server stopped while rollback client PUT is acknowledged: {result:?}"),
-            _ = peer.acknowledge(source, &transaction) => {},
-        }
-    })
-    .await
-    .expect("rollback client's own PUT is acknowledged while its gate stays closed");
+    }
 
     {
         let mut shutdown = std::pin::pin!(role.shutdown());
