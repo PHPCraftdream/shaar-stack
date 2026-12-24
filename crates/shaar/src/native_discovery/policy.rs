@@ -518,7 +518,7 @@ impl PolicyOwner {
     pub(super) fn signed_timestamp(&self, key: EndpointId) -> Option<i64> {
         Some(self.peers.get(&key)?.winner.as_ref()?.signed_at_us)
     }
-    #[cfg(test)]
+    /// The greatest sequence this owner has accepted or seen in conflict for `key`.
     pub(super) fn winner_sequence(&self, key: EndpointId) -> Option<i64> {
         Some(self.peers.get(&key)?.winner.as_ref()?.sequence)
     }

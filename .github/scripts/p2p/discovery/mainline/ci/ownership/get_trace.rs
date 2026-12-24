@@ -43,6 +43,7 @@ impl GetTrace {
                 total_ms = self.total_ms(),
                 items = done.items().len(),
                 completed = u8::from(done.network_completed()),
+                partial = u8::from(done.is_partial()),
                 "Owned GET finished"
             ),
             Err(error) => tracing::debug!(
@@ -59,12 +60,14 @@ impl GetTrace {
 impl Drop for GetTrace {
     fn drop(&mut self) {
         if !self.finished {
-            let emit = || tracing::debug!(
-                op = self.op,
-                stage = self.stage,
-                total_ms = self.total_ms(),
-                "Owned GET dropped"
-            );
+            let emit = || {
+                tracing::debug!(
+                    op = self.op,
+                    stage = self.stage,
+                    total_ms = self.total_ms(),
+                    "Owned GET dropped"
+                )
+            };
             if let Some(dispatch) = &self.dispatch {
                 tracing::dispatcher::with_default(dispatch, emit);
             } else {
@@ -96,7 +99,8 @@ mod get_trace_tests {
             if field.name() == "message" {
                 self.message = format!("{value:?}");
             } else {
-                self.fields.push_str(&format!(" {}={value:?}", field.name()));
+                self.fields
+                    .push_str(&format!(" {}={value:?}", field.name()));
             }
         }
     }
@@ -186,12 +190,10 @@ mod get_trace_tests {
     async fn a_traced_owner_scopes_actor_and_caller_get_events_to_the_passed_dispatch() {
         let passed = Arc::new(Mutex::new(Vec::new()));
         let ambient = Arc::new(Mutex::new(Vec::new()));
-        let bootstrap = tokio::net::UdpSocket::bind(SocketAddrV4::new(
-            std::net::Ipv4Addr::LOCALHOST,
-            0,
-        ))
-        .await
-        .expect("loopback bootstrap socket");
+        let bootstrap =
+            tokio::net::UdpSocket::bind(SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("loopback bootstrap socket");
         let bootstrap_addr = match bootstrap.local_addr().expect("bootstrap socket address") {
             std::net::SocketAddr::V4(addr) => addr,
             _ => unreachable!("loopback bootstrap socket is IPv4"),
@@ -209,25 +211,34 @@ mod get_trace_tests {
             let mut packet = [0_u8; 2048];
             loop {
                 let (length, source) = bootstrap.recv_from(&mut packet).await.expect("GET packet");
-                let message = crate::common::Message::from_bytes(&packet[..length]).expect("decode GET");
-                if matches!(message.message_type, crate::common::MessageType::Request(crate::common::RequestSpecific {
-                    request_type: crate::common::RequestTypeSpecific::GetValue(_), ..
-                })) {
+                let message =
+                    crate::common::Message::from_bytes(&packet[..length]).expect("decode GET");
+                if matches!(
+                    message.message_type,
+                    crate::common::MessageType::Request(crate::common::RequestSpecific {
+                        request_type: crate::common::RequestTypeSpecific::GetValue(_),
+                        ..
+                    })
+                ) {
                     let response = crate::common::Message {
                         transaction_id: message.transaction_id,
                         version: Some([82, 83, 0, 6]),
                         requester_ip: None,
-                        message_type: crate::common::MessageType::Response(crate::common::ResponseSpecific::NoValues(
-                            crate::common::NoValuesResponseArguments {
-                                responder_id: crate::Id::from([0xA8; 20]),
-                                token: vec![0x44].into_boxed_slice(),
-                                nodes: None,
-                            },
-                        )),
+                        message_type: crate::common::MessageType::Response(
+                            crate::common::ResponseSpecific::NoValues(
+                                crate::common::NoValuesResponseArguments {
+                                    responder_id: crate::Id::from([0xA8; 20]),
+                                    token: vec![0x44].into_boxed_slice(),
+                                    nodes: None,
+                                },
+                            ),
+                        ),
                         read_only: false,
                     };
-                    bootstrap.send_to(&response.to_bytes().expect("encode GET response"), source)
-                        .await.expect("reply loopback GET");
+                    bootstrap
+                        .send_to(&response.to_bytes().expect("encode GET response"), source)
+                        .await
+                        .expect("reply loopback GET");
                     break;
                 }
             }
@@ -236,8 +247,10 @@ mod get_trace_tests {
             target,
             tokio::time::Instant::now() + Duration::from_secs(10),
         );
-        let (result, query_done) =
-            tokio::join!(resolution, tokio::time::timeout(Duration::from_secs(10), query));
+        let (result, query_done) = tokio::join!(
+            resolution,
+            tokio::time::timeout(Duration::from_secs(10), query)
+        );
         query_done.expect("the GET reached the loopback peer");
         let completion = result.expect("completed loopback GET");
         assert!(completion.network_completed());
@@ -250,13 +263,30 @@ mod get_trace_tests {
         std::future::poll_fn(|cx| match pending.as_mut().poll(cx) {
             Poll::Pending => Poll::Ready(()),
             Poll::Ready(_) => unreachable!("silent peer cannot complete second GET"),
-        }).await;
+        })
+        .await;
         tracing::subscriber::with_default(Capture(Arc::clone(&ambient)), || drop(pending));
         owner.close().await.expect("actor joined");
         let passed = passed.lock().unwrap().clone();
         let ambient = ambient.lock().unwrap().clone();
-        assert!(passed.iter().any(|line| line.starts_with("Done query")), "actor completion missed passed dispatch: {passed:?}");
-        assert_eq!(passed.iter().filter(|line| line.starts_with("Owned GET dropped")).count(), 1, "cancelled GET drop missed passed dispatch: {passed:?}");
-        assert!(ambient.iter().all(|line| !line.starts_with("Done query") && !line.starts_with("Owned GET dropped")), "event leaked to ambient subscriber: {ambient:?}");
+        assert!(
+            passed.iter().any(|line| line.starts_with("Done query")),
+            "actor completion missed passed dispatch: {passed:?}"
+        );
+        assert_eq!(
+            passed
+                .iter()
+                .filter(|line| line.starts_with("Owned GET dropped"))
+                .count(),
+            1,
+            "cancelled GET drop missed passed dispatch: {passed:?}"
+        );
+        assert!(
+            ambient
+                .iter()
+                .all(|line| !line.starts_with("Done query")
+                    && !line.starts_with("Owned GET dropped")),
+            "event leaked to ambient subscriber: {ambient:?}"
+        );
     }
 }

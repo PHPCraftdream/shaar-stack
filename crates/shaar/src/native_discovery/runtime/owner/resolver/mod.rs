@@ -8,7 +8,7 @@ mod growth_tests;
 mod lookup;
 
 use iroh_base::EndpointId;
-use n0_mainline::{OwnedDhtHandle, OwnedQueryCompletion};
+use n0_mainline::{FreshnessHint, OwnedDhtHandle, OwnedQueryCompletion};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,10 +16,12 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch};
 
 use super::super::clock::{Clock, ClockSample};
 use crate::identity::address_key::AddressKey;
-use crate::native_discovery::codec::{DecodeError, decode_relay_record, decode_replicas};
+use crate::native_discovery::codec::{
+    DecodeError, decode_mutable_record, decode_relay_record, decode_replicas,
+};
 use crate::native_discovery::policy::{
     ClockSample as PolicyClock, CompletedQuery, PolicyOwner, PreparedQuery, QuerySource,
-    RecordError, RecordObservation,
+    RecordError, RecordObservation, check_freshness, freshness_hint_for_seq,
 };
 use crate::network::observe::{self, PortMapping};
 
@@ -97,6 +99,19 @@ impl ResolverState {
     #[cfg(test)]
     pub(super) fn winner_sequence(&self, key: EndpointId) -> Option<i64> {
         self.policy.winner_sequence(key)
+    }
+
+    /// The hint of a network lookup. Its walk may be handed over early for a record that
+    /// would be accepted now and is newer than any this owner has had for `key`: when the
+    /// addresses of a known record failed, the next lookup is a whole walk.
+    pub(super) fn lookup_hint(&self, key: EndpointId, wall_us: i64) -> FreshnessHint {
+        let known = self.policy.winner_sequence(key);
+        let address_key = self.address_key.as_ref().map(AddressKey::duplicate);
+        freshness_hint_for_seq(wall_us).with_early_handover(move |item| {
+            known.is_none_or(|known| item.seq() > known)
+                && check_freshness(wall_us, item.seq()).is_ok()
+                && decode_mutable_record(item, key, address_key.as_ref()).is_ok()
+        })
     }
 
     pub(super) fn begin(

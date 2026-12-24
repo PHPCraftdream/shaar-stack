@@ -45,12 +45,13 @@ fn pace_outcome_setting(value: Option<&std::ffi::OsStr>) -> bool {
 }
 
 /// The numeric fields printed, in this order, when an event carries them.
-const COUNTERS: [&str; 27] = [
+const COUNTERS: [&str; 28] = [
     "op",
     "stage",
     "total_ms",
     "items",
     "completed",
+    "partial",
     "closest",
     "visited",
     "responders",
