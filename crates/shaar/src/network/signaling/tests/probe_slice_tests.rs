@@ -2,6 +2,7 @@
 //! loopback sockets that never answer, so every datagram the prober sends to them is counted.
 
 use super::*;
+use futures::FutureExt as _;
 use std::time::Duration;
 use tokio::{net::UdpSocket, sync::oneshot};
 
@@ -167,13 +168,16 @@ async fn a_slice_with_no_dialable_address_is_not_probed() {
         "127.0.0.1:0".parse().unwrap(),
         "224.0.0.1:40000".parse().unwrap(),
     ];
-    let started = tokio::time::Instant::now();
-    assert_eq!(probes.probe_any(peer, refused).await, None);
-    assert_eq!(probes.probe_any(peer, Vec::new()).await, None);
-    assert!(
-        started.elapsed() < Duration::from_millis(250),
-        "refused addresses cost no connect: {:?}",
-        started.elapsed()
+    // A connect cannot finish on its first poll, so an immediate answer means none was made.
+    assert_eq!(
+        probes.probe_any(peer, refused).now_or_never(),
+        Some(None),
+        "refused addresses cost no connect"
+    );
+    assert_eq!(
+        probes.probe_any(peer, Vec::new()).now_or_never(),
+        Some(None),
+        "an empty slice costs no connect"
     );
     endpoint.close().await.unwrap();
 }
