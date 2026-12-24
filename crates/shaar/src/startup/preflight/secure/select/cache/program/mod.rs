@@ -620,8 +620,8 @@ pub(in crate::startup::preflight::secure::select) async fn resolver()
     let result = PRODUCTION_COLD
         .resolver(&RESOLVER, || build_resolver(true), || build_resolver(false))
         .await;
-    // Leaf DNS-CACHE-B3b: launch the coalescing writer exactly once on the
-    // first caller's runtime; later calls are a cheap idempotent no-op.
+    // Leaf DNS-CACHE-B3b: launch the coalescing writer on the caller's runtime
+    // unless one runs; one that ended with its runtime is replaced here.
     if let Ok(resolver) = result {
         resolver.launch_writer();
     }

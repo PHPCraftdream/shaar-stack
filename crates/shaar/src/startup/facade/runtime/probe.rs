@@ -25,6 +25,8 @@ pub(in crate::startup::facade) static ADMISSION_DRAIN_POLLS: AtomicUsize = Atomi
 /// the deterministic pre-admission barrier for the interleave test.
 pub(in crate::startup::facade) static FAILED_SEND_DRAINS: AtomicUsize = AtomicUsize::new(0);
 pub(in crate::startup::facade) static POST_OUTCOME_PANICS: AtomicUsize = AtomicUsize::new(0);
+/// Receipts of the bootstrap DNS writer drains requested by a last role.
+pub(in crate::startup::facade) static LAST_ROLE_DRAINS: AtomicUsize = AtomicUsize::new(0);
 static FORCED_HELPER_FAILURES: Mutex<usize> = Mutex::new(0);
 static PANIC_AFTER_OUTCOME: AtomicBool = AtomicBool::new(false);
 /// The pinned private topology layout: `(workers, blocking)` = (1, 2).
@@ -240,6 +242,11 @@ fn consume_forced(counter: &AtomicUsize) -> bool {
 /// Records one admission poll observed while the generation was draining.
 pub(in crate::startup::facade) fn note_admission_drain_poll() {
     ADMISSION_DRAIN_POLLS.fetch_add(1, Ordering::SeqCst);
+}
+
+/// Records one last-role drain request.
+pub(in crate::startup::facade) fn note_last_role_drain() {
+    LAST_ROLE_DRAINS.fetch_add(1, Ordering::SeqCst);
 }
 
 /// Records one failed-send transition that set the generation `draining`.
