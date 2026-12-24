@@ -71,14 +71,14 @@ fn monotonic_window(elapsed: std::time::Duration) -> Result<(u64, u64), RuntimeE
 
 #[cfg(test)]
 #[derive(Clone)]
-pub(super) struct TestClock {
+pub(crate) struct TestClock {
     wall: Arc<AtomicI64>,
     monotonic: Arc<AtomicU64>,
 }
 
 #[cfg(test)]
 impl TestClock {
-    pub(super) fn new(wall_us: i64) -> Self {
+    pub(crate) fn new(wall_us: i64) -> Self {
         Self {
             wall: Arc::new(AtomicI64::new(wall_us)),
             monotonic: Arc::new(AtomicU64::new(0)),
@@ -89,7 +89,7 @@ impl TestClock {
         self.set_wall(wall_us);
     }
 
-    pub(super) fn set_wall(&self, wall_us: i64) {
+    pub(crate) fn set_wall(&self, wall_us: i64) {
         self.wall.store(wall_us, Ordering::SeqCst);
     }
 

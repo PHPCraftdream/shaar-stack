@@ -341,7 +341,7 @@ impl SharedResources {
                 resources
                     .maintenance
                     .as_ref()
-                    .and_then(|maintenance| *maintenance.votes.borrow())
+                    .and_then(Maintenance::public_address)
             })
     }
 
@@ -397,7 +397,7 @@ impl SharedResources {
                     resources
                         .maintenance
                         .as_ref()
-                        .and_then(|maintenance| *maintenance.hint.borrow())
+                        .and_then(Maintenance::punch_hint)
                 })
         })
     }
