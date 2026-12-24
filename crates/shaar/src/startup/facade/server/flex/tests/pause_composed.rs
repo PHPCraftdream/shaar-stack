@@ -460,7 +460,7 @@ async fn published_server(
 /// commits first and its command arrives last.
 #[tokio::test]
 async fn a_late_pause_command_does_not_withdraw_a_resumed_server() {
-    let (bootstrap, server, publication, generation, close) = published_server(0xA1).await;
+    let (mut bootstrap, server, publication, generation, close) = published_server(0xA1).await;
     let control = server.control();
     control.cell.pause().expect("the pause commits");
     timeout(WAIT, control.resume())
@@ -487,7 +487,7 @@ async fn a_late_pause_command_does_not_withdraw_a_resumed_server() {
 /// whole `pause`.
 #[tokio::test]
 async fn a_late_resume_command_does_not_publish_a_paused_server() {
-    let (bootstrap, server, publication, generation, close) = published_server(0xB1).await;
+    let (mut bootstrap, server, publication, generation, close) = published_server(0xB1).await;
     let control = server.control();
     timeout(WAIT, control.pause())
         .await
@@ -518,7 +518,7 @@ async fn a_late_resume_command_does_not_publish_a_paused_server() {
 /// An overtaken command whose caller dropped it is still ignored.
 #[tokio::test]
 async fn a_dropped_overtaken_pause_leaves_the_record_published() {
-    let (bootstrap, server, publication, generation, close) = published_server(0xC1).await;
+    let (mut bootstrap, server, publication, generation, close) = published_server(0xC1).await;
     let control = server.control();
     control.cell.pause().expect("the pause commits");
     timeout(WAIT, control.resume())

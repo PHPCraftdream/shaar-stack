@@ -1,7 +1,7 @@
 //! Gated serving: the wire status of a refused stream and the lifetime of its budget charge.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -617,7 +617,7 @@ async fn cancel_after_charge_before_setup_releases_once() {
                 pair,
                 Some(Arc::clone(&gate)),
                 false,
-                Arc::new(AtomicBool::new(false)),
+                Arc::default(),
                 Arc::clone(&parked_setup),
                 super::super::pump_run(),
             ));
@@ -666,7 +666,7 @@ async fn cancel_after_charge_before_setup_releases_once() {
                 pair,
                 Some(Arc::clone(&gate)),
                 false,
-                Arc::new(AtomicBool::new(false)),
+                Arc::default(),
                 super::super::target_setup(address),
                 super::super::pump_run(),
             );
