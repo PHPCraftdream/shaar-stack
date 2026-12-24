@@ -16,7 +16,7 @@ use windows_sys::Win32::UI::Controls::Dialogs::{
     OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 
-use super::{KEYS, Kind, PICTURE, chosen_path, no_file};
+use super::{KEYS, Kind, PICTURE, chosen_path, keeping_current_dir, no_file};
 
 /// The longest path of Windows in UTF-16 units, with its zero.
 const PATH_UNITS: u32 = 32_768;
@@ -80,14 +80,17 @@ fn open(owner: isize, kind: &Kind) -> io::Result<Option<PathBuf>> {
             | OFN_DONTADDTORECENT,
         ..Default::default()
     };
-    // SAFETY: `request` states its own size and all its other pointers are null. `filter` ends
-    // with two zeros; `file` is writable for `nMaxFile` units and starts with a zero. Both
-    // buffers and `request` outlive the call, which is synchronous and keeps no pointer.
-    if unsafe { GetOpenFileNameW(&raw mut request) } != 0 {
-        return chosen_path(&file).map(Some);
-    }
-    // SAFETY: takes nothing; read on the same thread right after the failed call.
-    no_file(unsafe { CommDlgExtendedError() })
+    keeping_current_dir(|| {
+        // SAFETY: `request` states its own size and all its other pointers are null. `filter`
+        // ends with two zeros; `file` is writable for `nMaxFile` units and starts with a zero.
+        // Both buffers and `request` outlive the call, which is synchronous and keeps no
+        // pointer.
+        if unsafe { GetOpenFileNameW(&raw mut request) } != 0 {
+            return chosen_path(&file).map(Some);
+        }
+        // SAFETY: takes nothing; read on the same thread right after the failed call.
+        no_file(unsafe { CommDlgExtendedError() })
+    })
 }
 
 /// The buffer of the save dialog: the suggested name, then zeros up to `PATH_UNITS`.

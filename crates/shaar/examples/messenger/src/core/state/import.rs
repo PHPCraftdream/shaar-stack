@@ -1,6 +1,8 @@
 //! What a keys file holds and how it joins a model. Pure: the caller stores the secret keys
 //! and saves the result. Nothing that is already in the model is changed or removed.
 
+use std::collections::{HashMap, HashSet};
+
 use shaar::PeerKey;
 use shaar::identity::Identity;
 
@@ -125,7 +127,8 @@ pub fn bundle_of(snapshot: &Snapshot, identities: Vec<Identity>) -> Option<Bundl
 ///
 /// `labels` names, per bundle address, where its key was stored; it is used only for an
 /// address the model does not have. `moved(own, key)` says that the contact of `key` moved
-/// away from the own key `own`. New addresses are stopped, new contacts active.
+/// away from the own key `own`. New addresses are stopped, new contacts active. A contact
+/// added to an address the model had is not accepted: the file may predate its removal.
 pub fn merge(
     model: &Model,
     bundle: &Bundle,
@@ -162,23 +165,27 @@ pub fn merge(
     }
 
     let mut contacts = Vec::new();
+    // Per target, its number of contacts and their keys, kept current while adding.
+    let mut held: HashMap<AddressId, (usize, HashSet<PeerKey>)> = HashMap::new();
     for (address, target) in bundle.addresses.iter().zip(&targets) {
         let Some((target, own)) = *target else {
             continue;
         };
+        let was_here = model.address(target).is_some();
+        let (count, keys) = held.entry(target).or_insert_with(|| {
+            let count = merged.contacts_of(target).count();
+            (count, keys_of(&merged, target))
+        });
         for contact in &address.contacts {
-            let kept_out = contact.keys.iter().any(|&key| {
-                merged.is_own_key(key)
-                    || merged
-                        .contacts_of(target)
-                        .any(|held| held.keys().contains(key))
-                    || moved(own, key)
-            });
+            let kept_out = contact
+                .keys
+                .iter()
+                .any(|&key| merged.is_own_key(key) || keys.contains(&key) || moved(own, key));
             if kept_out {
                 skipped += 1;
                 continue;
             }
-            if merged.contacts_of(target).count() >= MAX_CONTACTS_PER_ADDRESS {
+            if *count >= MAX_CONTACTS_PER_ADDRESS {
                 return Err(ImportError::Limit);
             }
             if contact.keys.len() > merged.key_limit() {
@@ -203,26 +210,31 @@ pub fn merge(
                 name: contact.name.clone(),
                 keys: contact.keys.clone(),
                 current: contact.current,
-                trust: contact.trust,
+                trust: match contact.trust {
+                    TrustState::Accepted if was_here => TrustState::Pending,
+                    trust => trust,
+                },
                 phase: ContactPhase::Active,
                 spent: contact.spent.clone(),
                 offered,
             })?;
             contacts.push(id);
+            *count += 1;
+            keys.extend(contact.keys.iter().copied());
         }
     }
 
     // Let backs first, so that a cut wins where the two cover one key.
+    // The keys of the contacts the model had, per target.
+    let mut had: HashMap<AddressId, HashSet<PeerKey>> = HashMap::new();
     for wanted in [CutState::LetBack, CutState::Cut] {
         for (address, target) in bundle.addresses.iter().zip(&targets) {
             let Some((target, _)) = *target else {
                 continue;
             };
+            let had = had.entry(target).or_insert_with(|| keys_of(model, target));
             for &(key, state) in &address.cuts {
-                let known = model.cut_state(target, key).is_some()
-                    || model
-                        .contacts_of(target)
-                        .any(|held| held.keys().contains(key));
+                let known = model.cut_state(target, key).is_some() || had.contains(&key);
                 if state != wanted || known {
                     continue;
                 }
@@ -256,9 +268,18 @@ pub fn merge(
     })
 }
 
+/// Every key of every contact of `address`.
+fn keys_of(model: &Model, address: AddressId) -> HashSet<PeerKey> {
+    model
+        .contacts_of(address)
+        .flat_map(|contact| contact.keys().keys().iter().copied())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::rotation::Admission;
 
     fn identity(number: u8) -> Identity {
         Identity::from_seed([number; 32])
@@ -358,6 +379,75 @@ mod tests {
         let id = AddressId::new(1);
         assert_eq!(merged.model.address(id).unwrap().label().as_str(), "Home");
         assert!(!merged.model.is_cut(id, key(10)), "a local contact stays");
+    }
+
+    #[test]
+    fn a_contact_added_to_a_held_address_waits_for_an_accept_and_a_blocked_one_stays() {
+        let held = join(&Model::empty(), vec![address(1, vec![contact(10)])])
+            .unwrap()
+            .model;
+        let mut rotated = contact(20);
+        rotated.keys.push(key(21));
+        rotated.current = key(21);
+        rotated.spent = vec![key(20)];
+        rotated.offered = Some((key(22), 0));
+        let mut blocked = contact(30);
+        blocked.trust = TrustState::Blocked;
+        let mut waiting = contact(40);
+        waiting.trust = TrustState::Pending;
+        let bundle = Bundle {
+            addresses: vec![
+                address(1, vec![rotated, blocked, waiting]),
+                address(2, vec![contact(50)]),
+            ],
+        };
+        let next = NextIds {
+            address: 2,
+            contact: 2,
+            conversation: 2,
+        };
+        let labels = [None, label(2)];
+        let merged = merge(&held, &bundle, &labels, next, |_, _| false).unwrap();
+        let home = AddressId::new(1);
+        let found = |address, number| {
+            let mut contacts = merged.model.contacts_of(address);
+            contacts.find(|held| held.keys().contains(key(number)))
+        };
+        let trust = |address, number| found(address, number).unwrap().trust();
+        assert_eq!(trust(home, 10), TrustState::Accepted, "not of the file");
+        assert_eq!(trust(home, 20), TrustState::Pending);
+        assert_eq!(trust(home, 30), TrustState::Blocked);
+        assert_eq!(trust(home, 40), TrustState::Pending);
+        assert_eq!(trust(merged.addresses[0], 50), TrustState::Accepted);
+
+        let kept = found(home, 20).unwrap();
+        assert_eq!(kept.keys().current(), key(21));
+        assert_eq!(kept.keys().spent(), [key(20)]);
+        assert_eq!(kept.offered().map(|offered| offered.target), Some(key(22)));
+        let admitted = Admission::without_view(&merged.model).admitted(home, |_| true);
+        assert_eq!(admitted.into_iter().collect::<Vec<_>>(), [key(10)]);
+        let snapshot = merged.model.snapshot();
+        assert_eq!(Model::from_snapshot(snapshot), Ok(merged.model));
+    }
+
+    #[test]
+    fn a_key_added_by_the_import_keeps_a_later_contact_out() {
+        let mut first = contact(10);
+        first.keys.push(key(12));
+        // Under one address of the model, listed twice by the file.
+        let file = vec![
+            address(1, vec![first, contact(12)]),
+            address(1, vec![contact(10), contact(11)]),
+        ];
+        let merged = join(&Model::empty(), file).unwrap();
+        assert_eq!((merged.contacts.len(), merged.skipped), (2, 2));
+        let home = merged.addresses[0];
+        let currents: Vec<_> = merged
+            .model
+            .contacts_of(home)
+            .map(|held| held.keys().current())
+            .collect();
+        assert_eq!(currents, [key(10), key(11)]);
     }
 
     #[test]

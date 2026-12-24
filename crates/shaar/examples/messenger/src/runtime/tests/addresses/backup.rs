@@ -10,8 +10,8 @@ use shaar::PeerKey;
 use tokio::sync::watch;
 use zeroize::Zeroizing;
 
-use super::{named, save, saved_addresses};
-use crate::bridge::Action;
+use super::{named, page_id, save, saved_addresses};
+use crate::bridge::{Action, ContactId as PageContact};
 use crate::core::contacts::{ContactId, ConversationId, TrustState};
 use crate::core::state::{self, Command, Model, RunState};
 use crate::runtime::data::{KeyStore, MemoryClock, PicturePicker, SaveError};
@@ -58,13 +58,15 @@ impl PicturePicker for Arc<KeyPicker> {
 struct Installation {
     app: App,
     picker: Arc<KeyPicker>,
+    net: ScriptNet,
 }
 
 impl Installation {
     async fn over(keys: Arc<TestKeys>, journal: Arc<TestJournal>) -> Self {
         let picker = Arc::<KeyPicker>::default();
+        let net = ScriptNet::default();
         let handle = Runtime::start(
-            ScriptNet::default(),
+            net.clone(),
             Arc::clone(&keys),
             Arc::clone(&journal),
             Arc::clone(&picker),
@@ -77,7 +79,7 @@ impl Installation {
             sent: 0,
         };
         app.ask(Action::PageReady).await;
-        Self { app, picker }
+        Self { app, picker, net }
     }
 
     async fn empty() -> Self {
@@ -174,6 +176,44 @@ async fn keys_and_contacts_move_to_another_installation_and_a_second_import_adds
     };
     assert_eq!(second.import(&file, "pw").await, Ok(nothing));
     assert_eq!(second.app.journal.revision(), revision, "nothing changed");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_removed_contact_that_a_file_brings_back_is_admitted_only_after_an_accept() {
+    let (mut first, file, friend) = source().await;
+    let own = first.model().await.addresses().next().map(|own| own.key());
+    let own = own.expect("an address");
+    let start = Action::AddressStart {
+        address_id: page_id("1"),
+    };
+    first.app.ask(start).await;
+    assert_eq!(first.net.allowed(own), [friend]);
+    let remove = Action::ContactRemove {
+        address_id: page_id("1"),
+        contact_id: PageContact::new("1").expect("the id is valid"),
+    };
+    first.app.ask(remove).await;
+    assert!(first.net.allowed(own).is_empty());
+
+    let back = ImportReport {
+        addresses: 0,
+        contacts: 1,
+        skipped: 0,
+    };
+    assert_eq!(first.import(&file, "pw").await, Ok(back));
+    first.app.quiet().await;
+    let model = first.model().await;
+    let contact = model.contact(ContactId::new(2)).expect("it is back");
+    assert_eq!(contact.keys().current(), friend);
+    assert_eq!(contact.trust(), TrustState::Pending);
+    assert!(first.net.allowed(own).is_empty());
+
+    let accept = Action::ContactAccept {
+        address_id: page_id("1"),
+        contact_id: PageContact::new("2").expect("the id is valid"),
+    };
+    first.app.ask(accept).await;
+    assert_eq!(first.net.allowed(own), [friend]);
 }
 
 #[tokio::test(start_paused = true)]

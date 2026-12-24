@@ -12,7 +12,7 @@ use shaar::identity::Identity;
 use shaar::network::{ForwardError, NetworkError};
 use shaar::startup::facade::PeerError;
 use shaar::{AllowList, FrameWriter, SdkError, ServingState};
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 
 use super::dial::{Verdict, verdict};
 use super::*;
@@ -141,6 +141,21 @@ fn report(owner: &mut Owner<Seams>, event: ConversationEvent) {
         epoch: 1,
     };
     owner.on_note(Note::Event(id, event));
+}
+
+/// A gate with `room` places for the contact and as many for all.
+fn gate(hold: watch::Receiver<bool>, room: usize) -> Gate {
+    Gate {
+        hold,
+        places: places(room),
+    }
+}
+
+fn places(room: usize) -> Places {
+    Places {
+        contact: Arc::new(Semaphore::new(room)),
+        all: Arc::new(Semaphore::new(room)),
+    }
 }
 
 /// What the session's task finds in its channel.
@@ -300,8 +315,8 @@ async fn what_the_driver_never_took_goes_to_the_next_stream() {
         contact: BOB,
         epoch: 1,
     };
-    let hold = watch::channel(false).1;
-    let task = tokio::spawn(link::run(id, held, stream, inbox, cut_signal, hold, notes));
+    let gate = gate(watch::channel(false).1, 8);
+    let task = tokio::spawn(link::run(id, held, stream, inbox, cut_signal, gate, notes));
     for _ in 0..16 {
         tokio::task::yield_now().await;
     }
@@ -333,7 +348,15 @@ async fn a_held_session_passes_nothing_on_and_leaves_its_texts_to_be_sent_again(
         contact: BOB,
         epoch: 1,
     };
-    let task = link::run(id, conversation, stream, inbox, cut_signal, held, notes);
+    let task = link::run(
+        id,
+        conversation,
+        stream,
+        inbox,
+        cut_signal,
+        gate(held, 8),
+        notes,
+    );
     let task = tokio::spawn(task);
     let mut peer = FrameWriter::with_max(far, MAX_FRAME_BYTES);
     let idle = || tokio::time::sleep(std::time::Duration::from_millis(1));

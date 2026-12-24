@@ -1,6 +1,7 @@
 //! When a confirmation is handed on, and where it waits.
 
 use super::super::confirm::Unconfirmed;
+use super::super::limits::SESSION_UNSAVED;
 use super::*;
 use crate::core::proto::DEDUP_WINDOW;
 
@@ -162,4 +163,94 @@ fn no_more_confirmations_wait_than_a_conversation_remembers() {
     waiting.push(BOB, 1, mid(1));
     waiting.forget(BOB);
     assert_eq!(waiting.take(u64::MAX), None);
+}
+
+#[tokio::test]
+async fn a_text_holds_its_place_until_it_is_durable_or_the_journal_is_lost() {
+    let mut owner = owner_with(Vec::new()).await;
+    let _inbox = session(&mut owner, 8);
+    owner.journal.hold();
+    let places = places(1);
+    let id = SessionId {
+        contact: BOB,
+        epoch: 1,
+    };
+    let arrive = |owner: &mut Owner<Seams>, number| {
+        let place = places.try_take().expect("there is room");
+        owner.on_note(Note::Text(id, message(number), place));
+        release(owner);
+    };
+    arrive(&mut owner, 1);
+    assert!(places.try_take().is_none(), "not yet durable");
+    owner.journal.release();
+    release(&mut owner);
+    assert!(places.try_take().is_some());
+
+    owner.journal.hold();
+    arrive(&mut owner, 2);
+    assert!(places.try_take().is_none());
+    owner.lose_journal();
+    assert!(places.try_take().is_some(), "freed by the loss");
+    arrive(&mut owner, 3);
+    assert!(places.try_take().is_some(), "not kept after it");
+}
+
+#[tokio::test]
+async fn sessions_are_held_before_the_user_is_refused() {
+    let mut owner = owner_with(Vec::new()).await;
+    let _inbox = session(&mut owner, 8);
+    owner.journal.hold();
+    for number in 1..=SESSION_UNSAVED as u64 {
+        report(&mut owner, ConversationEvent::Text(message(number)));
+    }
+    release(&mut owner);
+    assert!(owner.sessions.held());
+    assert!(!owner.behind(), "the user's commands are still taken");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_session_passes_a_text_on_only_with_a_place_for_it() {
+    let (us, them) = (identity(0x71), identity(0x72));
+    let name = DisplayName::new("name").expect("the name is valid");
+    let conversation = Box::new(Conversation::new(&us, name, PeerKey::of(&them)));
+    let (_commands, inbox) = mpsc::channel(2);
+    let (_cut, cut_signal) = oneshot::channel();
+    let (notes, mut reported) = mpsc::channel(8);
+    let (stream, far) = tokio::io::duplex(1024);
+    let id = SessionId {
+        contact: BOB,
+        epoch: 1,
+    };
+    let gate = gate(watch::channel(false).1, 2);
+    let task = link::run(id, conversation, stream, inbox, cut_signal, gate, notes);
+    let task = tokio::spawn(task);
+    let mut peer = FrameWriter::with_max(far, MAX_FRAME_BYTES);
+    let idle = || tokio::time::sleep(std::time::Duration::from_millis(1));
+    for frame in [hello(), arrived(1), arrived(2), arrived(3), arrived(4)] {
+        let bytes = frame.encode().expect("the frame encodes");
+        bounded(peer.send(&bytes)).await.expect("it is written");
+    }
+    idle().await;
+    assert!(matches!(reported.try_recv(), Ok(Note::Event(..))), "Hello");
+    let Ok(Note::Text(_, first, place)) = reported.try_recv() else {
+        panic!("the first text");
+    };
+    assert_eq!(first, message(1));
+    let Ok(Note::Text(_, second, _kept)) = reported.try_recv() else {
+        panic!("the second text");
+    };
+    assert_eq!(second, message(2));
+    assert!(reported.try_recv().is_err(), "no place for a third");
+
+    drop(place);
+    idle().await;
+    let Ok(Note::Text(_, third, _also_kept)) = reported.try_recv() else {
+        panic!("the third text");
+    };
+    assert_eq!(third, message(3));
+
+    // The fourth has no place when the stream ends: it is left to be sent again.
+    drop(peer);
+    bounded(task).await.expect("the session ends");
+    assert!(matches!(reported.try_recv(), Ok(Note::Ended(..))));
 }

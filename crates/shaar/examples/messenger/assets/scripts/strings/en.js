@@ -148,7 +148,7 @@ export const en = {
   'rotation.mode.per_contact': 'A separate new address for each contact',
   'rotation.mode.one_new_key': 'One new address for all chosen contacts',
   'rotation.mode.partition': 'One new address for each group',
-  'rotation.mode_hint.per_contact': 'Contacts cannot recognise each other by the address.',
+  'rotation.mode_hint.per_contact': 'Each contact gets a separate address, but contacts can still see that the addresses lead to the same device or network.',
   'rotation.mode_hint.one_new_key': 'All chosen contacts get the same address and can recognise each other.',
   'rotation.mode_hint.partition': 'Contacts in one group get the same address and can recognise each other.',
   'rotation.shared_key_note': 'Contacts who share a new address can recognise each other.',

@@ -18,6 +18,7 @@ mod state;
 mod tests;
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use shaar::PeerKey;
 use tokio::sync::{mpsc, oneshot};
@@ -38,7 +39,7 @@ use crate::core::proto::{
 };
 use crate::core::state::AddressId;
 use crate::runtime::data::Entry;
-use crate::runtime::link::{self, Note, SessionId};
+use crate::runtime::link::{self, Gate, Note, Places, SessionId};
 use crate::runtime::net::{Inbound, Net};
 
 /// The name sent to every contact; never the label of an address, which is the user's note.
@@ -53,6 +54,7 @@ impl<E: Env> Owner<E> {
             address,
             peer,
             stream,
+            ..
         } = inbound;
         // Looked up now: the host may have admitted the stream just before a block.
         let mut contact = self.sender_on(address, peer);
@@ -83,6 +85,13 @@ impl<E: Env> Owner<E> {
     pub(super) fn on_note(&mut self, note: Note) {
         match note {
             Note::Event(id, event) => self.on_event(id, event),
+            Note::Text(id, text, place) => {
+                let message = text.id();
+                self.on_event(id, ConversationEvent::Text(text));
+                if !self.journal_lost {
+                    self.sessions.unconfirmed.keep(id.contact, message, place);
+                }
+            }
             Note::Ended(id, conversation, broke) => {
                 self.session_ended(id, Some(conversation), broke);
             }
@@ -359,6 +368,7 @@ impl<E: Env> Owner<E> {
         talk.again = false;
         talk.asked = false;
         talk.wanted = false;
+        let own = Arc::clone(&talk.places);
         talk.session = Some(Session {
             epoch,
             address,
@@ -378,14 +388,20 @@ impl<E: Env> Owner<E> {
         self.output.set_path(address, contact, Some(mark));
         let id = SessionId { contact, epoch };
         let notes = self.sessions.notes.clone();
-        let hold = self.sessions.hold_signal();
+        let gate = Gate {
+            hold: self.sessions.hold_signal(),
+            places: Places {
+                contact: own,
+                all: Arc::clone(&self.sessions.texts),
+            },
+        };
         let task = link::run(
             id,
             conversation,
             wired.stream,
             inbox,
             cut_signal,
-            hold,
+            gate,
             notes,
         );
         self.spawn_or(
