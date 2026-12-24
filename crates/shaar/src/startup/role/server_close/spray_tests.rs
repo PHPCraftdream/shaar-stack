@@ -17,11 +17,16 @@ use crate::identity::{Identity, PeerKey};
 use crate::network::signaling::punch::{Kind as PunchKind, encode};
 use crate::network::signaling::punch::{PunchLink, PunchMessage, SendError};
 use crate::network::signaling::spray::{
-    self, Agreement, DEFAULT_PROBES, DEFAULT_SOCKETS, Kind, MIN_INTERVAL, Role, SprayMessage,
+    self, Agreement, DEFAULT_PROBES, DEFAULT_SOCKETS, HardGate, HardRight, Kind, MIN_INTERVAL,
+    Role, SprayMessage,
 };
 use crate::network::{Allowlist, KeyAccess};
 
+#[path = "spray_gate_tests.rs"]
+mod gate;
+
 const PEER: [u8; 32] = [7; 32];
+const OWN: [u8; 32] = [3; 32];
 const TOKEN: [u8; 16] = [5; 16];
 /// The external endpoint of the model spray socket.
 const ENDPOINT: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 40_000);
@@ -71,6 +76,7 @@ struct Fake {
     release: Arc<Notify>,
     /// Run once, as an endpoint is being learned.
     on_open: Option<Box<dyn FnOnce() + Send>>,
+    hard: HardGate,
 }
 
 impl Ground for Fake {
@@ -103,6 +109,10 @@ impl Ground for Fake {
 
     fn public_ip(&self) -> Option<Ipv4Addr> {
         self.public_ip
+    }
+
+    fn answer_right(&self, peer: [u8; 32]) -> Option<HardRight> {
+        self.hard.answer(OWN, peer)
     }
 
     fn run_hard(
@@ -142,6 +152,7 @@ fn rig_with(
         started: tx,
         release: Arc::clone(&release),
         on_open: None,
+        hard: HardGate::default(),
     };
     Rig {
         spray: Spray::new(ground),
@@ -455,6 +466,7 @@ fn easy(started: mpsc::UnboundedSender<Agreement>, opened: Arc<AtomicUsize>) -> 
         started,
         release: Arc::default(),
         on_open: None,
+        hard: HardGate::default(),
     }
 }
 

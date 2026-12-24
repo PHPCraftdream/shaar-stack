@@ -63,6 +63,12 @@ impl Net {
         }
     }
 
+    /// The hard side's sockets that are still open.
+    pub(super) fn live_sockets(&self) -> usize {
+        let state = self.0.lock().unwrap();
+        state.hard_inbox.iter().filter(|it| !it.is_closed()).count()
+    }
+
     /// The external port the hard side's socket `id` was given, if it has written.
     pub(super) fn external_port(&self, id: usize) -> Option<u16> {
         self.0.lock().unwrap().external.get(id).copied().flatten()

@@ -49,6 +49,9 @@ async fn offers_at_once(lower_role: Role, loser_reads_first: bool) {
         delivering(high_sink, high_socket, low_address, None),
     );
     high_answers.pairs = Some((high_book, high_bytes));
+    // Each device has one right for its hard side, whichever half is the hard one.
+    low_answers.hard = low_lane.hard.clone();
+    high_answers.hard = high_lane.hard.clone();
     let mut low_responder = Spray::new(low_answers.clone());
     let mut high_responder = Spray::new(high_answers.clone());
 

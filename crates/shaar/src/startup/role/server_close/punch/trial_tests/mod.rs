@@ -19,7 +19,7 @@ use super::book::{PAIRS, TrialBook};
 use crate::identity::{Identity, PeerKey};
 use crate::network::signaling::punch::{EndReason, PunchLink, PunchMessage, SendError};
 use crate::network::signaling::spray::{
-    self, Agreement, Found, Kind, MIN_INTERVAL, Role, SprayMessage,
+    self, Agreement, Found, HardGate, HardRight, Kind, MIN_INTERVAL, Role, SprayMessage,
 };
 use crate::network::{
     AdmissionGate, AdmissionSlots, Allowlist, Handover, HitDirection, HitSink, KeyAccess, Limits,
@@ -27,8 +27,11 @@ use crate::network::{
 use crate::startup::role::client::route_link::{LaneOffers, LaneTrials};
 use crate::startup::role::client::spray::{Ground, Opening, SprayDial};
 
+mod gate;
 mod glare;
 
+/// The own key of a scripted device: each has a gate of its own.
+const OWN: [u8; 32] = [0; 32];
 /// The external endpoint of a model spray socket.
 const ENDPOINT: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 40_000);
 /// The public address of a model hard side.
@@ -47,6 +50,8 @@ struct Scripted {
     script: Script,
     /// The responder's book and own key; `None` for the lane's side.
     pairs: Option<(TrialBook, [u8; 32])>,
+    /// Shared by the two halves of one device, where a case gives them one.
+    hard: HardGate,
 }
 
 impl Scripted {
@@ -56,6 +61,7 @@ impl Scripted {
             started: Arc::new(AtomicUsize::new(0)),
             script,
             pairs: None,
+            hard: HardGate::default(),
         }
     }
 
@@ -78,6 +84,10 @@ impl Ground for Scripted {
 
     fn public_ip(&self) -> Option<Ipv4Addr> {
         Some(PUBLIC_IP)
+    }
+
+    fn offer_right(&self, peer: [u8; 32]) -> Option<HardRight> {
+        self.hard.offer(OWN, peer)
     }
 
     fn run(&self, _: Agreement) -> Run {
@@ -119,6 +129,10 @@ impl Answering for Scripted {
     fn contest(&self, peer: [u8; 32], book: bool) -> Option<&'static str> {
         let (pairs, own) = self.pairs.as_ref()?;
         pairs.may_answer(*own, peer, book, Instant::now())
+    }
+
+    fn answer_right(&self, peer: [u8; 32]) -> Option<HardRight> {
+        self.hard.answer(OWN, peer)
     }
 
     fn run_hard(&self, _: Agreement, _: [u8; 32]) -> Run {

@@ -44,6 +44,10 @@ impl Ground for Trials {
         None
     }
 
+    fn answer_right(&self, peer: [u8; 32]) -> Option<HardRight> {
+        HardGate::default().answer([0; 32], peer)
+    }
+
     fn run_hard(
         &self,
         _: Agreement,

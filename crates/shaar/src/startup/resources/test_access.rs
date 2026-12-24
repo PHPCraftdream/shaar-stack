@@ -7,7 +7,7 @@ use crate::config::PublishAddress;
 use crate::identity::Identity;
 use crate::network::Limits;
 use crate::network::observe::SinkContext;
-use crate::network::signaling::spray::Role;
+use crate::network::signaling::spray::{HardGate, Role};
 use crate::startup::preflight::ComposedStartupPlan;
 use iroh::{EndpointAddr, Watcher};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
@@ -22,6 +22,7 @@ pub(super) fn detached_shared_state() -> std::sync::Arc<super::SharedState> {
     let (status_tx, status_rx) = watch::channel(super::Status::Pending);
     let (completion_tx, _) = watch::channel(None);
     std::sync::Arc::new(super::SharedState {
+        own_key: [0; 32],
         configured_relay: None,
         slot: std::sync::Mutex::new(super::CompositionSlot {
             resources: None,
@@ -56,6 +57,8 @@ pub(crate) struct TrialWorld {
     socket: std::sync::Mutex<Option<UdpSocket>>,
     /// Signalled as a trial reaches its wait for the hit.
     pub(crate) started: Notify,
+    /// The composition's own gate of hard sides, in place of the program's.
+    pub(crate) hard: HardGate,
 }
 
 impl TrialWorld {
@@ -68,6 +71,7 @@ impl TrialWorld {
             peer,
             socket: std::sync::Mutex::new(Some(socket)),
             started: Notify::new(),
+            hard: HardGate::default(),
         })
     }
 

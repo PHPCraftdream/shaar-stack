@@ -1517,7 +1517,7 @@ arrived and the direct path is up.
 
 **The birthday trial.** When the direct candidates and the punch of an attempt have failed, an Answer
 having come back, the lane offers the destination the bounded birthday trial, with the sockets, probes,
-bytes and time of the Client's; the probes go to the destination's own public endpoint only. It needs
+bytes and time of the Client's; the probes go to the address that the destination names. It needs
 this device and the destination to have told apart which of them is the hard and which the easy side.
 The attempt only exchanges the Offer and the Answer; the trial then runs on its own, and its session is
 taken by the lane's next attempt, so an open reports `StreamPath::Native`.
@@ -1527,6 +1527,10 @@ taken by the lane's next attempt, so an open reports `StreamPath::Native`.
   20 s) at a third party's public address, at most once in 10 minutes per contact, one at a time.
 - One Offer or trial of its own runs per `Peer` at a time, all contacts together. A contact that
   finds the slot taken offers at a later attempt.
+- The hard side, which opens the many sockets, runs at most once at a time in a program: all its
+  `Peer`s, `Server`s and `Client`s share this, own and answered trials together. An Offer that
+  arrives meanwhile is dropped as `busy` and does not use the contact's 10 minutes. The side that
+  only probes, from one socket, is not limited by this.
 - A contact gets at most one trial in 10 minutes, whichever side offered it; `forget`, a rebuilt lane
   and a new `connect` do not shorten that. After 4 Offers in a row without an answer (at least 15 s
   apart) the next waits 10 minutes. The memory holds 256 contacts; when all of them are still within
