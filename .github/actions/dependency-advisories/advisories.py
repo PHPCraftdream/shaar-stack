@@ -30,6 +30,15 @@ RANGE_RE = re.compile(r"(>=|<=|>|<|=|\^|~)?\s*(\S+)\Z")
 FENCE_RE = re.compile(r"(?m)^```toml\s*\r?\n(.*?)^```\s*$", re.DOTALL)
 
 
+# Reviewed forks whose advisories are filed under the parent's name.
+FORK_PARENTS = {
+    "n0-mainline": "mainline",  # its README: a fork of nuhvi/dht
+    "noq": "quinn",  # its README: started as a fork of Quinn
+    "noq-proto": "quinn-proto",  # part of the same fork
+    "noq-udp": "quinn-udp",  # part of the same fork
+}
+
+
 class ScanError(Exception):
     """A lock or database error that prevents a complete scan."""
 
@@ -449,6 +458,41 @@ def scan(lock_path, database_path):
     return vulnerabilities, warnings, skipped, malformed
 
 
+def fork_parent_records(lock_path, database_path):
+    """List parent advisories of locked forks. Versions are unrelated, so none is matched."""
+    _, locked = _load_lock(lock_path)
+    crates_path = os.path.join(_database_root(database_path), "crates")
+    records = []
+    remaining = MAX_TOTAL_BYTES
+    for fork, parent in sorted(FORK_PARENTS.items()):
+        package_path = os.path.join(crates_path, parent)
+        if fork not in locked or not os.path.lexists(package_path):
+            continue
+        if not stat.S_ISDIR(os.lstat(package_path).st_mode):
+            raise ScanError(f"package path is not a real directory: {parent}")
+        names = sorted(os.listdir(package_path))
+        if len(names) > MAX_ADVISORY_FILES:
+            raise ScanError("advisory candidate count exceeds its configured limit")
+        for name in names:
+            identifier = name[:-3]
+            if not name.endswith(".md") or not ID_RE.fullmatch(identifier):
+                continue
+            path = os.path.join(package_path, name)
+            limit = min(MAX_ADVISORY_BYTES, remaining)
+            content = _read_regular(path, limit, "advisory " + path)
+            remaining -= len(content)
+            try:
+                if _parse_advisory(content, parent, identifier)["withdrawn"]:
+                    continue
+            except ValueError:
+                pass  # Unreadable is still worth a look.
+            records.append(
+                f"parent advisory, check by hand: id={identifier} "
+                f"fork={fork} parent={parent}"
+            )
+    return records
+
+
 def _version_text(version):
     value = f"{version.major}.{version.minor}.{version.patch}"
     if version.prerelease:
@@ -475,12 +519,15 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         vulnerabilities, warnings, skipped, malformed = scan(args.lock, args.database)
+        parents = fork_parent_records(args.lock, args.database)
     except ScanError as exc:
         print(f"RustSec scan error: {exc}", file=sys.stderr)
         return 2
     for message in malformed:
         print(f"RustSec malformed advisory skipped: {message}", file=sys.stderr)
     print(format_report(vulnerabilities, warnings, skipped))
+    for record in parents:
+        print(record)
     return 0
 
 

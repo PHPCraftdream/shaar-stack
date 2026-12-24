@@ -122,6 +122,27 @@ still applies (RFC 9000, sections 8.1 and 10.2.3). The later phases keep the ori
 The regressions are the SDK cases `exchange_to_data_only_endpoint_is_typed_and_bounded`
 and `full_data_pool_refuses_data_before_the_client_has_a_session`.
 
+## Published protocol memory limits
+
+`limits/proto_memory.py` back-ports two limits that noq-proto 1.4.0 added and 1.3.0 lacks
+(the fork counterparts of RUSTSEC-2026-0339 and RUSTSEC-2026-0185/0341).
+
+A NEW_CONNECTION_ID that was already retired now passes the same pending-retirement
+bound (50) as the sibling branch and fails with CONNECTION_ID_LIMIT_ERROR.
+
+A stream reassembly buffer compacts once it holds more than 2,048 chunks, merging every
+contiguous run, and fails the connection with INTERNAL_ERROR (as upstream does) when more
+than 1,024 separate spans remain. After compaction a span means a hole in the stream:
+alternate loss of 1,150-byte frames makes about 342 spans in a 768 KiB window and about
+456 in the 1 MiB connection window, so both stay under half of the cap. Honest traffic
+needs more than 1,023 open holes to reach it, one per 768 bytes of a 768 KiB window.
+Unordered streams keep unread data below the read count during compaction, which 1.3.0
+could discard. The CRYPTO stream uses the same cap.
+
+The Rust cases (`memory_limits`) run in the main CI backend step against the prepared
+protocol archive and its unchanged lock. No connection-level case injects a repeated
+retired ID: the bound is tested on its helper, and `checks.py` pins that both branches call it.
+
 ## Raw datagram queue boundary
 
 The async Noq wrapper used an unbounded channel to forward classified UDP events
@@ -130,7 +151,7 @@ Its receive work limiter constrains scheduling work, not retained queue size. Th
 separate protocol-control producer (`endpoint.rs:658-668`) must not be treated as
 raw datagram admission or have its lifecycle notifications silently discarded.
 
-The owned `ingress_budget.rs` module and exact `runtime.py` transform bound pending
+The owned `limits/ingress_budget.rs` module and exact `runtime.py` transform bound pending
 raw datagrams to 256 per connection and shared retained receive allocations to
 8 MiB per endpoint. Metadata is separately bounded by the event-count cap. This
 is not a claim about total RSS, kernel buffers, decoded stream windows, pre-accept
