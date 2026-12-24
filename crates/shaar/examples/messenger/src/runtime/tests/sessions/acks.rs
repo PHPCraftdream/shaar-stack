@@ -92,6 +92,7 @@ async fn a_contact_that_floods_a_slow_journal_holds_back_only_itself() {
         })
         .await;
     c.app.ask(add(&b.code)).await;
+    c.app.ask(open()).await;
 
     b.app.journal.held.store(true, SeqCst);
     for number in 1..=FLOOD {
