@@ -153,3 +153,58 @@ fn a_duplicated_schema_field_is_named_without_its_values() {
         "values never shown: {shown}"
     );
 }
+
+#[tokio::test]
+async fn the_config_check_reads_the_allowlist_and_the_address_key_it_names() {
+    let dir = fixture("named");
+    let key = dir.join("server.key");
+    crate::identity::Identity::create_new(&key).await.unwrap();
+    let allowed = dir.join("allowed.txt");
+    let address = dir.join("address.key");
+    let path = dir.join("server.ktav");
+    let text = format!(
+        "target: 127.0.0.1:8080\nkey_file:: {}\nallowlist_path:: {}\npublish_address: encrypted\naddress_key_file:: {}\n",
+        key.display(),
+        allowed.display(),
+        address.display()
+    );
+    std::fs::write(&path, text).unwrap();
+    let check = || config_command(Role::Server, &path, ConfigAction::Check);
+
+    assert_eq!(check().await.unwrap_err(), "could not read allowlist");
+    std::fs::write(&allowed, "# comment\nNOTAKEYSENTINEL\n").unwrap();
+    assert_eq!(
+        check().await.unwrap_err(),
+        "invalid allowlist key on line 2"
+    );
+    std::fs::write(&allowed, "# nobody yet\n").unwrap();
+    assert_eq!(
+        check().await.unwrap_err(),
+        "could not load configured address key"
+    );
+    crate::identity::Identity::create_new(&address)
+        .await
+        .unwrap();
+    let checked = check().await.unwrap();
+    assert!(checked[0].starts_with("ok: "), "{checked:?}");
+    assert_eq!(
+        checked.len(),
+        2,
+        "no line about the address key: {checked:?}"
+    );
+
+    let client = dir.join("client.ktav");
+    let text = format!(
+        "server:: d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a\nkey_file:: {}\naddress_key_file:: {}\n",
+        key.display(),
+        dir.join("absent.key").display()
+    );
+    // A Client takes an address key only together with a network object.
+    let text = set_config_network(Role::Client, &text, NetworkChoice::Public).unwrap();
+    std::fs::write(&client, text).unwrap();
+    let refused = config_command(Role::Client, &client, ConfigAction::Check)
+        .await
+        .unwrap_err();
+    assert_eq!(refused, "could not load configured address key");
+    let _ = std::fs::remove_dir_all(&dir);
+}
