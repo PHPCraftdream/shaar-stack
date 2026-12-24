@@ -637,11 +637,18 @@ impl Core {
                             record.forget_at = now + HISTORY_AGE;
                             self.relay.records.insert(peer, record);
                         }
-                    } else if now >= record.deadline {
-                        return Err(io::Error::new(
+                    } else if now >= record.deadline
+                        && let Some(reply) = self
+                            .relay
+                            .records
+                            .get_mut(&peer)
+                            .and_then(|record| record.released.take())
+                    {
+                        // The relay keeps its slot, ineligible, until teardown completes.
+                        let _ = reply.send(Err(io::Error::new(
                             io::ErrorKind::TimedOut,
                             "relay teardown deadline",
-                        ));
+                        )));
                     }
                 }
                 Phase::Failed if now >= record.forget_at => {

@@ -526,3 +526,87 @@ async fn silent_noise_peer_has_an_absolute_dial_deadline_and_joined_shutdown() {
 async fn stopped_peer() {
     std::future::pending::<()>().await;
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn listener_errors_and_a_missed_disconnect_leave_the_carrier_serving() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let ka = key();
+        let kb = key();
+        let pa = ka.public().to_peer_id();
+        let pb = kb.public().to_peer_id();
+        let (mut a, ah, _ar) = Carrier::bind(ka, loopback(), vec![pb]).unwrap();
+        let (b, bh, mut br) = Carrier::bind(kb, loopback(), vec![pa]).unwrap();
+        let listener_id = a.core.native_listener;
+        a.core
+            .event(SwarmEvent::ListenerError {
+                listener_id,
+                error: io::ErrorKind::ConnectionAborted.into(),
+            })
+            .unwrap();
+        // A disconnect whose close event never comes.
+        let stuck = key().public().to_peer_id();
+        let (reply, missed) = oneshot::channel();
+        a.core.closing.insert(
+            stuck,
+            Closing {
+                deadline: tokio::time::Instant::now(),
+                reply: Some(reply),
+            },
+        );
+        let mut tasks = JoinSet::new();
+        let (stop_a, stopped_a) = oneshot::channel();
+        let (stop_b, stopped_b) = oneshot::channel();
+        tasks.spawn(a.run(async {
+            let _ = stopped_a.await;
+        }));
+        tasks.spawn(b.run(async {
+            let _ = stopped_b.await;
+        }));
+        assert_eq!(
+            missed.await.unwrap().unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+        ah.connect(pb, bh.local_addr().await.unwrap())
+            .await
+            .unwrap();
+        ah.send(pb, Datagram::new(b"still serving").unwrap())
+            .await
+            .unwrap();
+        assert_eq!(br.recv().await.unwrap().packet.as_bytes(), b"still serving");
+        stop_a.send(()).unwrap();
+        stop_b.send(()).unwrap();
+        while let Some(result) = tasks.join_next().await {
+            result.unwrap().unwrap();
+        }
+    })
+    .await
+    .expect("surviving carrier deadline");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_expired_request_of_a_gone_peer_leaves_no_closing_entry() {
+    let peer = key().public().to_peer_id();
+    let (mut owner, _handle, _incoming) = Carrier::bind(key(), loopback(), vec![peer]).unwrap();
+    // The request is still listed while its connection is already gone.
+    let id = owner
+        .core
+        .swarm
+        .behaviour_mut()
+        .inner
+        .packets
+        .send_request(&peer, Datagram::new(b"late").unwrap());
+    let now = tokio::time::Instant::now();
+    let (reply, result) = oneshot::channel();
+    owner
+        .core
+        .requests
+        .submitted(id, peer, ConnectionId::new_unchecked(7), now, Some(reply));
+    owner.core.expire(now).unwrap();
+    assert_eq!(
+        result.await.unwrap().unwrap_err().kind(),
+        io::ErrorKind::TimedOut
+    );
+    assert!(owner.core.closing.is_empty());
+    owner.core.expire(now + DEADLINE).unwrap();
+    owner.run(async {}).await.unwrap();
+}

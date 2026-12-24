@@ -477,3 +477,29 @@ impl Core {
         drop(old_capability);
     }
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_missed_teardown_answers_the_release_and_keeps_the_carrier() {
+    let (mut owner, _handle, _incoming) = Carrier::bind(
+        Keypair::generate_ed25519(),
+        "127.0.0.1:0".parse().unwrap(),
+        vec![],
+    )
+    .unwrap();
+    let relay = address(peer());
+    let (reply, _ready) = oneshot::channel();
+    owner.core.reserve_relay(relay, reply);
+    let (reply, released) = oneshot::channel();
+    owner.core.release_relay(relay.peer, reply);
+    // The listener close is never polled, so teardown cannot complete.
+    let deadline = owner.core.relay.records[&relay.peer].deadline;
+    owner.core.relay_tick(deadline).unwrap();
+    assert_eq!(
+        released.await.unwrap().unwrap_err().kind(),
+        io::ErrorKind::TimedOut
+    );
+    assert!(owner.core.relay.records[&relay.peer].phase == Phase::Stopping);
+    assert_ne!(owner.core.relay.next_deadline(), Some(deadline));
+    owner.core.relay_tick(deadline + DEADLINE).unwrap();
+    owner.run(async {}).await.unwrap();
+}
