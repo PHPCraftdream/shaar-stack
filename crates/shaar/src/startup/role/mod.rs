@@ -7,7 +7,7 @@
 //! fallback is rejected as unimplemented, and no silent direct-only
 //! fallback exists.
 
-mod client;
+pub(in crate::startup) mod client;
 mod dialers;
 pub(in crate::startup) mod server;
 pub(in crate::startup) mod server_close;

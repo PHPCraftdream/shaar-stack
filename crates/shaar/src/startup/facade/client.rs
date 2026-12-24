@@ -20,6 +20,7 @@ use crate::network::observe::{LogSink, SinkContext, SinkHandle};
 use crate::network::{
     Allowlist, Endpoint, ForwardError, Limits, NetworkError, ServiceStream, Session,
 };
+use crate::startup::role::client::run_loop::PacedAccept;
 use crate::startup::{ClientRole, OpenReply, RoleOptions};
 
 /// Most local TCP connections forwarded at once (the same bound as the binary).
@@ -453,6 +454,7 @@ async fn direct(
         composed_opener: None,
     }));
     let mut workers: JoinSet<()> = JoinSet::new();
+    let mut accepts = PacedAccept::default();
     let outcome = loop {
         tokio::select! {
             biased;
@@ -470,9 +472,9 @@ async fn direct(
                     ));
                 }
             }
-            accepted = async { listener.as_ref().expect("guarded").accept().await },
+            accepted = accepts.wait(async { listener.as_ref().expect("guarded").accept().await }),
                 if listener.is_some() && workers.len() < MAX_FORWARDS => {
-                if let Ok((stream, _)) = accepted {
+                if let Some((stream, _)) = accepts.settle(accepted) {
                     let session = Arc::clone(&session);
                     let context = SinkContext::capture();
                     workers.spawn(context.wrap_gated(

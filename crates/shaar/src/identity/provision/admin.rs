@@ -7,6 +7,7 @@
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::Role;
 use super::network::{NetworkChoice, public_network_text};
@@ -413,10 +414,12 @@ fn edit(
     Ok(out)
 }
 
-/// Writes `text` to `path` through a temporary file in the same directory and a rename, so
-/// a reader never sees a half-written file; the previous content is kept as `<path>.bak`
-/// when `backup` is set. On Unix an existing file keeps its permission bits, and neither the
-/// temporary file nor the backup is more open than it. Windows access lists are not copied.
+/// Writes `text` to `path` through a temporary file of its own in the same directory and a
+/// rename, so a reader never sees a half-written file; the previous content is kept as
+/// `<path>.bak` when `backup` is set. Two read-edit-write commands on one file are not
+/// serialized: the later rename wins. On Unix an existing file keeps its permission bits, and
+/// neither the temporary file nor the backup is more open than it. Windows access lists are
+/// not copied.
 pub async fn write_replacing(path: &Path, text: String, backup: bool) -> io::Result<()> {
     let path = path.to_path_buf();
     tokio::task::spawn_blocking(move || {
@@ -432,9 +435,16 @@ pub async fn write_replacing(path: &Path, text: String, backup: bool) -> io::Res
             let _ = std::fs::remove_file(&previous);
             std::fs::copy(&path, previous)?;
         }
-        let temporary = sibling(".tmp");
-        let _ = std::fs::remove_file(&temporary);
-        install(&temporary, &path, text.as_bytes())
+        // One name per writer, so that writers never touch each other's temporary file.
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let temporary = sibling(&format!(
+            ".{}.{}.tmp",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        install(&temporary, &path, text.as_bytes())?;
+        crate::identity::store::sync_parent(&path);
+        Ok::<(), io::Error>(())
     })
     .await
     .map_err(io::Error::other)?

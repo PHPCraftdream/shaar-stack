@@ -292,6 +292,7 @@ impl StagedClaim {
         }
         std::fs::rename(&self.path, &self.target)?;
         self.committed = true;
+        sync_parent(&self.target);
         Ok(())
     }
 }
@@ -364,7 +365,29 @@ where
         let _ = std::fs::remove_file(path);
         return Err(IdentityError::from(e));
     }
+    sync_parent(path);
     Ok(())
+}
+
+/// Unix: flushes the directory of `path`, so that a new or renamed entry survives a power
+/// loss; elsewhere there is no portable way. Best effort: the file is already in place, and
+/// an error here would report it as not written.
+pub(super) fn sync_parent(path: &Path) {
+    #[cfg(unix)]
+    if let Ok(directory) = File::open(parent_of(path)) {
+        let _ = directory.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+/// The directory that holds `path`; a bare file name lies in the current one.
+#[cfg(any(unix, test))]
+pub(super) fn parent_of(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
 }
 
 #[cfg(test)]
