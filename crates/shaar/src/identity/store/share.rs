@@ -27,6 +27,7 @@ const MAX_DECODED: usize = MAX_ENCODED;
 
 /// Why a share code was refused. Never carries or echoes the input text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ShareCodeError {
     /// The text does not start with the case-sensitive `shaar-` prefix.
     MissingPrefix,

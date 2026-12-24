@@ -14,7 +14,6 @@ use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, mpsc as std_mpsc};
 
 use shaar::identity::Identity;
-use shaar::network::{ForwardError, NetworkError};
 use shaar::{
     AllowList, JournalSeal, Peer, PeerKey, PeerTarget, RotationNotice, SdkError, ServiceStream,
 };
@@ -138,11 +137,7 @@ async fn refused_by(peer: &Peer, to: PeerTarget) {
         .await
         .map(|_| "a stream was opened");
     assert!(
-        matches!(
-            refused,
-            Err(SdkError::Network(NetworkError::AccessDenied)
-                | SdkError::Forward(ForwardError::AccessDenied))
-        ),
+        matches!(refused, Err(SdkError::AccessDenied)),
         "not refused: {refused:?}"
     );
 }

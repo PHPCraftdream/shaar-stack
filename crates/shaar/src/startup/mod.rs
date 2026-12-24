@@ -128,6 +128,7 @@ use shaar_ygg::YggError;
 /// Failures of composed startup preflight, the retained Yggdrasil start and
 /// the composed role loops.
 #[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum StartupError {
     /// Composed startup was given a legacy config without the shared
     /// network object. No silent direct-only fallback is applied.
@@ -235,6 +236,7 @@ impl fmt::Display for StartupError {
 /// adapter's error value: upstream I/O text is withheld, fields and stages
 /// only. Rendering matches the historical redacted texts exactly.
 #[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum YggStartFailure {
     /// The transport was closed.
     Closed,

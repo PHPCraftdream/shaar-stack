@@ -254,7 +254,7 @@ impl Peer {
     /// is a network one, never served from the lookup cache. A Direct
     /// destination that went away answers [`PeerError::PeerDown`], and the
     /// next open rebuilds its lane (the peer may have come back); a key-only
-    /// destination's errors stay `SdkError::Forward(..)`. A lane that can stand by
+    /// destination's errors stay `SdkError::Forward(..)`, a denial `SdkError::AccessDenied`. A lane that can stand by
     /// is built at once, its lookup beside it; one whose lookup finds nothing and whose
     /// first open finds no route goes, and that open answers as the lookup did. A first build that
     /// fails (a lookup without a record, a failed lookup, a failed start) frees

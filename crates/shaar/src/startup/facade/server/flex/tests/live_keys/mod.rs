@@ -108,7 +108,7 @@ async fn live_key_add_remove_refuse_and_reopen_on_a_running_direct_server() {
     // A key added at run time connects and exchanges; before the add it is refused.
     let refused = refusal_error(added_identity.clone(), &server).await;
     assert!(
-        matches!(refused, SdkError::Network(NetworkError::AccessDenied)),
+        matches!(refused, SdkError::AccessDenied),
         "a key outside the start list is refused: {refused}"
     );
     assert_eq!(calls.load(Ordering::SeqCst), 0);
@@ -137,7 +137,7 @@ async fn live_key_add_remove_refuse_and_reopen_on_a_running_direct_server() {
     assert_eq!(calls.load(Ordering::SeqCst), 3);
     let refused = refusal_error(start_identity.clone(), &server).await;
     assert!(
-        matches!(refused, SdkError::Network(NetworkError::AccessDenied)),
+        matches!(refused, SdkError::AccessDenied),
         "a removed key is refused: {refused}"
     );
     assert_eq!(
@@ -166,7 +166,7 @@ async fn live_key_add_remove_refuse_and_reopen_on_a_running_direct_server() {
     );
     let refused = refusal_error(other_identity.clone(), &server).await;
     assert!(
-        matches!(refused, SdkError::Network(NetworkError::AccessDenied)),
+        matches!(refused, SdkError::AccessDenied),
         "a refused key stays refused until set_access reopens it: {refused}"
     );
     assert_eq!(
@@ -235,13 +235,13 @@ async fn removed_refused_and_never_listed_keys_give_the_same_typed_client_error(
     let never = refusal_error(never_identity, &server).await;
     for error in [&removed, &refused, &never] {
         assert!(
-            matches!(error, SdkError::Network(NetworkError::AccessDenied)),
+            matches!(error, SdkError::AccessDenied),
             "the refusal is the typed AccessDenied: {error}"
         );
     }
     assert_eq!(removed.to_string(), refused.to_string());
     assert_eq!(refused.to_string(), never.to_string());
-    assert_eq!(removed.to_string(), "network: peer is not allowed");
+    assert_eq!(removed.to_string(), "the peer denied this key");
     assert_eq!(format!("{removed:?}"), format!("{refused:?}"));
     assert_eq!(format!("{refused:?}"), format!("{never:?}"));
     assert_eq!(
@@ -504,7 +504,7 @@ async fn a_composed_server_serves_a_key_added_at_run_time_over_native_quic() {
     let added_key = composed_key(0x63);
     let refused = refusal_error(added.clone(), &server).await;
     assert!(
-        matches!(refused, SdkError::Network(NetworkError::AccessDenied)),
+        matches!(refused, SdkError::AccessDenied),
         "a key outside the composed start list is refused: {refused}"
     );
     control

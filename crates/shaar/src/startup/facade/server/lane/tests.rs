@@ -85,7 +85,7 @@ fn peer_down_classifies_only_direct_reachability_failures() {
             }),
             true,
         ),
-        (SdkError::Network(NetworkError::AccessDenied), false),
+        (SdkError::AccessDenied, false),
         (SdkError::Network(NetworkError::PeerMismatch), false),
         (SdkError::Network(NetworkError::Capacity), false),
         (SdkError::Closed, false),
@@ -100,13 +100,13 @@ fn peer_down_classifies_only_direct_reachability_failures() {
 
 #[test]
 fn an_ended_lane_keeps_the_typed_denial_of_its_role_and_otherwise_reports_the_peer_down() {
-    let denied = Err(SdkError::Network(NetworkError::AccessDenied));
+    let denied = Err(SdkError::AccessDenied);
     let mismatch = Err(SdkError::Network(NetworkError::PeerMismatch));
     let ended = Err(SdkError::Network(NetworkError::Deadline));
     let closed = SdkError::Closed;
     assert!(matches!(
         gone_error(true, &closed, &denied),
-        SdkError::Network(NetworkError::AccessDenied)
+        SdkError::AccessDenied
     ));
     assert!(matches!(
         gone_error(true, &closed, &mismatch),
@@ -129,10 +129,10 @@ fn an_ended_lane_keeps_the_typed_denial_of_its_role_and_otherwise_reports_the_pe
         SdkError::Closed
     ));
     // The open heard the denial and the stop won over the role's own report of it.
-    let heard = SdkError::Forward(ForwardError::AccessDenied);
+    let heard = SdkError::AccessDenied;
     assert!(matches!(
         gone_error(true, &heard, &Ok(())),
-        SdkError::Network(NetworkError::AccessDenied)
+        SdkError::AccessDenied
     ));
     let plain = SdkError::Forward(ForwardError::PeerClosed);
     assert!(matches!(
@@ -146,7 +146,7 @@ fn only_a_gone_session_ends_a_lane_and_only_a_direct_lane_loses_it_to_the_peer()
     let closed = SdkError::Closed;
     let peer_closed = SdkError::Forward(ForwardError::PeerClosed);
     let path = SdkError::Forward(ForwardError::PathUnavailable);
-    let denied = SdkError::Forward(ForwardError::AccessDenied);
+    let denied = SdkError::AccessDenied;
     for (direct, error, expected) in [
         (true, &closed, true),
         (false, &closed, true),
@@ -196,10 +196,7 @@ async fn a_typed_refusal_does_not_wait_for_the_lookup() {
     let endless = Box::pin(std::future::pending());
     let mut search = Some(Search::new(LaneAddresses::looking(), endless));
     let answered = timeout(PROMPT, open_beside(&mut client, &mut search)).await;
-    let refused = matches!(
-        answered,
-        Ok(Err(SdkError::Forward(ForwardError::AccessDenied)))
-    );
+    let refused = matches!(answered, Ok(Err(SdkError::AccessDenied)));
     assert!(refused, "{answered:?}");
     client.request_stop();
     client.wait().await.expect("the scripted role joins");
@@ -255,10 +252,7 @@ async fn a_lane_refused_before_an_empty_lookup_leaves_when_it_answers() {
 #[test]
 fn a_stop_that_beat_the_close_keeps_the_heard_denial() {
     let denied = keep_denial(Ok(()), true);
-    assert!(
-        matches!(denied, Err(SdkError::Network(NetworkError::AccessDenied))),
-        "{denied:?}"
-    );
+    assert!(matches!(denied, Err(SdkError::AccessDenied)), "{denied:?}");
     assert!(keep_denial(Ok(()), false).is_ok());
     let failed = keep_denial(Err(SdkError::Closed), true);
     assert!(matches!(failed, Err(SdkError::Closed)), "{failed:?}");
@@ -316,7 +310,7 @@ async fn an_open_after_the_drain_of_a_denied_lane_keeps_the_denial() {
             .expect("answered in time")
             .expect("the lane answers");
         assert!(
-            matches!(refused, Err(SdkError::Network(NetworkError::AccessDenied))),
+            matches!(refused, Err(SdkError::AccessDenied)),
             "{refused:?}"
         );
     }
@@ -324,10 +318,7 @@ async fn an_open_after_the_drain_of_a_denied_lane_keeps_the_denial() {
     let (reply, _answer) = oneshot::channel();
     assert!(handle.opens.send(reply).await.is_err(), "the queue closed");
     let late = handle.unanswered(false, true);
-    assert!(
-        matches!(late, SdkError::Network(NetworkError::AccessDenied)),
-        "{late:?}"
-    );
+    assert!(matches!(late, SdkError::AccessDenied), "{late:?}");
     let cut = handle.unanswered(true, true);
     assert!(matches!(cut, SdkError::Closed), "{cut:?}");
     timeout(PROMPT, server.shutdown())

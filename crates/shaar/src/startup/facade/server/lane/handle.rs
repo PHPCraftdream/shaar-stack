@@ -5,7 +5,7 @@ use std::sync::{Arc, OnceLock};
 use tokio::sync::{mpsc, watch};
 
 use super::{OpenReply, PeerError};
-use crate::network::{ForwardError, NetworkError};
+use crate::network::NetworkError;
 use crate::startup::facade::{SdkError, StreamPath};
 
 /// The two per-lane signals of one started destination: the bounded open queue
@@ -50,7 +50,7 @@ impl LaneHandle {
     ) -> SdkError {
         match self.denial.get() {
             _ if cut => SdkError::Closed,
-            Some(denial) => SdkError::Network(*denial),
+            Some(denial) => SdkError::from(*denial),
             None if direct => SdkError::Peer(PeerError::PeerDown),
             None => SdkError::Closed,
         }
@@ -67,13 +67,11 @@ pub(super) fn gone_error(
     joined: &Result<(), SdkError>,
 ) -> SdkError {
     // The stop of the client can win over its role's own report of the denial.
-    if direct && matches!(found, SdkError::Forward(ForwardError::AccessDenied)) {
-        return SdkError::Network(NetworkError::AccessDenied);
+    if direct && matches!(found, SdkError::AccessDenied) {
+        return SdkError::AccessDenied;
     }
     match joined {
-        Err(SdkError::Network(NetworkError::AccessDenied)) if direct => {
-            SdkError::Network(NetworkError::AccessDenied)
-        }
+        Err(SdkError::AccessDenied) if direct => SdkError::AccessDenied,
         Err(SdkError::Network(NetworkError::PeerMismatch)) if direct => {
             SdkError::Network(NetworkError::PeerMismatch)
         }

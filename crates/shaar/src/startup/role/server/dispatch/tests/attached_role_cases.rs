@@ -276,10 +276,10 @@ async fn an_attached_open_to_a_refusing_allowlist_is_typed_and_releases_the_guar
         let error = refused.expect_err("B's allowlist must refuse A");
         // The allowlist is enforced after the handshake, so the refusal can
         // surface as the typed access denial or as the refused dial's closed
-        // native-path classification; either way it is a typed Forward error.
+        // native-path classification of a forwarding failure.
         assert!(
-            matches!(&error, SdkError::Forward(_)),
-            "the refusal is a typed forwarding failure: {error:?}"
+            matches!(&error, SdkError::AccessDenied | SdkError::Forward(_)),
+            "the refusal is a typed denial or forwarding failure: {error:?}"
         );
         assert_eq!(
             hits.load(Ordering::SeqCst),

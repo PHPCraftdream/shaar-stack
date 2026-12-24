@@ -158,7 +158,7 @@ impl Peer {
     ///
     /// A key-only `old` needs a composed Peer and is dialed natively, as
     /// [`Peer::connect`] does. A failed check is `SdkError::Rotation`; a failure to ask
-    /// is `SdkError::Network`, `Peer` or `Closed`.
+    /// is `SdkError::Network`, `AccessDenied`, `Peer` or `Closed`.
     ///
     /// Where the Server runs Yggdrasil in `standby` and does not refuse the key, a key-only
     /// request also goes over Yggdrasil once the native path has failed or has had 10 s
@@ -290,7 +290,7 @@ impl Peer {
                 return or_stand_by(native, standby, &rival, || self.stop_asked()).await;
             }
         };
-        answer.map_err(SdkError::Network)
+        answer.map_err(SdkError::from)
     }
 }
 
@@ -327,7 +327,7 @@ fn verify_offer(
 fn target_failure(error: SdkError) -> SdkError {
     match error {
         SdkError::Closed | SdkError::Peer(PeerError::NotComposed) => error,
-        SdkError::Network(NetworkError::AccessDenied) => RotationFailure::TargetDenied.into(),
+        SdkError::AccessDenied => RotationFailure::TargetDenied.into(),
         _ => RotationFailure::TargetUnreachable.into(),
     }
 }
@@ -414,10 +414,10 @@ where
     let first = walk(&addresses, watched).await;
     let denied = matches!(&first, Err(NetworkError::AccessDenied));
     if first.is_ok() || denied || !crowded.load(Ordering::Relaxed) {
-        return first.map_err(SdkError::Network);
+        return first.map_err(SdkError::from);
     }
     rival.failed.notified().await;
-    walk(&addresses, send).await.map_err(SdkError::Network)
+    walk(&addresses, send).await.map_err(SdkError::from)
 }
 
 /// `native` runs to its own end, as it would alone. `standby` starts beside it once `native`
@@ -433,7 +433,7 @@ async fn or_stand_by<F>(
 where
     F: Future<Output = Result<Answer, NetworkError>>,
 {
-    let denied = |error: &SdkError| matches!(error, SdkError::Network(NetworkError::AccessDenied));
+    let denied = |error: &SdkError| matches!(error, SdkError::AccessDenied);
     let deadline = Instant::now() + EXCHANGE_BOUND;
     let mut native = pin!(native);
     let mut lost = match timeout(NATIVE_SHARE, native.as_mut()).await {
@@ -451,9 +451,7 @@ where
             },
             outcome = &mut beside => match outcome.unwrap_or(Err(NetworkError::Deadline)) {
                 Ok(answer) => return Ok(answer),
-                Err(NetworkError::AccessDenied) => {
-                    return Err(SdkError::Network(NetworkError::AccessDenied));
-                }
+                Err(NetworkError::AccessDenied) => return Err(SdkError::AccessDenied),
                 Err(error) => {
                     rival.failed.notify_one();
                     break error;
@@ -485,7 +483,7 @@ fn both_failed(native: SdkError, standby: NetworkError) -> SdkError {
     match native {
         SdkError::Peer(miss) if unreached => SdkError::Peer(miss),
         SdkError::Closed => SdkError::Closed,
-        _ => SdkError::Network(standby),
+        _ => SdkError::from(standby),
     }
 }
 

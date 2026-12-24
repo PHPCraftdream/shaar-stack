@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use shaar::startup::facade::MAX_PEERS;
+use shaar::MAX_PEERS;
 
 use crate::core::proto::{DEDUP_WINDOW, MAX_OUTBOX_MESSAGES};
 /// The delays of the retries: the first one, doubling, and the longest.

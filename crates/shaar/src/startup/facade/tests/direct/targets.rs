@@ -42,7 +42,10 @@ async fn a_key_outside_the_allowlist_reaches_neither_the_handler_nor_the_target(
     for server in [&handled, &forwarded] {
         // Client seed 3 is not allowlisted: the start or the first stream is refused.
         match client_of(3, server).await {
-            Err(error) => assert!(matches!(error, SdkError::Network(_)), "{error}"),
+            Err(error) => assert!(
+                matches!(error, SdkError::AccessDenied | SdkError::Network(_)),
+                "{error}"
+            ),
             Ok(client) => {
                 let result = timeout(WAIT, client.connect()).await.expect("answers");
                 assert!(result.is_err(), "a denied client must not get a stream");

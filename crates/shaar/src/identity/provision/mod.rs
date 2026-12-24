@@ -102,6 +102,7 @@ pub struct Provisioned {
 
 /// Errors from first-run provisioning. No variant ever carries key material.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum ProvisionError {
     /// A filesystem operation failed; `context` names the operation.
     Io {

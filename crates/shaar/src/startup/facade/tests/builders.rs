@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use std::path::Path;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
@@ -545,17 +545,12 @@ fn network_spec_debug_redacts_peer_credentials_but_keeps_counts() {
 /// A fake tracked-open stream whose peer greets with `greeting` and closes;
 /// distinct greetings make a swapped stream visible.
 async fn greeting_stream(greeting: &'static [u8]) -> ServiceStream {
-    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
-        .await
-        .expect("loopback listener binds");
-    let address = listener.local_addr().expect("listener address");
-    let (client, accepted) = tokio::join!(TcpStream::connect(address), listener.accept());
-    let (mut peer, _) = accepted.expect("greeting peer accepts");
+    let (client, mut peer) = tokio::io::duplex(64);
     tokio::spawn(async move {
         let _ = peer.write_all(greeting).await;
         let _ = peer.shutdown().await;
     });
-    ServiceStream::from_tcp(client.expect("greeting stream connects"))
+    ServiceStream::from_duplex(client)
 }
 
 /// One tracked caller: opens through `open_tx`, reads its stream to the end and

@@ -1,7 +1,7 @@
 use super::*;
 
 #[tokio::test]
-async fn composed_plain_connect_is_local_hop_and_remote_budget_refusal_is_io_close() {
+async fn composed_connect_and_the_listener_report_a_remote_budget_refusal() {
     use std::num::NonZeroU32;
 
     use crate::startup::facade::ProgramBudget;
@@ -46,6 +46,7 @@ async fn composed_plain_connect_is_local_hop_and_remote_budget_refusal_is_io_clo
             relay: None,
         }))
         .fallback(Fallback::Standby)
+        .listen(loopback())
         .build()
         .unwrap();
     let client = timeout(WAIT, client_builder.start())
@@ -56,10 +57,12 @@ async fn composed_plain_connect_is_local_hop_and_remote_budget_refusal_is_io_clo
         .await
         .expect("first acknowledged open resolves")
         .expect("first stream is admitted");
-    let mut plain = timeout(WAIT, client.connect())
+    // A local TCP hop carries no typed error: a refusal closes it.
+    let port = client.local_addr().expect("a listener was requested");
+    let mut plain = timeout(WAIT, tokio::net::TcpStream::connect(port))
         .await
-        .expect("plain composed connect completes its local hop")
-        .expect("local TCP hop succeeds before remote admission");
+        .expect("the local hop resolves")
+        .expect("the local hop succeeds before remote admission");
     // The Server may close the hop before this write lands.
     let _ = plain.write_all(b"plain-hop-refused-remotely").await;
     let mut observed = Vec::new();
@@ -71,6 +74,12 @@ async fn composed_plain_connect_is_local_hop_and_remote_budget_refusal_is_io_clo
         calls.load(Ordering::SeqCst) <= 1,
         "the refused plain open reached no second handler"
     );
+    assert!(matches!(
+        timeout(WAIT, client.connect())
+            .await
+            .expect("the refused connect resolves"),
+        Err(SdkError::Forward(ForwardError::LimitReached))
+    ));
     assert!(matches!(
         timeout(WAIT, client.connect_with_path())
             .await

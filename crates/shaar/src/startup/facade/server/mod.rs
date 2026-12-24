@@ -168,7 +168,7 @@ impl Server {
         let live = self
             .allow
             .to_network(super::peers::MAX_ENTRIES, own, reserved)
-            .map_err(SdkError::Network)?;
+            .map_err(SdkError::from)?;
         live.prioritize(&self.priority);
         self.rotation.restore_into(&live)?;
         Ok(live)
@@ -402,7 +402,7 @@ async fn composed(
     shutdown: &mut Pin<&mut impl Future<Output = ()>>,
     ready: impl FnOnce(Option<SocketAddr>, Option<SharedResources>, Option<AttachedStack>),
 ) -> Result<(), SdkError> {
-    let limits = Limits::new(MAX_SESSIONS).map_err(SdkError::Network)?;
+    let limits = Limits::new(MAX_SESSIONS).map_err(SdkError::from)?;
     // The budget was attached once in `from_config` (or by the builder); hand it to the
     // crate-private constructor so the identity is never registered twice.
     let mut role = ServerRole::new_with_attached_budget(
@@ -416,7 +416,7 @@ async fn composed(
         },
         budget,
     )
-    .map_err(SdkError::Startup)?;
+    .map_err(SdkError::from)?;
     if let Some(key) = address_key {
         role = role.with_address_key(key.duplicate());
     }
@@ -445,7 +445,7 @@ async fn composed(
     };
     let secondary = role.shutdown().await.err();
     match (primary.take(), secondary) {
-        (Some(error), _) | (None, Some(error)) => Err(SdkError::Startup(error)),
+        (Some(error), _) | (None, Some(error)) => Err(SdkError::from(error)),
         (None, None) => Ok(()),
     }
 }
@@ -473,10 +473,10 @@ async fn direct(
     shutdown: &mut Pin<&mut impl Future<Output = ()>>,
     ready: impl FnOnce(Option<SocketAddr>, Option<SharedResources>, Option<AttachedStack>),
 ) -> Result<(), SdkError> {
-    let limits = Limits::new(MAX_SESSIONS).map_err(SdkError::Network)?;
+    let limits = Limits::new(MAX_SESSIONS).map_err(SdkError::from)?;
     let mut endpoint = Endpoint::bind(identity, config.bind(), live.clone(), limits)
         .await
-        .map_err(SdkError::Network)?;
+        .map_err(SdkError::from)?;
     // The control connections share the SAME gate clone as the ControlCell:
     // pause/resume closes and opens control admission with session admission.
     let control = ControlContext::new(ControlSlots::of(), admission.clone());

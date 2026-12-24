@@ -8,8 +8,7 @@ use std::future::Future;
 use std::time::Duration;
 
 use shaar::network::{ForwardError, NetworkError};
-use shaar::startup::facade::{Peer, PeerError, PeerTarget};
-use shaar::{OpenedStream, PeerKey, SdkError, StreamPath};
+use shaar::{OpenedStream, Peer, PeerError, PeerKey, PeerTarget, SdkError, StreamPath};
 use tokio::sync::oneshot;
 
 /// The one bound of a whole walk.
@@ -139,12 +138,10 @@ fn tries_next(error: &SdkError) -> bool {
     matches!(
         error,
         SdkError::Peer(PeerError::NotFound | PeerError::LookupFailed | PeerError::PeerDown)
-            | SdkError::Network(NetworkError::AccessDenied | NetworkError::PeerMismatch)
+            | SdkError::AccessDenied
+            | SdkError::Network(NetworkError::PeerMismatch)
             | SdkError::Forward(
-                ForwardError::AccessDenied
-                    | ForwardError::PathUnavailable
-                    | ForwardError::Deadline
-                    | ForwardError::PeerClosed
+                ForwardError::PathUnavailable | ForwardError::Deadline | ForwardError::PeerClosed
             )
     )
 }

@@ -169,7 +169,6 @@ async fn the_direct_client_can_also_listen_for_local_tcp_connections() {
 /// serving; the refusal is the typed AccessDenied an unknown key gets.
 #[tokio::test]
 async fn a_closed_admission_gate_refuses_new_clients_while_a_live_session_continues() {
-    use crate::network::NetworkError;
     use crate::startup::role::server::dispatch::AdmissionGate;
 
     let calls = Arc::new(AtomicUsize::new(0));
@@ -213,7 +212,7 @@ async fn a_closed_admission_gate_refuses_new_clients_while_a_live_session_contin
             .expect_err("the paused Server refuses the new client"),
     };
     assert!(
-        matches!(&refused, SdkError::Network(NetworkError::AccessDenied)),
+        matches!(&refused, SdkError::AccessDenied),
         "the paused refusal is the typed AccessDenied: {refused}"
     );
     assert_eq!(
@@ -242,7 +241,6 @@ async fn hold(_: PeerKey, mut stream: ServiceStream) {
 /// stream opened before the close has ended, so nothing here depends on timing.
 #[tokio::test]
 async fn a_peer_lane_names_a_close_that_came_before_the_open_and_dials_again() {
-    use crate::network::NetworkError;
     use crate::{Peer, PeerError, PeerTarget, SessionClose};
 
     let own = fresh_identity();
@@ -284,7 +282,7 @@ async fn a_peer_lane_names_a_close_that_came_before_the_open_and_dials_again() {
     for attempt in 0..2 {
         let refused = open(target).await;
         assert!(
-            matches!(refused, Err(SdkError::Network(NetworkError::AccessDenied))),
+            matches!(refused, Err(SdkError::AccessDenied)),
             "attempt {attempt}: {refused:?}"
         );
     }

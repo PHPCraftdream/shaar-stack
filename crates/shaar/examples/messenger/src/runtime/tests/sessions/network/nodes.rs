@@ -50,11 +50,10 @@ impl Nodes {
     /// The network of side 0 or 1.
     pub(super) fn net(&self, side: usize) -> SdkNet {
         let (_, port) = &self.transits[side];
-        SdkNet::custom(NetworkSpec {
-            bootstrap: vec![self.bootstrap.clone()],
-            ygg_peers: vec![format!("tcp://127.0.0.1:{port}")],
-            relay: None,
-        })
+        SdkNet::custom(NetworkSpec::new(
+            vec![self.bootstrap.clone()],
+            vec![format!("tcp://127.0.0.1:{port}")],
+        ))
     }
 
     /// Waits until the record of `key` can be looked up.

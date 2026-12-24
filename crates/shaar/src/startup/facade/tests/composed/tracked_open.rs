@@ -1,4 +1,6 @@
 use super::*;
+use crate::identity::Identity;
+use crate::startup::facade::ClientBuilder;
 
 /// A composed Client over the owned loopback bootstrap and transit with the
 /// Server's native address as an explicit hint. Unlike `client_of` above,
@@ -205,4 +207,158 @@ async fn a_composed_invalid_target_replacement_fails_the_start_with_the_config_r
         .expect_err("an invalid replacement target must fail the start");
         assert_target_validation(error, kind);
     }
+}
+
+/// A key of the listener cases; no other test of the binary uses this prefix.
+fn own_seed(tag: u8) -> [u8; 32] {
+    let mut seed = [tag; 32];
+    seed[..4].copy_from_slice(b"h4Ln");
+    seed
+}
+
+fn own_identity(tag: u8) -> Identity {
+    Identity::from_seed(own_seed(tag))
+}
+
+/// A composed Client builder with a native address hint and no relay.
+fn hinted_client(
+    tag: u8,
+    server: PeerKey,
+    address: SocketAddr,
+    bootstrap: SocketAddrV4,
+    transit_port: u16,
+) -> ClientBuilder {
+    Client::builder(own_identity(tag), server)
+        .server_address(address)
+        .network(Network::Custom(NetworkSpec::new(
+            vec![bootstrap.to_string()],
+            vec![format!("tcp://127.0.0.1:{transit_port}")],
+        )))
+        .fallback(Fallback::Signal)
+}
+
+/// Turns red if a composed Client listens unasked, if `listen` stops working or
+/// if a refused key reads as anything but the one denial.
+#[tokio::test]
+async fn a_composed_client_listens_only_on_request_and_reports_a_refusal() {
+    const SERVER: u8 = 1;
+    const ALLOWED: u8 = 2;
+    const REFUSED: u8 = 3;
+    let bootstrap = UdpSocket::bind(loopback()).await.unwrap();
+    let SocketAddr::V4(bootstrap_address) = bootstrap.local_addr().unwrap() else {
+        unreachable!("the bootstrap fixture is IPv4 loopback");
+    };
+    let (transit, transit_port) = local_transit_listener_seed(own_seed(4)).await;
+    let (target, _) = reply_target(b"served").await;
+    let allowed = PeerKey::of(&own_identity(ALLOWED));
+    let server = Server::builder(own_identity(SERVER))
+        .allow(AllowList::new([allowed]).unwrap())
+        .forward_to(target)
+        .network(Network::Custom(NetworkSpec::new(
+            vec![bootstrap_address.to_string()],
+            vec![format!("tcp://127.0.0.1:{transit_port}")],
+        )))
+        .fallback(Fallback::Signal)
+        .publish_address(PublishAddress::Off)
+        .build()
+        .unwrap();
+    let server = timeout(WAIT, server.start())
+        .await
+        .expect("the composed Server starts in time")
+        .unwrap();
+    let address = server.local_addr().expect("a bound address");
+    let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), address.port());
+    let client = |tag| {
+        hinted_client(
+            tag,
+            server.address(),
+            address,
+            bootstrap_address,
+            transit_port,
+        )
+    };
+
+    let quiet = timeout(WAIT, client(ALLOWED).build().unwrap().start())
+        .await
+        .expect("starts in time")
+        .unwrap();
+    assert_eq!(quiet.local_addr(), None, "no port without listen()");
+    assert_eq!(exchange(&quiet, b"request").await, b"served");
+    timeout(WAIT, quiet.shutdown()).await.unwrap().unwrap();
+
+    let listening = client(ALLOWED).listen(loopback()).build().unwrap();
+    let listening = timeout(WAIT, listening.start())
+        .await
+        .expect("starts in time")
+        .unwrap();
+    let port = listening.local_addr().expect("a listener was requested");
+    let mut local = timeout(WAIT, tokio::net::TcpStream::connect(port))
+        .await
+        .expect("connects in time")
+        .unwrap();
+    local.write_all(b"request").await.unwrap();
+    local.shutdown().await.unwrap();
+    let mut reply = Vec::new();
+    timeout(WAIT, local.read_to_end(&mut reply))
+        .await
+        .expect("the reply arrives")
+        .unwrap();
+    assert_eq!(reply, b"served");
+    timeout(WAIT, listening.shutdown()).await.unwrap().unwrap();
+
+    let mut refused = timeout(WAIT, client(REFUSED).build().unwrap().start())
+        .await
+        .expect("starts in time")
+        .expect("a start without a listener does not wait for the Server");
+    let answer = timeout(WAIT, refused.connect())
+        .await
+        .expect("the refusal arrives in time");
+    assert!(matches!(answer, Err(SdkError::AccessDenied)), "{answer:?}");
+    let ended = timeout(WAIT, refused.wait()).await.expect("the role ends");
+    assert!(matches!(ended, Err(SdkError::AccessDenied)), "{ended:?}");
+    let late = timeout(WAIT, refused.connect()).await.expect("answers");
+    assert!(matches!(late, Err(SdkError::AccessDenied)), "{late:?}");
+
+    timeout(WAIT, server.shutdown()).await.unwrap().unwrap();
+    timeout(WAIT, transit.close()).await.unwrap().unwrap();
+    drop(bootstrap);
+}
+
+/// Turns red if an open to an absent Server succeeds, hangs or loses its type.
+#[tokio::test]
+async fn a_composed_open_to_an_absent_server_is_a_typed_path_failure() {
+    // The whole native attempt budget of the default path policy, with room.
+    const EXHAUSTED: Duration = Duration::from_secs(90);
+    let bootstrap = UdpSocket::bind(loopback()).await.unwrap();
+    let SocketAddr::V4(bootstrap_address) = bootstrap.local_addr().unwrap() else {
+        unreachable!("the bootstrap fixture is IPv4 loopback");
+    };
+    let (transit, transit_port) = local_transit_listener_seed(own_seed(5)).await;
+    // Bound and never read: nothing answers at the hinted address.
+    let silent = UdpSocket::bind(loopback()).await.unwrap();
+    let client = hinted_client(
+        6,
+        PeerKey::of(&own_identity(7)),
+        silent.local_addr().unwrap(),
+        bootstrap_address,
+        transit_port,
+    );
+    let client = timeout(WAIT, client.build().unwrap().start())
+        .await
+        .expect("starts in time")
+        .unwrap();
+    let answer = timeout(EXHAUSTED, client.connect())
+        .await
+        .expect("the attempt budget ends the open");
+    assert!(
+        matches!(
+            answer,
+            Err(SdkError::Forward(ForwardError::PathUnavailable))
+        ),
+        "{answer:?}"
+    );
+    // The role ended with its budget; its outcome is the startup error.
+    let _ = timeout(WAIT, client.shutdown()).await;
+    timeout(WAIT, transit.close()).await.unwrap().unwrap();
+    drop((bootstrap, silent));
 }

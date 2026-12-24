@@ -22,6 +22,23 @@ use shaar_ygg::{YggConfig, YggError, YggTransport};
 
 const WAIT: Duration = Duration::from_secs(20);
 
+/// Turns red if a layer's denial reaches a caller in any form but the facade's one.
+#[test]
+fn every_layer_denial_is_the_one_facade_variant() {
+    for denial in [
+        SdkError::from(NetworkError::AccessDenied),
+        SdkError::from(ForwardError::AccessDenied),
+        SdkError::from(StartupError::AccessDenied),
+    ] {
+        assert!(matches!(denial, SdkError::AccessDenied), "{denial:?}");
+    }
+    let other = SdkError::from(ForwardError::Capacity);
+    assert!(
+        matches!(other, SdkError::Forward(ForwardError::Capacity)),
+        "{other:?}"
+    );
+}
+
 /// The facade source chain over Network, Forward and Startup transports
 /// must disclose no upstream transport error text: the chain renders only
 /// fixed redacted messages and the underlying sentinel never survives.
@@ -291,12 +308,7 @@ async fn crossed_client_is_refused(
 /// The ways a refused client reports its refusal: the denial itself, or the end of the role
 /// that the denial caused, whichever the Client observes first.
 fn is_refusal(error: &SdkError) -> bool {
-    matches!(
-        error,
-        SdkError::Network(NetworkError::AccessDenied)
-            | SdkError::Forward(crate::network::ForwardError::AccessDenied)
-            | SdkError::Closed
-    )
+    matches!(error, SdkError::AccessDenied | SdkError::Closed)
 }
 
 /// A TCP service that answers every request with one fixed reply and counts

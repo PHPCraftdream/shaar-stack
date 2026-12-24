@@ -103,10 +103,10 @@ async fn the_standby_starts_after_the_native_path_has_failed_or_had_its_share() 
     let answer = ready(Ok(Answer::Accepted));
     let answered = or_stand_by(answer, standby, &Rival::default(), || false).await;
     assert!(matches!(answered, Ok(Answer::Accepted)), "{answered:?}");
-    let refused = Err(SdkError::Network(NetworkError::AccessDenied));
+    let refused = Err(SdkError::AccessDenied);
     let denied = or_stand_by(ready(refused), standby, &Rival::default(), || false).await;
     assert!(
-        matches!(denied, Err(SdkError::Network(NetworkError::AccessDenied))),
+        matches!(denied, Err(SdkError::AccessDenied)),
         "a denial is final: {denied:?}"
     );
     assert_eq!(asked.get(), 0);
@@ -276,7 +276,7 @@ async fn only_a_destination_that_was_not_reached_is_reported_as_the_lookups_miss
     let denial = || ready(Outcome::Err(NetworkError::AccessDenied));
     let denied = or_stand_by(ready(missed()), denial, &Rival::default(), || true).await;
     assert!(
-        matches!(denied, Err(SdkError::Network(NetworkError::AccessDenied))),
+        matches!(denied, Err(SdkError::AccessDenied)),
         "a denial over the standby stays one: {denied:?}"
     );
     let unreached = || ready(Outcome::Err(NetworkError::Deadline));

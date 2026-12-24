@@ -4,9 +4,10 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 
@@ -81,8 +82,9 @@ impl ClientBuilder {
     }
 
     /// Also listens on this loopback address and forwards every accepted TCP
-    /// connection to the Server. The composed shape always listens (port 0
-    /// when this is not set); the direct shape listens only when this is set.
+    /// connection to the Server. Without this call the Client opens no local
+    /// port, in either shape. Any local process that reaches the port uses
+    /// this Client's identity.
     pub fn listen(mut self, listen: SocketAddr) -> Self {
         self.listen = Some(listen);
         self
@@ -161,7 +163,7 @@ impl ClientBuilder {
 pub struct Client {
     config: ClientConfig,
     identity: Identity,
-    /// Whether the direct shape also listens for local TCP connections.
+    /// Whether the Client also listens for local TCP connections.
     listener: bool,
     address_key: Option<AddressKey>,
     log_sink: Option<SinkHandle>,
@@ -282,17 +284,20 @@ impl Client {
             address_key,
             log_sink: _,
         } = self;
+        let denied = Arc::new(AtomicBool::new(false));
         if config.network().is_some() {
             composed(
                 &mut config,
                 &identity,
                 address_key.as_ref(),
+                listener,
+                denied,
                 shutdown,
                 ready,
             )
             .await
         } else {
-            direct(&config, &identity, listener, shutdown, ready).await
+            direct(&config, &identity, listener, denied, shutdown, ready).await
         }
     }
 }
@@ -304,9 +309,11 @@ struct Up {
     listen: Option<SocketAddr>,
     /// Direct shape: open requests to the role, which owns the session.
     opener: Option<mpsc::Sender<Open>>,
-    /// Composed shape: tracked open requests to the role loop
-    /// (`connect_with_path`); absent in the direct shape.
+    /// Composed shape: tracked open requests to the role loop; absent in the
+    /// direct shape.
     composed_opener: Option<mpsc::Sender<OpenReply>>,
+    /// Set by the role before it drops its open queues when the Server refused this key.
+    denied: Arc<AtomicBool>,
 }
 
 struct Open {
@@ -319,19 +326,24 @@ impl std::fmt::Debug for Open {
     }
 }
 
-/// The composed shape: the shared role dials, falls back and listens on loopback.
+/// The composed shape: the shared role dials, falls back and, on request, listens on loopback.
 async fn composed(
     config: &mut ClientConfig,
     identity: &Identity,
     address_key: Option<&AddressKey>,
+    listener: bool,
+    denied: Arc<AtomicBool>,
     shutdown: &mut std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
     ready: &mut Ready<Up>,
 ) -> Result<(), SdkError> {
-    let limits = Limits::new(1).map_err(SdkError::Network)?;
+    let limits = Limits::new(1).map_err(SdkError::from)?;
     let mut role = ClientRole::new(config.clone(), identity, limits, RoleOptions::default())
-        .map_err(SdkError::Startup)?;
+        .map_err(SdkError::from)?;
     if let Some(key) = address_key {
         role = role.with_address_key(key.duplicate());
+    }
+    if !listener {
+        role = role.without_listener();
     }
     // Tracked-open ingress of the composed shape only; the role answers each
     // request with the stream and the path of its successful open.
@@ -345,20 +357,26 @@ async fn composed(
         Some(Ok(())) => {
             let mut listening = std::pin::pin!(role.listening());
             let mut run = std::pin::pin!(role.run_with_openings(Some(composed_rx), shutdown));
-            let mut announced = false;
+            let mut announced = !listener;
             // Moved into the ready announcement once; the loop re-enters the arm.
             let mut composed_tx = Some(composed_tx);
+            let mut up = |listen| Up {
+                listen,
+                opener: None,
+                composed_opener: composed_tx.take(),
+                denied: Arc::clone(&denied),
+            };
+            // Without a listener there is nothing to wait for: opens queue until a path is up.
+            if !listener {
+                ready.announce(Ok(up(None)));
+            }
             loop {
                 tokio::select! {
                     result = &mut run => break result.err(),
                     address = &mut listening, if !announced => {
                         announced = true;
                         if let Some(address) = address {
-                            ready.announce(Ok(Up {
-                                listen: Some(address),
-                                opener: None,
-                                composed_opener: composed_tx.take(),
-                            }));
+                            ready.announce(Ok(up(Some(address))));
                         }
                     }
                 }
@@ -367,14 +385,13 @@ async fn composed(
         Some(Err(error)) => Some(error),
         None => None,
     };
+    // Before the close, which drops the replies of the opens still in flight.
+    if matches!(primary, Some(crate::startup::StartupError::AccessDenied)) {
+        denied.store(true, Ordering::SeqCst);
+    }
     let secondary = role.shutdown().await.err();
     match (primary.take(), secondary) {
-        // A denial is the same error in both shapes.
-        (Some(crate::startup::StartupError::AccessDenied), _)
-        | (None, Some(crate::startup::StartupError::AccessDenied)) => {
-            Err(SdkError::Network(NetworkError::AccessDenied))
-        }
-        (Some(error), _) | (None, Some(error)) => Err(SdkError::Startup(error)),
+        (Some(error), _) | (None, Some(error)) => Err(SdkError::from(error)),
         (None, None) => Ok(()),
     }
 }
@@ -407,6 +424,7 @@ async fn direct(
     config: &ClientConfig,
     identity: &Identity,
     listener: bool,
+    denied: Arc<AtomicBool>,
     shutdown: &mut std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
     ready: &mut Ready<Up>,
 ) -> Result<(), SdkError> {
@@ -418,10 +436,10 @@ async fn direct(
     } else {
         "[::]:0".parse().expect("static wildcard literal parses")
     };
-    let limits = Limits::new(1).map_err(SdkError::Network)?;
+    let limits = Limits::new(1).map_err(SdkError::from)?;
     let endpoint = Endpoint::bind(identity, bind, Allowlist::default(), limits)
         .await
-        .map_err(SdkError::Network)?;
+        .map_err(SdkError::from)?;
     let server = PeerKey::from_bytes(*config.server_key_bytes())
         .expect("a validated configuration holds a valid server key");
     let session = tokio::select! {
@@ -434,7 +452,7 @@ async fn direct(
             Ok(session) => Arc::new(session),
             Err(error) => {
                 endpoint.close().await;
-                return Err(SdkError::Network(error));
+                return Err(SdkError::from(error));
             }
         },
     };
@@ -452,6 +470,7 @@ async fn direct(
         listen: listener.as_ref().and_then(|l| l.local_addr().ok()),
         opener: Some(open_tx),
         composed_opener: None,
+        denied: Arc::clone(&denied),
     }));
     let mut workers: JoinSet<()> = JoinSet::new();
     let mut accepts = PacedAccept::default();
@@ -459,7 +478,7 @@ async fn direct(
         tokio::select! {
             biased;
             () = shutdown.as_mut() => break Ok(()),
-            closed = session.closed() => break Err(SdkError::Network(closed)),
+            closed = session.closed() => break Err(SdkError::from(closed)),
             request = open_rx.recv(), if workers.len() < MAX_FORWARDS => {
                 if let Some(Open { reply }) = request {
                     let session = Arc::clone(&session);
@@ -488,6 +507,8 @@ async fn direct(
             _ = workers.join_next(), if !workers.is_empty() => {}
         }
     };
+    // Before the queued and running opens lose their replies.
+    denied.store(session.is_denied(), Ordering::SeqCst);
     workers.abort_all();
     while workers.join_next().await.is_some() {}
     let outcome = keep_denial(outcome, session.is_denied());
@@ -500,7 +521,7 @@ async fn direct(
 /// race against the close does not turn it into a clean end.
 pub(super) fn keep_denial(outcome: Result<(), SdkError>, denied: bool) -> Result<(), SdkError> {
     match outcome {
-        Ok(()) if denied => Err(SdkError::Network(NetworkError::AccessDenied)),
+        Ok(()) if denied => Err(SdkError::AccessDenied),
         outcome => outcome,
     }
 }
@@ -518,8 +539,9 @@ impl RunningClient {
         self.server
     }
 
-    /// The loopback address that forwards local TCP connections to the Server,
-    /// when the Client listens.
+    /// The loopback address that forwards local TCP connections to the Server;
+    /// `None` when the Client does not listen (no [`ClientBuilder::listen`] and
+    /// no configuration file).
     pub fn local_addr(&self) -> Option<SocketAddr> {
         self.running.ready.listen
     }
@@ -527,65 +549,62 @@ impl RunningClient {
     /// Opens one stream to the Server's service and reports which payload
     /// path opened it.
     ///
-    /// Unlike the ordinary composed [`RunningClient::connect`], this resolves
-    /// only after the Server acknowledges the stream setup: the returned
-    /// [`OpenedStream`] carries the path of this stream's lease
+    /// Resolves only after the Server acknowledges the stream setup: the
+    /// returned [`OpenedStream`] carries the path of this stream's lease
     /// ([`StreamPath::Native`] for the direct shape). An error carries neither
     /// a stream nor a path. The composed stream behaves like a TCP hop:
     /// dropping it without `shutdown` ends it like a closed connection, and a
     /// Server reset after partial data reads as end-of-file, so frame messages
-    /// when truncation matters. A Server refusal, such as a spent stream budget,
-    /// is a typed `ForwardError` in `SdkError::Forward`.
+    /// when truncation matters.
+    ///
+    /// The composed shape keeps an open waiting until a path is up. A Server
+    /// that refuses this key is [`SdkError::AccessDenied`]; one that no path
+    /// reaches within the attempt budget ends the role, and the waiting opens
+    /// answer `ForwardError::PathUnavailable` in [`SdkError::Forward`], as is
+    /// any other refusal of the stream. A later call answers
+    /// [`SdkError::Closed`], or `AccessDenied` for a refused key.
     /// cancel-safe: NO — cancellation abandons the caller's result; the Server
     /// may still observe the open.
     pub async fn connect_with_path(&self) -> Result<OpenedStream, SdkError> {
-        // The same guard as `connect`: no new open once the role was asked to stop or has ended.
+        // No new open once the role was asked to stop or has ended.
         if self.running.stopping() {
-            return Err(SdkError::Closed);
+            return Err(self.ended());
         }
         let up = &self.running.ready;
         if let Some(opener) = &up.composed_opener {
-            let (stream, path) = tracked_open(opener).await?;
+            let (stream, path) = tracked_open(opener).await.map_err(|error| match error {
+                SdkError::Closed => self.ended(),
+                error => error,
+            })?;
             return Ok(OpenedStream { stream, path });
         }
-        let stream = self.connect().await?;
+        let opener = up.opener.as_ref().ok_or_else(|| self.ended())?;
+        let (reply, answer) = oneshot::channel();
+        opener
+            .send(Open { reply })
+            .await
+            .map_err(|_| self.ended())?;
+        let stream = answer.await.map_err(|_| self.ended())??;
         Ok(OpenedStream {
             stream,
             path: StreamPath::Native,
         })
     }
 
-    /// Opens one stream to the Server's service.
-    ///
-    /// The direct shape opens a QUIC stream on the Client's session. The composed
-    /// shape connects to the loopback listener of the role, which forwards it over
-    /// the active path (direct QUIC or Yggdrasil). An error means the Client has
-    /// ended or, for the direct shape, the Server refused the stream or is
-    /// unreachable. The composed shape's plain `connect` only returns local TCP
-    /// connect failures and cannot report remote refusal; use `connect_with_path`
-    /// for an acknowledged open and typed error.
-    /// cancel-safe: NO — cancellation resets the stream being set up.
+    /// [`RunningClient::connect_with_path`] without the path: the same
+    /// acknowledged open and the same errors.
+    /// cancel-safe: NO — as `connect_with_path`.
     pub async fn connect(&self) -> Result<ServiceStream, SdkError> {
-        let up = &self.running.ready;
-        // A stopped or ended role has closed its listener: do not dial the
-        // stale loopback address, which another process may have rebound.
-        if self.running.stopping() {
-            return Err(SdkError::Closed);
+        Ok(self.connect_with_path().await?.into_stream())
+    }
+
+    /// What an open answers once the role takes no more.
+    fn ended(&self) -> SdkError {
+        if self.running.ready.denied.load(Ordering::SeqCst) {
+            SdkError::AccessDenied
+        } else {
+            SdkError::Closed
         }
-        if let Some(opener) = &up.opener {
-            let (reply, answer) = oneshot::channel();
-            opener
-                .send(Open { reply })
-                .await
-                .map_err(|_| SdkError::Closed)?;
-            return answer
-                .await
-                .map_err(|_| SdkError::Closed)?
-                .map_err(SdkError::Forward);
-        }
-        let address = up.listen.ok_or(SdkError::Closed)?;
-        let stream = TcpStream::connect(address).await.map_err(SdkError::Io)?;
-        Ok(ServiceStream::from_tcp(stream))
     }
 
     /// Stops the Client and waits for its ordered shutdown.
@@ -629,6 +648,6 @@ pub(crate) async fn tracked_open(
     let (stream, kind) = answer
         .await
         .map_err(|_| SdkError::Closed)?
-        .map_err(SdkError::Forward)?;
+        .map_err(SdkError::from)?;
     Ok((stream, StreamPath::from_kind(kind)))
 }

@@ -32,6 +32,7 @@ const SIGNATURE_OFFSET: usize = 128;
 /// Why a rotation proof could not be created, decoded or verified; carries no
 /// key material.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum RotationError {
     /// The validity window is empty, inverted or longer than allowed (30 days, and one
     /// hour for a proof a Server sends), or such a proof has an all-zero rotation id.

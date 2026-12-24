@@ -64,6 +64,7 @@ const SEED: u64 = 0;
 /// `StartupError::BootstrapDns`. `Display` and `Debug` render only the class:
 /// no host name, address, or upstream text.
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum BootstrapDnsFailure {
     /// Every catalog endpoint is ineligible or cooling down.
     NoEligibleOperators,
