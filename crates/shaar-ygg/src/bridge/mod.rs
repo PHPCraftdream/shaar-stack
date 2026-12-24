@@ -268,7 +268,8 @@ impl YggBridge {
         self.shared.control_datagrams.load(Ordering::Relaxed)
     }
 
-    /// Valid envelopes refused by the table they address (missing/revoked registration or a full receiver).
+    /// Valid envelopes refused by the table they address (missing/revoked registration or a full receiver),
+    /// and datagrams the carrier dropped as longer than its receive buffer.
     pub fn dropped_datagrams(&self) -> u64 {
         self.shared.dropped_datagrams.load(Ordering::Relaxed)
     }

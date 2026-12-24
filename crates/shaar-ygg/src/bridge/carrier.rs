@@ -253,8 +253,10 @@ impl CustomEndpoint for Bound {
             match receivers[index].poll_recv(cx) {
                 Poll::Pending => pending += 1,
                 Poll::Ready(Ok(bytes)) => {
+                    // Lost, not an error: repeated errors stop the whole endpoint.
                     if bytes.len() > bufs[count].len() {
-                        return Poll::Ready(Err(io::ErrorKind::InvalidInput.into()));
+                        receivers[index].note_dropped();
+                        continue;
                     }
                     let source = receivers[index].peer_key();
                     let address = match self.shared.peer_address(&source) {
@@ -518,17 +520,16 @@ mod tests {
         assert_eq!(metas[0].stride, 1);
         let mut small = [0; 2];
         let mut small_bufs = [IoSliceMut::new(&mut small)];
-        let too_small =
-            poll_fn(|cx| endpoint.poll_recv(cx, &mut small_bufs, &mut metas, &mut infos));
-        let (sent, received) = tokio::join!(
-            remote_sender.send(b"larger", BUDGET),
-            timeout(BUDGET, too_small),
-        );
-        sent.unwrap();
-        assert_eq!(
-            received.unwrap().unwrap_err().kind(),
-            io::ErrorKind::InvalidInput
-        );
+        let next = poll_fn(|cx| endpoint.poll_recv(cx, &mut small_bufs, &mut metas, &mut infos));
+        let dropped = bridge.dropped_datagrams();
+        let send = async {
+            remote_sender.send(b"larger", BUDGET).await.unwrap();
+            remote_sender.send(b"ok", BUDGET).await.unwrap();
+        };
+        let ((), received) = tokio::join!(send, timeout(BUDGET, next));
+        assert_eq!(received.unwrap().unwrap(), 1);
+        assert_eq!(&small[..metas[0].len], b"ok");
+        assert_eq!(bridge.dropped_datagrams(), dropped + 1);
         drop(endpoint);
         pump.close().await.unwrap();
         bridge.close().await.unwrap();
