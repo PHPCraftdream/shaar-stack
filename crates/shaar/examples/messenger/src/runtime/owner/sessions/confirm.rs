@@ -8,13 +8,14 @@ use super::super::{Env, Owner};
 use crate::core::contacts::ContactId;
 use crate::core::proto::{DEDUP_WINDOW, DriverCommand, MessageId};
 use crate::runtime::data::Revision;
+use crate::runtime::link::Place;
 
 /// The received texts whose records are not yet durable.
 #[derive(Default)]
 pub(super) struct Unconfirmed {
     /// Per contact by ascending revision, no more than a conversation remembers: an older
     /// text sent again is delivered anew and confirmed then.
-    waiting: HashMap<ContactId, VecDeque<(Revision, MessageId)>>,
+    waiting: HashMap<ContactId, VecDeque<(Revision, MessageId, Option<Place>)>>,
     /// Each contact with something waiting, under the revision of its oldest.
     order: BTreeSet<(Revision, ContactId)>,
 }
@@ -24,13 +25,29 @@ impl Unconfirmed {
     pub(super) fn push(&mut self, contact: ContactId, revision: Revision, message: MessageId) {
         let queue = self.waiting.entry(contact).or_default();
         if queue.len() >= DEDUP_WINDOW
-            && let Some((oldest, _)) = queue.pop_front()
+            && let Some((oldest, ..)) = queue.pop_front()
         {
             self.order.remove(&(oldest, contact));
         }
-        queue.push_back((revision, message));
-        if let Some(&(first, _)) = queue.front() {
+        queue.push_back((revision, message, None));
+        if let Some(&(first, ..)) = queue.front() {
             self.order.insert((first, contact));
+        }
+    }
+
+    /// Keeps the place of the newest text of the contact, if that is `message`, until it
+    /// is taken; else the place is freed.
+    pub(super) fn keep(&mut self, contact: ContactId, message: MessageId, place: Place) {
+        let newest = self.waiting.get_mut(&contact).and_then(VecDeque::back_mut);
+        if let Some(newest) = newest.filter(|newest| newest.1 == message) {
+            newest.2 = Some(place);
+        }
+    }
+
+    /// Frees every place, when nothing will become durable any more.
+    pub(super) fn free_places(&mut self) {
+        for (.., place) in self.waiting.values_mut().flatten() {
+            *place = None;
         }
     }
 
@@ -39,9 +56,10 @@ impl Unconfirmed {
         let &(_, contact) = self.order.first().filter(|(first, _)| *first <= saved)?;
         self.order.pop_first();
         let queue = self.waiting.get_mut(&contact)?;
-        let (_, message) = queue.pop_front()?;
+        // Its place is freed here.
+        let (_, message, _) = queue.pop_front()?;
         match queue.front() {
-            Some(&(next, _)) => {
+            Some(&(next, ..)) => {
                 self.order.insert((next, contact));
             }
             None => {
@@ -58,7 +76,7 @@ impl Unconfirmed {
 
     pub(super) fn forget(&mut self, contact: ContactId) {
         let queue = self.waiting.remove(&contact);
-        if let Some(&(first, _)) = queue.as_ref().and_then(VecDeque::front) {
+        if let Some(&(first, ..)) = queue.as_ref().and_then(VecDeque::front) {
             self.order.remove(&(first, contact));
         }
     }

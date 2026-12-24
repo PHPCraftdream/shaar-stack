@@ -2,17 +2,20 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
+use std::sync::Arc;
+
 use shaar::identity::Identity;
 use shaar::{PeerKey, StreamPath};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::time::Instant;
 
 use super::confirm::Unconfirmed;
-use super::limits::{MAX_LANES, MAX_WALKS};
+use super::limits::{MAX_LANES, MAX_WALKS, SESSION_UNSAVED};
 use crate::core::contacts::ContactId;
 use crate::core::proto::{Conversation, DEDUP_WINDOW, DriverCommand, MessageId};
 use crate::core::rotation::RotationId;
 use crate::core::state::AddressId;
+use crate::runtime::CONTACT_UNSAVED;
 use crate::runtime::data::Revision;
 use crate::runtime::link::Note;
 use crate::runtime::net::Wire;
@@ -114,6 +117,8 @@ pub(super) struct Talk<S> {
     pub(super) untried: bool,
     /// Times its attempts were forgotten: one begun before says nothing about the contact now.
     pub(super) forgotten: u32,
+    /// The places of its texts that are not yet durable.
+    pub(super) places: Arc<Semaphore>,
 }
 
 impl<S> Talk<S> {
@@ -137,6 +142,7 @@ impl<S> Talk<S> {
             gone: false,
             untried: false,
             forgotten: 0,
+            places: Arc::new(Semaphore::new(CONTACT_UNSAVED)),
         }
     }
 
@@ -196,6 +202,8 @@ pub(in crate::runtime::owner) struct SessionsState<S: Wire> {
     pub(super) dues: BTreeSet<(Instant, ContactId)>,
     /// Received texts whose records are not yet durable.
     pub(super) unconfirmed: Unconfirmed,
+    /// The places of the texts of all contacts that are not yet durable.
+    pub(super) texts: Arc<Semaphore>,
     /// The session and rotation each contact was last told an offer of.
     pub(super) signalled: HashMap<ContactId, (u64, RotationId)>,
     /// `true` while the sessions are to pass no event on.
@@ -216,6 +224,7 @@ impl<S: Wire> SessionsState<S> {
             running: HashMap::new(),
             dues: BTreeSet::new(),
             unconfirmed: Unconfirmed::default(),
+            texts: Arc::new(Semaphore::new(SESSION_UNSAVED)),
             signalled: HashMap::new(),
             hold: watch::Sender::new(false),
             started: 0,
@@ -231,6 +240,11 @@ impl<S: Wire> SessionsState<S> {
         message: MessageId,
     ) {
         self.unconfirmed.push(contact, revision, message);
+    }
+
+    /// No text waits for a journal that is lost.
+    pub(in crate::runtime::owner) fn free_places(&mut self) {
+        self.unconfirmed.free_places();
     }
 
     pub(in crate::runtime::owner) fn set_hold(&self, hold: bool) {

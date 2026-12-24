@@ -1,6 +1,8 @@
 //! What a keys file holds and how it joins a model. Pure: the caller stores the secret keys
 //! and saves the result. Nothing that is already in the model is changed or removed.
 
+use std::collections::{HashMap, HashSet};
+
 use shaar::PeerKey;
 use shaar::identity::Identity;
 
@@ -163,24 +165,27 @@ pub fn merge(
     }
 
     let mut contacts = Vec::new();
+    // Per target, its number of contacts and their keys, kept current while adding.
+    let mut held: HashMap<AddressId, (usize, HashSet<PeerKey>)> = HashMap::new();
     for (address, target) in bundle.addresses.iter().zip(&targets) {
         let Some((target, own)) = *target else {
             continue;
         };
         let was_here = model.address(target).is_some();
+        let (count, keys) = held.entry(target).or_insert_with(|| {
+            let count = merged.contacts_of(target).count();
+            (count, keys_of(&merged, target))
+        });
         for contact in &address.contacts {
-            let kept_out = contact.keys.iter().any(|&key| {
-                merged.is_own_key(key)
-                    || merged
-                        .contacts_of(target)
-                        .any(|held| held.keys().contains(key))
-                    || moved(own, key)
-            });
+            let kept_out = contact
+                .keys
+                .iter()
+                .any(|&key| merged.is_own_key(key) || keys.contains(&key) || moved(own, key));
             if kept_out {
                 skipped += 1;
                 continue;
             }
-            if merged.contacts_of(target).count() >= MAX_CONTACTS_PER_ADDRESS {
+            if *count >= MAX_CONTACTS_PER_ADDRESS {
                 return Err(ImportError::Limit);
             }
             if contact.keys.len() > merged.key_limit() {
@@ -214,20 +219,22 @@ pub fn merge(
                 offered,
             })?;
             contacts.push(id);
+            *count += 1;
+            keys.extend(contact.keys.iter().copied());
         }
     }
 
     // Let backs first, so that a cut wins where the two cover one key.
+    // The keys of the contacts the model had, per target.
+    let mut had: HashMap<AddressId, HashSet<PeerKey>> = HashMap::new();
     for wanted in [CutState::LetBack, CutState::Cut] {
         for (address, target) in bundle.addresses.iter().zip(&targets) {
             let Some((target, _)) = *target else {
                 continue;
             };
+            let had = had.entry(target).or_insert_with(|| keys_of(model, target));
             for &(key, state) in &address.cuts {
-                let known = model.cut_state(target, key).is_some()
-                    || model
-                        .contacts_of(target)
-                        .any(|held| held.keys().contains(key));
+                let known = model.cut_state(target, key).is_some() || had.contains(&key);
                 if state != wanted || known {
                     continue;
                 }
@@ -259,6 +266,14 @@ pub fn merge(
         skipped,
         next,
     })
+}
+
+/// Every key of every contact of `address`.
+fn keys_of(model: &Model, address: AddressId) -> HashSet<PeerKey> {
+    model
+        .contacts_of(address)
+        .flat_map(|contact| contact.keys().keys().iter().copied())
+        .collect()
 }
 
 #[cfg(test)]
@@ -413,6 +428,26 @@ mod tests {
         assert_eq!(admitted.into_iter().collect::<Vec<_>>(), [key(10)]);
         let snapshot = merged.model.snapshot();
         assert_eq!(Model::from_snapshot(snapshot), Ok(merged.model));
+    }
+
+    #[test]
+    fn a_key_added_by_the_import_keeps_a_later_contact_out() {
+        let mut first = contact(10);
+        first.keys.push(key(12));
+        // Under one address of the model, listed twice by the file.
+        let file = vec![
+            address(1, vec![first, contact(12)]),
+            address(1, vec![contact(10), contact(11)]),
+        ];
+        let merged = join(&Model::empty(), file).unwrap();
+        assert_eq!((merged.contacts.len(), merged.skipped), (2, 2));
+        let home = merged.addresses[0];
+        let currents: Vec<_> = merged
+            .model
+            .contacts_of(home)
+            .map(|held| held.keys().current())
+            .collect();
+        assert_eq!(currents, [key(10), key(11)]);
     }
 
     #[test]

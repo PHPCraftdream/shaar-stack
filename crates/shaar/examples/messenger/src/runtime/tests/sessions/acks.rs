@@ -5,12 +5,17 @@ use std::sync::atomic::Ordering::SeqCst;
 
 use super::super::scripted::ScriptNet;
 use super::super::{App, TestJournal, within};
-use super::{Side, address, boot, contact, friends, named, opens, pushed, send, shown, view};
-use crate::bridge::{Action, AddressState, Event, EventBody, MessageDirection, MessageState};
+use super::{
+    Side, add, address, boot, contact, friends, message, named, opens, pushed, send, shown,
+    started, view,
+};
+use crate::bridge::{
+    Action, AddressState, ContactId, Event, EventBody, MessageDirection, MessageState, MessageText,
+};
 use crate::core::contacts::ConversationId;
 use crate::core::proto::RETRY_FIRST;
-use crate::runtime::MAX_UNSAVED;
 use crate::runtime::data::{Journal, Record};
+use crate::runtime::{CONTACT_UNSAVED, MAX_UNSAVED};
 
 use MessageDirection::{Incoming, Outgoing};
 use MessageState::{Delivered, Queued};
@@ -71,6 +76,72 @@ async fn an_address_with_a_live_session_stops_while_its_journal_is_behind() {
         "{events:?}"
     );
     b.app.journal.release();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_contact_that_floods_a_slow_journal_holds_back_only_itself() {
+    const FLOOD: u64 = MAX_UNSAVED + 16;
+    let (net, mut a, mut b) = friends().await;
+    let mut c = started(&net).await;
+    let second = ContactId::new("2").expect("the id is valid");
+    b.app
+        .ask(Action::ContactAdd {
+            address_id: address(),
+            code: c.code.clone(),
+            name: named("Third"),
+        })
+        .await;
+    c.app.ask(add(&b.code)).await;
+
+    b.app.journal.held.store(true, SeqCst);
+    for number in 1..=FLOOD {
+        a.app.ask(send(number)).await;
+    }
+    b.app.quiet().await;
+    assert_eq!(shown(&mut b.app).await.len(), CONTACT_UNSAVED);
+
+    let own = b.app.send(Action::SendText {
+        address_id: address(),
+        contact_id: second.clone(),
+        message_id: message(1000),
+        text: MessageText::new("text 1000").expect("the text is valid"),
+    });
+    let events = b.app.quiet().await;
+    // It waits for its record and is not refused.
+    assert!(
+        events
+            .iter()
+            .all(|event| event.request_id.as_ref() != Some(&own))
+    );
+    c.app.ask(send(500)).await;
+    b.app.quiet().await;
+    let page = Action::ConversationPage {
+        address_id: address(),
+        contact_id: second,
+        before: None,
+    };
+    let (_, events) = b.app.ask(page).await;
+    let arrived = events.iter().any(|event| match &event.body {
+        EventBody::Conversation(page) => page.messages.iter().any(|one| one.id == message(500)),
+        _ => false,
+    });
+    assert!(arrived, "{events:?}");
+
+    b.app.journal.release();
+    let events = b.app.quiet().await;
+    let answer = events
+        .iter()
+        .find(|event| event.request_id.as_ref() == Some(&own));
+    let answered = answer.map(|event| &event.body);
+    assert!(
+        matches!(answered, Some(EventBody::Conversation(_))),
+        "{events:?}"
+    );
+    a.app.quiet().await;
+    let sent = shown(&mut a.app).await;
+    assert_eq!(sent.len() as u64, FLOOD);
+    assert!(sent.iter().all(|found| found.state == Delivered));
+    pushed(&c.app.quiet().await, &[(500, Delivered)]);
 }
 
 /// B stops for good with a text it has not saved, and comes back with what it had saved

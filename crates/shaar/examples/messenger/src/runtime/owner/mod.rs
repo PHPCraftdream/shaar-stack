@@ -8,6 +8,9 @@
 //! While the journal is far behind nothing new is taken on: a command that would add to it
 //! is refused and the sessions pass no event on. A stop, a pause, a block and a removal are
 //! never refused, and a lost journal is not waited for.
+//!
+//! Sessions stop short of that: they leave the last `OWN_UNSAVED` revisions to the user's
+//! commands, and each contact passes on only a few texts that are not yet durable.
 
 mod addresses;
 mod contacts;
@@ -37,7 +40,9 @@ use super::data::{
 };
 use super::link::Note;
 use super::net::{Inbound, Net, ViewChanges};
-use super::{INBOUND_QUEUE, KeysRequest, MAX_GATED_EFFECTS, MAX_UNSAVED, NOTES_QUEUE, QrKeys};
+use super::{
+    INBOUND_QUEUE, KeysRequest, MAX_GATED_EFFECTS, MAX_UNSAVED, NOTES_QUEUE, OWN_UNSAVED, QrKeys,
+};
 use crate::bridge::{Action, ErrorCode, decode_command};
 use crate::core::state::Model;
 
@@ -445,8 +450,12 @@ impl<E: Env> Owner<E> {
 
     /// Whether the journal is so far behind that nothing new is taken on.
     fn behind(&self) -> bool {
+        self.lags(MAX_UNSAVED)
+    }
+
+    fn lags(&self, unsaved: Revision) -> bool {
         !self.journal_lost
-            && (self.revision.saturating_sub(self.saved) >= MAX_UNSAVED
+            && (self.revision.saturating_sub(self.saved) >= unsaved
                 || self.gate.len() >= MAX_GATED_EFFECTS)
     }
 
@@ -463,11 +472,12 @@ impl<E: Env> Owner<E> {
             effect(self, revision <= saved);
         }
         self.confirm_saved(saved);
-        self.sessions.set_hold(self.behind());
+        self.sessions.set_hold(self.lags(MAX_UNSAVED - OWN_UNSAVED));
     }
 
     fn lose_journal(&mut self) {
         self.journal_lost = true;
+        self.sessions.free_places();
         self.output.error(ErrorCode::Internal);
     }
 

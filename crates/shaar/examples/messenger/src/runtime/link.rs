@@ -3,12 +3,15 @@
 //! never awaits one. Its last note carries the conversation back, so every event of a
 //! session precedes its end.
 
-use tokio::sync::{mpsc, oneshot, watch};
+use std::sync::Arc;
+
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 
 use super::net::Wire;
 use crate::core::contacts::ContactId;
 use crate::core::proto::{
-    Conversation, ConversationEvent, ConversationState, DriverCommand, DriverError, drive,
+    Conversation, ConversationEvent, ConversationState, DriverCommand, DriverError, TextMessage,
+    drive,
 };
 
 /// Events of one stream that wait to be passed on.
@@ -25,27 +28,74 @@ pub(super) struct SessionId {
 /// What a session tells the owner.
 pub(super) enum Note {
     Event(SessionId, ConversationEvent),
+    /// A text, with the places it holds until its record is durable.
+    Text(SessionId, TextMessage, Place),
     /// The stream is gone; the conversation is offline and ready for the next one. `true`
     /// when the peer broke the protocol.
     Ended(SessionId, Box<Conversation>, bool),
 }
 
+/// The places for texts that are passed on and not yet durable.
+pub(super) struct Places {
+    /// Of one contact, through all its sessions.
+    pub(super) contact: Arc<Semaphore>,
+    /// Of all contacts together.
+    pub(super) all: Arc<Semaphore>,
+}
+
+/// The place of one text; dropping it frees it.
+pub(super) struct Place {
+    _contact: OwnedSemaphorePermit,
+    _all: OwnedSemaphorePermit,
+}
+
+impl Places {
+    /// cancel-safe: YES: a dropped call holds no place.
+    async fn take(&self) -> Option<Place> {
+        let contact = Arc::clone(&self.contact).acquire_owned().await.ok()?;
+        let all = Arc::clone(&self.all).acquire_owned().await.ok()?;
+        Some(Place {
+            _contact: contact,
+            _all: all,
+        })
+    }
+
+    pub(super) fn try_take(&self) -> Option<Place> {
+        let contact = Arc::clone(&self.contact).try_acquire_owned().ok()?;
+        let all = Arc::clone(&self.all).try_acquire_owned().ok()?;
+        Some(Place {
+            _contact: contact,
+            _all: all,
+        })
+    }
+}
+
+/// What makes a session wait before it passes something on.
+pub(super) struct Gate {
+    /// True while no session is to pass anything on.
+    pub(super) hold: watch::Receiver<bool>,
+    pub(super) places: Places,
+}
+
 /// Runs one session until the stream ends, or until `cut` is sent or dropped.
 ///
-/// While `hold` is true no event is passed on, so the driver soon stops reading the peer. A
-/// text that is left when such a session ends is not taken over: it was not acknowledged,
-/// and its sender sends it again.
+/// While the gate's `hold` is true no event is passed on, and a text also waits for a place,
+/// so the driver soon stops reading the peer. A text left without a place, or held, when the
+/// session ends is not taken over: it was not acknowledged, and its sender sends it again.
 pub(super) async fn run<S: Wire>(
     id: SessionId,
     mut conversation: Box<Conversation>,
     stream: S,
     mut commands: mpsc::Receiver<DriverCommand>,
     mut cut: oneshot::Receiver<()>,
-    mut hold: watch::Receiver<bool>,
+    gate: Gate,
     notes: mpsc::Sender<Note>,
 ) {
     let (events, mut reported) = mpsc::channel(EVENTS_QUEUE);
     let mut end = None;
+    let Gate { mut hold, places } = gate;
+    // The text that waits for a place; what follows it waits in the queue.
+    let mut parked = None;
     {
         let mut driver = std::pin::pin!(drive(&mut conversation, stream, &mut commands, &events));
         let mut watched = true;
@@ -56,9 +106,15 @@ pub(super) async fn run<S: Wire>(
                 // Dropping the driver drops the stream with whatever it was writing.
                 _ = &mut cut => break,
                 changed = hold.changed(), if watched => watched = changed.is_ok(),
-                Some(event) = reported.recv(), if !held => {
-                    tell(&notes, Note::Event(id, event)).await;
+                Some(place) = places.take(), if !held && parked.is_some() => {
+                    if let Some(text) = parked.take() {
+                        tell(&notes, Note::Text(id, text, place)).await;
+                    }
                 }
+                Some(event) = reported.recv(), if !held && parked.is_none() => match event {
+                    ConversationEvent::Text(text) => parked = Some(text),
+                    event => tell(&notes, Note::Event(id, event)).await,
+                },
                 done = &mut driver => {
                     end = Some(done);
                     break;
@@ -88,10 +144,16 @@ pub(super) async fn run<S: Wire>(
             _ => {}
         }
     }
-    let held = *hold.borrow();
-    while let Ok(event) = reported.try_recv() {
-        if !(held && matches!(event, ConversationEvent::Text(_))) {
-            tell(&notes, Note::Event(id, event)).await;
+    // Once one text is left, every later one is too, which keeps their order.
+    let mut left = *hold.borrow();
+    let parked = parked.map(ConversationEvent::Text).into_iter();
+    for event in parked.chain(std::iter::from_fn(|| reported.try_recv().ok())) {
+        match event {
+            ConversationEvent::Text(text) => match places.try_take().filter(|_| !left) {
+                Some(place) => tell(&notes, Note::Text(id, text, place)).await,
+                None => left = true,
+            },
+            event => tell(&notes, Note::Event(id, event)).await,
         }
     }
     tell(&notes, Note::Ended(id, conversation, broke)).await;
