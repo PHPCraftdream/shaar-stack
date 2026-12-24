@@ -531,15 +531,14 @@ impl Cold {
 #[cfg(test)]
 struct TestWaiter<'a> {
     count: &'a AtomicUsize,
-    signal: &'a tokio::sync::Notify,
 }
 
 #[cfg(test)]
 impl<'a> TestWaiter<'a> {
-    fn new(count: &'a AtomicUsize, signal: &'a tokio::sync::Notify) -> Self {
+    fn new(count: &'a AtomicUsize, signal: &tokio::sync::Notify) -> Self {
         count.fetch_add(1, Ordering::Relaxed);
         signal.notify_one();
-        Self { count, signal }
+        Self { count }
     }
 }
 
