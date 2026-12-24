@@ -38,8 +38,7 @@ pub(super) async fn publisher_loop(
     handle: OwnedDhtHandle,
     mut commands: mpsc::Receiver<Command>,
     mut stop: oneshot::Receiver<()>,
-    clock: Clock,
-    fault: ClockLatch,
+    (clock, fault): (Clock, ClockLatch),
     publication: watch::Sender<PublicationStatus>,
 ) {
     let publication_view = publication.subscribe();

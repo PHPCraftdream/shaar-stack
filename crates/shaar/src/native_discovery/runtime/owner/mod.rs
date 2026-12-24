@@ -309,8 +309,7 @@ impl RuntimeOwner {
                     handle,
                     receiver,
                     stop_receiver,
-                    clock,
-                    clock_fault.clone(),
+                    (clock, clock_fault.clone()),
                     publication_tx,
                 )
                 .with_subscriber(dht_trace.clone()),
