@@ -77,11 +77,7 @@ async fn read_result(bytes: Vec<u8>, cuts: Vec<usize>) -> Result<(u16, String), 
 
 /// The expected outcome every split of `bytes` must produce, asserted against
 /// the uncut read beforehand by the caller.
-async fn assert_same_splits(
-    bytes: &[u8],
-    expected: Result<(u16, String), MapError>,
-    seed: u64,
-) {
+async fn assert_same_splits(bytes: &[u8], expected: Result<(u16, String), MapError>, seed: u64) {
     let mut generator = Generator(seed);
     for split in 1..bytes.len() {
         let actual = read_result(bytes.to_vec(), vec![split]).await;
@@ -90,7 +86,10 @@ async fn assert_same_splits(
     for case in 0..32 {
         let cuts = random_cuts(bytes.len(), &mut generator);
         let actual = read_result(bytes.to_vec(), cuts.clone()).await;
-        assert_eq!(actual, expected, "seed {seed:#018x} case {case} cuts {cuts:?}");
+        assert_eq!(
+            actual, expected,
+            "seed {seed:#018x} case {case} cuts {cuts:?}"
+        );
     }
 }
 
@@ -119,7 +118,10 @@ async fn assert_boundary_and_random_splits(
     for case in 0..32 {
         let cuts = random_cuts(bytes.len(), &mut generator);
         let actual = read_result(bytes.to_vec(), cuts.clone()).await;
-        assert_eq!(actual, expected, "seed {seed:#018x} case {case} cuts {cuts:?}");
+        assert_eq!(
+            actual, expected,
+            "seed {seed:#018x} case {case} cuts {cuts:?}"
+        );
     }
 }
 
@@ -150,8 +152,7 @@ fn expected_body(response: &[u8]) -> String {
 
 fn chunked_answer() -> Vec<u8> {
     [
-        b"HTTP/1.1 207 Multi-Status\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nWi\r\n"
-            .as_slice(),
+        b"HTTP/1.1 207 Multi-Status\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nWi\r\n".as_slice(),
         b"2\r\nki\r\n5\r\npedia\r\n0\r\n\r\n".as_slice(),
     ]
     .concat()
@@ -196,13 +197,9 @@ async fn head_limit_and_response_limit_are_split_invariant() {
         assert_boundary_and_random_splits(response.as_bytes(), expected, head_length, seed).await;
     }
 
-    for (framing_case, framing) in [
-        Framing::ContentLength,
-        Framing::UntilEof,
-        Framing::Chunked,
-    ]
-    .into_iter()
-    .enumerate()
+    for (framing_case, framing) in [Framing::ContentLength, Framing::UntilEof, Framing::Chunked]
+        .into_iter()
+        .enumerate()
     {
         for (size_case, total) in [MAX_RESPONSE, MAX_RESPONSE + 1].into_iter().enumerate() {
             let response = sized_response(total, framing);

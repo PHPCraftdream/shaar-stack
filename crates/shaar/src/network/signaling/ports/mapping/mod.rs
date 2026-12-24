@@ -340,7 +340,8 @@ pub async fn map_udp(
     budget: Duration,
 ) -> Result<Mapping, MapError> {
     let ports = (internal_port, external_port);
-    map_with(fresh_nonce(), gateway, local, ports, lifetime, budget).await
+    let nonce = fresh_nonce();
+    map_with(nonce, gateway, local, ports, lifetime, budget, &mut None).await
 }
 
 /// Maps `port` to the same external port at `gateway` by PCP or NAT-PMP, and when both failed by
@@ -352,11 +353,35 @@ pub async fn map_any(
     lifetime: Duration,
     budget: Duration,
 ) -> Result<Mapping, MapError> {
-    let first = match map_udp(gateway.address, gateway.local, port, port, lifetime, budget).await {
+    map_any_noting(gateway, port, lifetime, budget, &mut None).await
+}
+
+/// [`map_any`] that notes in `made` a grant as soon as the gateway gave it, before the follow-up
+/// queries, so that a caller that drops this call can still release it.
+/// cancel-safe: yes — see `made`.
+async fn map_any_noting(
+    gateway: Gateway,
+    port: u16,
+    lifetime: Duration,
+    budget: Duration,
+    made: &mut Option<Mapping>,
+) -> Result<Mapping, MapError> {
+    let nonce = fresh_nonce();
+    let ports = (port, port);
+    let udp = map_with(
+        nonce,
+        gateway.address,
+        gateway.local,
+        ports,
+        lifetime,
+        budget,
+        made,
+    );
+    let first = match udp.await {
         Ok(mapping) => return Ok(mapping),
         Err(error) => error,
     };
-    match map_upnp(gateway, port, lifetime, budget).await {
+    match map_upnp_noting(gateway, port, lifetime, budget, made).await {
         Ok(mapping) => Ok(mapping),
         Err(second) if second.weight() > first.weight() => Err(second),
         Err(_) => Err(first),
@@ -372,18 +397,47 @@ pub async fn map_upnp(
     lifetime: Duration,
     budget: Duration,
 ) -> Result<Mapping, MapError> {
-    let (igd, external_port, external_ip, lease_deadline) = upnp::map(
+    map_upnp_noting(gateway, port, lifetime, budget, &mut None).await
+}
+
+async fn map_upnp_noting(
+    gateway: Gateway,
+    port: u16,
+    lifetime: Duration,
+    budget: Duration,
+    made: &mut Option<Mapping>,
+) -> Result<Mapping, MapError> {
+    let (igd, external_port, external_ip, lease_deadline) = upnp::map_noting(
         gateway.upnp,
         gateway.local,
         gateway.local,
         (port, port),
         lifetime,
         budget,
+        made,
     )
     .await?;
-    Ok(Mapping {
+    Ok(upnp_mapping(
+        igd,
+        port,
+        external_port,
+        external_ip,
+        lifetime,
+        lease_deadline,
+    ))
+}
+
+fn upnp_mapping(
+    igd: upnp::Igd,
+    internal_port: u16,
+    external_port: u16,
+    external_ip: Option<IpAddr>,
+    lifetime: Duration,
+    lease_deadline: Option<Instant>,
+) -> Mapping {
+    Mapping {
         protocol: Protocol::Upnp,
-        internal_port: port,
+        internal_port,
         external_port,
         external_ip,
         lifetime,
@@ -392,7 +446,7 @@ pub async fn map_upnp(
             nonce: [0; 12],
             igd: Some(Arc::new(igd)),
         },
-    })
+    }
 }
 
 /// Renews `mapping` for `lifetime` more. A PCP or NAT-PMP mapping gets the same request with the
@@ -427,6 +481,7 @@ pub async fn renew(
         ports,
         lifetime,
         budget,
+        &mut None,
     )
     .await
 }
@@ -438,6 +493,7 @@ async fn map_with(
     (internal_port, external_port): (u16, u16),
     lifetime: Duration,
     budget: Duration,
+    made: &mut Option<Mapping>,
 ) -> Result<Mapping, MapError> {
     let socket = socket_for(gateway).await?;
     let seconds = u32::try_from(lifetime.as_secs()).unwrap_or(u32::MAX);
@@ -476,7 +532,21 @@ async fn map_with(
     .await?
     .map_err(MapError::Refused)?;
     let lease_deadline = Some(sent + Duration::from_secs(granted.lifetime.into()));
-    let external_ip = exchange(
+    let mut mapping = Mapping {
+        protocol: Protocol::NatPmp,
+        internal_port,
+        external_port: granted.external_port,
+        external_ip: None,
+        lifetime: Duration::from_secs(granted.lifetime.into()),
+        details: MappingDetails {
+            lease_deadline,
+            nonce,
+            igd: None,
+        },
+    };
+    // Noted before the query of the external address, which a caller may not wait for.
+    *made = Some(mapping.clone());
+    mapping.external_ip = exchange(
         &socket,
         &natpmp::external_address_request(),
         Instant::now() + EXTERNAL_BUDGET,
@@ -486,18 +556,7 @@ async fn map_with(
     .ok()
     .and_then(Result::ok)
     .map(IpAddr::V4);
-    Ok(Mapping {
-        protocol: Protocol::NatPmp,
-        internal_port,
-        external_port: granted.external_port,
-        external_ip,
-        lifetime: Duration::from_secs(granted.lifetime.into()),
-        details: MappingDetails {
-            lease_deadline,
-            nonce,
-            igd: None,
-        },
-    })
+    Ok(mapping)
 }
 
 /// Deletes `mapping` at `gateway`, once, within a short bound; a gateway that does not answer

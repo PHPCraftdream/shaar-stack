@@ -53,6 +53,8 @@ pub(crate) enum ChainState {
 pub(crate) struct ChainKeeper {
     state: watch::Receiver<ChainState>,
     stop: Option<oneshot::Sender<()>>,
+    /// The router that took the home router's place, told before the stop.
+    spare: Option<oneshot::Sender<SocketAddr>>,
     task: Option<JoinHandle<()>>,
 }
 
@@ -65,6 +67,7 @@ impl ChainKeeper {
     pub(crate) fn start(first: Gateway, grants: Vec<ChainGrant>, timing: Timing) -> Self {
         let (sender, state) = watch::channel(ChainState::Pending);
         let (stop, stopped) = oneshot::channel();
+        let (spare, spared) = oneshot::channel();
         let hops: Vec<Hop> = grants
             .into_iter()
             .enumerate()
@@ -78,10 +81,12 @@ impl ChainKeeper {
                 mapping: grant.mapping,
             })
             .collect();
-        let task = tokio::spawn(SinkContext::capture().wrap(keep(timing, hops, sender, stopped)));
+        let task = keep(timing, hops, sender, stopped, spared);
+        let task = tokio::spawn(SinkContext::capture().wrap(task));
         Self {
             state,
             stop: Some(stop),
+            spare: Some(spare),
             task: Some(task),
         }
     }
@@ -107,6 +112,16 @@ impl ChainKeeper {
         if let Some(task) = self.task.take() {
             let _ = task.await;
         }
+    }
+
+    /// Stops like [`Self::stop`] after the home network changed to the router at `router`: no
+    /// release is sent to that address for an old hop, and none at all when the first gateway
+    /// had it, because every old hop may then be another network's router.
+    pub(crate) async fn abandon(mut self, router: SocketAddr) {
+        if let Some(spare) = self.spare.take() {
+            let _ = spare.send(router);
+        }
+        self.stop().await;
     }
 }
 
@@ -174,10 +189,13 @@ fn renewal_due(mapping: &Mapping, min_renew: Duration) -> Instant {
 
 /// Releases every live hop once, best-effort, outer first: the grants are
 /// inside-out, so the release walks them in reverse. An expired grant is gone
-/// already.
-async fn release_chain(hops: &[Hop]) {
+/// already. `spared` is the router of a changed network (see [`ChainKeeper::abandon`]).
+async fn release_chain(hops: &[Hop], spared: Option<SocketAddr>) {
+    if spared.is_some() && hops.first().map(|hop| hop.address) == spared {
+        return;
+    }
     for hop in hops.iter().rev() {
-        if is_live(&hop.mapping) {
+        if Some(hop.address) != spared && is_live(&hop.mapping) {
             let _ = release(hop.address, hop.client, &hop.mapping).await;
         }
     }
@@ -188,6 +206,7 @@ async fn keep(
     mut hops: Vec<Hop>,
     state: watch::Sender<ChainState>,
     mut stopped: oneshot::Receiver<()>,
+    mut spared: oneshot::Receiver<SocketAddr>,
 ) {
     let mut lost: Option<&'static str> = None;
     if hops.is_empty() {
@@ -202,11 +221,11 @@ async fn keep(
     // ends the chain at once.
     if !hops.iter().all(|hop| is_live(&hop.mapping)) {
         publish_lost(&state);
-        release_chain(&hops).await;
+        release_chain(&hops, None).await;
         return;
     }
     if !publish_mapped(&hops, &state) {
-        release_chain(&hops).await;
+        release_chain(&hops, None).await;
         return;
     }
     'keeping: loop {
@@ -312,5 +331,5 @@ async fn keep(
     if let Some(reason) = lost {
         crate::network::observe::emit(format!("shaar: chain outcome=lost reason={reason}"));
     }
-    release_chain(&hops).await;
+    release_chain(&hops, spared.try_recv().ok()).await;
 }

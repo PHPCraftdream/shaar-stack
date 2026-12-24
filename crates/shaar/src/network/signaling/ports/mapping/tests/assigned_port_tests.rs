@@ -225,16 +225,37 @@ async fn malformed_reserved_ports_and_unowned_or_unreadable_entries_are_rejected
         }))
         .await;
         assert_eq!(map(&gateway).await, Err(expected));
-        assert_eq!(
-            gateway.actions(),
-            [
-                "AddPortMapping",
-                "AddAnyPortMapping",
-                "GetSpecificPortMappingEntry"
-            ]
-        );
-        assert!(!gateway.actions().contains(&"DeletePortMapping".to_owned()));
+        let mut actions = vec![
+            "AddPortMapping",
+            "AddAnyPortMapping",
+            "GetSpecificPortMappingEntry",
+        ];
+        // The granted port is deleted unless the entry reads back as another client's.
+        if expected != MapError::ForeignMapping {
+            actions.push("DeletePortMapping");
+        }
+        assert_eq!(gateway.actions(), actions);
     }
+}
+
+#[tokio::test]
+async fn an_exact_port_add_that_fails_its_readback_is_deleted() {
+    let gateway = fake::start(v2_script(|action, _| match action {
+        "GetSpecificPortMappingEntry" => fake::fault(501),
+        _ => success(action),
+    }))
+    .await;
+    assert_eq!(map(&gateway).await, Err(MapError::Refused(501)));
+    assert_eq!(
+        gateway.actions(),
+        [
+            "AddPortMapping",
+            "GetSpecificPortMappingEntry",
+            "DeletePortMapping"
+        ]
+    );
+    let port = format!("<NewExternalPort>{INTERNAL}</NewExternalPort>");
+    assert!(gateway.posts()[2].body.contains(&port));
 }
 
 #[tokio::test]

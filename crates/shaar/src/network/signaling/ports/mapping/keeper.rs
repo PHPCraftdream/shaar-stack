@@ -10,10 +10,10 @@ use std::{future::Future, net::SocketAddr, time::Duration};
 use tokio::{
     sync::{oneshot, watch},
     task::JoinHandle,
-    time::{Instant, sleep, sleep_until},
+    time::{Instant, sleep, sleep_until, timeout},
 };
 
-use super::{Gateway, MapError, Mapping, Protocol, home_gateway, map_any, release, renew};
+use super::{Gateway, MapError, Mapping, Protocol, home_gateway, map_any_noting, release, renew};
 use crate::network::observe::SinkContext;
 
 /// How the keeper paces itself.
@@ -44,6 +44,10 @@ pub const DEFAULT_TIMING: Timing = Timing {
     silent_retry: Duration::from_secs(600),
     recheck: Duration::from_secs(180),
 };
+
+/// How long a stop waits for the answer of a first request that is in flight, so that a grant
+/// the gateway has made is learned and released. The release that follows has its own bound.
+const STOP_GRACE: Duration = Duration::from_millis(500);
 
 /// What the keeper holds now.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -211,7 +215,8 @@ impl Keeper {
         self.gateway.clone()
     }
 
-    /// Stops the task and deletes the mapping at the gateway, within a short bound.
+    /// Stops the task and deletes the mapping at the gateway, within a short bound: a first
+    /// request in flight gets `STOP_GRACE` for its answer before the deletion.
     /// cancel-safe: yes — a cancelled stop leaves the task to delete the mapping by itself.
     pub async fn stop(mut self) {
         if let Some(stop) = self.stop.take() {
@@ -395,10 +400,30 @@ async fn keep<F, Fut>(
                 },
             }
         } else {
-            tokio::select! {
-                biased;
-                _ = &mut stopped => break,
-                result = map_any(gateway, port, timing.lifetime, timing.request_budget) => result,
+            let mut made = None;
+            let answered = {
+                let request = map_any_noting(
+                    gateway,
+                    port,
+                    timing.lifetime,
+                    timing.request_budget,
+                    &mut made,
+                );
+                tokio::pin!(request);
+                tokio::select! {
+                    biased;
+                    _ = &mut stopped => Err(timeout(STOP_GRACE, &mut request).await),
+                    result = &mut request => Ok(result),
+                }
+            };
+            match answered {
+                Ok(result) => result,
+                // Stopped: what the gateway granted is released below.
+                Err(late) => {
+                    held = late.ok().and_then(Result::ok).or(made);
+                    granted_at = Some(gateway);
+                    break;
+                }
             }
         };
         announce(&mut reported, &result);
