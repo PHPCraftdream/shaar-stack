@@ -87,6 +87,10 @@ pub(super) struct Flight {
     /// The name's attempt budget, held strongly so the budget — and with it
     /// the shared per-name semaphore — survives exactly as long as any
     /// flight of this name does.
+    #[expect(
+        dead_code,
+        reason = "held so that the attempt budget outlives the flight"
+    )]
     permits: Arc<NamePermit>,
     /// The process-wide flight permit, owned here: drop releases it. `None`
     /// only for the hand-built test flights, which bypass the selector.
