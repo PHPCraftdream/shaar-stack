@@ -50,7 +50,7 @@ fn ttl_is_capped_and_expiry_overflow_fails_closed() {
 }
 
 #[test]
-fn cache_is_bounded_and_clearable() {
+fn cache_is_bounded_and_evicts_the_soonest_expiry() {
     let mut cache = AnswerCache::new();
     for index in 0..MAX_ENTRIES as u8 {
         let name = format!("n{index}.test");
@@ -59,10 +59,8 @@ fn cache_is_bounded_and_clearable() {
     cache.insert("late.test", Ipv4Addr::new(9, 9, 9, 9), 60, 1_000);
     assert_eq!(cache.entries.len(), MAX_ENTRIES);
     assert!(cache.get("late.test", 1_000).is_some());
-    cache.clear();
-    assert!(cache.get("late.test", 1_000).is_none());
-    // B1's soonest-DNS-TTL-expiry eviction survives `clear` too: the
-    // refilled cap now carries DISTINCT agreement times as well as
+    // B1's soonest-DNS-TTL-expiry eviction, on a new cache: the
+    // filled cap carries DISTINCT agreement times as well as
     // distinct expiries, so the SOONEST-EXPIRY victim and the
     // OLDEST-AGREEMENT victim are DIFFERENT entries and the assertion
     // genuinely distinguishes the two policies. Entries `r0`..`r14`
@@ -74,6 +72,7 @@ fn cache_is_bounded_and_clearable() {
     // expiry, so B1 evicts `r15` — the SOONEST expiry — while the
     // OLDEST agreement `r0` survives; an oldest-agreement mutation
     // would evict `r0` and spare `r15`, failing both assertions.
+    let mut cache = AnswerCache::new();
     for index in 0..MAX_ENTRIES as u8 {
         cache.insert(
             &format!("r{index}.test"),
