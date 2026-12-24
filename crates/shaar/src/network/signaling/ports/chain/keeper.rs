@@ -33,8 +33,6 @@ struct Hop {
 }
 
 /// What the chain keeper holds now.
-// The publication wiring is leaf C3; unused until then.
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ChainState {
     /// The chain is not known to be live: nothing is published before every hop
@@ -48,8 +46,6 @@ pub(crate) enum ChainState {
 }
 
 /// The task that keeps a granted chain alive.
-// The publication wiring is leaf C3; unused until then.
-#[allow(dead_code)]
 pub(crate) struct ChainKeeper {
     state: watch::Receiver<ChainState>,
     stop: Option<oneshot::Sender<()>>,
@@ -58,8 +54,6 @@ pub(crate) struct ChainKeeper {
     task: Option<JoinHandle<()>>,
 }
 
-// The publication wiring is leaf C3; unused until then.
-#[allow(dead_code)]
 impl ChainKeeper {
     /// Starts keeping `grants` (ordered inside-out) alive. The inner hop is renewed against the
     /// owned `first` gateway; its client comes from the grant.
@@ -92,6 +86,7 @@ impl ChainKeeper {
     }
 
     /// What the keeper holds now.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn state(&self) -> ChainState {
         self.state.borrow().clone()

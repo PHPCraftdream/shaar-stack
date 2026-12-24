@@ -17,7 +17,7 @@ use super::policy::AddressPolicy;
 use super::{MAX_AGE_SECS, MAX_ENTRIES, Stored};
 
 /// One fresh live export: the endpoint and its age (how long ago it was
-/// verified). A small LOCAL type: leaf B2 converts the n0 `WarmEndpoint`;
+/// verified). A small LOCAL type: the coordinator converts the n0 `WarmEndpoint`;
 /// this module does NOT depend on the n0-mainline crate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Fresh {

@@ -156,14 +156,6 @@ pub(in crate::startup::role) struct ServerParts {
     /// Set once every acceptor ended, which disables the acceptor arm of the
     /// accept loop, exactly like `hits_down` for the hit arm.
     pub(in crate::startup::role) acceptors_down: bool,
-    /// The tracked carrier handshakes of the accept loop (ADAPTER-B4):
-    /// bounded at spawn by the session cap; the joined close aborts and
-    /// joins them with a bounded per-child wait, and a degraded drop aborts
-    /// them when the set itself drops. The live loop no longer spawns into
-    /// this set (the acceptor tasks own the handshakes now), but the bounded
-    /// close drain over it is kept, so the close totals stay as bounded.
-    pub(in crate::startup::role) overlay_children:
-        crate::startup::role::server::overlay::HandshakeSet,
     /// The bound of the accept loop's refused-session lines; kept across a cancelled `run`.
     pub(in crate::startup::role) refusals: RefusalLines,
     /// The attach-count gate every attached role holds (MES-1a).
@@ -234,7 +226,6 @@ impl ServerParts {
             acceptor_stop: None,
             acceptors: crate::startup::role::server::overlay::AcceptorTasks::new(),
             acceptors_down: false,
-            overlay_children: crate::startup::role::server::overlay::HandshakeSet::new(),
             refusals: RefusalLines::default(),
             attach: AttachGate::new(),
             #[cfg(test)]
@@ -326,13 +317,6 @@ impl Drop for ServerParts {
     }
 }
 
-/// Bounded per-child wait when the joined close drains the tracked carrier
-/// handshakes: a stuck handshake degrades to abort-only.
-const OVERLAY_CHILD_JOIN_BOUND: std::time::Duration = std::time::Duration::from_secs(2);
-/// Bounded TOTAL wait for the whole tracked-handshake drain, so close stays
-/// bounded no matter how many children are tracked; the unjoined remainder is
-/// already aborted above and aborts with the set on drop.
-const OVERLAY_CHILD_DRAIN_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
 /// Bounded shared abort grace for the acceptor join: after the TOTAL join
 /// deadline expires, every acceptor still running is aborted once, and the
 /// aborted handles are joined under ONE shared deadline (total bound plus
@@ -468,32 +452,6 @@ pub(in crate::startup::role) async fn close_parts(
     }
     // Every session has joined: the account stops counting toward the shares.
     drop(parts.activation.take());
-    // Tracked overlay carrier handshakes: abort, then join with a bounded
-    // per-child wait AND a bounded total wait, so the close is demonstrably
-    // bounded no matter how many children were tracked; a stuck carrier
-    // handshake degrades to abort-only. An unjoined remainder (Drop, or the
-    // total bound exceeded) aborts with the set itself.
-    parts.overlay_children.abort_all();
-    let drain_deadline = tokio::time::Instant::now() + OVERLAY_CHILD_DRAIN_BOUND;
-    loop {
-        let joined = match tokio::time::timeout(
-            OVERLAY_CHILD_JOIN_BOUND.min(OVERLAY_CHILD_DRAIN_BOUND),
-            tokio::time::timeout_at(drain_deadline, parts.overlay_children.join_next()),
-        )
-        .await
-        {
-            // Total bound exceeded: stop joining, the abort above holds.
-            Err(_) | Ok(Err(_)) => break,
-            // Set drained: every child was joined.
-            Ok(Ok(None)) => break,
-            Ok(Ok(Some(joined))) => joined,
-        };
-        if joined.is_err() {
-            first_error.get_or_insert(StartupError::Close {
-                stage: "overlay-handshake",
-            });
-        }
-    }
     // Joined adapter close in rank order; each adapter's close is idempotent
     // and resumable, so a cancelled continuation keeps the recorded progress.
     // Each closed adapter object returns to the ServerRole-owned slot, so the

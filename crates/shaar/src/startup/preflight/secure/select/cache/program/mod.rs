@@ -577,7 +577,6 @@ fn build_resolver(with_read: bool) -> Result<VerifiedResolver, BootstrapDnsFailu
         )),
         None => Ok(VerifiedResolver {
             selector,
-            persisted: None,
             writer: None,
             receipt: Some(report::CacheReceipt::disabled()),
         }),
@@ -598,7 +597,6 @@ fn with_writer(
     let writer = writer::Writer::new(selector.clone(), &persisted);
     VerifiedResolver {
         selector,
-        persisted: Some(persisted),
         writer: Some(writer),
         receipt,
     }

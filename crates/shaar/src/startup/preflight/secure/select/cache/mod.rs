@@ -1,7 +1,6 @@
 //! Bounded cache of agreed positive answers only.
 //!
-//! At most 16 names, fresh for seven days from agreement, and everything is
-//! dropped on a network-generation bump.
+//! At most 16 names, fresh for seven days from agreement.
 
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
@@ -176,11 +175,6 @@ impl AnswerCache {
         if let Some(name) = victim {
             self.entries.remove(&name);
         }
-    }
-
-    /// Drop every cached answer (network-generation bump).
-    pub(in crate::startup::preflight) fn clear(&mut self) {
-        self.entries.clear();
     }
 
     /// Export entries for persistence as persisted Unix-millisecond rows.

@@ -9,12 +9,11 @@ fn key(provider: u64) -> EndpointKey {
 }
 
 #[test]
-fn identity_ban_survives_clear_and_success_cannot_heal_it() {
+fn identity_ban_is_permanent_and_success_cannot_heal_it() {
     let health = Health::new(7);
     let mut health = health.inner.lock().expect("health");
     health.record_failure(key(1), OperatorId(1), 10, WireError::Identity);
     health.record_failure(key(2), OperatorId(2), 10, WireError::Oversize);
-    health.clear();
     health.record_success(key(1), 20);
     health.record_success(key(2), 20);
     health.record_failure(key(1), OperatorId(1), 30, WireError::RateLimited);
@@ -86,17 +85,6 @@ fn capacity_preserves_cooldowns_and_probe_while_unknown_is_blocked() {
         health.availability(key(99), OperatorId(99), probe_time),
         Availability::Blocked,
     );
-    health.record_failure(
-        cooldown_key,
-        OperatorId(1),
-        probe_time,
-        WireError::RateLimited,
-    );
-    health.clear();
-    assert!(health.records.is_empty());
-    assert!(!health.records_saturated);
-    assert!(health.operator_cooldown.is_empty());
-    assert!(health.overflow_operator_until.is_none());
 }
 
 #[test]
@@ -173,7 +161,7 @@ fn operator_overflow_fails_closed_without_evicting_active_limits() {
 }
 
 #[test]
-fn stale_probe_token_cannot_release_a_later_generation_reservation() {
+fn stale_probe_token_cannot_release_a_later_reservation() {
     let health = Health::new(7);
     let mut health = health.inner.lock().expect("health");
     health.record_failure(key(1), OperatorId(1), 0, WireError::Protocol);
@@ -182,12 +170,7 @@ fn stale_probe_token_cannot_release_a_later_generation_reservation() {
         Availability::ProbeReady,
     );
     let stale = health.begin_probe(key(1)).unwrap();
-    health.clear();
-    health.record_failure(key(1), OperatorId(1), 0, WireError::Protocol);
-    assert_eq!(
-        health.availability(key(1), OperatorId(1), 100_000),
-        Availability::ProbeReady,
-    );
+    health.end_probe(key(1), stale);
     let current = health.begin_probe(key(1)).unwrap();
     assert_ne!(stale, current);
     health.end_probe(key(1), stale);
@@ -209,9 +192,6 @@ fn ban_capacity_fails_closed_without_evicting_known_bans() {
     for provider in 0..MAX_ENDPOINTS as u64 {
         health.record_failure(key(provider), OperatorId(provider), 0, WireError::Identity);
     }
-    assert_eq!(health.bans.len(), MAX_ENDPOINTS);
-    assert!(health.bans_saturated);
-    health.clear();
     assert_eq!(health.bans.len(), MAX_ENDPOINTS);
     assert!(health.bans_saturated);
     assert_eq!(
@@ -250,15 +230,6 @@ fn cooldown_expiry_and_failure_counters_saturate() {
     };
     assert!(health.begin_probe(key(1)).is_none());
     assert!(health.records[0].1.reservation.is_none());
-    health.generation = u64::MAX;
-    // Process-lifetime bans survive `clear`: record one identity ban
-    // before clearing so the preservation is actually asserted.
-    health.record_failure(key(1), OperatorId(1), 0, WireError::Identity);
-    health.clear();
-    assert_eq!(health.generation, u64::MAX);
-    assert!(health.records.is_empty());
-    assert_eq!(health.bans, vec![key(1)], "ban must survive clear");
-
     let rate_limited = Health::new(7);
     let mut rate_limited = rate_limited.inner.lock().expect("health");
     rate_limited.record_failure(key(2), OperatorId(2), u64::MAX - 1, WireError::RateLimited);
@@ -272,71 +243,4 @@ fn cooldown_expiry_and_failure_counters_saturate() {
     );
     rate_limited.set_operator_cooldown(OperatorId(3), u64::MAX, u64::MAX);
     assert!(rate_limited.operator_cooldown.contains_key(&OperatorId(2)));
-}
-
-/// At `u64::MAX` the epoch must never wrap (or stick while re-matching):
-/// `clear` closes the epoch permanently, so a pre-reset pin can never
-/// revalidate an admission, health record, or publication.
-#[test]
-fn epoch_exhaustion_at_u64_max_never_rematches_a_pinned_generation() {
-    let health = Health::new(7);
-    let pinned = health.generation();
-    health.inner.lock().expect("health").generation = u64::MAX;
-    assert_eq!(health.generation(), u64::MAX);
-    assert!(health.epoch_matches(u64::MAX));
-    health.clear();
-    assert_eq!(health.generation(), u64::MAX, "no wrap at saturation");
-    assert!(health.generation_exhausted());
-    assert!(!health.epoch_matches(pinned), "pre-reset pin is dead");
-    assert!(!health.epoch_matches(u64::MAX), "MAX pin is dead too");
-    health.clear();
-    assert!(health.generation_exhausted());
-    assert!(!health.epoch_matches(u64::MAX));
-}
-
-/// A stale probe token pinned to the saturated epoch can never release a
-/// later record's reservation: an exhausted epoch accepts no end_probe.
-#[test]
-fn exhausted_epoch_rejects_stale_probe_token_release() {
-    let health = Health::new(7);
-    {
-        let mut state = health.inner.lock().expect("health");
-        state.generation = u64::MAX;
-    }
-    health.record_failure(key(1), OperatorId(1), 0, WireError::Protocol);
-    let stale = health.begin_probe(key(1)).unwrap();
-    health.clear();
-    assert!(health.generation_exhausted());
-    health.record_failure(key(1), OperatorId(1), 0, WireError::Protocol);
-    health.record_failure(key(1), OperatorId(1), 100_000, WireError::Protocol);
-    health.end_probe(key(1), stale);
-    assert!(
-        health.inner.lock().expect("health").records[0]
-            .1
-            .reservation
-            .is_none(),
-        "a clear already dropped the old record; end_probe must not panic"
-    );
-    // Reopen the epoch (exhaustion cleared): the stale token from the
-    // closed epoch still cannot release a fresh reservation.
-    {
-        let mut state = health.inner.lock().expect("health");
-        state.generation_exhausted = false;
-        state.generation = 5;
-    }
-    let fresh = health.begin_probe(key(1)).unwrap();
-    health.end_probe(key(1), stale);
-    assert_eq!(
-        health.inner.lock().expect("health").records[0]
-            .1
-            .reservation,
-        Some(fresh)
-    );
-    health.end_probe(key(1), fresh);
-    assert_eq!(
-        health.inner.lock().expect("health").records[0]
-            .1
-            .reservation,
-        None
-    );
 }

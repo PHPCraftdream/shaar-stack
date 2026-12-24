@@ -119,6 +119,7 @@ impl YggEndpoint {
         ))
     }
 
+    #[cfg(test)]
     pub(crate) fn id(&self) -> PublicKey {
         self.inner.id()
     }

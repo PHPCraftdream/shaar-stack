@@ -11,7 +11,7 @@ use crate::network::{
 };
 use crate::path::{AdapterError, PathKind};
 use crate::startup::StartupError;
-use crate::startup::facade::{SdkError, attach_config_budget, attach_sdk_config_budget};
+use crate::startup::facade::{SdkError, attach_config_budget};
 use crate::startup::role::server::dispatch::{Dispatcher, Rejection, admit_bounded};
 #[cfg(test)]
 use crate::startup::role::{RoleEvent, emit};
@@ -399,18 +399,13 @@ fn spawn_admitted(
 }
 
 /// Shared attachment contract: [`ServerRole::new`] and the public attachment
-/// hook use the same atomic transaction; configured threads are accepted through
-/// the SDK entry; failures are reduced to typed [`StartupError::Budget`].
+/// hook use the same atomic transaction; failures are reduced to typed
+/// [`StartupError::Budget`].
 pub(super) fn attach_budget(
     config: &ServerConfig,
     identity: &Identity,
 ) -> Result<Option<ServerBudget>, StartupError> {
-    let result = if config.program_threads().is_some() {
-        attach_sdk_config_budget(config, identity)
-    } else {
-        attach_config_budget(config, identity)
-    };
-    result.map_err(|error| match error {
+    attach_config_budget(config, identity).map_err(|error| match error {
         SdkError::Budget(budget) => StartupError::Budget(budget),
         // The shared attachment fails only with budget errors.
         _ => StartupError::Close {

@@ -134,8 +134,8 @@ impl ServerRole {
     }
 
     /// Crate-private variant for callers that already attached the process budget through
-    /// the shared transaction (either the refusing `attach_config_budget` hook or the
-    /// accepting SDK facade entry): the registration is taken as is, never duplicated.
+    /// the shared transaction (`attach_config_budget` or the SDK facade builder):
+    /// the registration is taken as is, never duplicated.
     /// The composed CLI's direct path keeps its own
     /// [`crate::startup::attach_server_budget`] call.
     pub(crate) fn new_with_attached_budget(

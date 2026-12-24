@@ -17,9 +17,7 @@ mod server;
 mod transaction;
 
 pub use server::{ServerActivation, ServerBudget};
-pub(crate) use transaction::{
-    attach_builder_budget, attach_config_budget, attach_sdk_config_budget,
-};
+pub(crate) use transaction::{attach_builder_budget, attach_config_budget};
 
 use std::num::NonZeroU32;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
@@ -55,8 +53,6 @@ impl ProgramTotals {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum BudgetError {
-    /// A Server was built before the budget was installed, so it would stay outside it.
-    ServerBuiltBeforeInstall,
     /// A server supplied zero weight.
     ZeroWeight,
     /// A server supplied a `weight` that conflicts with its live registration.
@@ -65,9 +61,6 @@ pub enum BudgetError {
     WeightSumOverflow,
     /// An explicit `program_streams` value conflicts with the installed totals.
     ConflictingProgramStreams,
-    /// `program_threads` was configured on the role or binary path, which cannot honour a
-    /// thread total yet (the SDK `Server::from_config*` accepts it).
-    ProgramThreadsRefused,
     /// A declared `program_threads` conflicts with the installed thread total.
     ConflictingProgramThreads,
     /// A declared `program_threads` is below the minimum four threads.
@@ -102,15 +95,11 @@ impl std::fmt::Display for BudgetError {
             Self::ConflictingProgramStreams => {
                 "program_streams conflicts with the installed program budget totals"
             }
-            Self::ServerBuiltBeforeInstall => {
-                "a Server was built before the program budget was installed"
-            }
             Self::ZeroWeight => "budget weight must be nonzero",
             Self::ConflictingWeight => {
                 "budget weight conflicts with the identity's live registration"
             }
             Self::WeightSumOverflow => "budget weight sum overflows",
-            Self::ProgramThreadsRefused => "program_threads is not enforced in this version",
             Self::ConflictingProgramThreads => {
                 "program_threads conflicts with the installed program budget totals"
             }

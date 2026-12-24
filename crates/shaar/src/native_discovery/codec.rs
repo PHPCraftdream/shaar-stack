@@ -24,10 +24,7 @@ pub(super) struct DecodedRecord {
     metadata: Vec<(String, String)>,
 }
 impl DecodedRecord {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "P09 actor boundary is not wired yet")
-    )]
+    #[cfg(test)]
     pub(super) fn addresses(&self) -> &[SocketAddr] {
         &self.canonical_addresses
     }

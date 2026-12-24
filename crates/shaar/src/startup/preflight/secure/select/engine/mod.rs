@@ -296,30 +296,13 @@ impl Selector {
     /// Set the sticky close flag under the shared lock, RELEASE the lock,
     /// and only then broadcast on the watch channel (parent decision f):
     /// no notification is ever sent while a selector mutex is held.
+    #[cfg(test)]
     pub(super) fn close(&self) {
         {
             let mut shared = self.shared.lock().expect("selector mutex poisoned");
             shared.closed = true;
         };
         self.closed.send_replace(true);
-    }
-
-    /// Reset the per-selector cache, flight registry, and network generation.
-    /// The cleared health state is PROCESS-WIDE (shared by every selector of
-    /// the same `ProcessBudget`, like the budget's semaphores): a generation
-    /// bump is a process-level network change, so stale cooldowns are dropped
-    /// for all such selectors while lifetime bans are preserved. The
-    /// generation IS the process health epoch: `clear` advances it under the
-    /// health mutex, so every pre-reset flight of the budget fails the epoch
-    /// gate at admission, recording, and publication. No selector-local
-    /// counter exists; the advance never wraps (at `u64::MAX` the epoch
-    /// closes permanently — see `HealthState::clear`).
-    pub(super) fn reset_generation(&self) {
-        if let Ok(mut shared) = self.shared.lock() {
-            shared.cache.clear();
-            shared.health.clear();
-            shared.flights.clear();
-        }
     }
 
     /// Canonical input is validated BEFORE any registration, cache, health,
@@ -354,18 +337,13 @@ impl Selector {
                         };
                         work::wait_for_flight(&selector, subscriber, absolute_deadline_ms).await
                     }
-                    Registration::Leader {
-                        flight,
-                        permits,
-                        generation,
-                    } => {
+                    Registration::Leader { flight, permits } => {
                         let closed = selector.closed.subscribe();
                         flight.insert(Box::pin(work::drive(
                             selector.clone(),
                             canonical,
                             permits,
                             closed,
-                            generation,
                         )));
                         let subscriber = match flight.subscribe() {
                             Ok(subscriber) => subscriber,
@@ -379,10 +357,7 @@ impl Selector {
         }
     }
 
-    /// Register (or join) the single flight for `name`; the process health
-    /// epoch is read exactly once inside the registration critical section
-    /// (through the shared `Health` handle, so the epoch pinned here is the
-    /// one every selector of the budget validates against).
+    /// Register (or join) the single flight for `name`.
     fn register(&self, name: &str) -> Registration {
         let mut shared = self.shared.lock().expect("selector mutex poisoned");
         if shared.closed {
@@ -390,30 +365,6 @@ impl Selector {
         }
         if let Some(existing) = shared.flights.get(name) {
             if let Some(flight) = existing.upgrade() {
-                // Never join a flight pinned to a stale epoch: a peer reset
-                // advanced the epoch, so the pre-reset flight can only ever
-                // publish `Closed`. The revalidation runs INSIDE one
-                // `Health::if_epoch` critical section over a cloned handle:
-                // comparing against a separately-read `generation()` would
-                // let a reset linearize between comparison and return,
-                // parking a fresh resolve on an already-stale flight.
-                // Residual race: a reset landing strictly AFTER this decision
-                // still hands back a pre-reset waiter — unavoidable
-                // linearization — but that flight's publication gate and the
-                // drive's epoch checks close it, so the waiter sees `Closed`.
-                let health = shared.health.clone();
-                if health.if_epoch(flight.generation, |_state| ()).is_none() {
-                    // Removing the registry's Weak entry is safe under the
-                    // lock: a Weak drop can never release the last strong
-                    // `Arc`. The strong clone held by `flight` is dropped
-                    // only AFTER the shared guard is released below — if it
-                    // were the flight's last strong reference, `Flight::drop`
-                    // would re-lock this same mutex re-entrantly.
-                    shared.flights.remove(name);
-                    drop(shared);
-                    drop(flight);
-                    return Registration::Closed;
-                }
                 return Registration::Waiter { flight };
             }
             shared.flights.remove(name);
@@ -458,11 +409,9 @@ impl Selector {
             drop(permits);
             return Registration::Overloaded;
         };
-        let generation = shared.health.generation();
         let flight = Flight::new(
             Arc::downgrade(&self.shared),
             name.to_owned(),
-            generation,
             Arc::clone(&permits),
             Some(flight_permit),
             Arc::clone(&self.clock),
@@ -470,11 +419,7 @@ impl Selector {
         shared
             .flights
             .insert(name.to_owned(), Arc::downgrade(&flight));
-        Registration::Leader {
-            flight,
-            permits,
-            generation,
-        }
+        Registration::Leader { flight, permits }
     }
 }
 
@@ -482,7 +427,6 @@ enum Registration {
     Leader {
         flight: Arc<Flight>,
         permits: Arc<NamePermit>,
-        generation: u64,
     },
     Waiter {
         flight: Arc<Flight>,
@@ -643,7 +587,6 @@ mod gated_first_poll_tests {
                 10_000,
                 &permits,
                 selector.closed.subscribe(),
-                selector.budget.health.generation(),
             ));
             // The closer thread waits for the client poll to announce entry (it
             // is then inside the gate's critical section on THIS thread), checks

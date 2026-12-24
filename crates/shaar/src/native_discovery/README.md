@@ -7,7 +7,7 @@ This private SDK implementation verifies pkarr signed packets for the caller-sup
 
 ## Wiring
 
-The resolver in `runtime/owner/resolver/` uses the checked decoder and the policy types. Some items are still used by tests only and carry item-scoped `dead_code` expectations in production builds (their reason strings still name the earlier pending P09 wiring). Keep expectations on diagnosed items only so newly unused items remain visible, and remove one when its item becomes live.
+The resolver in `runtime/owner/resolver/` uses the checked decoder and the policy types. Items used by tests only are `#[cfg(test)]`; an item of which only a part is test-only carries an item-scoped `dead_code` expectation in production builds. Keep expectations on single items so newly unused items remain visible, and remove one when its item becomes live.
 
 ## Upstream APIs and strict profile
 

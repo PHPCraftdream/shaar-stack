@@ -68,7 +68,7 @@ mod tests;
 
 use crate::config::{Fallback, ServerConfig};
 use crate::identity::Identity;
-use crate::startup::facade::{SdkError, attach_config_budget, attach_sdk_config_budget};
+use crate::startup::facade::{SdkError, attach_config_budget};
 
 /// Explicit direct-only notice: names the configured fallback as inactive
 /// instead of rejecting it — no silent direct-only fallback.
@@ -111,11 +111,7 @@ pub fn attach_server_budget(
     config: &ServerConfig,
     identity: &Identity,
 ) -> Result<Option<ServerBudget>, SdkError> {
-    if config.program_threads().is_some() {
-        attach_sdk_config_budget(config, identity)
-    } else {
-        attach_config_budget(config, identity)
-    }
+    attach_config_budget(config, identity)
 }
 
 // Redacted composed-startup errors. Names roles, fields and stages only;

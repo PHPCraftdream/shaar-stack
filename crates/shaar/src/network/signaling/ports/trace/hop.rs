@@ -5,8 +5,6 @@
 use std::net::Ipv4Addr;
 
 /// The class of one address seen as the source of a trace reply.
-// Caller wiring is a later leaf; unused until then.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum HopClass {
     /// RFC 1918 private space: 10/8, 172.16/12, 192.168/16.
@@ -23,8 +21,6 @@ pub(crate) enum HopClass {
 }
 
 /// Classifies one IPv4 address.
-// Caller wiring is a later leaf; unused until then.
-#[allow(dead_code)]
 #[must_use]
 pub(crate) fn classify(addr: Ipv4Addr) -> HopClass {
     if addr.is_loopback() || addr.is_unspecified() || addr.is_broadcast() || addr.is_multicast() {

@@ -17,7 +17,7 @@ use crate::network::ports::mapping::RouterMapping;
 use crate::network::{FALLBACK_PLACES, RotationOffer, RotationPhase};
 use crate::startup::facade::{
     AllowList, Network, PeerKey, ProgramBudget, ProgramTotals, SdkError, Service, Text,
-    attach_builder_budget, attach_sdk_config_budget,
+    attach_builder_budget, attach_config_budget,
 };
 use crate::startup::role::server::dispatch::AdmissionGate;
 
@@ -419,9 +419,8 @@ impl Server {
     ) -> Result<Self, SdkError> {
         let service = Service::Target(config.target());
         // One attachment per built Server: the budget is installed and the
-        // identity registered exactly once, here. The SDK entry shares the
-        // refusing helper's transaction but ACCEPTS `program_threads`.
-        let budget = attach_sdk_config_budget(&config, &identity)?;
+        // identity registered exactly once, here.
+        let budget = attach_config_budget(&config, &identity)?;
         // The config path gates exactly like the builder: only a weight
         // NAMED in the configuration is explicit (including weight 1);
         // an absent field keeps the ungated default. Derived before the
