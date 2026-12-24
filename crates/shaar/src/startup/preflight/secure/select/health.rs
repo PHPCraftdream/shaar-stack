@@ -382,6 +382,7 @@ impl HealthState {
             },
         ));
     }
+}
 
 #[cfg(test)]
 #[path = "engine/health_tests.rs"]
