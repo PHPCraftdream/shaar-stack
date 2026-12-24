@@ -133,6 +133,37 @@ pub(super) fn decode_mutable_record(
     decode_record_with(&envelope[..end], expected, address_key)
 }
 
+/// Decode the replicas of one DHT lookup. One that does not decode is skipped when a readable one
+/// has the same or a greater signed sequence: an older record never stands in for a newer one.
+/// The reported error is then that of the greatest `(sequence, value)`, whatever the arrival order.
+pub(super) fn decode_replicas<T: From<DecodedRecord>>(
+    items: &[n0_mainline::MutableItem],
+    expected: EndpointId,
+    address_key: Option<&AddressKey>,
+) -> Result<Vec<T>, DecodeError> {
+    let mut records = Vec::with_capacity(items.len());
+    let mut newest_read = None;
+    let mut unread: Option<((i64, &[u8]), DecodeError)> = None;
+    for item in items {
+        match decode_mutable_record(item, expected, address_key) {
+            Ok(record) => {
+                newest_read = newest_read.max(Some(record.signed_sequence));
+                records.push(record.into());
+            }
+            Err(error) => {
+                let rank = (item.seq(), item.value());
+                if unread.is_none_or(|(newest, _)| rank > newest) {
+                    unread = Some((rank, error));
+                }
+            }
+        }
+    }
+    match unread {
+        Some(((sequence, _), error)) if newest_read < Some(sequence) => Err(error),
+        _ => Ok(records),
+    }
+}
+
 /// Decode the body of a pkarr relay's `GET` (leaf PKARR-4): the signed packet without its 32-byte
 /// key. The expected key is re-attached, so a packet signed by any other key fails the signature
 /// check, and the rest is the same verification and profile as for any record.
