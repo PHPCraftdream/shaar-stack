@@ -11,6 +11,7 @@ use super::{DatagramError, DatagramSender, PeerDatagrams, YggBridge, codec};
 use crate::frame::{Frame, Kind};
 use crate::test_support::{BUDGET, close_within, config, poll_until, start_dialer, start_listener};
 use crate::{DATAGRAM_QUEUE_CAPACITY, YggError, YggTransport};
+mod carrier_oversize;
 
 async fn close(bridge: &YggBridge) {
     timeout(BUDGET, bridge.close())

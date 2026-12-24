@@ -288,3 +288,67 @@ async fn real_iroh_handshake_uses_only_the_authenticated_custom_carrier() {
     .await
     .expect("actual Iroh custom-only control handshake deadline");
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn oversize_datagrams_are_lost_and_never_end_the_signaling_endpoint() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let pair = Pair::start().await;
+        let mut b = pair.b.bind().unwrap();
+        let link = pair.bh.links().borrow()[0];
+        let source = pair.b.peer_address(pair.ah.peer_id()).unwrap();
+        let inject = async |bytes: &[u8]| {
+            pair.inject_b
+                .send(Inbound {
+                    received: Received {
+                        peer: link.peer,
+                        connection: link.connection,
+                        route: link.route,
+                        packet: Datagram::new(bytes).unwrap(),
+                    },
+                    source: source.clone(),
+                })
+                .await
+                .unwrap();
+        };
+        let oversize = [5; crate::MAX_DATAGRAM];
+        let (mut first, mut second) = ([0; 1472], [0; 1472]);
+        let mut bufs = [
+            io::IoSliceMut::new(&mut first),
+            io::IoSliceMut::new(&mut second),
+        ];
+        let mut metas = std::array::from_fn::<_, 2, _>(|_| noq_udp::RecvMeta::default());
+        let mut infos = std::array::from_fn::<_, 2, _>(|_| RecvInfo::default());
+        let batch = 2.min(noq_udp::BATCH_SIZE);
+        for _ in 0..16 {
+            inject(&oversize).await;
+        }
+        inject(&[1]).await;
+        let count = poll_fn(|cx| b.poll_recv(cx, &mut bufs[..1], &mut metas[..1], &mut infos[..1]))
+            .await
+            .unwrap();
+        assert_eq!((count, metas[0].len, bufs[0][0]), (1, 1, 1));
+        // What was collected before an oversize datagram is returned.
+        inject(&[2]).await;
+        inject(&oversize).await;
+        let count = poll_fn(|cx| {
+            b.poll_recv(
+                cx,
+                &mut bufs[..batch],
+                &mut metas[..batch],
+                &mut infos[..batch],
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!((count, metas[0].len, bufs[0][0]), (1, 1, 2));
+        inject(&[3]).await;
+        assert_eq!(read(b.as_mut()).await, [3]);
+        // A real close is still an error.
+        pair.close().await;
+        let closed =
+            poll_fn(|cx| b.poll_recv(cx, &mut bufs[..1], &mut metas[..1], &mut infos[..1])).await;
+        assert_eq!(closed.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+    })
+    .await
+    .expect("oversize signaling datagram deadline");
+}

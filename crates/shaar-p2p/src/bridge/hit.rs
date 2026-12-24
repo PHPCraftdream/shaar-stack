@@ -32,6 +32,9 @@ pub const HIT_TRANSPORT_ID: u64 = 0x5348_4141_5200_0002;
 const ADDR_LEN: usize = 6;
 /// Datagrams one `poll_recv` call may read before it yields.
 const READ_BUDGET: usize = 64;
+/// Windows fails a receive with this for a datagram longer than the buffer. Unix reports no error:
+/// it cuts the datagram, and QUIC then discards it.
+const WSAEMSGSIZE: i32 = 10040;
 
 /// Whether a received datagram must never reach QUIC (the caller names its own control traffic).
 pub type Reject = fn(&[u8]) -> bool;
@@ -160,7 +163,8 @@ pub struct HitCounts {
     pub sent: u64,
     /// Datagrams from the hit peer that were handed to QUIC.
     pub received: u64,
-    /// Datagrams that arrived and were kept from QUIC: another source, or the caller's `reject`.
+    /// Datagrams that arrived and were kept from QUIC: another source, the caller's `reject`, or
+    /// too long for the buffer (seen on Windows only).
     pub dropped: u64,
     /// The dropped datagrams that came from another source than the hit peer and are not the
     /// caller's own: what QUIC would have been given with the right source.
@@ -459,6 +463,13 @@ impl CustomEndpoint for Bound {
                 }
                 // An ICMP error for an earlier datagram of ours is no news for QUIC.
                 Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::ConnectionReset => {
+                    continue;
+                }
+                // One lost datagram of an unknown source, so never counted as foreign.
+                Poll::Ready(Err(error))
+                    if cfg!(windows) && error.raw_os_error() == Some(WSAEMSGSIZE) =>
+                {
+                    self.shared.dropped.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
                 Poll::Ready(Err(error)) if count == 0 => return Poll::Ready(Err(error)),
