@@ -1,0 +1,240 @@
+use std::{net::SocketAddr, time::Duration};
+
+use tokio::net::UdpSocket;
+
+use super::*;
+use crate::identity::{Identity, PeerKey};
+use crate::network::{Accepted, Allowlist, Endpoint, Limits, Session};
+
+const SERVER: u8 = 90;
+const ALLOWED: u8 = 91;
+/// The cap of these cases: half is 4 places, one proven source holds 2.
+const CAP: usize = 8;
+
+fn identity(seed: u8) -> Identity {
+    Identity::from_seed([seed; 32])
+}
+
+fn key(seed: u8) -> PeerKey {
+    PeerKey::of(&identity(seed))
+}
+
+async fn bind(seed: u8, allowed: &[PeerKey], sessions: usize) -> Endpoint {
+    Endpoint::bind(
+        &identity(seed),
+        "127.0.0.1:0".parse().unwrap(),
+        Allowlist::new(allowed).unwrap(),
+        Limits::new(sessions).unwrap(),
+    )
+    .await
+    .expect("bind SDK endpoint")
+}
+
+/// Sends the server the first Initial of a client that then stays silent.
+async fn silent(seed: u8, server: SocketAddr) -> (Endpoint, UdpSocket) {
+    let client = bind(seed, &[], 1).await;
+    let proxy = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut packet = [0u8; 2048];
+    {
+        let mut attempt = Box::pin(client.connect(key(SERVER), proxy.local_addr().unwrap()));
+        let size = tokio::select! {
+            result = &mut attempt => panic!("completed before any peer response: {result:?}"),
+            packet = proxy.recv_from(&mut packet) => packet.unwrap().0,
+        };
+        proxy.send_to(&packet[..size], server).await.unwrap();
+    }
+    (client, proxy)
+}
+
+/// Accepts for `time`, in which nothing may complete.
+async fn drive(server: &mut Endpoint, time: Duration) {
+    let completed = tokio::time::timeout(time, server.accept_any()).await;
+    assert!(completed.is_err(), "no handshake completes here");
+}
+
+/// A long header of type Retry; header protection leaves these bits clear.
+fn is_retry(packet: &[u8]) -> bool {
+    packet.first().is_some_and(|first| first & 0xb0 == 0xb0)
+}
+
+/// Whether `packet` is an Initial that carries a token.
+fn has_token(packet: &[u8]) -> bool {
+    if packet.first().is_none_or(|first| first & 0xb0 != 0x80) {
+        return false;
+    }
+    // First byte, version, then each connection ID behind its length.
+    let destination = usize::from(packet[5]);
+    let source = usize::from(packet[6 + destination]);
+    packet[7 + destination + source] != 0
+}
+
+/// A silent client that answers the server's Retry, which proves its source, and then
+/// sends nothing more.
+async fn silent_proven(seed: u8, server: SocketAddr) -> (Endpoint, UdpSocket) {
+    let client = bind(seed, &[], 1).await;
+    let proxy = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut packet = [0u8; 2048];
+    {
+        let mut attempt = Box::pin(client.connect(key(SERVER), proxy.local_addr().unwrap()));
+        let mut client_address = None;
+        let mut retried = false;
+        loop {
+            let (size, from) = tokio::select! {
+                result = &mut attempt => panic!("completed without a server flight: {result:?}"),
+                received = proxy.recv_from(&mut packet) => received.unwrap(),
+            };
+            let datagram = &packet[..size];
+            if from == server {
+                assert!(is_retry(datagram), "half of the places are held");
+                proxy
+                    .send_to(datagram, client_address.expect("the client spoke first"))
+                    .await
+                    .unwrap();
+                retried = true;
+            } else if retried && has_token(datagram) {
+                proxy.send_to(datagram, server).await.unwrap();
+                break;
+            } else if client_address.is_none() {
+                client_address = Some(from);
+                proxy.send_to(datagram, server).await.unwrap();
+            }
+        }
+    }
+    (client, proxy)
+}
+
+/// Forwards both directions and counts the server's Retry packets.
+async fn relay(proxy: &UdpSocket, server: SocketAddr, retries: &mut usize) {
+    let mut packet = [0u8; 2048];
+    let mut client = None;
+    loop {
+        let (size, from) = proxy.recv_from(&mut packet).await.unwrap();
+        let target = if from == server {
+            *retries += usize::from(is_retry(&packet[..size]));
+            client.expect("the client spoke first")
+        } else {
+            client = Some(from);
+            server
+        };
+        proxy.send_to(&packet[..size], target).await.unwrap();
+    }
+}
+
+/// Connects the allowed client through a counting relay; returns the sessions and the count.
+async fn connect_counted(server: &mut Endpoint, client: &Endpoint) -> (Session, Session, usize) {
+    let proxy = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let address = server.local_addr();
+    let through = proxy.local_addr().unwrap();
+    let mut retries = 0;
+    let both = async { tokio::join!(server.accept(), client.connect(key(SERVER), through)) };
+    let (accepted, connected) = tokio::select! {
+        both = both => both,
+        () = relay(&proxy, address, &mut retries) => panic!("the relay never ends"),
+    };
+    (accepted.unwrap(), connected.unwrap(), retries)
+}
+
+#[test]
+fn the_verdict_follows_the_places_and_the_proof_of_the_source() {
+    let proven = |held| Source::Proven { held };
+    for parked in 0..16 {
+        assert_eq!(verdict(32, parked, Source::Unproven), Verdict::Park);
+    }
+    for parked in [16, 31, 32] {
+        assert_eq!(verdict(32, parked, Source::Unproven), Verdict::Retry);
+    }
+    assert_eq!(verdict(32, 31, proven(7)), Verdict::Park);
+    assert_eq!(verdict(32, 8, proven(8)), Verdict::Refuse);
+    assert_eq!(verdict(32, 32, proven(0)), Verdict::Refuse);
+    // A custom transport gets no Retry and has no per-source limit.
+    assert_eq!(verdict(32, 31, Source::Other), Verdict::Park);
+    assert_eq!(verdict(32, 32, Source::Other), Verdict::Refuse);
+    assert_eq!(verdict(1, 0, Source::Unproven), Verdict::Park);
+    assert_eq!(verdict(1, 0, proven(0)), Verdict::Park);
+}
+
+#[test]
+fn one_source_never_holds_all_of_a_set_of_two_or_more() {
+    assert_eq!(per_source(32), 8);
+    assert_eq!(per_source(CAP), 2);
+    assert_eq!(per_source(1), 1);
+    for cap in 2..=32 {
+        // Unproven places end at half, so these are all one address can reach.
+        assert!(per_source(cap) < cap, "cap {cap}");
+    }
+}
+
+#[test]
+fn a_source_is_an_ipv4_address_or_an_ipv6_prefix_and_no_custom_address() {
+    let ip = |text: &str| ip_source(&IncomingAddr::Ip(text.parse().unwrap()));
+    assert_eq!(ip("192.0.2.1:1"), ip("192.0.2.1:2"));
+    assert_ne!(ip("192.0.2.1:1"), ip("192.0.2.2:1"));
+    assert_eq!(ip("[::ffff:192.0.2.1]:1"), ip("192.0.2.1:1"));
+    assert_eq!(ip("[2001:db8:0:1::1]:1"), ip("[2001:db8:0:1:ffff::2]:2"));
+    assert_ne!(ip("[2001:db8:0:1::1]:1"), ip("[2001:db8:0:2::1]:1"));
+    let custom = iroh_base::CustomAddr::from_parts(1, &[7; 32]);
+    assert_eq!(ip_source(&IncomingAddr::Custom(custom)), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retry_is_sent_only_from_half_of_the_places_upward() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let mut server = bind(SERVER, &[key(ALLOWED)], CAP).await;
+        let client = bind(ALLOWED, &[], 1).await;
+        let (accepted, connected, retries) = connect_counted(&mut server, &client).await;
+        assert_eq!(retries, 0, "an idle server costs no extra round trip");
+        accepted.close();
+        connected.close();
+
+        let mut held = Vec::new();
+        for seed in 100..104 {
+            held.push(silent(seed, server.local_addr()).await);
+        }
+        drive(&mut server, Duration::from_millis(500)).await;
+        assert_eq!(server.pending.len(), CAP / 2);
+        // A new endpoint: the first one may hold a token that already proves its address.
+        client.close().await;
+        let client = bind(ALLOWED, &[], 1).await;
+        let (accepted, connected, retries) = connect_counted(&mut server, &client).await;
+        assert!(retries > 0, "the source had to prove itself");
+        assert_eq!(accepted.peer_id(), key(ALLOWED));
+        drop((accepted, connected, held));
+        tokio::join!(server.close(), client.close());
+    })
+    .await
+    .expect("retry threshold deadline");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_proven_source_holds_a_few_places_and_frees_them_when_they_end() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let mut server = bind(SERVER, &[key(ALLOWED)], CAP).await;
+        let address = server.local_addr();
+        let mut held = Vec::new();
+        for seed in 100..104 {
+            held.push(silent(seed, address).await);
+        }
+        drive(&mut server, Duration::from_millis(500)).await;
+        for seed in 110..113 {
+            let peer = tokio::select! {
+                peer = silent_proven(seed, address) => peer,
+                completed = async { server.accept_any().await } => {
+                    panic!("no handshake completes here: {:?}", completed.err())
+                }
+            };
+            held.push(peer);
+            drive(&mut server, Duration::from_millis(300)).await;
+        }
+        assert_eq!(server.pending.len(), CAP / 2 + per_source(CAP));
+        assert_eq!(server.pending.held.len(), per_source(CAP));
+        while !server.pending.is_empty() {
+            let completed: Result<Accepted, NetworkError> = server.accept_any().await;
+            assert!(completed.is_err(), "a silent peer never completes");
+        }
+        assert!(server.pending.held.is_empty());
+        drop(held);
+        server.close().await;
+    })
+    .await
+    .expect("per-source limit deadline");
+}

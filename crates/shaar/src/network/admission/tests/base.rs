@@ -427,8 +427,9 @@ async fn silent_initial_does_not_stall_a_second_peer() {
     .expect("silent-Initial concurrency deadline");
 }
 
+/// Silent Initials with unproven sources hold half of the places at most (audit finding H2).
 #[tokio::test(flavor = "multi_thread")]
-async fn pending_handshake_cap_bounds_silent_initials() {
+async fn silent_initials_hold_half_of_the_places_and_an_allowed_client_connects() {
     tokio::time::timeout(Duration::from_secs(60), async {
         const EXCESS: usize = 2;
         let mut server = bind(67, &[key(68)], 8).await;
@@ -452,22 +453,20 @@ async fn pending_handshake_cap_bounds_silent_initials() {
             }
             silent_peers.push((client, proxy));
         }
-        let _ = tokio::time::timeout(Duration::from_secs(2), server.accept()).await;
-        assert_eq!(server.pending.len(), cap);
+        let _ = tokio::time::timeout(Duration::from_secs(1), server.accept()).await;
+        assert_eq!(server.pending.len(), cap / 2);
         assert_eq!(server.slots.available_permits(), 8);
         let direct = bind(68, &[], 1).await;
-        let refused = tokio::time::timeout(Duration::from_secs(3), async {
-            tokio::select! {
-                result = direct.connect(key(67), address) => result,
-                accepted = server.accept() => panic!("unexpected admission: {accepted:?}"),
-            }
+        let (accepted, connected) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(server.accept(), direct.connect(key(67), address))
         })
         .await
-        .expect("over-cap attempt refused promptly");
-        assert!(refused.is_err());
-        assert_eq!(server.pending.len(), cap);
-        drop(silent_peers);
-        drop(refused);
+        .expect("the allowed client connects while the silent ones are held");
+        let accepted = accepted.unwrap();
+        let connected = connected.unwrap();
+        assert_eq!(accepted.peer_id(), key(68));
+        assert_eq!(server.pending.len(), cap / 2);
+        drop((accepted, connected, silent_peers));
         tokio::join!(server.close(), direct.close());
     })
     .await

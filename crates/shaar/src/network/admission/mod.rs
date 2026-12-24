@@ -1,6 +1,5 @@
-use std::{future::Future, net::SocketAddr, pin::Pin, sync::Arc, time::Duration};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
-use futures::{StreamExt, stream::FuturesUnordered};
 use iroh::endpoint::{
     BindOpts, NetReportConfig, PortmapperConfig, QuicTransportConfig, VarInt, presets,
 };
@@ -13,8 +12,8 @@ use crate::identity::{Identity, PeerKey};
 
 use super::{
     ALPN, AdmissionPermit, AdmissionSlots, CONTROL_ALPN, CONTROL_CONNECTIONS, ControlContext,
-    ControlPort, DialSlot, FailureKind, NetworkError, Offer, OfferFailure, STREAM_LIMIT,
-    STREAM_TRANSPORT_LIMIT, Session, signaling::ProbeHandle,
+    ControlPort, DialSlot, FailureKind, NetworkError, Offer, STREAM_LIMIT, STREAM_TRANSPORT_LIMIT,
+    Session, signaling::ProbeHandle,
 };
 
 // The `AdmissionSlots`/`AdmissionPermit` newtypes are defined in the parent
@@ -32,6 +31,9 @@ pub(crate) use policy::FALLBACK_PLACES;
 pub(crate) use policy::Refusal;
 pub(super) use policy::dial_address;
 pub(super) use policy::native_ip;
+#[cfg(test)]
+use policy::pending::PendingHandshake;
+use policy::pending::{HandshakeOutcome, Pending, park_handshake};
 pub use policy::{Allowlist, KeyAccess, Limits};
 #[cfg_attr(
     not(test),
@@ -103,89 +105,6 @@ const _: () = assert!(
     NATIVE_PATH_IDLE_TIMEOUT.as_millis() < NATIVE_IDLE_TIMEOUT_MS as u128,
     "path idle must precede connection idle"
 );
-
-/// A failed inbound handshake parked in the pending set.
-enum HandshakeFailure {
-    Deadline,
-    /// No data slot was free when the attempt arrived and the peer asked for data.
-    NoDataSlot,
-    Handshake(iroh::endpoint::ConnectingError),
-}
-
-impl From<HandshakeFailure> for NetworkError {
-    fn from(failure: HandshakeFailure) -> Self {
-        match failure {
-            HandshakeFailure::Deadline => Self::Deadline,
-            HandshakeFailure::NoDataSlot => Self::Capacity,
-            HandshakeFailure::Handshake(error) => Self::from_handshake(error),
-        }
-    }
-}
-
-/// Outcome of one parked inbound handshake.
-struct HandshakeOutcome {
-    source: IncomingAddr,
-    connection: Result<iroh::endpoint::Connection, HandshakeFailure>,
-}
-
-/// One concurrently driven inbound handshake, bounded by the endpoint's pending cap.
-type PendingHandshake = Pin<Box<dyn Future<Output = HandshakeOutcome> + Send>>;
-
-/// Parked inbound handshakes. The `Mutex` is only a `Sync` adapter for the boxed
-/// futures: every access goes through `&mut self` and `get_mut`, so it is never
-/// locked, never contended and never held across an await.
-struct Pending(std::sync::Mutex<FuturesUnordered<PendingHandshake>>);
-
-impl Pending {
-    fn new() -> Self {
-        Self(std::sync::Mutex::new(FuturesUnordered::new()))
-    }
-
-    fn set(&mut self) -> &mut FuturesUnordered<PendingHandshake> {
-        self.0
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    fn len(&mut self) -> usize {
-        self.set().len()
-    }
-
-    fn is_empty(&mut self) -> bool {
-        self.set().is_empty()
-    }
-
-    fn push(&mut self, handshake: PendingHandshake) {
-        self.set().push(handshake);
-    }
-
-    /// Drops every parked handshake (used when an endpoint closes).
-    fn clear(&mut self) {
-        self.set().clear();
-    }
-
-    /// cancel-safe: yes — a completed handshake is taken only in the poll that returns it.
-    async fn next(&mut self) -> Option<HandshakeOutcome> {
-        self.set().next().await
-    }
-}
-
-/// Parks one accepted transport attempt; its 10 s deadline starts at insertion.
-/// Dropping the parked future abandons only that one handshake.
-fn park_handshake(incoming: iroh::endpoint::Incoming, offer: Offer) -> PendingHandshake {
-    let source = incoming.remote_addr();
-    Box::pin(async move {
-        let connection =
-            match tokio::time::timeout(HANDSHAKE_TIMEOUT, offer.handshake(incoming)).await {
-                Ok(connection) => connection.map_err(|failure| match failure {
-                    OfferFailure::NoDataSlot => HandshakeFailure::NoDataSlot,
-                    OfferFailure::Handshake(error) => HandshakeFailure::Handshake(error),
-                }),
-                Err(_elapsed) => Err(HandshakeFailure::Deadline),
-            };
-        HandshakeOutcome { source, connection }
-    })
-}
 
 /// Native sockets and immutable admission policy. Not Clone.
 /// No SDK task is spawned: callers own/poll handshakes and shutdown themselves.
