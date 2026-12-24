@@ -148,7 +148,7 @@ export const he = {
   'rotation.mode.per_contact': 'כתובת חדשה נפרדת לכל איש קשר',
   'rotation.mode.one_new_key': 'כתובת חדשה אחת לכל הנבחרים',
   'rotation.mode.partition': 'כתובת חדשה לכל קבוצה',
-  'rotation.mode_hint.per_contact': 'אנשי הקשר לא יוכלו לזהות זה את זה לפי הכתובת.',
+  'rotation.mode_hint.per_contact': 'כל איש קשר מקבל כתובת נפרדת, אך אנשי הקשר עדיין יוכלו לראות שהכתובות מובילות לאותו מכשיר או לאותה רשת.',
   'rotation.mode_hint.one_new_key': 'כל הנבחרים מקבלים אותה כתובת ויכולים לזהות זה את זה.',
   'rotation.mode_hint.partition': 'אנשי קשר באותה קבוצה מקבלים אותה כתובת ויכולים לזהות זה את זה.',
   'rotation.shared_key_note': 'אנשי קשר עם כתובת חדשה משותפת יכולים לזהות זה את זה.',
