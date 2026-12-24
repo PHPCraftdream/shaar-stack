@@ -341,6 +341,7 @@ class PreparationChecks(unittest.TestCase):
         connection = (root / "src/connection/mod.rs").read_text(encoding="utf-8")
         self.assertEqual(connection.count("queue_retired(&mut pending.retire_cids, path_id, retired)?;"), 2)
         self.assertNotIn(".push((path_id, frame.sequence))", connection)
+        self.assertEqual(connection.count("cid_state.on_cid_sent(issued.sequence);"), 1)
         with self.assertRaisesRegex(ValueError, "existing protocol memory limits"):
             limits.apply(root)
         self.assertEqual([path.read_bytes() for path in paths], before)
