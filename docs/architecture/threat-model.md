@@ -1,14 +1,14 @@
 # Sha'ar Stack v1 Threat Model
 
-Status (2026-12-24, source `49712b02`): the SDK, the Server, the Client, the native
+Status (2026-12-24, reference tree `b3fdd58d`): the SDK, the Server, the Client, the native
 QUIC path, Mainline publication and lookup, libp2p signaling, the Yggdrasil adapter and
 the messenger example exist. Ordinary CI builds and tests them. There has been no release.
 [Limits and evidence](../guide/limits-and-evidence.md) records what ran and what did not.
 
 This document states requirements, controls and remaining risk. It is not a complete
 audit. Each invariant in §6 has its own status. A status of "shown" means that the named
-test or CI step checks the stated oracle. The reference full run is CI 51462656064
-(Linux and Windows) on the tree of `49712b02`. Tests marked `#[ignore]` run only where a
+test or CI step checks the stated oracle. The reference full run is CI 51632257884
+(Linux and Windows) on the tree of `b3fdd58d`. Tests marked `#[ignore]` run only where a
 CI step runs them explicitly.
 
 The Yggdrasil backend is a native Rust core: the pinned Yggdrasil-ng revision
@@ -122,11 +122,11 @@ Paths below are relative to `crates/`. "Messenger" means `shaar/examples/messeng
   The trial runs only after ordinary punch rounds fail and the NAT measurements qualify.
   Only a peer on the authenticated signaling link can offer or answer it: a pinned Server
   or an allowed key. Caps of one trial: 4096 sockets, 256 probes, 64-byte datagrams, 1 MiB
-  sent, 20 s (defaults 3000 sockets and 200 probes). One trial per peer in 10 minutes.
+  sent, 20 s (defaults 3000 sockets and 200 probes). One trial per peer in 10 minutes,
+  and one hard side (the side that opens the sockets) at a time in the whole program.
   Loopback, link-local, multicast and broadcast destinations are refused.
 - **Remaining risk:** probes go to the address that the contact names. The product cannot
-  check that the address belongs to the contact. The number of answered trials in one
-  process needs one shared limit, not only a limit per peer.
+  check that the address belongs to the contact.
 
 ### 3.3. Name resolution of bootstrap hosts
 
@@ -166,13 +166,13 @@ Paths below are relative to `crates/`. "Messenger" means `shaar/examples/messeng
 - **Controls:** `shaar/src/identity/store/seal.rs` (Argon2id, default 64 MiB and 3 passes,
   bounded cost, authenticated header), `shaar/src/identity/provision/password.rs`,
   messenger `src/store/vault.rs` and keys backup `src/runtime/owner/share/backup.rs`. The
-  messenger window delays each wrong password, up to 30 s.
+  messenger window delays each wrong password, up to 30 s. A password longer than 1024 bytes
+  is refused from every source of the command line. A contact that an import adds to an
+  address already held waits for an accept. A rewritten configuration file, which can hold a
+  peer password, is never more open than the original.
 - **Remaining risk:** offline guessing is limited only by the cost of Argon2id and the
   strength of the password; the window delay does not apply to a copy. `key encrypt` does
-  not erase old blocks, snapshots or backups. `--password` is visible in process lists. A
-  password longer than 1024 bytes on standard input is cut without a message. Importing an
-  older messenger keys file can bring back a contact that was removed later. Editing a
-  configuration file must keep its access mode; it can hold a peer password.
+  not erase old blocks, snapshots or backups. `--password` is visible in process lists.
 
 ### 3.6. Key rotation
 
@@ -227,10 +227,12 @@ Paths below are relative to `crates/`. "Messenger" means `shaar/examples/messeng
   handshake; oversize or malformed input stops an endpoint.
 - **Controls:** `shaar/src/network/admission/`: pending handshakes are capped at the session
   limit (at most 32) for each endpoint, with a 10 s handshake deadline and a 5 s idle
-  timeout; they take no live session place. Parsers check lengths before they allocate.
-- **Remaining risk:** the cap alone lets a small stream of silent packets refuse allowed
-  clients. Under load the source address must be validated, and a datagram too large for
-  the receiver must be dropped without ending the endpoint. Both need their own tests.
+  timeout; they take no live session place. From half of the places upward an unproven source
+  address must prove itself first (QUIC Retry), and one proven source holds only a part of
+  them. A datagram too large for the receiver is dropped and the endpoint stays open.
+  Parsers check lengths before they allocate.
+- **Remaining risk:** an attacker with many real addresses can still hold the pending places
+  until their deadline.
 
 ## 4. Separation of responsibilities
 
@@ -350,8 +352,9 @@ controls SEC-* are defined with their own status in
   (Ubuntu); `private_dacl_is_installed_before_first_byte`
   (`crates/shaar-platform`, Windows); `debug_output_never_contains_seed_hex`
   (`tests/identity/security.rs`); test logs pass `scan_identity_output.py`. Not shown: a
-  second principal's read attempt on Windows. Configuration files are outside this status
-  (§3.5).
+  second principal's read attempt on Windows. Rewritten configuration files keep their mode
+  (Unix): `an_owner_only_file_stays_owner_only`
+  (`src/identity/provision/admin_tests/replace.rs`).
 
 ### I5. Signaling-only in all phases
 - **Statement:** application STREAM data is never carried over the libp2p relay — before
@@ -395,9 +398,10 @@ controls SEC-* are defined with their own status in
   `stale_replicas_next_to_a_fresh_record_are_dropped_and_the_fresh_one_wins`,
   `a_batch_of_only_stale_replicas_is_too_old_and_keeps_the_winner`
   (`src/native_discovery/tests/state.rs`); `replayed_records_never_renew_a_cached_entry`.
-  Not shown: an old replica that does not decode (for example sealed under a former address
-  key) next to a fresh one must not fail the lookup. A step of the system clock must not
-  stop publication or lookup for good.
+  An old replica that does not decode does not fail the lookup:
+  `an_old_sealed_replica_does_not_fail_the_lookup_of_a_fresh_record`. After a backward step of
+  the system clock a new owner publishes again:
+  `each_clock_fault_gets_a_new_owner_that_publishes_the_same_list`.
 
 ### I7. Untrusted relay and Ygg peers for availability/metadata
 - **Statement:** failure or manipulation by a relay/Ygg peer degrades the path, but causes
@@ -422,9 +426,12 @@ controls SEC-* are defined with their own status in
   `inbound_handshake_deadline_returns_slot_without_a_completed_peer`,
   `one_key_holds_at_most_its_session_cap_and_every_release_frees_one_place`,
   `setup_deadline_resets_stream_and_returns_client_slot`,
-  `tcp_request_eof_preserves_response_direction_and_exact_bytes`. Not shown: memory and
-  descriptor counters under load; that allowed clients get in while silent handshakes
-  press (§3.10); that an oversize datagram leaves the endpoint open.
+  `tcp_request_eof_preserves_response_direction_and_exact_bytes`.
+  Allowed clients get in while silent handshakes press (§3.10):
+  `silent_initials_hold_half_of_the_places_and_an_allowed_client_connects`. An oversize
+  datagram leaves the endpoint open:
+  `oversize_datagrams_of_one_peer_do_not_end_the_endpoint_for_another`. Not shown: memory and
+  descriptor counters under load.
 
 ### I9. Adapter-boundary safety over the native core
 - **Statement:** in all crates a root `#![forbid(unsafe_code)]` — `shaar-ygg` has no FFI of
