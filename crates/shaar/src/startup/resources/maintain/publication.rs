@@ -429,6 +429,7 @@ mod tests {
             min_renew: Duration::from_secs(30),
             retry: Duration::from_millis(100),
             silent_retry: Duration::from_millis(100),
+            recheck: Duration::from_secs(60),
         };
         // The mapped endpoint port: a held socket keeps the port taken while
         // the test runs; both keepers map exactly this port.

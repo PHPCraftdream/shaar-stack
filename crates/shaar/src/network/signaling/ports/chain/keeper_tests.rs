@@ -37,6 +37,7 @@ const PACED: Timing = Timing {
     min_renew: Duration::from_millis(100),
     retry: Duration::from_millis(100),
     silent_retry: Duration::from_millis(100),
+    recheck: Duration::from_secs(60),
 };
 
 fn grant(

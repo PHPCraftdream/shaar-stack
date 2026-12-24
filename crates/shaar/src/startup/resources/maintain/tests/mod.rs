@@ -203,6 +203,7 @@ async fn keeper_for(internal: u16, external: u16) -> (Held, watch::Receiver<Stat
         min_renew: Duration::from_secs(30),
         retry: Duration::from_millis(100),
         silent_retry: Duration::from_millis(100),
+        recheck: Duration::from_secs(60),
     };
     let bound = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), internal);
     let keeper = RouterMapping::Gateway(local_gateway(&fake_gateway), timing)
@@ -244,6 +245,7 @@ async fn renewal_keeper(
         min_renew: Duration::from_millis(50),
         retry: Duration::from_millis(100),
         silent_retry: Duration::from_millis(100),
+        recheck: Duration::from_secs(60),
     };
     let keeper = Keeper::start(local_gateway(&fake_gateway), internal, timing);
     let grant_watch = keeper.watch();
