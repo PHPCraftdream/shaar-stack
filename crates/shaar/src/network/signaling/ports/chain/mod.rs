@@ -9,7 +9,7 @@
 //! to A. No address and no port is guessed: the internal port is the inner
 //! grant's external port, the suggested external port is the key-ordered `port`
 //! that was requested at R1, and a silent hop is never skipped. Only IPv4 is
-//! composed. The caller (leaf C) owns the wiring into the product.
+//! composed. The Server's chain orchestrator is the caller.
 
 #[cfg(test)]
 mod driver_tests;
@@ -21,8 +21,6 @@ mod request;
 #[cfg(test)]
 mod tests;
 
-// Consumed by the publication wiring of leaf C3.
-#[allow(unused_imports)]
 pub(crate) use keeper::{ChainKeeper, ChainState};
 pub(crate) use outcome::{AttemptBudget, ChainGrant, ChainOutcome, OuterGateway};
 
@@ -61,8 +59,6 @@ enum Attempt<T> {
 }
 
 /// The counted spend of one outer step.
-// Caller wiring is a later leaf; unused until then.
-#[allow(dead_code)]
 #[derive(Default)]
 struct Spend {
     packets: u32,
@@ -96,8 +92,6 @@ impl Spend {
 /// granted port is recorded as the grant says. `nonce` is injected so the
 /// request bytes are deterministic.
 /// cancel-safe: yes — a cancelled call may leave a mapping that the gateway expires.
-// Caller wiring is a later leaf; unused until then.
-#[allow(dead_code)]
 pub(crate) async fn next_gateway(
     first: Gateway,
     inner: &Mapping,
@@ -267,9 +261,7 @@ pub(crate) async fn next_gateway(
 /// ambiguous, as is a hop equal to the first gateway or to the inner address.
 /// A link-local hop is accepted only when the OS itself names it on-link; the
 /// only on-link address this layer sees is the first gateway, which the
-/// equality refusal above already rejects — leaf C may name more.
-// Caller wiring is a later leaf; unused until then.
-#[allow(dead_code)]
+/// equality refusal above already rejects.
 fn validate_hop(
     hop: Ipv4Addr,
     first: &Gateway,
@@ -289,8 +281,6 @@ fn validate_hop(
 /// `decode` accepts arrives, the budget is spent, or the deadline passes;
 /// datagrams that `decode` rejects are ignored. The same shape as the mapper's
 /// exchange, with the counted budget of the chain around it.
-// Caller wiring is a later leaf; unused until then.
-#[allow(dead_code)]
 async fn attempt_udp<T>(
     socket: &UdpSocket,
     request: &[u8],
@@ -337,8 +327,6 @@ async fn attempt_udp<T>(
 }
 
 /// The best-effort external-address query that follows a NAT-PMP grant.
-// Caller wiring is a later leaf; unused until then.
-#[allow(dead_code)]
 async fn external_address(
     socket: &UdpSocket,
     budget: &AttemptBudget,
@@ -367,8 +355,6 @@ async fn external_address(
 }
 
 /// The PCP grant of the outer step.
-// Caller wiring is a later leaf; unused until then.
-#[allow(dead_code)]
 fn pcp_mapping(internal: u16, granted: pcp::Granted, nonce: pcp::Nonce) -> Mapping {
     let lifetime = Duration::from_secs(u64::from(granted.lifetime));
     Mapping {
@@ -386,8 +372,6 @@ fn pcp_mapping(internal: u16, granted: pcp::Granted, nonce: pcp::Nonce) -> Mappi
 }
 
 /// The NAT-PMP grant of the outer step.
-// Caller wiring is a later leaf; unused until then.
-#[allow(dead_code)]
 fn natpmp_mapping(
     internal: u16,
     granted: natpmp::Granted,
@@ -410,8 +394,6 @@ fn natpmp_mapping(
 }
 
 /// Both grants, ordered inside-out: the inner grant first, unchanged.
-// Caller wiring is a later leaf; unused until then.
-#[allow(dead_code)]
 fn mapped(
     first: &Gateway,
     outer: &OuterGateway,

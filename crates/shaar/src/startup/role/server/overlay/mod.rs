@@ -145,12 +145,6 @@ pub(in crate::startup::role) type AcceptorReceiver = mpsc::Receiver<AcceptorMess
 /// deadline, so the grace is bounded globally, not per task).
 pub(in crate::startup::role) type AcceptorTasks =
     Vec<tokio::task::JoinHandle<Result<(), AdapterError>>>;
-/// The legacy tracked carrier handshakes of the previous in-loop design; the
-/// live loop no longer spawns into it, but the bounded joined-close drain
-/// over it is kept so the close totals stay as bounded as before.
-pub(in crate::startup::role) type HandshakeSet =
-    tokio::task::JoinSet<(BackupId, Result<Session, AdapterError>)>;
-
 /// Completes when the stop signal is set or its sender is gone.
 async fn stopped(mut stop: watch::Receiver<bool>) {
     if *stop.borrow() {

@@ -132,10 +132,7 @@ pub(crate) enum SnapshotError {
     UnsupportedTransport,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "P09 actor boundary is not wired yet")
-)]
+#[cfg(test)]
 pub(super) fn validate_snapshot(addrs: &[TransportAddr]) -> Result<Vec<SocketAddr>, SnapshotError> {
     validate_transport_addresses(addrs)
 }

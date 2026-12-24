@@ -8,7 +8,7 @@
 //! it is stored as one plain-text ktav document on the user's disk. This
 //! module performs NO privileged work (no permission, ACL, or service
 //! manipulation), NEVER waits on the network, and starts no thread, task,
-//! or timer — leaf B2 wires it into the publisher coordinator. Only IPv4
+//! or timer: the coordinator of [`program`] drives it. Only IPv4
 //! endpoint addresses are persisted. Everything read from disk is
 //! UNTRUSTED input: parse and validation failures map to fixed, redacted
 //! statuses that carry no path, content, or address.
@@ -100,7 +100,7 @@ impl fmt::Display for LoadStatus {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WriteStatus {
     /// The document was written; the count is its entry count.
-    #[allow(dead_code)] // still test-only: constructed by the redaction tests
+    #[cfg(test)] // constructed by the redaction tests only
     Written(usize),
     /// Every input entry was rejected by the policy; nothing was written.
     Empty,
@@ -113,6 +113,7 @@ pub(crate) enum WriteStatus {
 impl fmt::Display for WriteStatus {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let text = match self {
+            #[cfg(test)]
             Self::Written(count) => return write!(f, "written {count} entries"),
             Self::Empty => "nothing to write",
             Self::TooLarge => "document too large",

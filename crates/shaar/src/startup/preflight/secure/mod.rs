@@ -6,15 +6,13 @@
 //! (HTTP/2 `POST`), to a numeric IPv4 address whose TLS identity is the catalog
 //! name. A strict wire parser accepts only answers for the echoed question,
 //! follows a bounded CNAME chain, and returns only public IPv4 addresses from
-//! the answer section. Catalog composition and preflight wiring are later leaves; the module
-//! includes resolver selection and exposes no public re-exports.
+//! the answer section. The module includes the catalog and resolver selection and
+//! exposes no public re-exports; the preflight resolution is its caller.
 
-#[allow(dead_code)]
 mod catalog;
 // Widened to the whole preflight subtree ONLY so the relocated persistence
 // test modules (declared by `preflight/persist/mod.rs` under `#[cfg(test)]`)
 // can reach the select types; nothing goes past that bound.
-#[allow(dead_code)]
 pub(in crate::startup::preflight) mod select;
 
 // The verified bootstrap adapter is wired into the preflight resolution; the

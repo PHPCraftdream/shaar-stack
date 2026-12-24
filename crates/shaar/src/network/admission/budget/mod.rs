@@ -370,6 +370,7 @@ impl Budget {
     /// Changes the weight of `key`. The new weight changes only the cached floors of new
     /// admissions and the account's stride; the scheduling pass is kept, and live charges are
     /// never revoked. An invalid weight leaves the state untouched.
+    #[cfg(test)]
     pub(crate) fn reweight(&self, key: [u8; 32], weight: u32) -> Result<(), BudgetError> {
         let mut guard = self.lock();
         let inner = &mut *guard;
@@ -422,6 +423,7 @@ impl Budget {
     /// shared pool or by losing the minimum-pass comparison records (or refreshes) one bounded
     /// per-key demand entry — even when the program total is full at the same time; it does not
     /// queue the refused stream.
+    #[cfg(test)]
     pub(crate) fn try_charge(&self, key: [u8; 32]) -> Result<ChargeGuard, BudgetError> {
         self.charge_at(key, Instant::now())
             .map(|(charge, _admission)| charge)

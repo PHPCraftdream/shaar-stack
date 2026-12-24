@@ -11,8 +11,6 @@ use tokio::time::Instant;
 use crate::network::signaling::ports::mapping::{FIRST_WAIT, Mapping, Protocol};
 
 /// Where and as whom the outer gateway is asked.
-// Caller wiring is a later leaf; unused until then.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct OuterGateway {
     /// The observed hop address with the PCP and NAT-PMP port.
@@ -28,8 +26,6 @@ pub(crate) struct OuterGateway {
 /// One mapping of the chain with the gateway that granted it. Grants are ordered
 /// inside-out: the inner grant first. The client is the address the mapping was
 /// claimed from — the one `renew` and `release` of that hop must be called with.
-// Caller wiring is a later leaf; unused until then.
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ChainGrant {
     pub(crate) gateway: SocketAddr,
@@ -43,8 +39,6 @@ pub(crate) struct ChainGrant {
 /// What one outer step of the chain learned. A partial grant is never `Mapped`:
 /// `Mapped` carries every grant of the chain, ordered inside-out, and is never
 /// claimed as a public endpoint.
-// Caller wiring is a later leaf; unused until then.
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ChainOutcome {
     /// No usable step: the walk kept no hop, or the inner grant is missing or expired.
@@ -69,8 +63,6 @@ pub(crate) enum ChainOutcome {
 /// and the bytes written, the first wait that doubles on every resend, and the
 /// wall-clock deadline. Tests assert the counters and the outcomes, never a
 /// duration.
-// Caller wiring is a later leaf; unused until then.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct AttemptBudget {
     pub(crate) max_packets: u32,
@@ -86,8 +78,6 @@ impl AttemptBudget {
     /// The production budget: at most 16 datagrams and 4096 bytes across PCP and
     /// NAT-PMP; the UPnP leg is gated by, but not counted into, it. The exchange's
     /// own first wait, and a deadline of eight of those waits.
-    // Caller wiring is a later leaf; unused until then.
-    #[allow(dead_code)]
     #[must_use]
     pub(crate) fn bounded() -> Self {
         Self {

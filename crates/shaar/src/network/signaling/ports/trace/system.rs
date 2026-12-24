@@ -12,13 +12,9 @@ use std::net::SocketAddrV4;
 use super::{ChainTrace, GateRefusal, HopProber, Reply, TraceEnd, TraceGate, trace_chain};
 
 /// The socket-level prober backed by the platform.
-// No caller yet: the caller wiring is a later leaf.
-#[allow(dead_code)]
 pub(crate) struct SystemProber;
 
 #[cfg(any(windows, target_os = "linux", target_os = "android"))]
-// No caller yet: the caller wiring is a later leaf.
-#[allow(dead_code)]
 impl SystemProber {
     /// Converts one platform hop reply into the walk's reply, one to one.
     fn hop_reply(reply: shaar_platform::trace::HopReply) -> Reply {
@@ -34,8 +30,6 @@ impl SystemProber {
 }
 
 #[cfg(any(windows, target_os = "linux", target_os = "android"))]
-// No caller yet: the caller wiring is a later leaf.
-#[allow(dead_code)]
 impl HopProber for SystemProber {
     fn probe(&self, destination: SocketAddrV4, ttl: u8, wait: std::time::Duration) -> Reply {
         Self::hop_reply(shaar_platform::trace::probe_hop(destination, ttl, wait))
@@ -44,8 +38,6 @@ impl HopProber for SystemProber {
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
 // Unsupported targets cannot probe; the walk then ends as [`Reply::Unsupported`].
-// No caller yet: the caller wiring is a later leaf.
-#[allow(dead_code)]
 impl HopProber for SystemProber {
     fn probe(&self, _destination: SocketAddrV4, _ttl: u8, _wait: std::time::Duration) -> Reply {
         Reply::Unsupported
@@ -57,8 +49,6 @@ impl HopProber for SystemProber {
 /// The gate is asked first on the calling thread; on admission the whole
 /// [`super::trace_chain`] runs on the blocking pool behind the permit, which is
 /// dropped when the closure exits, panic or not.
-// No caller yet: the caller wiring is a later leaf.
-#[allow(dead_code)]
 pub(crate) async fn trace_on_blocking_pool(
     destination: SocketAddrV4,
     gate: &TraceGate,

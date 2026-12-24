@@ -35,23 +35,9 @@ pub(super) use policy::native_ip;
 use policy::pending::PendingHandshake;
 use policy::pending::{HandshakeOutcome, Pending, park_handshake};
 pub use policy::{Allowlist, KeyAccess, Limits};
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "BDAY-2c wires the hit endpoint into the dial and the responder"
-    )
-)]
-pub(crate) mod hit;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "P10 4c path-owner wiring is pending")
-)]
-pub(crate) mod ygg;
-
-// The next leaf wires these budget items into the product stream admission.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod budget;
+pub(crate) mod hit;
+pub(crate) mod ygg;
 
 /// The ONE shared peer endpoint TLS policy (PQ-S1): every peer-facing endpoint starts from
 /// the ring provider and replaces the key-exchange groups with ONLY the AWS-LC post-quantum

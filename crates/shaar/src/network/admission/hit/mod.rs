@@ -102,7 +102,7 @@ pub(crate) struct HitEndpoint {
 }
 
 impl HitEndpoint {
-    /// Binds with no socket attached: nothing is sent or received until [`Self::attach`].
+    /// Binds with no socket attached: nothing is sent or received until [`Self::attach_shared`].
     /// `slots` is the admission pool shared with the main endpoints; it is never closed here.
     /// cancel-safe: NO — cancellation does not prove bind completion.
     pub(crate) async fn bind(
@@ -172,9 +172,8 @@ impl HitEndpoint {
         })
     }
 
-    /// Hands the hit socket and the hit peer's endpoint to the endpoint, once: from now on the
-    /// QUIC packets for `peer` leave through `socket`, and what arrives on it from `peer`, except
-    /// what `reject` names (the trial's own datagrams), goes to QUIC.
+    /// [`Self::attach_shared`] for an owned socket.
+    #[cfg(test)]
     pub(crate) fn attach(
         &mut self,
         socket: UdpSocket,
@@ -184,8 +183,10 @@ impl HitEndpoint {
         self.attach_shared(Arc::new(socket), peer, reject)
     }
 
-    /// [`Self::attach`] for a shared socket (leaf RESUME-1): the socket of a lost hit session,
-    /// which still holds the NAT mapping.
+    /// Hands the hit socket and the hit peer's endpoint to the endpoint, once: from now on the
+    /// QUIC packets for `peer` leave through `socket`, and what arrives on it from `peer`, except
+    /// what `reject` names (the trial's own datagrams), goes to QUIC. The socket is shared, so it
+    /// may be that of a lost hit session, which still holds the NAT mapping (leaf RESUME-1).
     pub(crate) fn attach_shared(
         &mut self,
         socket: Arc<UdpSocket>,

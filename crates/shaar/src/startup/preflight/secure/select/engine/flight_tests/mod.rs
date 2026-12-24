@@ -81,7 +81,6 @@ fn flight() -> Arc<Flight> {
     Flight::new(
         Weak::new(),
         "syncwake.test".into(),
-        0,
         permits,
         None,
         Arc::new(FrozenClock),
@@ -272,15 +271,11 @@ fn concurrent_poll_while_taken_parks_and_gets_the_same_result() {
 }
 
 /// A hand-built shared selector state: no sockets, no clock, no tokio
-/// runtime — `gate` only reads `closed`/epoch and the registry. The epoch is
-/// the process health generation, advanced by one `clear` per unit.
-fn shared_state(closed: bool, generation: u64) -> Shared {
+/// runtime — `gate` only reads `closed` and the registry.
+fn shared_state(closed: bool) -> Shared {
     use super::super::super::cache::AnswerCache;
     use super::super::super::health::Health;
     let health = Health::new(0);
-    for _ in 0..generation {
-        health.clear();
-    }
     Shared {
         closed,
         rotation: 0,
@@ -294,11 +289,10 @@ fn shared_state(closed: bool, generation: u64) -> Shared {
     }
 }
 
-/// Close or generation bump before publication maps EVERY outcome — not
-/// only `Verified` — to `Closed`; with the selector open and the
-/// generation matching, the outcome passes through unchanged.
+/// Close before publication maps EVERY outcome — not only `Verified` — to
+/// `Closed`; with the selector open the outcome passes through unchanged.
 #[test]
-fn gate_maps_every_outcome_closed_after_close_or_generation_bump() {
+fn gate_maps_every_outcome_closed_after_close() {
     let flight = flight();
     let verified = Outcome::Verified(VerifiedAddress {
         address: std::net::Ipv4Addr::LOCALHOST,
@@ -310,10 +304,10 @@ fn gate_maps_every_outcome_closed_after_close_or_generation_bump() {
         Outcome::NoEligibleOperators,
         Outcome::Overloaded,
     ];
-    // Open selector, matching generation: outcomes pass through and each is
+    // Open selector: outcomes pass through and each is
     // recorded exactly once as `done` in the gate-owned state (`done` is
     // sticky-first, so every gate call gets a fresh state).
-    let mut open = shared_state(false, 0);
+    let mut open = shared_state(false);
     for outcome in pass_through {
         let mut state = empty_state();
         assert_eq!(
@@ -330,7 +324,7 @@ fn gate_maps_every_outcome_closed_after_close_or_generation_bump() {
     assert_eq!(open_state.done, Some(verified));
     // Closed before publication: every outcome, including a `Verified`,
     // yields `Closed` (and is recorded as `Closed`).
-    let mut closed = shared_state(true, 0);
+    let mut closed = shared_state(true);
     let mut closed_state = empty_state();
     for outcome in pass_through {
         assert_eq!(
@@ -343,17 +337,6 @@ fn gate_maps_every_outcome_closed_after_close_or_generation_bump() {
         Flight::gate(&mut closed, &flight, verified, &mut closed_state),
         Outcome::Closed
     );
-    // Generation bumped (selector not open): same mapping; the stale-epoch
-    // path also records `Closed` exactly once.
-    let mut bumped = shared_state(false, 1);
-    let mut bumped_state = empty_state();
-    for outcome in pass_through {
-        assert_eq!(
-            Flight::gate(&mut bumped, &flight, outcome, &mut bumped_state),
-            Outcome::Closed
-        );
-    }
-    assert_eq!(bumped_state.done, Some(Outcome::Closed));
 }
 
 /// Race 1 (registration-to-install): a waiter that parked on `fut: None`

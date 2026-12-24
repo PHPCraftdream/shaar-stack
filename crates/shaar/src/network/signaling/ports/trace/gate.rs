@@ -8,13 +8,9 @@
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// The most traces the whole process may run.
-// Caller wiring is a later leaf; unused until then.
-#[allow(dead_code)]
 pub(crate) const PROCESS_TRACE_CAP: u8 = 4;
 
 /// Why the gate refused to begin a trace.
-// Caller wiring is a later leaf; unused until then.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GateRefusal {
     /// This exact generation was already traced.
@@ -39,9 +35,7 @@ struct State {
 type SharedState = Arc<Mutex<State>>;
 
 /// A started trace. Dropping it releases the in-flight flag of its gate.
-// Caller wiring is a later leaf; unused until then.
 // No Debug: the guarded `State` is plain data the holder never inspects.
-#[allow(dead_code)]
 pub(crate) struct TracePermit {
     state: SharedState,
 }
@@ -67,17 +61,12 @@ impl Drop for TracePermit {
 
 /// The process-wide trace gate. Plain data behind one mutex; clone nothing of it but its
 /// admission decisions.
-// Caller wiring is a later leaf; unused until then.
-#[allow(dead_code)]
 #[derive(Clone, Default)]
 pub(crate) struct TraceGate {
     state: SharedState,
 }
 
 /// The process-wide trace gate, created on first use.
-// No product caller yet; the caller wiring is a later leaf.
-// Tests use their own gate instances.
-#[allow(dead_code)]
 pub(crate) fn process_gate() -> &'static TraceGate {
     static GATE: OnceLock<TraceGate> = OnceLock::new();
     GATE.get_or_init(TraceGate::default)
@@ -94,8 +83,6 @@ impl TraceGate {
     /// the flag again when it is dropped, recovering a poisoned mutex if it must. A refusal
     /// never consumes cap. The lock is held only for the few plain-data operations here, never
     /// across any probe.
-    // Caller wiring is a later leaf; unused until then.
-    #[allow(dead_code)]
     pub(crate) fn try_begin(&self, generation: u64) -> Result<TracePermit, GateRefusal> {
         let mut state = self
             .state

@@ -46,7 +46,7 @@ pub use crate::network::observe::LogSink;
 pub(crate) use budget::budget_test_hooks;
 pub use budget::{BudgetError, ProgramBudget, ProgramTotals, ServerActivation, ServerBudget};
 pub(crate) use budget::{TaskHandle, WorkLane, WorkRole, WorkRoute, program_hard_gate};
-pub(crate) use budget::{attach_builder_budget, attach_config_budget, attach_sdk_config_budget};
+pub(crate) use budget::{attach_builder_budget, attach_config_budget};
 #[cfg(test)]
 pub(crate) use client::tracked_open;
 pub use client::{Client, ClientBuilder, RunningClient};

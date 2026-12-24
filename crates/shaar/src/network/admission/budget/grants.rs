@@ -164,16 +164,19 @@ impl Budget {
     }
 
     /// The cached floor of `key`, or `None` when it is not registered.
+    #[cfg(test)]
     pub(crate) fn quota(&self, key: [u8; 32]) -> Option<u32> {
         self.lock().accounts.get(&key).map(|a| a.floor)
     }
 
     /// The number of live charges of `key`, or `None` when it is not registered.
+    #[cfg(test)]
     pub(crate) fn charges(&self, key: [u8; 32]) -> Option<u32> {
         self.lock().accounts.get(&key).map(|a| a.charges)
     }
 
     /// The number of live charges across the whole budget.
+    #[cfg(test)]
     pub(crate) fn total_charges(&self) -> u64 {
         self.lock().total_charges
     }

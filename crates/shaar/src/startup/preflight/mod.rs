@@ -5,8 +5,8 @@
 //! rejects identity-role conflicts by exact PeerId-bytes equality — no
 //! prefix or address heuristics. For the client role the configured service
 //! key is part of the role boundary, independent of the caller-supplied
-//! peer slice. The plan carries validated borrows only; resource
-//! composition belongs to later leaves.
+//! peer slice. The plan carries validated borrows only; `startup::resources`
+//! composes the resources from it.
 
 use std::path::Path;
 
@@ -20,8 +20,7 @@ use super::StartupError;
 
 pub(crate) mod resolve;
 
-// Secure wire/transport leaf (DNS-WIRE-TLS-2); PREFLIGHT wiring is a later leaf.
-#[allow(dead_code)]
+// Encrypted bootstrap DNS (leaf DNS-WIRE-TLS-2), used by `resolve`.
 mod secure;
 
 // The verified bootstrap failure class is re-exported publicly: it is the

@@ -1,8 +1,8 @@
-//! One bounded attempt: permit acquisition, atomic epoch-gated admission,
-//! the TOCTOU-free first-and-every-poll network gate, and the conditional
-//! epoch-gated recording of the result. Split out of the shared resolve
-//! work so each code file stays well under its line bound; every item here
-//! is reachable only through the parent engine module.
+//! One bounded attempt: permit acquisition, atomic admission, the
+//! TOCTOU-free first-and-every-poll network gate, and the recording of the
+//! result. Split out of the shared resolve work so each code file stays well
+//! under its line bound; every item here is reachable only through the parent
+//! engine module.
 //!
 //! Deadlines are strictly separated: the per-attempt window starts BEFORE
 //! admission and covers both semaphore waits, connect, TLS, and body. The
@@ -21,7 +21,7 @@ use tokio::sync::watch;
 use super::super::super::transport::{Limits, WireError};
 use super::super::super::wire::AnswerSet;
 use super::super::descriptor::EndpointDesc;
-use super::super::health::{Availability, ProbeToken};
+use super::super::health::Availability;
 use super::super::outcome::Outcome;
 use super::plan::{Step, Witness};
 use super::{ATTEMPT_MS, ProbeGuard, Selector};
@@ -38,7 +38,7 @@ enum PermitStop {
 /// One bounded attempt: fixed per-attempt window opened BEFORE admission and
 /// covering both semaphore waits plus connect/TLS/body, concurrent name and
 /// process permit acquisition, and health revalidation at ACTUAL admission
-/// inside one shared critical section (generation and closed included).
+/// inside one shared critical section (closed included).
 pub(super) async fn run_attempt(
     selector: &Selector,
     name: &str,
@@ -46,7 +46,6 @@ pub(super) async fn run_attempt(
     batch_deadline: u64,
     permits: &Arc<super::NamePermit>,
     mut closed: watch::Receiver<bool>,
-    generation: u64,
 ) -> Step {
     let started = selector.clock.now_ms();
     if *closed.borrow() {
@@ -121,15 +120,8 @@ pub(super) async fn run_attempt(
     };
     // Admission revalidation in ONE shared critical section, after the
     // permits are actually held: the closed flag and clocks under the
-    // shared lock, then the generation gate, availability, and the half-open
-    // probe reservation under ONE health critical section — a peer reset can
-    // no longer slip a `clear` between the epoch check and `begin_probe`,
-    // so a stale attempt can never reserve a probe in the new epoch.
-    enum Admitted {
-        Usable,
-        Probe(ProbeToken),
-        Failed,
-    }
+    // shared lock, then availability and the half-open probe reservation
+    // under ONE health critical section.
     let probe_guard = {
         let shared = selector.shared.lock().expect("selector mutex poisoned");
         if shared.closed {
@@ -147,29 +139,20 @@ pub(super) async fn run_attempt(
             return Step::AdmissionTimeout;
         }
         let key = endpoint.endpoint_key();
-        match shared.health.if_epoch(generation, |health| {
-            match health.availability(key, endpoint.operator, now) {
-                Availability::Usable => Admitted::Usable,
-                Availability::ProbeReady => match health.begin_probe(key) {
-                    Some(token) => Admitted::Probe(token),
-                    None => Admitted::Failed,
-                },
-                _ => Admitted::Failed,
-            }
-        }) {
-            Some(Admitted::Usable) => None,
-            Some(Admitted::Probe(token)) => Some(ProbeGuard {
-                shared: Arc::clone(&selector.shared),
-                key,
-                token,
-            }),
-            // Stale epoch (a peer reset landed): the whole pre-reset drive is
-            // dead, so this attempt reports Halted(Closed) like every other
-            // invalidated path. A saturated probe bookkeeping, ban, or active
-            // cooldown is an endpoint failure, fail-closed as Step::Failed.
-            // A stale generation can never reach an admission here.
-            None => return Step::Halted(Outcome::Closed),
-            Some(Admitted::Failed) => return Step::Failed,
+        let mut health = shared.health.lock();
+        // A saturated probe bookkeeping, ban, or active cooldown is an
+        // endpoint failure, fail-closed as Step::Failed.
+        match health.availability(key, endpoint.operator, now) {
+            Availability::Usable => None,
+            Availability::ProbeReady => match health.begin_probe(key) {
+                Some(token) => Some(ProbeGuard {
+                    shared: Arc::clone(&selector.shared),
+                    key,
+                    token,
+                }),
+                None => return Step::Failed,
+            },
+            _ => return Step::Failed,
         }
     };
     if *closed.borrow() {
@@ -193,13 +176,12 @@ pub(super) async fn run_attempt(
     // result last, so a boundary hit always beats a same-tick answer.
     //
     // TOCTOU-free first-and-every poll gate: EACH poll acquires the
-    // `Shared` mutex, then rechecks `closed`/`generation` under the SAME
-    // health critical section that spans the synchronous construction
-    // (first poll) and the synchronous `Future::poll` of the client future.
-    // Close's sticky-flag write linearizes under the shared mutex, and a
-    // peer reset serializes on the health mutex — so neither can linearize
-    // between the gate check and an ask poll; any close/reset after a poll
-    // is caught by the next poll's recheck (or the watch branch).
+    // `Shared` mutex, then rechecks `closed` under it, and keeps it across
+    // the synchronous construction (first poll) and the synchronous
+    // `Future::poll` of the client future. Close's sticky-flag write
+    // linearizes under the same mutex, so it cannot land between the gate
+    // check and an ask poll; a close after a poll is caught by the next
+    // poll's recheck (or the watch branch).
     enum Gated {
         Closed,
         /// Batch deadline elapsed before the ask future was ever polled:
@@ -244,60 +226,43 @@ pub(super) async fn run_attempt(
             if shared.closed {
                 return Poll::Ready(Gated::Closed);
             }
-            // Epoch gate AND the synchronous ask construction/first poll in
-            // ONE health critical section: a peer `reset_generation` (its own
-            // selector lock, then this health mutex) serializes against it,
-            // so no ask can start across a reset boundary of ANY selector
-            // sharing the budget. The health guard is released before
-            // returning; only synchronous code runs under it — no
-            // `AttemptClient` re-enters the health mutex — and no lock is
-            // ever held across an `.await`. Lock order stays shared -> health.
-            // Deadline enforcement shares the same critical section: neither
-            // the gate check nor an ask poll may run (let alone start a
-            // client future) once either deadline has elapsed on the live
-            // injected clock. Batch expiry outranks the pure attempt deadline
-            // (ties included), and neither is ever charged against endpoint
-            // health.
-            let polled = shared.health.if_epoch(generation, |_health| {
-                let gate_now = selector.clock.now_ms();
-                if gate_now >= batch_deadline {
-                    return Poll::Ready(Gated::BatchDeadline);
+            // Deadline enforcement shares the same critical section as the ask
+            // construction and poll: neither the gate check nor an ask poll
+            // may run (let alone start a client future) once either deadline
+            // has elapsed on the live injected clock. Batch expiry outranks
+            // the pure attempt deadline (ties included), and neither is ever
+            // charged against endpoint health. Only synchronous code runs
+            // under the lock; it is never held across an `.await`.
+            let gate_now = selector.clock.now_ms();
+            if gate_now >= batch_deadline {
+                return Poll::Ready(Gated::BatchDeadline);
+            }
+            if gate_now >= attempt_deadline {
+                // Attempt deadline observed after locking the shared mutex:
+                // classify by whether the network attempt has already
+                // started. A started ask is an endpoint (attempt) timeout —
+                // delivered as a `Deadline` wire error so it is charged
+                // against upstream health and reports `Step::AttemptTimeout`;
+                // before any start it is a pre-network admission timeout with
+                // no health charge. (The timer branch classifies identically
+                // via the `ask_started` flag.)
+                if ask_started.load(Ordering::SeqCst) {
+                    return Poll::Ready(Gated::Answer(Err(WireError::Deadline)));
                 }
-                if gate_now >= attempt_deadline {
-                    // Attempt deadline observed after locking the shared
-                    // mutex: classify by whether the network attempt has
-                    // already started. A started ask is an endpoint
-                    // (attempt) timeout — delivered as a `Deadline` wire
-                    // error so it is charged against upstream health and
-                    // reports `Step::AttemptTimeout`; before any start it
-                    // is a pre-network admission timeout with no health
-                    // charge. (The timer branch classifies identically via
-                    // the `ask_started` flag.)
-                    if ask_started.load(Ordering::SeqCst) {
-                        return Poll::Ready(Gated::Answer(Err(WireError::Deadline)));
-                    }
-                    return Poll::Ready(Gated::AdmissionTimeout);
-                }
-                if gated_ask.is_none() {
-                    gated_ask = Some(selector.client.ask(endpoint, name, limits.clone()));
-                    ask_started.store(true, Ordering::SeqCst);
-                }
-                // The closure's return type is the whole `Poll<Gated>`: map
-                // the inner ask poll into `Answer`/`Pending` HERE, so the
-                // `if_epoch` result and the outer match share one type.
-                match gated_ask
-                    .as_mut()
-                    .expect("gate constructed the ask future")
-                    .as_mut()
-                    .poll(cx)
-                {
-                    Poll::Ready(result) => Poll::Ready(Gated::Answer(result)),
-                    Poll::Pending => Poll::Pending,
-                }
-            });
-            match polled {
-                None => Poll::Ready(Gated::Closed),
-                Some(gated) => gated,
+                return Poll::Ready(Gated::AdmissionTimeout);
+            }
+            if gated_ask.is_none() {
+                gated_ask = Some(selector.client.ask(endpoint, name, limits.clone()));
+                ask_started.store(true, Ordering::SeqCst);
+            }
+            match gated_ask
+                .as_mut()
+                .expect("gate constructed the ask future")
+                .as_mut()
+                .poll(cx)
+            {
+                Poll::Ready(result) => Poll::Ready(Gated::Answer(result)),
+                Poll::Pending => Poll::Pending,
             }
         }) => gated,
     };
@@ -339,19 +304,9 @@ pub(super) async fn run_attempt(
     }
     match result {
         Ok(set) => {
-            // Conditional record: the epoch gate and the mutation share ONE
-            // health critical section, so a peer reset between the network
-            // return and this lock can never charge the fresh epoch with a
-            // pre-reset success.
-            if shared
+            shared
                 .health
-                .if_epoch(generation, |health| {
-                    health.record_success(endpoint.endpoint_key(), finished);
-                })
-                .is_none()
-            {
-                return Step::Halted(Outcome::Closed);
-            }
+                .record_success(endpoint.endpoint_key(), finished);
             drop(shared);
             drop(probe_guard);
             let mut addresses = set.addresses;
@@ -376,22 +331,12 @@ pub(super) async fn run_attempt(
             })
         }
         Err(error) => {
-            // Same conditional failure path: epoch gate and the charge are
-            // one atomic health critical section.
-            if shared
-                .health
-                .if_epoch(generation, |health| {
-                    health.record_failure(
-                        endpoint.endpoint_key(),
-                        endpoint.operator,
-                        finished,
-                        error,
-                    );
-                })
-                .is_none()
-            {
-                return Step::Halted(Outcome::Closed);
-            }
+            shared.health.record_failure(
+                endpoint.endpoint_key(),
+                endpoint.operator,
+                finished,
+                error,
+            );
             drop(shared);
             // On cancellation the guard's Drop calls end_probe(key, token)
             // with no failure recorded.

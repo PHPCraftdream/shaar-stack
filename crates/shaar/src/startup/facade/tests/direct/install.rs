@@ -1,5 +1,5 @@
 //! The process-wide budget install and the configuration attachment contract
-//! (`attach_sdk_config_budget` behind `Server::from_config`); the install is a singleton, so
+//! (`attach_config_budget` behind `Server::from_config`); the install is a singleton, so
 //! every case runs in its own child process and the parent test process must never hold it.
 //! Seed cohort: builder 0x4B, configuration cases 0x4C, 0x4D, 0x4F, 0x50,
 //! 0x52-0x54 plus free bytes 0x3B and 0x1B (the 0x4E and 0x51 slots moved off
