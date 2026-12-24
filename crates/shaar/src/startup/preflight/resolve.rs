@@ -296,11 +296,11 @@ where
     ))
 }
 
-/// The redacted failure class of the `Auto` system last-resort stage; the
-/// typed payload of the system half of
-/// `StartupError::BootstrapDnsLastResort`. `Display` and `Debug` render only
-/// the class: no host name, address, or upstream text.
+/// The redacted failure class of the `Auto` system last-resort stage, the system
+/// half of `StartupError::BootstrapDnsLastResort`. `Display` and `Debug` render
+/// only the class: no host name, address, or upstream text.
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum BootstrapSystemFailure {
     /// The last-resort budget elapsed before an answer.
     Deadline,

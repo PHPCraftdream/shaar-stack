@@ -15,7 +15,7 @@ use crate::config::{Fallback, PublishAddress};
 use crate::identity::{Identity, PeerKey};
 use crate::native_discovery::runtime::owner::LoopbackPeer;
 use crate::native_discovery::runtime::publisher::PublicationStatus;
-use crate::network::{ForwardError, NetworkError, ServiceStream};
+use crate::network::ServiceStream;
 use crate::startup::facade::tests::direct::{
     WAIT, client_of, key as direct_key, loopback, pong_handler,
 };
@@ -100,7 +100,7 @@ pub(super) async fn assert_direct_refused(
             .expect_err("the paused Server refuses the new client"),
     };
     assert!(
-        matches!(&refused, SdkError::Network(NetworkError::AccessDenied)),
+        matches!(&refused, SdkError::AccessDenied),
         "the paused refusal is the typed AccessDenied: {refused}"
     );
     assert_eq!(
@@ -268,12 +268,7 @@ pub(super) async fn native_client_of(
 }
 
 fn is_refusal(error: &SdkError) -> bool {
-    matches!(
-        error,
-        SdkError::Network(NetworkError::AccessDenied)
-            | SdkError::Forward(ForwardError::AccessDenied)
-            | SdkError::Closed
-    )
+    matches!(error, SdkError::AccessDenied | SdkError::Closed)
 }
 
 pub(super) async fn assert_native_refused(

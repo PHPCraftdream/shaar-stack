@@ -20,6 +20,7 @@ pub struct PeerKey([u8; 32]);
 
 /// Why a key could not be built or parsed; never carries the rejected text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum KeyError {
     /// The text is not a valid encoding of a 32-byte key.
     InvalidEncoding,

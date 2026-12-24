@@ -3,10 +3,9 @@
 use std::sync::Arc;
 
 use shaar::identity::Identity;
-use shaar::startup::facade::PeerError;
 use shaar::{
-    AccessError, AllowList, ControlError, PeerKey, RotatorError, SdkError, ServiceStream,
-    ServingState, VerifiedRotation,
+    AccessError, AllowList, ControlError, PeerError, PeerKey, RotatorError, SdkError,
+    ServiceStream, ServingState, VerifiedRotation,
 };
 use tokio::sync::{Semaphore, mpsc, watch};
 

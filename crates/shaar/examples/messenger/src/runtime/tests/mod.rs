@@ -14,9 +14,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use shaar::identity::Identity;
-use shaar::network::{ForwardError, NetworkError};
-use shaar::startup::facade::PeerError;
-use shaar::{AccessError, AddressError, AllowList, ControlError, PeerKey, SdkError, ServingState};
+use shaar::{
+    AccessError, AddressError, AllowList, ControlError, PeerError, PeerKey, SdkError, ServingState,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
@@ -269,14 +269,7 @@ impl<N: Net> Node<N> {
     async fn refused(&self, key: PeerKey) {
         match within(self.host.open(key)).await {
             Ok(_) => panic!("a refused key was admitted"),
-            Err(error) => assert!(
-                matches!(
-                    error,
-                    SdkError::Network(NetworkError::AccessDenied)
-                        | SdkError::Forward(ForwardError::AccessDenied)
-                ),
-                "{error}"
-            ),
+            Err(error) => assert!(matches!(error, SdkError::AccessDenied), "{error}"),
         }
         self.release(key).await;
     }

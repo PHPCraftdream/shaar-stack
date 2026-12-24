@@ -36,8 +36,7 @@
 use std::time::Duration;
 
 use shaar::network::{ForwardError, NetworkError};
-use shaar::startup::facade::PeerError;
-use shaar::{PeerKey, SdkError, ServingState};
+use shaar::{PeerError, PeerKey, SdkError, ServingState};
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
@@ -526,8 +525,7 @@ pub(super) enum Verdict {
 
 pub(super) fn verdict(error: &SdkError) -> Verdict {
     match error {
-        SdkError::Network(NetworkError::AccessDenied)
-        | SdkError::Forward(ForwardError::AccessDenied) => Verdict::Refused,
+        SdkError::AccessDenied => Verdict::Refused,
         SdkError::Network(
             NetworkError::InvalidAddress
             | NetworkError::InvalidLimits

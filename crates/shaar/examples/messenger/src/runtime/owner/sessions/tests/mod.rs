@@ -10,8 +10,7 @@ use std::sync::Arc;
 
 use shaar::identity::Identity;
 use shaar::network::{ForwardError, NetworkError};
-use shaar::startup::facade::PeerError;
-use shaar::{AllowList, FrameWriter, SdkError, ServingState};
+use shaar::{AllowList, FrameWriter, PeerError, SdkError, ServingState};
 use tokio::sync::{Semaphore, watch};
 
 use super::dial::{Verdict, verdict};
@@ -507,14 +506,7 @@ fn a_key_ranks_by_its_place_in_the_order_of_dialing() {
 #[test]
 fn each_failure_says_what_a_retry_can_do() {
     for (error, expected) in [
-        (
-            SdkError::Network(NetworkError::AccessDenied),
-            Verdict::Refused,
-        ),
-        (
-            SdkError::Forward(ForwardError::AccessDenied),
-            Verdict::Refused,
-        ),
+        (SdkError::AccessDenied, Verdict::Refused),
         (
             SdkError::Forward(ForwardError::InvalidTarget),
             Verdict::Never,

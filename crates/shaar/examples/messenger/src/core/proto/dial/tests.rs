@@ -6,8 +6,7 @@ use std::time::Duration;
 
 use shaar::identity::Identity;
 use shaar::network::{ForwardError, NetworkError};
-use shaar::startup::facade::PeerError;
-use shaar::{PeerKey, SdkError};
+use shaar::{PeerError, PeerKey, SdkError};
 use tokio::sync::oneshot;
 
 use super::{
@@ -19,13 +18,12 @@ type Failure = fn() -> SdkError;
 type Signal = Mutex<Option<oneshot::Sender<()>>>;
 
 /// Errors after which the walk goes on to the next key.
-const CURABLE: [Failure; 9] = [
+const CURABLE: [Failure; 8] = [
     || SdkError::Peer(PeerError::NotFound),
     || SdkError::Peer(PeerError::LookupFailed),
     || SdkError::Peer(PeerError::PeerDown),
-    || SdkError::Network(NetworkError::AccessDenied),
+    || SdkError::AccessDenied,
     || SdkError::Network(NetworkError::PeerMismatch),
-    || SdkError::Forward(ForwardError::AccessDenied),
     || SdkError::Forward(ForwardError::PathUnavailable),
     || SdkError::Forward(ForwardError::Deadline),
     || SdkError::Forward(ForwardError::PeerClosed),
@@ -177,7 +175,7 @@ async fn the_first_success_ends_the_walk_after_the_failed_key_is_released() {
 
 #[tokio::test]
 async fn every_curable_error_releases_its_key_and_all_failures_return_in_order() {
-    let tags: Vec<u8> = (1..=9).collect();
+    let tags: Vec<u8> = (1..=8).collect();
     let replies: Vec<(u8, Reply)> = tags.iter().copied().zip(CURABLE.map(Reply::Fail)).collect();
     let fake = Fake::new(&replies);
     let Err(WalkError::AllFailed(failed)) = run(&fake, &tags).await else {

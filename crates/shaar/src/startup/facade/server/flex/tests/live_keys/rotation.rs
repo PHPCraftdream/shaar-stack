@@ -99,7 +99,7 @@ impl Control {
 async fn assert_data_refused(identity: Identity, server: &RunningServer) {
     let refused = refusal_error(identity, server).await;
     assert!(
-        matches!(refused, SdkError::Network(NetworkError::AccessDenied)),
+        matches!(refused, SdkError::AccessDenied),
         "no new data session: {refused}"
     );
 }

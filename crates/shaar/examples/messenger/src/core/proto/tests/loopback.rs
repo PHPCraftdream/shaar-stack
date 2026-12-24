@@ -7,8 +7,10 @@ use std::time::Duration;
 
 use shaar::identity::Identity;
 use shaar::network::NetworkError;
-use shaar::startup::facade::{Peer, PeerError, PeerTarget};
-use shaar::{AllowList, Framed, OpenedStream, PeerKey, SdkError, Server, ServiceStream};
+use shaar::{
+    AllowList, Framed, OpenedStream, Peer, PeerError, PeerKey, PeerTarget, SdkError, Server,
+    ServiceStream,
+};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;

@@ -235,8 +235,8 @@ async fn a_by_key_dial_refused_by_the_allowlist_is_a_typed_forward_error() {
         .await
         .expect_err("B's allowlist must refuse A");
     assert!(
-        matches!(&error, SdkError::Forward(_)),
-        "the refusal is a typed forward error: {error:?}"
+        matches!(&error, SdkError::AccessDenied | SdkError::Forward(_)),
+        "the refusal is a typed denial or forward error: {error:?}"
     );
     assert_eq!(b_probe.hits(), 0, "B's handler never saw A");
     assert!(matches!(

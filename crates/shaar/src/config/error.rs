@@ -48,6 +48,7 @@ pub enum LoadKind {
 
 /// Semantic validation failure kinds; `field` names a schema field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ValidationKind {
     /// A required field is absent in both file and overrides.
     MissingRequired,
@@ -84,6 +85,7 @@ pub enum ValidationKind {
 }
 
 /// Configuration error: loading, parsing, or validation.
+#[non_exhaustive]
 pub enum ConfigError {
     /// The configuration file could not be loaded.
     Loading { path: PathBuf, kind: LoadKind },

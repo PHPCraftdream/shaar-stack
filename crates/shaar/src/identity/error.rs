@@ -9,6 +9,7 @@ use std::fmt;
 
 /// Errors produced by identity creation and loading.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum IdentityError {
     /// The key file already exists; it was never overwritten.
     AlreadyExists,

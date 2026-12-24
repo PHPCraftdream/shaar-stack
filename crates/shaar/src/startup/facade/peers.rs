@@ -19,6 +19,7 @@ pub const MAX_BYTES: usize = MAX_ENTRIES * 66;
 
 /// Why an allowlist could not be built; messages never print key text.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AllowListError {
     /// The file could not be opened or read.
     Read,

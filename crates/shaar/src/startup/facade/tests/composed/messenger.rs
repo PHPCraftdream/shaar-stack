@@ -18,7 +18,7 @@ use tokio::time::timeout;
 
 use crate::config::{Fallback, PublishAddress};
 use crate::identity::Identity;
-use crate::network::{ForwardError, NetworkError, ServiceStream};
+use crate::network::ServiceStream;
 use crate::startup::facade::{
     AllowList, Client, MAX_PEERS, Network, NetworkSpec, Peer, PeerError, PeerKey, PeerTarget,
     SdkError, Server, StreamPath,
@@ -192,11 +192,7 @@ pub(super) fn target(peer: &Peer) -> PeerTarget {
 
 /// The two typed access denials; a generic `Closed` is not a denial witness.
 fn is_denial(error: &SdkError) -> bool {
-    matches!(
-        error,
-        SdkError::Network(NetworkError::AccessDenied)
-            | SdkError::Forward(ForwardError::AccessDenied)
-    )
+    matches!(error, SdkError::AccessDenied)
 }
 
 /// The reply of [`handler`]: 64 hex key characters, one `|`, then the request.

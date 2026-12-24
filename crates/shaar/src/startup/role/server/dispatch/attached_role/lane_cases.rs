@@ -233,7 +233,7 @@ async fn an_open_to_a_peer_that_removed_the_caller_answers_access_denied() {
             .expect("the denial answers within the bound")
             .expect_err("B refuses A");
         assert!(
-            matches!(&refused, SdkError::Forward(ForwardError::AccessDenied)),
+            matches!(&refused, SdkError::AccessDenied),
             "round {round}: {refused:?}"
         );
     }

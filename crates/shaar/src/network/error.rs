@@ -147,6 +147,7 @@ impl FailureKind {
 /// Admission and transport failures; remote reason strings are never parsed as types.
 /// Foreign transport failures are carried only as the Sha'ar-owned [`FailureKind`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum NetworkError {
     InvalidLimits,
     AllowlistTooLarge,

@@ -12,6 +12,7 @@ pub mod network;
 mod path;
 pub mod startup;
 
+pub use identity::Identity;
 pub use network::{
     DEFAULT_MAX_FRAME, FrameError, FrameReader, FrameWriter, Framed, SendStart, ServiceStream,
 };

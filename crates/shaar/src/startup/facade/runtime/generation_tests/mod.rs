@@ -24,7 +24,6 @@ use tokio::time::timeout;
 
 use super::{Ready, Stop, spawn};
 use crate::identity::{Identity, PeerKey};
-use crate::network::NetworkError;
 use crate::startup::facade::SdkError;
 use crate::startup::facade::runtime::probe;
 use crate::startup::facade::{
@@ -108,14 +107,10 @@ pub(super) fn uncap_sized() -> (usize, usize) {
     (parallelism, parallelism.min(4))
 }
 
-/// Only the two typed `AccessDenied` errors count; a generic `SdkError::Closed`
+/// Only the typed `AccessDenied` counts; a generic `SdkError::Closed`
 /// is NOT accepted (ground truth: `network/admission/tests/base.rs`).
 fn is_denial(error: &SdkError) -> bool {
-    matches!(
-        error,
-        SdkError::Network(NetworkError::AccessDenied)
-            | SdkError::Forward(crate::network::ForwardError::AccessDenied)
-    )
+    matches!(error, SdkError::AccessDenied)
 }
 
 /// One crossed start, observed at its ACTUAL typed boundary: the allowlist is

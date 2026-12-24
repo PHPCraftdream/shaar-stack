@@ -20,13 +20,11 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use shaar::identity::Identity;
-use shaar::network::{ForwardError, NetworkError};
 use shaar::{
-    AllowList, Contact, ContactProgress, ContactState, Framed, Grouping, Peer, PeerKey, PeerTarget,
-    RotationBounds, RotationHost, RotationNotice, RotationRequest, RotationStage, RotationTarget,
-    Rotator, RunningServer, SdkError, Server, ServerBuilder, ServerControl, ServiceStream,
-    TargetFailure, TargetRequest, TargetServer, plan_rotation,
+    AllowList, Contact, ContactProgress, ContactState, Framed, Grouping, Identity, Peer, PeerKey,
+    PeerTarget, RotationBounds, RotationHost, RotationNotice, RotationRequest, RotationStage,
+    RotationTarget, Rotator, RunningServer, SdkError, Server, ServerBuilder, ServerControl,
+    ServiceStream, TargetFailure, TargetRequest, TargetServer, plan_rotation,
 };
 use tokio::io::AsyncWriteExt;
 
@@ -357,10 +355,7 @@ async fn greet(from: &Peer, to: PeerTarget) -> Result<(), Failure> {
 /// A moved contact gets no data session on the old key.
 async fn refused(from: &Peer, to: PeerTarget) -> Result<(), Failure> {
     match from.connect(to).await {
-        Err(
-            SdkError::Network(NetworkError::AccessDenied)
-            | SdkError::Forward(ForwardError::AccessDenied),
-        ) => Ok(()),
+        Err(SdkError::AccessDenied) => Ok(()),
         Err(other) => Err(other.into()),
         Ok(_) => Err("the old key still serves a moved contact".into()),
     }

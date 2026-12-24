@@ -6,7 +6,6 @@ use std::panic::Location;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use shaar::identity::Identity;
-use shaar::network::{ForwardError, NetworkError};
 use shaar::{
     AllowList, FrameReader, Peer, PeerKey, PeerTarget, RotationOffer, SdkError, Server,
     ServiceStream,
@@ -109,11 +108,7 @@ impl Raw {
             let opened = within(self.peer.connect(PeerTarget::direct(own, at))).await;
             let got = opened.map(|opened| opened.path());
             assert!(
-                matches!(
-                    got,
-                    Err(SdkError::Network(NetworkError::AccessDenied)
-                        | SdkError::Forward(ForwardError::AccessDenied))
-                ),
+                matches!(got, Err(SdkError::AccessDenied)),
                 "no denial at {caller}: {got:?}"
             );
         }

@@ -1,7 +1,6 @@
 //! The mark of how a dialed contact is reached: the path of the stream its session runs on,
 //! on the side that dialed it and only while it lives.
 
-use shaar::network::NetworkError;
 use shaar::{SdkError, StreamPath};
 
 use super::{Side, add, address, contact, started};
@@ -63,10 +62,7 @@ async fn the_mark_is_the_path_of_the_dialed_stream() {
 async fn a_new_session_brings_its_own_mark() {
     let (net, mut a, mut b) = dialed(StreamPath::YggdrasilStandby, ContactPath::Standby).await;
     // Only the dial of `b` gets through again.
-    net.script_dial(
-        b.key,
-        Dial::Fail(|| SdkError::Network(NetworkError::AccessDenied)),
-    );
+    net.script_dial(b.key, Dial::Fail(|| SdkError::AccessDenied));
     net.set_path(b.key, a.key, StreamPath::Native);
     net.sever();
     a.app.quiet().await;
