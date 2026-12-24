@@ -18,10 +18,11 @@
 //! cleanup queue, carried by its composite [`SinkContext`] and entered
 //! around every role poll, drop and wrapped blocking closure (restoring the
 //! previous thread value), so `network::cleanup::submit` on any role thread
-//! queues into that role's queue. The role task drains the queue to
-//! completion after the role future ends — also on the panic path — BEFORE
-//! its joined receipt and the lease drop that may start the host teardown,
-//! so the joined acknowledgement always follows the drained closes. The
+//! queues into that role's queue. The role task drains the queued closes
+//! beside the live role future, and the queue to completion after it ends
+//! (also on the panic path) BEFORE its joined receipt and the lease drop that
+//! may start the host teardown, so the joined acknowledgement always follows
+//! the drained closes. The
 //! queue's per-role activity leases also count the role's wrapped SDK
 //! descendants and blocking closures: before the final drain the role task
 //! quiesces them, and a wrapped child that submits a cleanup after the main
@@ -172,7 +173,8 @@ impl<R> Running<R> {
     }
 
     /// Resolves after the role is joined, returning the role's outcome. A
-    /// post-outcome panic takes precedence only over a successful outcome.
+    /// panic of the role is [`SdkError::RolePanicked`]; a panic after the
+    /// outcome takes precedence only over a successful one.
     /// When this role's finish triggered the generation drain, the host and
     /// the shared runtime are joined first: the last-role acknowledgement
     /// never precedes the teardown. The outcome and the joins are kept in
@@ -228,7 +230,8 @@ impl<R> Running<R> {
             self.outcome.take().unwrap_or(Err(SdkError::Closed)),
             join_result,
         ) {
-            (Ok(()), JoinResult::Panicked) => Err(SdkError::RolePanicked),
+            // `Closed` also stands for a role that unwound and sent no outcome.
+            (Ok(()) | Err(SdkError::Closed), JoinResult::Panicked) => Err(SdkError::RolePanicked),
             (outcome, _) => outcome,
         }
     }
@@ -362,6 +365,7 @@ where
     // role poll and blocking closure, so each role owns exactly one queue.
     let queue = crate::network::cleanup::new_queue();
     let drain_queue = queue.clone();
+    let live_queue = queue.clone();
     // DECISION C: the staged route is held by a guard — a drop before the
     // commit (a failed `admit`, a failed or cancelled boot, a dropped
     // pending start future) unstages it, so no failed boot leaves a
@@ -445,10 +449,12 @@ where
                         },
                     )
                 };
-                match std::panic::AssertUnwindSafe(context.clone().wrap_gated(role, WorkLane::Host))
-                    .catch_unwind()
-                    .await
-                {
+                let role =
+                    std::panic::AssertUnwindSafe(context.clone().wrap_gated(role, WorkLane::Host))
+                        .catch_unwind();
+                // The role's closes are drained while it lives, not only at its end.
+                let live = crate::network::cleanup::drain_beside(&live_queue, role);
+                match context.clone().wrap_scope(live).await {
                     Ok(outcome) => {
                         // The outcome must be observable before the
                         // generation teardown: send it before the lease drop

@@ -1,9 +1,10 @@
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 
 /// Outstanding closes one role may queue for its drain.
 pub(super) const MAX_QUEUED: usize = 256;
@@ -17,7 +18,7 @@ type CloseFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 /// quiescence wait can never miss its wakeup and never owns a reset.
 #[derive(Default)]
 struct QueueState {
-    pending: Vec<CloseFuture>,
+    pending: VecDeque<CloseFuture>,
     /// Live wrapped descendants/blocking closures that carry this queue.
     active: usize,
     /// Registered quiescence waiters; each receives its own oneshot under
@@ -40,6 +41,8 @@ impl QueueState {
 
 struct QueueInner {
     state: Mutex<QueueState>,
+    /// Wakes the live drain at a submission.
+    submitted: Notify,
 }
 
 /// One role's cleanup queue, shared by its composite sink context. Its
@@ -67,6 +70,7 @@ thread_local! {
 pub(crate) fn new_queue() -> Queue {
     Queue(Arc::new(QueueInner {
         state: Mutex::new(QueueState::default()),
+        submitted: Notify::new(),
     }))
 }
 
@@ -160,11 +164,39 @@ pub(crate) fn submit(
             if state.pending.len() >= MAX_QUEUED {
                 return Err(future);
             }
-            state.pending.push(Box::pin(future));
+            state.pending.push_back(Box::pin(future));
+            queue.0.submitted.notify_one();
             Ok(())
         }
         None => Err(future),
     }
+}
+
+/// Runs `role` and, beside it, the closes queued so far, one at a time, so
+/// that a long-lived role does not keep them until its end. A close still
+/// running when `role` ends goes back to the queue: the final drain resumes it,
+/// so none is cancelled. One task drains a queue at a time.
+/// cancel-safe: NO — a dropped call drops the close it is running.
+pub(crate) async fn drain_beside<T>(queue: &Queue, role: impl Future<Output = T>) -> T {
+    let mut role = std::pin::pin!(role);
+    let mut running: Option<CloseFuture> = None;
+    let output = loop {
+        if running.is_none() {
+            running = queue.lock().pending.pop_front();
+        }
+        tokio::select! {
+            biased;
+            output = &mut role => break output,
+            () = async { running.as_mut().expect("guarded").await }, if running.is_some() => {
+                running = None;
+            }
+            () = queue.0.submitted.notified(), if running.is_none() => {}
+        }
+    };
+    if let Some(close) = running {
+        queue.lock().pending.push_front(close);
+    }
+    output
 }
 
 /// The role's final teardown pass: quiesces every still-running wrapped

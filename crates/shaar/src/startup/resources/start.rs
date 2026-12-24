@@ -256,7 +256,7 @@ impl SharedResourcesStart {
                             .owner_commands
                             .as_ref()
                             .expect("owner command route")
-                            .clone(),
+                            .downgrade(),
                     });
                 }
                 Status::Failed(error) => return Err(error.clone()),

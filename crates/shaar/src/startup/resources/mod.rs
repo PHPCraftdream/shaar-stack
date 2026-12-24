@@ -250,11 +250,12 @@ pub(crate) struct SharedReadiness {
 #[derive(Clone)]
 pub(crate) struct SharedResources {
     shared: Arc<SharedState>,
+    /// Weak: a handle that the application keeps must not hold the owner's cleanup back.
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "Retained quiesced handoff command route")
     )]
-    owner_commands: mpsc::Sender<OwnerRequest>,
+    owner_commands: mpsc::WeakSender<OwnerRequest>,
 }
 
 impl fmt::Debug for SharedResources {
@@ -288,6 +289,10 @@ impl SharedResources {
     pub(crate) async fn transfer_native(&self) -> Result<Option<SignaledEndpoint>, StartupError> {
         let (reply, response) = tokio::sync::oneshot::channel();
         self.owner_commands
+            .upgrade()
+            .ok_or(StartupError::Close {
+                stage: "native-quiesce",
+            })?
             .send(OwnerRequest::QuiesceNative(reply))
             .await
             .map_err(|_| StartupError::Close {
