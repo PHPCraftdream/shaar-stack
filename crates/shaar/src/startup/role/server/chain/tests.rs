@@ -6,6 +6,9 @@
 //! seam the production walk uses, and the outer step reaches its fake through the
 //! test-only `AttemptBudget::contact` field.
 
+#[path = "recovery.rs"]
+mod recovery;
+
 use crate::network::signaling::ports::recv_past_reset;
 use std::{
     future::ready,
@@ -142,6 +145,7 @@ async fn recorder(tag: &'static str, log: Log) -> Recorder {
 
 struct Harness {
     state: watch::Sender<mapping::State>,
+    gateways: watch::Sender<Option<Gateway>>,
     stop: watch::Sender<bool>,
     task: JoinHandle<()>,
     handed: watch::Receiver<Option<watch::Receiver<ChainState>>>,
@@ -185,9 +189,9 @@ fn spawn_run(
     let task = tokio::spawn(run(
         state_rx, gateway_rx, handoff, stop_rx, trace_fn, budget,
     ));
-    drop(gateways);
     Harness {
         state,
+        gateways,
         stop,
         task,
         handed,

@@ -8,8 +8,8 @@ use std::{
 };
 
 use super::super::{
-    Gateway, Keeper, MapError, Protocol, State, Timing, map_any, map_upnp, measure_upnp, release,
-    renew,
+    DEFAULT_TIMING, Gateway, Keeper, MapError, Protocol, State, Timing, map_any, map_upnp,
+    measure_upnp, release, renew,
     tests::{fake as pcp_fake, pcp_answer},
 };
 use super::fake::{self, Script};
@@ -19,6 +19,7 @@ const INTERNAL: u16 = 48_896;
 const LIFETIME: Duration = Duration::from_secs(7200);
 const BUDGET: Duration = Duration::from_secs(2);
 const SHORT: Duration = Duration::from_millis(600);
+const WAIT: Duration = Duration::from_secs(10);
 
 fn gateway(pcp: &super::super::tests::Fake, upnp: &fake::Fake) -> Gateway {
     Gateway {
@@ -351,4 +352,99 @@ async fn a_closed_search_port_is_silent_only_at_the_deadline() {
     super::forget_search_endpoint(closed);
     assert_eq!(result, Err(MapError::Silent));
     assert!(started.elapsed() >= SHORT, "{:?}", started.elapsed());
+}
+
+/// The keeper's pace for the stop cases: only the first request is ever made.
+fn stop_timing() -> Timing {
+    Timing {
+        request_budget: BUDGET,
+        ..DEFAULT_TIMING
+    }
+}
+
+#[tokio::test]
+async fn a_stop_after_the_add_and_before_its_follow_up_deletes_the_mapping() {
+    for permanent in [false, true] {
+        let pcp = silent_pcp().await;
+        let upnp = fake::start(Script {
+            held_action: Some("GetExternalIPAddress"),
+            soap: Box::new(move |name, body| match name {
+                "AddPortMapping" if permanent && !body.contains("<NewLeaseDuration>0<") => {
+                    fake::fault(725)
+                }
+                _ => (Script::standard().soap)(name, body),
+            }),
+            ..Script::standard()
+        })
+        .await;
+        let keeper = Keeper::start(gateway(&pcp, &upnp), INTERNAL, stop_timing());
+        // The permanent lease takes a second add.
+        let posts = if permanent { 3 } else { 2 };
+        tokio::time::timeout(WAIT, upnp.wait_for_posts(posts))
+            .await
+            .expect("the follow-up query in time");
+        keeper.stop().await;
+        assert_eq!(
+            upnp.actions().last().map(String::as_str),
+            Some("DeletePortMapping"),
+            "permanent={permanent}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_stop_before_any_grant_sends_no_deletion() {
+    let pcp = silent_pcp().await;
+    let upnp = fake::start(Script {
+        held_action: Some("AddPortMapping"),
+        ..Script::standard()
+    })
+    .await;
+    let keeper = Keeper::start(gateway(&pcp, &upnp), INTERNAL, stop_timing());
+    tokio::time::timeout(WAIT, upnp.wait_for_posts(1))
+        .await
+        .expect("the add in time");
+    keeper.stop().await;
+    assert_eq!(upnp.actions(), ["AddPortMapping"]);
+}
+
+#[tokio::test]
+async fn a_stop_before_the_nat_pmp_external_address_deletes_the_grant() {
+    // Grants the map request and never tells the external address.
+    let router = pcp_fake(|_, request| {
+        if request[0] == 2 {
+            vec![vec![0, 129, 0, 1, 0, 0, 0, 0]]
+        } else if request[1] == 0 {
+            Vec::new()
+        } else {
+            let mut reply = vec![0_u8; 16];
+            reply[1] = 129;
+            reply[8..10].copy_from_slice(&request[4..6]);
+            reply[10..12].copy_from_slice(&request[4..6]);
+            reply[12..16].copy_from_slice(&3600_u32.to_be_bytes());
+            vec![reply]
+        }
+    })
+    .await;
+    let gateway = Gateway {
+        address: router.address,
+        upnp: router.address,
+        local: LOCAL,
+    };
+    let keeper = Keeper::start(gateway, INTERNAL, stop_timing());
+    tokio::time::timeout(WAIT, async {
+        while !router
+            .requests()
+            .iter()
+            .any(|request| request[..] == [0, 0])
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the external-address query in time");
+    keeper.stop().await;
+    assert!(router.requests().iter().any(|request| {
+        request.len() == 12 && request[..2] == [0, 1] && request[8..12] == [0; 4]
+    }));
 }

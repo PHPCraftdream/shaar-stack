@@ -658,5 +658,5 @@ mod tests {
         );
     }
 
-    include!("http_properties.rs");
+    include!("properties.rs");
 }
