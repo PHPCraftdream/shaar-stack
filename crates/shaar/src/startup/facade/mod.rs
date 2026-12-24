@@ -297,7 +297,7 @@ pub enum SdkError {
     Setup(&'static str),
     /// The Server or Client has already ended.
     Closed,
-    /// The role thread panicked after reporting `Ok(())` as its outcome.
+    /// The role panicked.
     RolePanicked,
 }
 
@@ -339,7 +339,7 @@ impl fmt::Display for SdkError {
             Self::Io(error) => write!(f, "local I/O: {}", error.kind()),
             Self::Setup(message) => f.write_str(message),
             Self::Closed => f.write_str("the Server or Client has ended"),
-            Self::RolePanicked => f.write_str("role thread panicked after reporting Ok(())"),
+            Self::RolePanicked => f.write_str("the role panicked"),
         }
     }
 }

@@ -214,3 +214,69 @@ async fn composed_server_born_with_the_gate_closed_refuses_the_first_client() {
     timeout(WAIT, transit.close()).await.unwrap().unwrap();
     drop(bootstrap);
 }
+
+/// A panic of the composed Server role (here its log sink, inside the accept loop) ends the
+/// Server although the application keeps every handle of it: `wait` returns, the handles
+/// answer closed and the same key starts again.
+#[tokio::test]
+async fn a_panicked_composed_server_ends_with_its_handles_kept() {
+    use crate::native_discovery::runtime::owner::RuntimeError;
+    use crate::startup::facade::{ControlError, ServingState};
+
+    let bootstrap = UdpSocket::bind(loopback()).await.unwrap();
+    let SocketAddr::V4(bootstrap_address) = bootstrap.local_addr().unwrap() else {
+        unreachable!("the bootstrap fixture is IPv4 loopback");
+    };
+    let (transit, transit_port) = local_transit_listener_seed(gate_seed(0x23)).await;
+    let client_identity = Identity::from_seed(gate_seed(0x22));
+    let builder = || {
+        Server::builder(Identity::from_seed(gate_seed(0x21)))
+            .allow(AllowList::new([PeerKey::of(&client_identity)]).unwrap())
+            .handler(|_peer, _stream: ServiceStream| async {})
+            .network(Network::Custom(NetworkSpec {
+                bootstrap: vec![bootstrap_address.to_string()],
+                ygg_peers: vec![format!("tcp://127.0.0.1:{transit_port}")],
+                relay: None,
+            }))
+            .fallback(Fallback::Signal)
+            .publish_address(PublishAddress::Off)
+    };
+    let panicking = builder().log_sink(|line: &str| {
+        assert_ne!(
+            line, "shaar-server: route path=native",
+            "the sink fails the role"
+        );
+    });
+    let mut server = panicking.build().unwrap().start().await.unwrap();
+    let control = server.control();
+    let resources = server.resources().expect("composed").clone();
+    let stack = server.attached_stack().expect("composed");
+
+    // The admission of this Client panics the role, so its start may fail either way.
+    let client = timeout(WAIT, gate_client(client_identity.clone(), &server))
+        .await
+        .expect("the client start resolves");
+    let outcome = timeout(WAIT, server.wait()).await.expect("wait returns");
+    assert!(
+        matches!(outcome, Err(SdkError::RolePanicked)),
+        "{outcome:?}"
+    );
+    assert_eq!(*control.status().borrow(), ServingState::Stopped);
+    assert!(matches!(control.pause().await, Err(ControlError::Closed)));
+    let looked = timeout(WAIT, resources.resolve(key(0x24).to_iroh()))
+        .await
+        .expect("the lookup answers");
+    assert!(matches!(looked, Err(RuntimeError::Closed)));
+    if let Ok(client) = client {
+        let _ = timeout(WAIT, client.shutdown()).await;
+    }
+
+    let second = builder().build().unwrap();
+    let second = timeout(WAIT, second.start())
+        .await
+        .expect("the second start resolves")
+        .expect("a second Server starts");
+    timeout(WAIT, second.shutdown()).await.unwrap().unwrap();
+    drop((server, stack));
+    timeout(WAIT, transit.close()).await.unwrap().unwrap();
+}

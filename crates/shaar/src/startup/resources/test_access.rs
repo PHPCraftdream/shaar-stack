@@ -113,12 +113,10 @@ impl TrialWorld {
 }
 
 /// The detached owner-command channel: no test of these seams sends a request, so the bounded
-/// receiver is dropped normally (nothing can block on a send).
+/// channel is gone at once (nothing can block on a send).
 #[cfg(test)]
-fn detached_owner_commands() -> mpsc::Sender<super::OwnerRequest> {
-    let (commands, commands_rx) = mpsc::channel(1);
-    drop(commands_rx);
-    commands
+fn detached_owner_commands() -> mpsc::WeakSender<super::OwnerRequest> {
+    mpsc::channel(1).0.downgrade()
 }
 
 impl SharedResources {
