@@ -1,5 +1,5 @@
 //! Test-only witness question oracle for the DNS-A3 production-path tests
-//! in `resolve_downgrade_tests.rs`. It owns the DNS wire question encoding
+//! in `downgrade_tests.rs`. It owns the DNS wire question encoding
 //! and the per-witness proof that only the agreed name was ever asked and
 //! that the system-fallback name never re-entered the resolver. Compiled
 //! only when its `cfg(test)` parent module is included.

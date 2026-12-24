@@ -182,7 +182,10 @@ RULES = (
     # `preflight/mod.rs` and `resolve.rs` sit on every role start and stay with the whole startup suite.
     ("crates/shaar/src/startup/preflight/secure/", ("sdk-bootstrap-dns",)),
     ("crates/shaar/src/startup/preflight/persist/", ("sdk-bootstrap-dns",)),
-    ("crates/shaar/src/startup/preflight/resolve_", ("sdk-bootstrap-dns",)),
+    ("crates/shaar/src/startup/preflight/resolve/tests.rs", ("sdk-bootstrap-dns",)),
+    ("crates/shaar/src/startup/preflight/resolve/downgrade_tests.rs", ("sdk-bootstrap-dns",)),
+    ("crates/shaar/src/startup/preflight/resolve/early_tests.rs", ("sdk-bootstrap-dns",)),
+    ("crates/shaar/src/startup/preflight/resolve/a3_", ("sdk-bootstrap-dns",)),
     ("crates/shaar/src/startup/facade/server/flex/", ("sdk-flex",)),
     ("crates/shaar/src/startup/role/server/dispatch/tests/", ("server-dispatch",)),
     (

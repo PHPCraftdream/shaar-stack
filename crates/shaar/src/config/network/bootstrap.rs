@@ -70,6 +70,17 @@ pub struct BootstrapDnsDowngrade {
     pub answered: bool,
 }
 
+/// What the composed start gave up or replaced, for the operator lines.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BootstrapStartNote {
+    /// A name was dropped while its encrypted lookup was still running.
+    EncryptedGivenUp,
+    /// A name was dropped while its system lookup was still running.
+    SystemGivenUp,
+    /// No name resolved: this many stored warm nodes start the DHT.
+    WarmNodes(usize),
+}
+
 /// Parses the `network.bootstrap_dns` spelling; the rejected text is never
 /// echoed.
 pub(crate) fn parse_bootstrap_dns(
