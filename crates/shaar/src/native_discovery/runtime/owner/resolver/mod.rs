@@ -16,7 +16,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch};
 
 use super::super::clock::{Clock, ClockSample};
 use crate::identity::address_key::AddressKey;
-use crate::native_discovery::codec::{DecodeError, decode_mutable_record, decode_relay_record};
+use crate::native_discovery::codec::{DecodeError, decode_relay_record, decode_replicas};
 use crate::native_discovery::policy::{
     ClockSample as PolicyClock, CompletedQuery, PolicyOwner, PreparedQuery, QuerySource,
     RecordError, RecordObservation,
@@ -168,15 +168,8 @@ impl ResolverState {
         if completion.items().len() > 32 {
             return Err(ResolveError::Policy(RecordError::BatchTooLarge));
         }
-        let records = completion
-            .items()
-            .iter()
-            .map(|item| {
-                decode_mutable_record(item, key, self.address_key.as_ref())
-                    .map(Into::into)
-                    .map_err(ResolveError::Decode)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let records = decode_replicas(completion.items(), key, self.address_key.as_ref())
+            .map_err(ResolveError::Decode)?;
         self.deliver(key, records, Some(completion), sample, deadline)
             .await
     }

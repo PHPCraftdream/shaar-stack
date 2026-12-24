@@ -13,7 +13,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 const SIGNED_AT_US: u64 = 1_700_000_000_000_000;
 const BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
 
-fn key(byte: u8) -> AddressKey {
+pub(super) fn key(byte: u8) -> AddressKey {
     AddressKey::from_bytes([byte; 32])
 }
 
@@ -41,7 +41,7 @@ fn record_with(user_data: String, extra: Vec<iroh_base::TransportAddr>, signed_a
 }
 
 /// A record sealed at `sealed_at` and signed at `signed_at`.
-fn sealed_record(secret: &AddressKey, sealed_at: u64, signed_at: u64) -> Vec<u8> {
+pub(super) fn sealed_record(secret: &AddressKey, sealed_at: u64, signed_at: u64) -> Vec<u8> {
     let sealed = seal_addresses(secret, &server(), sealed_at, &addresses()).expect("sealed");
     record_with(sealed, Vec::new(), signed_at)
 }
