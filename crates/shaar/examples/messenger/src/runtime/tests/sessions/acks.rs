@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering::SeqCst;
 use super::super::scripted::ScriptNet;
 use super::super::{App, TestJournal, within};
 use super::{
-    Side, add, address, boot, contact, friends, message, named, opens, pushed, send, shown,
+    Side, add, address, boot, contact, friends, message, named, open, opens, pushed, send, shown,
     started, view,
 };
 use crate::bridge::{
