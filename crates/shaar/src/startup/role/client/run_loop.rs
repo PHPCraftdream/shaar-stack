@@ -28,6 +28,43 @@ impl AcceptBackoff {
     }
 }
 
+/// [`AcceptBackoff`] for a loop that keeps serving other events during the pause:
+/// the pause is part of the next accept, not of the loop.
+#[derive(Default)]
+pub(in crate::startup) struct PacedAccept {
+    backoff: AcceptBackoff,
+    resume: Option<tokio::time::Instant>,
+}
+
+impl PacedAccept {
+    /// cancel-safe: YES if `accept` is; the end of the pause is kept.
+    pub(in crate::startup) async fn wait<T>(
+        &self,
+        accept: impl std::future::Future<Output = std::io::Result<T>>,
+    ) -> std::io::Result<T> {
+        if let Some(at) = self.resume {
+            tokio::time::sleep_until(at).await;
+        }
+        accept.await
+    }
+
+    /// The accepted value, or `None` after a failure, which starts the next pause.
+    pub(in crate::startup) fn settle<T>(&mut self, accepted: std::io::Result<T>) -> Option<T> {
+        match accepted {
+            Ok(value) => {
+                self.backoff.succeeded();
+                self.resume = None;
+                Some(value)
+            }
+            Err(_) => {
+                crate::network::observe::emit_str("shaar: local accept failed");
+                self.resume = Some(tokio::time::Instant::now() + self.backoff.failed());
+                None
+            }
+        }
+    }
+}
+
 /// One admitted ingress event: an accepted local TCP connection or one
 /// tracked SDK open request (`None` = the tracked receiver closed).
 enum Ingress {
@@ -229,6 +266,11 @@ pub(super) async fn run_parts(
                 &mut parts.openings,
             ),
                 if parts.lease.is_some() && parts.workers.len() < MAX_FORWARDS => {
+                // A new stream may shorten the wait for the next direct attempt.
+                if matches!(ingress, Ingress::Tcp(Ok(_)) | Ingress::Tracked(Some(_))) {
+                    let owner = parts.owner.as_mut().expect("live parts retain the path owner");
+                    owner.stream_opened();
+                }
                 match ingress {
                     Ingress::Tcp(accepted) => match accepted {
                         Ok((stream, _)) => {
@@ -331,8 +373,30 @@ mod refuse_openings_tests {
 
 #[cfg(test)]
 mod accept_backoff_tests {
-    use super::AcceptBackoff;
+    use super::{AcceptBackoff, PacedAccept};
+    use std::io::{Error, Result};
     use std::time::Duration;
+    use tokio::time::{Instant, timeout};
+
+    /// The pause delays the next accept only, outlives a dropped waiter and ends
+    /// with a success.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_accept_paces_the_next_one_across_dropped_waiters() {
+        let mut accepts = PacedAccept::default();
+        let failed: Result<()> = Err(Error::other("no descriptors"));
+        let started = Instant::now();
+        assert!(accepts.settle(failed).is_none());
+        let early = timeout(Duration::from_millis(5), accepts.wait(async { Ok(()) })).await;
+        assert!(early.is_err(), "the accept waits for the pause");
+        accepts.wait(async { Ok(()) }).await.unwrap();
+        let paused = started.elapsed();
+        assert!(paused >= Duration::from_millis(10), "{paused:?}");
+        assert!(paused < Duration::from_millis(15), "{paused:?}");
+        assert_eq!(accepts.settle(Ok(7)), Some(7));
+        let resumed = Instant::now();
+        accepts.wait(async { Ok(()) }).await.unwrap();
+        assert_eq!(resumed.elapsed(), Duration::ZERO);
+    }
 
     #[test]
     fn failed_accepts_back_off_to_a_cap_and_success_resets() {

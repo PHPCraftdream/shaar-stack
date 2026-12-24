@@ -96,7 +96,7 @@ struct ConnectionSet {""")
                                         .get_mut(&handle)
                                         .unwrap()
                                         .send_datagram(event, &mut memory);""")
-    owned = Path(__file__).with_name("ingress_budget.rs").read_bytes()
+    owned = Path(__file__).with_name("limits").joinpath("ingress_budget.rs").read_bytes()
     # All anchors and the owned module are ready before modifying downloaded source.
     for path, value in ((library, lib), (endpoint, text), (connection, conn)):
         path.write_text(value, encoding="utf-8", newline="\n")

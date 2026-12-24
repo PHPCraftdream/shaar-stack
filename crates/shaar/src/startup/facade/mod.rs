@@ -45,7 +45,7 @@ pub use crate::network::observe::LogSink;
 #[cfg(test)]
 pub(crate) use budget::budget_test_hooks;
 pub use budget::{BudgetError, ProgramBudget, ProgramTotals, ServerActivation, ServerBudget};
-pub(crate) use budget::{TaskHandle, WorkLane, WorkRole, WorkRoute};
+pub(crate) use budget::{TaskHandle, WorkLane, WorkRole, WorkRoute, program_hard_gate};
 pub(crate) use budget::{attach_builder_budget, attach_config_budget, attach_sdk_config_budget};
 #[cfg(test)]
 pub(crate) use client::tracked_open;
@@ -297,7 +297,7 @@ pub enum SdkError {
     Setup(&'static str),
     /// The Server or Client has already ended.
     Closed,
-    /// The role thread panicked after reporting `Ok(())` as its outcome.
+    /// The role panicked.
     RolePanicked,
 }
 
@@ -339,7 +339,7 @@ impl fmt::Display for SdkError {
             Self::Io(error) => write!(f, "local I/O: {}", error.kind()),
             Self::Setup(message) => f.write_str(message),
             Self::Closed => f.write_str("the Server or Client has ended"),
-            Self::RolePanicked => f.write_str("role thread panicked after reporting Ok(())"),
+            Self::RolePanicked => f.write_str("the role panicked"),
         }
     }
 }

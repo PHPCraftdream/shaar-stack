@@ -18,8 +18,10 @@ use crate::identity::{Identity, IdentityError, store};
 pub const PASSWORD_ENV: &str = "SHAAR_KEY_PASSWORD";
 /// The environment variable that holds the NEW password of `key password`.
 pub const NEW_PASSWORD_ENV: &str = "SHAAR_NEW_KEY_PASSWORD";
-/// The most bytes read for a password from a file or the standard input.
+/// The most bytes of a password from a file or the standard input, its line end not counted.
 const MAX_PASSWORD: u64 = 1024;
+/// The most bytes read for one: the password, CR LF, and one more that shows the excess.
+const MAX_PASSWORD_READ: u64 = MAX_PASSWORD + 3;
 
 /// The explicit sources: what the command line gave.
 #[derive(Clone, Default)]
@@ -97,7 +99,7 @@ fn resolve_asked(
     sources: &PasswordSources,
     env_name: &str,
     env: &dyn Fn(&str) -> Option<String>,
-    stdin: &mut dyn FnMut() -> Option<Zeroizing<String>>,
+    stdin: &mut dyn FnMut() -> StdinAnswer,
     repeat: Option<&str>,
     ask: &mut dyn FnMut(Option<&str>) -> Option<Zeroizing<String>>,
 ) -> Result<Zeroizing<String>, IdentityError> {
@@ -178,7 +180,7 @@ fn resolve(
     sources: &PasswordSources,
     env_name: &str,
     env: &dyn Fn(&str) -> Option<String>,
-    stdin: &mut dyn FnMut() -> Option<Zeroizing<String>>,
+    stdin: &mut dyn FnMut() -> StdinAnswer,
     terminal: &mut dyn FnMut() -> Option<Zeroizing<String>>,
 ) -> Result<Zeroizing<String>, IdentityError> {
     if let Some(parameter) = sources.parameter.as_ref().filter(|text| !text.is_empty()) {
@@ -196,7 +198,7 @@ fn resolve(
             return Ok(text);
         }
     }
-    if let Some(text) = stdin().filter(|text| !text.is_empty()) {
+    if let Some(text) = stdin()?.filter(|text| !text.is_empty()) {
         return Ok(text);
     }
     terminal()
@@ -208,14 +210,31 @@ fn resolve(
 fn read_password_file(path: &Path) -> Result<Zeroizing<String>, IdentityError> {
     let file = File::open(path).map_err(IdentityError::from)?;
     store::check_private_file(&file)?;
-    let mut text = Zeroizing::new(String::new());
-    file.take(MAX_PASSWORD + 1)
-        .read_to_string(&mut text)
+    let mut bytes = password_buffer();
+    file.take(MAX_PASSWORD_READ)
+        .read_to_end(&mut bytes)
         .map_err(|_| IdentityError::InvalidFormat)?;
-    if text.len() as u64 > MAX_PASSWORD {
+    check_length(&bytes)?;
+    let text = std::str::from_utf8(&bytes).map_err(|_| IdentityError::InvalidFormat)?;
+    Ok(trim_line_end(Zeroizing::new(text.to_owned())))
+}
+
+/// Sized up front, so that reading leaves no unwiped copy behind a reallocation.
+fn password_buffer() -> Zeroizing<Vec<u8>> {
+    Zeroizing::new(Vec::with_capacity(MAX_PASSWORD_READ as usize))
+}
+
+/// Refuses a password that is too long, read with at most [`MAX_PASSWORD_READ`] bytes. Checked
+/// on bytes: a cut input may end inside a character.
+fn check_length(bytes: &[u8]) -> Result<(), IdentityError> {
+    let end = bytes
+        .iter()
+        .rposition(|byte| !matches!(byte, b'\n' | b'\r'))
+        .map_or(0, |last| last + 1);
+    if end as u64 > MAX_PASSWORD || bytes.len() as u64 >= MAX_PASSWORD_READ {
         return Err(IdentityError::InvalidFormat);
     }
-    Ok(trim_line_end(text))
+    Ok(())
 }
 
 fn trim_line_end(mut text: Zeroizing<String>) -> Zeroizing<String> {
@@ -225,15 +244,32 @@ fn trim_line_end(mut text: Zeroizing<String>) -> Zeroizing<String> {
     text
 }
 
+/// What the standard input gave: a line, nothing usable, or a refusal of what it holds.
+type StdinAnswer = Result<Option<Zeroizing<String>>, IdentityError>;
+
 /// One line of the standard input, only when it is not a terminal.
-fn stdin_line() -> Option<Zeroizing<String>> {
+fn stdin_line() -> StdinAnswer {
     let stdin = std::io::stdin();
     if stdin.is_terminal() {
-        return None;
+        return Ok(None);
     }
-    let mut line = Zeroizing::new(String::new());
-    stdin.lock().take(MAX_PASSWORD).read_line(&mut line).ok()?;
-    Some(trim_line_end(line))
+    read_password_line(stdin.lock())
+}
+
+/// The first line of `input`; unreadable or non-UTF-8 input is no answer, a long one is refused.
+fn read_password_line(input: impl BufRead) -> StdinAnswer {
+    let mut bytes = password_buffer();
+    if input
+        .take(MAX_PASSWORD_READ)
+        .read_until(b'\n', &mut bytes)
+        .is_err()
+    {
+        return Ok(None);
+    }
+    check_length(&bytes)?;
+    Ok(std::str::from_utf8(&bytes)
+        .ok()
+        .map(|line| trim_line_end(Zeroizing::new(line.to_owned()))))
 }
 
 /// The password typed on the terminal, which does not echo it; `None` without a terminal.
@@ -277,7 +313,7 @@ mod tests {
             },
             &mut || {
                 asked.borrow_mut().push("stdin");
-                stdin.map(text)
+                Ok(stdin.map(text))
             },
             &mut || {
                 asked.borrow_mut().push("terminal");
@@ -356,6 +392,15 @@ mod tests {
             matches!(password, Err(IdentityError::Io(_))),
             "a named file that is missing is an error"
         );
+        let limit = MAX_PASSWORD as usize;
+        for end in ["", "\n", "\r\n"] {
+            std::fs::write(&path, format!("{}{end}", "a".repeat(limit))).unwrap();
+            let (password, _) = run(&with_file, None, None, None);
+            assert_eq!(password.unwrap(), "a".repeat(limit), "{end:?}");
+            std::fs::write(&path, format!("{}{end}", "a".repeat(limit + 1))).unwrap();
+            let (password, _) = run(&with_file, None, None, None);
+            assert!(matches!(password, Err(IdentityError::InvalidFormat)));
+        }
         std::fs::write(&path, vec![b'a'; 2000]).unwrap();
         let (password, _) = run(&with_file, None, None, None);
         assert!(matches!(password, Err(IdentityError::InvalidFormat)));
@@ -371,7 +416,7 @@ mod tests {
                 &sources(None),
                 PASSWORD_ENV,
                 &|_| None,
-                &mut || None,
+                &mut || Ok(None),
                 repeat,
                 &mut |_| {
                     asked += 1;
@@ -397,6 +442,49 @@ mod tests {
     fn the_debug_form_does_not_show_the_parameter() {
         let shown = format!("{:?}", sources(Some("hunter2")));
         assert!(!shown.contains("hunter2"), "{shown}");
+    }
+
+    #[test]
+    fn a_standard_input_line_at_the_limit_works_and_a_longer_one_is_refused() {
+        let limit = MAX_PASSWORD as usize;
+        for end in ["", "\n", "\r\n"] {
+            let exact = format!("{}{end}", "a".repeat(limit));
+            let line = read_password_line(exact.as_bytes()).unwrap().unwrap();
+            assert_eq!(*line, "a".repeat(limit), "{end:?}");
+            for longer in [limit + 1, limit + 2, limit + 100] {
+                let input = format!("{}{end}", "a".repeat(longer));
+                assert!(
+                    matches!(
+                        read_password_line(input.as_bytes()),
+                        Err(IdentityError::InvalidFormat)
+                    ),
+                    "{longer} {end:?}"
+                );
+            }
+        }
+        // A cut inside a two-byte character is still "too long", not "no answer".
+        let split = format!("a{}", "\u{e9}".repeat(limit));
+        assert!(matches!(
+            read_password_line(split.as_bytes()),
+            Err(IdentityError::InvalidFormat)
+        ));
+        // Line ends that fill the read do not hide what follows them.
+        let hidden = format!("{}\r\rmore", "a".repeat(limit));
+        assert!(read_password_line(hidden.as_bytes()).is_err());
+        let first = read_password_line(&b"pw\nrest"[..]).unwrap().unwrap();
+        assert_eq!(*first, "pw");
+    }
+
+    #[test]
+    fn a_too_long_standard_input_stops_before_the_terminal() {
+        let result = resolve(
+            &sources(None),
+            PASSWORD_ENV,
+            &|_| None,
+            &mut || Err(IdentityError::InvalidFormat),
+            &mut || panic!("the terminal must not be asked"),
+        );
+        assert!(matches!(result, Err(IdentityError::InvalidFormat)));
     }
 
     #[test]

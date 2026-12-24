@@ -239,14 +239,15 @@ async fn a_panicking_role_still_drains_its_cleanup_queue_before_the_joined_ack_c
         Ok(JoinResult::Panicked),
         "the join follows the drained close and reports the panic"
     );
+    // The receipt was taken above, so its result is handed back to the wait.
+    running.join_taken = Some(JoinResult::Panicked);
     let outcome = tokio::time::timeout(WAIT, running.wait())
         .await
         .expect("the joined wait resolves once the gate opens");
-    // The contained panic surfaces as an error outcome (`Closed` here: the
-    // `RolePanicked` mapping needs a successful outcome); the point is that
-    // the joined wait resolved only after the drain ran the queued close.
+    // The point is that the joined wait resolved only after the drain ran
+    // the queued close.
     assert!(
-        outcome.is_err(),
+        matches!(outcome, Err(SdkError::RolePanicked)),
         "the panicked role reports an error: {outcome:?}"
     );
     assert_eq!(
@@ -255,6 +256,30 @@ async fn a_panicking_role_still_drains_its_cleanup_queue_before_the_joined_ack_c
         "the queued close was drained before the joined acknowledgement"
     );
     assert!(running.stopping());
+}
+
+#[tokio::test]
+async fn a_queued_close_completes_while_its_role_is_live() {
+    let (closed_tx, closed) = oneshot::channel::<()>();
+    let mut running = spawn(
+        "cleanup-live",
+        None,
+        move |stop: Stop, mut ready: Ready<()>| async move {
+            ready.announce(Ok(()));
+            let queued = async move {
+                let _ = closed_tx.send(());
+            };
+            assert!(crate::network::cleanup::submit(queued).is_ok());
+            stop.wait().await;
+            Ok(())
+        },
+    )
+    .await
+    .expect("the role starts");
+    let closed = timeout(WAIT, closed).await;
+    closed.expect("no stop is needed").expect("the close ran");
+    assert!(!running.stopping());
+    timeout(WAIT, running.shutdown()).await.unwrap().unwrap();
 }
 
 fn sink_into(lines: &Arc<Mutex<Vec<String>>>) -> SinkHandle {

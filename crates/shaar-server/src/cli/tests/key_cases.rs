@@ -145,9 +145,8 @@ async fn a_key_moves_between_two_data_directories_and_is_never_overwritten() {
 
 #[test]
 fn encryption_commands_parse_with_their_costs_and_passwords() {
-    let given = |password: Option<&str>, file: Option<&str>| key::PasswordArgs {
-        password: password.map(str::to_owned),
-        file: file.map(Into::into),
+    let given = |password: Option<&str>, file: Option<&str>| {
+        key::PasswordArgs::new(password.map(str::to_owned), file.map(Into::into))
     };
     assert_eq!(
         parsed(&[

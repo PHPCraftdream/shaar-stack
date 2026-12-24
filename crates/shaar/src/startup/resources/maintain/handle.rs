@@ -1,5 +1,8 @@
 //! Maintenance handle: construction, status and resolve queries, and joined stop.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use iroh::{EndpointAddr, Watcher};
 use iroh_base::EndpointId;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -9,18 +12,56 @@ use crate::native_discovery::runtime::owner::{ResolvedAddresses, RuntimeError, R
 use crate::native_discovery::runtime::publisher::PublicationStatus;
 use crate::network::observe::SinkContext;
 
-use super::{
-    COMMANDS, Maintenance, MaintenanceCommand, MaintenanceExit, MaintenanceJoin,
-    MaintenanceJoinFailure, maintain,
-};
+use super::replacement::Restart;
+use super::{COMMANDS, Event, Maintenance, MaintenanceCommand, maintain};
+
+pub(crate) struct MaintenanceExit {
+    pub(crate) owner: RuntimeOwner,
+    pub(crate) faulted: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MaintenanceJoinFailure {
+    Cancelled,
+    Panicked,
+}
+
+pub(crate) enum MaintenanceJoin {
+    /// Boxed: the exit payload carries the whole retained RuntimeOwner, and
+    /// a join is a one-shot lifecycle event — one bounded allocation instead
+    /// of moving a ~300-byte enum through every close-path observation.
+    Exit(Box<MaintenanceExit>),
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "Detailed join failure is retained for lifecycle contract tests"
+        )
+    )]
+    Failed(MaintenanceJoinFailure),
+}
 
 impl Maintenance {
+    /// A maintenance that keeps its first owner, also after a clock fault.
+    #[cfg(test)]
     pub(crate) fn spawn(
         owner: RuntimeOwner,
         watcher: impl Watcher<Value = EndpointAddr> + Send + 'static,
         publish: PublishAddress,
         withheld: bool,
     ) -> Self {
+        Self::spawn_replacing(owner, watcher, publish, withheld, None)
+    }
+
+    /// With `restart`, an owner that faulted on the clock is replaced after a pause.
+    pub(crate) fn spawn_replacing(
+        owner: RuntimeOwner,
+        watcher: impl Watcher<Value = EndpointAddr> + Send + 'static,
+        publish: PublishAddress,
+        withheld: bool,
+        restart: Option<Restart>,
+    ) -> Self {
+        let (renewed_tx, renewed) = watch::channel(None);
         let (commands, rx) = mpsc::channel(COMMANDS);
         let (stop, stopped) = oneshot::channel();
         let (watcher_stopped_tx, watcher_stopped) = oneshot::channel();
@@ -45,7 +86,8 @@ impl Maintenance {
                     stopped,
                     (install, chain_install),
                     votes,
-                    withheld
+                    withheld,
+                    (restart, renewed_tx)
                 ));
                 std::future::poll_fn(|cx| {
                     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -71,6 +113,7 @@ impl Maintenance {
             commands,
             votes,
             hint,
+            renewed,
             stop: Some(stop),
             task: Some(task),
             watcher_stopped: Some(watcher_stopped),
@@ -216,6 +259,32 @@ pub(crate) enum PublicationControlError {
 #[derive(Clone)]
 pub(crate) struct PublicationControl {
     commands: mpsc::Sender<MaintenanceCommand>,
+    withheld: Option<Withheld>,
+}
+
+/// Whether the newest request of the caller is a pause. The caller writes it
+/// before it sends a command; the maintenance task reads it on receipt.
+pub(super) type Withheld = Arc<AtomicBool>;
+
+/// The loop's event for a received command. A pause or resume whose opposite was
+/// asked for since is answered here and changes nothing, so the record follows
+/// the newest request whatever order the two commands arrived in.
+pub(super) fn received(command: Option<MaintenanceCommand>) -> Event {
+    match command {
+        Some(MaintenanceCommand::Pause(reply, Some(withheld)))
+            if !withheld.load(Ordering::SeqCst) =>
+        {
+            let _ = reply.send(Ok(()));
+            Event::Overtaken
+        }
+        Some(MaintenanceCommand::Resume(reply, Some(withheld)))
+            if withheld.load(Ordering::SeqCst) =>
+        {
+            let _ = reply.send(Err(PublicationControlError::Superseded));
+            Event::Overtaken
+        }
+        command => Event::Command(command),
+    }
 }
 
 /// Resolves once a caller of one of `waiters` gave up.
@@ -235,7 +304,16 @@ pub(super) async fn abandoned<T>(waiters: &mut [oneshot::Sender<T>]) {
 
 impl PublicationControl {
     pub(crate) fn from_commands(commands: mpsc::Sender<MaintenanceCommand>) -> Self {
-        Self { commands }
+        Self {
+            commands,
+            withheld: None,
+        }
+    }
+
+    /// Makes later commands give way to the newest request recorded in `withheld`.
+    pub(crate) fn following(mut self, withheld: Arc<AtomicBool>) -> Self {
+        self.withheld = Some(withheld);
+        self
     }
 
     /// Pauses publication: the maintenance task marks itself withheld and
@@ -258,11 +336,14 @@ impl PublicationControl {
 
     async fn request(
         &self,
-        build: impl FnOnce(oneshot::Sender<Result<(), PublicationControlError>>) -> MaintenanceCommand,
+        build: impl FnOnce(
+            oneshot::Sender<Result<(), PublicationControlError>>,
+            Option<Withheld>,
+        ) -> MaintenanceCommand,
     ) -> Result<(), PublicationControlError> {
         let (reply, response) = oneshot::channel();
         self.commands
-            .send(build(reply))
+            .send(build(reply, self.withheld.clone()))
             .await
             .map_err(|_| PublicationControlError::Closed)?;
         response

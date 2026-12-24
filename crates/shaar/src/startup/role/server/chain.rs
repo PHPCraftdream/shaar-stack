@@ -6,13 +6,14 @@
 //! outer step the chain keeper is started and its state watch is handed to the
 //! publication maintenance through the shared-resources path next to the router-mapping
 //! handoff. One attempt is made per granted episode of the single-gateway keeper; every
-//! outcome is emitted as one address-free line. The task ends when the stop watch is set
-//! or its sender is dropped, releasing the chain outer-first, so the joined close stops
-//! the chain keeper BEFORE the single-gateway keeper and no outer grant outlives its
-//! inner one.
+//! outcome is emitted as one address-free line. A chain that its keeper gave up, or that was
+//! built behind a home router or local address that has changed since, is withdrawn and
+//! stopped, and the next granted episode may build a new one. The task ends when the stop watch
+//! is set or its sender is dropped, releasing the chain outer-first, so the joined close stops
+//! the chain keeper BEFORE the single-gateway keeper and no outer grant outlives its inner one.
 
 #[cfg(test)]
-#[path = "chain_tests.rs"]
+#[path = "chain/tests.rs"]
 mod chain_tests;
 
 use std::net::{IpAddr, SocketAddrV4};
@@ -34,7 +35,20 @@ use crate::startup::resources::SharedResources;
 /// Why the orchestrator woke.
 enum Wake {
     Stop,
+    Lost,
+    Gateway,
     Mapping,
+}
+
+/// Resolves when the held chain is given up or its keeper is gone; never without one.
+/// cancel-safe: yes.
+async fn lost(watched: Option<&mut watch::Receiver<ChainState>>) {
+    match watched {
+        Some(state) => {
+            let _ = state.wait_for(|now| *now == ChainState::Lost).await;
+        }
+        None => std::future::pending().await,
+    }
 }
 
 /// The gate's number of the next walk. The gate refuses a number it has seen and every
@@ -111,7 +125,7 @@ impl Drop for ChainOrchestrator {
 /// seam of the outer step ([`AttemptBudget::contact`]); production is `bounded()`.
 async fn run<F, Fut>(
     mut state: watch::Receiver<mapping::State>,
-    gateways: watch::Receiver<Option<Gateway>>,
+    mut gateways: watch::Receiver<Option<Gateway>>,
     handoff: impl Fn(Option<watch::Receiver<ChainState>>) -> bool + Send,
     mut stopped: watch::Receiver<bool>,
     trace: F,
@@ -122,6 +136,8 @@ async fn run<F, Fut>(
     Fut: std::future::Future<Output = Result<ChainTrace, GateRefusal>> + Send,
 {
     let mut chain: Option<ChainKeeper> = None;
+    // The state watch of the held chain.
+    let mut held: Option<watch::Receiver<ChainState>> = None;
     let mut episode: Option<Mapping> = None;
     let mut armed = false;
     let mut generation: u64 = 0;
@@ -131,19 +147,20 @@ async fn run<F, Fut>(
         armed = true;
         episode = Some(mapped);
     }
+    // The home router and local address behind the current episode, read after its state.
+    let mut through = *gateways.borrow();
+    let mut watching = true;
     loop {
         // One attempt per granted episode, never while a chain keeper is held: the
         // conditions are a private or shared IPv4 grant and a known first gateway;
         // the walk starts as soon as the grant exists, one walk per granted episode,
-        // toward the generation's root-server destination. Read before the chain: a
-        // watch guard must never live across an await.
-        let known_gateway = *gateways.borrow();
+        // toward the generation's root-server destination.
         if chain.is_none()
             && armed
             && let Some(grant) = episode.clone()
             && let Some(IpAddr::V4(granted)) = grant.external_ip
             && matches!(classify(granted), HopClass::Private | HopClass::Shared)
-            && let Some(first) = known_gateway
+            && let Some(first) = through
         {
             armed = false;
             let walked = tokio::select! {
@@ -184,11 +201,17 @@ async fn run<F, Fut>(
                     fresh_nonce(),
                 ) => outcome,
             };
+            // A watch guard must never live across an await.
+            let current = *gateways.borrow();
             match outcome {
                 ChainOutcome::Mapped { grants, .. } => {
                     let keeper = ChainKeeper::start(first, grants, DEFAULT_TIMING);
-                    if handoff(Some(keeper.watch())) {
+                    if let Some(moved) = current.filter(|current| *current != first) {
+                        emit("shaar: chain outcome=unavailable reason=network-changed".to_owned());
+                        keeper.abandon(moved.address).await;
+                    } else if handoff(Some(keeper.watch())) {
                         emit("shaar: chain outcome=mapped".to_owned());
+                        held = Some(keeper.watch());
                         chain = Some(keeper);
                     } else {
                         emit(
@@ -202,22 +225,56 @@ async fn run<F, Fut>(
         let wake = tokio::select! {
             biased;
             _ = stopped.changed() => Wake::Stop,
+            () = lost(held.as_mut()) => Wake::Lost,
+            changed = gateways.changed(), if watching => {
+                watching = changed.is_ok();
+                Wake::Gateway
+            }
             changed = state.changed() => if changed.is_err() { Wake::Stop } else { Wake::Mapping },
         };
         match wake {
             Wake::Stop => break,
-            // One granted episode spans the consecutive Mapped events of one grant; a
-            // Pending or Unavailable state ends the episode and rearms the attempt.
-            Wake::Mapping => match state.borrow_and_update().clone() {
-                mapping::State::Mapped(mapped) => {
-                    if episode.is_none() {
-                        generation += 1;
-                        armed = true;
-                    }
-                    episode = Some(mapped);
+            // The attempt waits for the next episode. The join comes first: the lost state is
+            // already unpublished.
+            Wake::Lost => {
+                armed = false;
+                held = None;
+                if let Some(keeper) = chain.take() {
+                    keeper.stop().await;
+                    handoff(None);
                 }
-                mapping::State::Pending | mapping::State::Unavailable(_) => episode = None,
-            },
+            }
+            Wake::Gateway | Wake::Mapping => {
+                let next = matches!(wake, Wake::Mapping).then(|| state.borrow_and_update().clone());
+                // Read after the state: the keeper names a new router before it publishes.
+                let current = *gateways.borrow();
+                if let Some(current) = current
+                    && through.replace(current).is_some_and(|old| old != current)
+                {
+                    episode = None;
+                    armed = false;
+                    held = None;
+                    if let Some(keeper) = chain.take() {
+                        handoff(None);
+                        keeper.abandon(current.address).await;
+                    }
+                }
+                // One granted episode spans the consecutive Mapped events of one grant; a
+                // Pending or Unavailable state ends the episode and rearms the attempt.
+                match next {
+                    Some(mapping::State::Mapped(mapped)) => {
+                        if episode.is_none() {
+                            generation += 1;
+                            armed = true;
+                        }
+                        episode = Some(mapped);
+                    }
+                    Some(mapping::State::Pending | mapping::State::Unavailable(_)) => {
+                        episode = None;
+                    }
+                    None => {}
+                }
+            }
         }
     }
     if let Some(chain) = chain.take() {

@@ -1,17 +1,24 @@
 # Sha'ar Stack v1 Security Verification Plan
 
-Status: foundation/configuration CI and identity functional checks pass;
-[the SDK evidence](sdk-foundation.md) lists exact results and open cases.
-**No complete security control below is marked passed by that functional run.**
-Each control remains a commitment with its own observable acceptance outcome. Invariant references are I1…I10 from
-`docs/architecture/threat-model.md`. The oracle is always external observation (a log with
-a failure code, a connection counter, inspection of the network path, resource metrics);
-"tests that test their own constant" and mock-success oracles are forbidden.
+Status (2026-12-24, source `49712b02`): each control below has its own **Status** line.
+**Shown** means that a named test or CI step checks the stated oracle. **Partly shown** means
+that some of the steps or oracle are checked, and the line says what is missing. **Not
+shown** means that no such test or step was found. The reference full run is CI 51462656064
+(Linux and Windows) on the tree of `49712b02`. Statuses were assigned by reading test names
+and sources, not by reading every test body or the run's logs. This is not a claim of
+complete acceptance.
 
-Revised: 2026-10-22 — the Yggdrasil transport is reconciled to the native Rust
-backend (crate `yggdrasil` 0.3.1, pinned commit c9a54f1587bb133a06072596484c972a336db0d2);
-Go/cgo is removed; the SEC-FFI section now covers the native adapter boundary.
-P03/SEC-PATH remains a blocking gate and is not passed.
+Invariant references are I1…I10 from `docs/architecture/threat-model.md`. The oracle is
+always external observation (a log with a failure code, a connection counter, inspection of
+the network path, resource metrics); "tests that test their own constant" and mock-success
+oracles are forbidden. Test paths are relative to `crates/shaar/` unless stated.
+
+The Yggdrasil transport is a native Rust backend (pinned commit
+c9a54f1587bb133a06072596484c972a336db0d2); Go/cgo is removed. The SEC-FFI section covers
+the native adapter boundary.
+
+A libp2p relay carries no application data today. The decision of 2026-11-26 allows it as a
+backup path only. Such an adapter may ship only with its own oracle, next to SEC-PATH.
 
 Stages: **CI-unit**, **CI-integration**, **P03** (blocking custom transport experiment),
 **NAT rig**, **manual rig**.
@@ -24,17 +31,22 @@ Stages: **CI-unit**, **CI-integration**, **P03** (blocking custom transport expe
 - Expected: a *known-key* verification error **before any application data is sent**.
 - Oracle: a known-key failure code and zero STREAM on the decoded-frames oracle of the
   SEC-PATH section until failure. An encrypted capture is insufficient. Stage: CI-integration.
+- **Status:** partly shown. A wrong pin is rejected with zero target connections (real processes, `tests/identity/process_smoke/rejection.rs`); `identity_mismatch_and_outbound_allowlist_are_rejected`. Missing: the decoded-frames check that no STREAM was sent before the failure.
 
 **SEC-AUTH-02 — unauthorized client** (I1)
 - Steps: an unknown key connects to the server.
-- Expected: authentication failure; the target receives zero TCP connections.
-- Oracle: connection counter on the test target == 0; log with an allowlist failure code.
+- Expected: authentication failure; the target receives zero TCP connections and the
+  in-process handler of an embedded Server is not called.
+- Oracle: connection counter on the test target == 0 and handler call counter == 0; log
+  with an allowlist failure code.
   Stage: CI-integration.
+- **Status:** shown. `a_key_outside_the_allowlist_reaches_neither_the_handler_nor_the_target`, `a_denied_outbound_never_reaches_the_destination_handler`. The log code is not asserted by these two.
 
 **SEC-AUTH-03 — authorized client** (I1, positive control)
 - Steps: a key from the allowlist connects and transmits data.
 - Expected: exactly one TCP connection to the target after key verification; data delivered.
 - Oracle: target counter, echoed data. Stage: CI-integration.
+- **Status:** shown. `two_allowlisted_pairs_exchange_exactly_and_stop_independently`, `a_handler_answers_an_admitted_client_with_the_authenticated_key`.
 
 ## DHT and untrusted frames
 
@@ -42,6 +54,7 @@ Stages: **CI-unit**, **CI-integration**, **P03** (blocking custom transport expe
 - Steps: a record in the test DHT with a broken signature.
 - Expected: the record is discarded; no panic; no connection is opened to the record's address.
 - Oracle: rejection counter; absence of outbound connections. Stage: CI-unit.
+- **Status:** shown. CI mainline step, `verifier_rejects_mutated_key_signature_timestamp_dns_and_truncation`.
 
 **SEC-DHT-02 — size limits and malformed frames; stream fragmentation** (I6, I8)
 - Positive: (a) a frame/datagram of exactly the maximum permitted length of the
@@ -61,16 +74,19 @@ Stages: **CI-unit**, **CI-integration**, **P03** (blocking custom transport expe
   and a maximum-length frame are delivered whole, byte-for-byte.
 - Oracle: memory peak metric; failure log; byte-for-byte match of delivered data at the
   boundary and of the fragmented frame. Stage: CI-unit.
+- **Status:** partly shown. Record bounds and encodings (`src/native_discovery/tests/codec/`), Yggdrasil codec length and MTU bounds (`crates/shaar-ygg/`). Missing: an oversize inbound datagram that leaves the endpoint open; a memory peak metric.
 
 **SEC-DHT-03 — replay of a stale record** (I6)
 - Steps: replay of a valid but stale signed record (old timestamp/seq).
 - Expected: rejected as not fresh; a fresh record of the same key is accepted.
 - Oracle: accepted/rejected counters. Stage: CI-unit.
+- **Status:** partly shown. `stale_replicas_next_to_a_fresh_record_are_dropped_and_the_fresh_one_wins`, `a_batch_of_only_stale_replicas_is_too_old_and_keeps_the_winner`, `replayed_records_never_renew_a_cached_entry`. Missing: an old replica that does not decode next to a fresh one; behaviour after a step of the system clock.
 
 **SEC-DHT-04 — DHT failure** (I7)
 - Steps: the DHT is unavailable/returns garbage at startup and during operation.
 - Expected: degradation (no address), not a panic; bounded retry with backoff.
 - Oracle: a finite number of attempts in the log; process alive. Stage: CI-integration.
+- **Status:** partly shown. Bounded retries and deadlines of the resolver and publisher are tested, and `a_relay_that_never_answers_ends_by_the_bound`. Missing: one integration case with an unavailable or garbage DHT at startup and during operation.
 
 ## Configuration and secrets
 
@@ -79,6 +95,7 @@ Stages: **CI-unit**, **CI-integration**, **P03** (blocking custom transport expe
   listen, missing allowlist).
 - Expected: failure **before network startup** (not a single socket), the message names the field.
 - Oracle: exit code/log before ports are opened (netstat/socket counter). Stage: CI-unit.
+- **Status:** partly shown. `tests/config.rs` rejects unknown fields and non-loopback values and names the field. Missing: the socket counter.
 
 **SEC-CFG-04 — valid ktav config: successful run up to end-to-end echo** (I2, positive
 control)
@@ -92,6 +109,7 @@ control)
   insufficient.
 - Oracle: exact payload bytes on the target and on the client (echo); a real TCP connection
   on the listener. Stage: CI-integration.
+- **Status:** shown on owned fixtures: the composed real-process cases (`tests/identity/process_smoke/composed/`, run by the process-feedback step).
 
 **SEC-CFG-02 — secrets not in logs** (I4)
 - Steps: negative runs (SEC-CFG-01, SEC-AUTH-01, SEC-FFI-04) with Debug logging at
@@ -99,6 +117,7 @@ control)
 - Expected: no seed, no private keys, no hex/base64 fragments of secrets.
 - Oracle: grep of CI artifacts for known byte/hex representations of the secret.
   Stage: CI-unit + artifact control.
+- **Status:** partly shown. Redaction tests (`redaction_sentinels_in_malformed_and_unknown_input`, `src/config/**`) and `scan_identity_output.py` over test logs. Missing: a run of all negative cases at maximum Debug logging with a search for every secret kind.
 
 **SEC-KEY-01 — atomicity of create_new; loading existing** (I3)
 - Steps: (a) create_new when the file exists; (b) two concurrent create_new calls;
@@ -109,6 +128,7 @@ control)
   creation.
 - Oracle: file contents/inode unchanged in (a); result of (b) — one error;
   (c) successful load + no write to the file. Stage: CI-unit.
+- **Status:** shown. `create_new_never_overwrites`, `concurrent_create_new_exactly_one_winner`, `two_process_create_new_race_same_fresh_key`.
 
 **SEC-KEY-02 — key file permissions at creation** (I4)
 - Steps: key file creation on Unix and Windows; in a test build — a controlled pause
@@ -120,11 +140,13 @@ control)
   threat-model, out of scope).
 - Oracle: stat/ACL immediately after creation; the result of a negative read attempt by another
   principal in a test build. Stage: CI-unit (per-OS job).
+- **Status:** shown on Ubuntu (CI step "SEC-KEY-02 unprivileged reader probe"). Partly shown on Windows: `private_dacl_is_installed_before_first_byte`, no read attempt by a second principal. Not covered: configuration files rewritten by `config` commands must keep their access mode.
 
 **SEC-KEY-03 — no secret in Debug** (I4)
 - Steps: `format!("{:?}", …)`/Display of all key types in a test.
 - Expected: a redacted representation, not secret bytes/hex.
 - Oracle: grep of the output for secret representations. Stage: CI-unit.
+- **Status:** shown for the identity and address keys. `debug_output_never_contains_seed_hex`, `debug_hides_the_bytes_and_the_exported_text`.
 
 ## Concurrency, resources, life cycle
 
@@ -142,6 +164,7 @@ control)
   all tasks finish, descriptors are returned, shutdown without hangs.
 - Oracle: task/fd counters before and after == baseline; the received EOF and the full
   response/continued writing on the opposite side; a timeout test for "no hangs". Stage: CI-integration.
+- **Status:** partly shown. Both half-close directions (`tcp_request_eof_preserves_response_direction_and_exact_bytes`, `target_write_eof_keeps_the_application_write_direction_open`) and cancellation. Missing: task and descriptor counters against a baseline.
 
 **SEC-CONC-02 — stream isolation under reset/timeout** (I8)
 - Steps: one QUIC stream of a session receives reset/timeout.
@@ -149,17 +172,20 @@ control)
   closed; the failure is isolated to the stream.
 - Oracle: data on neighboring streams is delivered after the failure; a log with a failure code
   only for the affected stream. Stage: CI-integration.
+- **Status:** partly shown. `reset_one_stream_does_not_abort_the_next_stream`, `handler_panic_fails_one_stream_not_the_session`. Missing: neighbouring streams that are active during a timeout.
 
 **SEC-RES-01 — slow client** (I8)
 - Steps: a client reads with artificial delay / does not read at all, several such clients.
 - Expected: bounded queues, stage deadline, connection rejection instead of memory growth.
 - Oracle: RSS/buffers bounded; new connections receive an explicit rejection, not silence.
   Stage: CI-integration.
+- **Status:** partly shown. `slow_reader_is_cut_at_the_read_bound` (control channel). Missing: several slow forwarding readers with an RSS bound.
 
 **SEC-RES-02 — connection/stream storm** (I8)
 - Steps: exceeding the connections/streams limit.
 - Expected: rejection above the limit; existing sessions unaffected.
 - Oracle: admission counters, limit errors in the log. Stage: CI-integration.
+- **Status:** partly shown. `pending_handshake_cap_bounds_silent_initials`, `one_key_holds_at_most_its_session_cap_and_every_release_frees_one_place`, the stream budget gate cases. Missing: allowed clients get in while silent handshakes hold every pending place (address validation under load).
 
 **SEC-RES-03 — slowloris against absolute deadlines** (I8)
 - Steps: the client sends one byte before each idle timeout, keeping the
@@ -169,12 +195,14 @@ control)
 - Oracle: connection lifetime ≤ the absolute deadline; a log with a deadline failure code.
   Explicitly: SEC-RES-01 (a single slowly reading client) does not prove this.
   Stage: CI-integration.
+- **Status:** partly shown. `public_native_handshake_deadline_needs_no_inbound_progress`, `setup_deadline_resets_stream_and_returns_client_slot`. Missing: a sender of one byte before each idle timeout.
 
 **SEC-FAIL-01 — relay/Ygg path failure** (I7)
 - Steps: injection of Ygg path and relay failure in every phase (before direct, during
   operation), including drops/delays/garbage from the relay.
 - Expected: path degradation, bounded retry with backoff, no panic and no memory growth.
 - Oracle: attempt log (finite number), resource metrics. Stage: CI-integration.
+- **Status:** partly shown. `exhausted_native_budget_keeps_ygg_usable_then_total_outage_is_unavailable`; composed outage cases on owned fixtures (`tests/identity/process_smoke/composed/outage.rs`). Missing: injected delays and garbage from the relay with resource metrics.
 
 ## Data path (P03 — blocking experiment)
 
@@ -197,17 +225,20 @@ prove absence of STREAM on the wire. With an insufficient oracle, P03 under I5 r
 - Expected: decoded frames on the signaling path — signaling only (candidates/
   negotiation), zero STREAM; a calibration STREAM on the custom path is detected.
 - Oracle: decoded-frames oracle (see above), frames attributed to the egress path. Stage: P03.
+- **Status:** partly shown. `signaling_paths_carry_zero_application_frames_during_native_promotion`, `pinned_relay_negotiation_carries_native_payload_with_zero_relay_payload`; calibration `role_frame_oracle_rejects_relay_stream_tx`.
 
 **SEC-PATH-02 — relay during direct failure** (I5)
 - Steps: breaking the direct path in an active session (fake injection); runs in signal/standby.
 - Expected: the session switches to Ygg standby or tears down; zero STREAM through the relay.
 - Oracle: decoded-frames oracle against the actual egress path. Stage: P03.
+- **Status:** not shown with the frame oracle. Outage cases (`exhausted_native_budget_keeps_ygg_usable_then_total_outage_is_unavailable`, `a_total_outage_is_unavailable_and_a_recovering_fallback_ends_it`) check where the payload goes, not the frames.
 
 **SEC-PATH-03 — relay after reconnect** (I5)
 - Steps: recovery after the break; all reconnect sub-phases; runs in signal/standby.
 - Expected: the signaling-only invariant holds in all reconnect sub-phases; Ygg in
   `signal` mode is also signaling only.
 - Oracle: decoded-frames oracle. Stage: P03 + NAT rig.
+- **Status:** not shown.
 
 ## Yggdrasil adapter boundary (native Rust core)
 
@@ -220,6 +251,7 @@ prove absence of STREAM on the wire. With an insufficient oracle, P03 under I5 r
   cleanup of already created resources (not a single leak/semi-alive resource).
 - Oracle: error code, health afterwards, resource counters == baseline.
   Stage: CI-integration.
+- **Status:** not shown for a double start of one adapter and for a partial startup failure.
 
 **SEC-FFI-02 — stop without hangs and shutdown cycles** (I9)
 - Steps: `close()` during in-flight async `read_from`/`write_to` (cancellation);
@@ -229,6 +261,7 @@ prove absence of STREAM on the wire. With an insufficient oracle, P03 under I5 r
 - Expected: cancellation completes, all spawned tasks join, resources are freed;
   cycles are resilient.
 - Oracle: task/fd counters before/after; a timeout on join. Stage: CI-integration + adapter rig.
+- **Status:** partly shown in `crates/shaar-ygg/`: `close_joins_the_task_releases_waiters_and_is_idempotent`, `cancelled_close_retains_the_join_and_releases_resources_with_live_handles`. Missing: repeated start/stop cycles with counters.
 
 **SEC-FFI-03 — concurrent send/recv and boundary parameters** (I9)
 - Steps: parallel send/recv from several tasks; calls with boundary lengths:
@@ -241,6 +274,7 @@ prove absence of STREAM on the wire. With an insufficient oracle, P03 under I5 r
 - Oracle: failure codes at the boundary; a stress loop under debug-assertions with stable
   resource counters (counters/debug asserts do not prove absence of UB — see I9, verification
   levels). Stage: adapter rig.
+- **Status:** partly shown. `custom_sender_rejects_invalid_source_segmentation_and_oversize_payload` covers sending. Missing: oversize inbound datagrams; a concurrent send/receive stress.
 
 **SEC-FFI-04 — panic containment with limitations** (I9)
 - Steps: an induced panic in the Rust adapter and wrapper — only where
@@ -251,6 +285,7 @@ prove absence of STREAM on the wire. With an insufficient oracle, P03 under I5 r
   Panics must not leak across spawned tasks silently.
 - Oracle: a log with an error code in the `catch_unwind` configuration; abort behavior matches the
   documented fail-closed. Stage: adapter rig.
+- **Status:** not shown. No `catch_unwind` case at the adapter boundary was found.
 
 **SEC-FFI-05 — levels of boundary verification** (I9)
 - Steps: (a) ownership review of the safe adapter (its crate root forbids
@@ -264,14 +299,13 @@ prove absence of STREAM on the wire. With an insufficient oracle, P03 under I5 r
   operations determine the runnable subset; (c) platform/tool limitations
   are documented.
 - Oracle: each level's reports in CI/rig artifacts. Stage: P01/P07 review + CI.
+- **Status:** partly shown. FFI unit tests in `crates/shaar-platform`: ACL (`private_dacl_is_installed_before_first_byte`), file dialog (`a_multithreaded_thread_is_refused_and_left_as_it_was`), trace (`parse_control_extracts_offender`). Not shown: a recorded ownership review, Miri, sanitizer runs.
 
 ## Supply chain and CI (P02+)
 
-Open gate (2026-10-22): the candidate's upstream workspace patches crates.io
-salsa20 to a local SIMD fork; Sha'ar does not inherit or adopt that patch.
-The resolved consumption path, origin, and security review must be established
-before SEC-SUP-01 can pass for the backend. Its detached tasks and ownership
-cycles also block lifecycle acceptance; see [the source gate](rust-ygg.md).
+The Yggdrasil core is integrated with the registry `salsa20` crate; the upstream SIMD fork
+is not used. A security review of that crate as resolved is not recorded. See
+[the source record](rust-ygg.md).
 
 **SEC-SUP-01 — dependencies: pinning/origin/licenses** (I10)
 - Steps: independent verification of the lock file, sources (registry/git URL/rev), and licenses
@@ -279,12 +313,14 @@ cycles also block lifecycle acceptance; see [the source gate](rust-ygg.md).
 - Expected: everything pinned and compliant with the list; any divergence — build failure.
 - Oracle: verification report in CI artifacts. Explicitly: pin ≠ security proof — pinning narrows
   the surface, it does not replace verification. Stage: CI (P02+).
+- **Status:** partly shown. `--locked` builds, the advisory and licence actions (`.github/actions/dependency-advisories`, `.github/actions/dependency-license`), the notice guards. Missing: a provenance review of every dependency.
 
 **SEC-SUP-02 — minimal workflow permissions** (I10)
 - Steps: YAML verification of all workflow files: top-level `permissions: { contents: read }`,
   privilege elevation only where necessary; actions without excessive permissions.
 - Expected: all files comply; otherwise — CI failure.
 - Oracle: linter/verification result in CI. Stage: CI (P02+).
+- **Status:** partly shown. Every workflow file declares `contents: read` and pins actions by commit (read from the files); `.github/ci/test_run.py` asserts it for the workflow it reads. Missing: one check over all workflow files.
 
 **SEC-SUP-03 — secret/cache boundary and fork PRs** (I10)
 - Steps: workflow inspection: no secret env in build/cache-producing steps;
@@ -293,6 +329,7 @@ cycles also block lifecycle acceptance; see [the source gate](rust-ygg.md).
   to secrets.
 - Oracle: static verification of workflow files in CI; report in artifacts.
   Stage: CI (P02+).
+- **Status:** partly shown. No workflow uses repository secrets (read from the files); the public-smoke contract test (`.github/probes/public-smoke/tests/test_contract.py`) forbids them in its workflow. Missing: one check over all workflow files.
 
 ## Loopback invariants
 
@@ -300,11 +337,13 @@ cycles also block lifecycle acceptance; see [the source gate](rust-ygg.md).
 - Steps: a config with a target outside 127.0.0.1.
 - Expected: validation failure before networking.
 - Oracle: failure log before sockets. Stage: CI-unit.
+- **Status:** shown for the validation error (`tests/config.rs`, `NotLoopback`). The socket oracle is not observed.
 
 **SEC-LOOP-02 — non-local client listener** (I2)
 - Steps: a config with a listen address not on loopback.
 - Expected: validation failure before networking.
 - Oracle: failure log before sockets. Stage: CI-unit.
+- **Status:** shown for the validation message (`src/config/network/guide_examples_tests.rs`, `listen` `NotLoopback`). The socket oracle is not observed.
 
 ## Carrier destination-role integration (P08)
 
@@ -326,6 +365,17 @@ Complete Linux and Windows CI [40509392074](https://github.com/PHPCraftdream/sha
 
 Independent DATA validation also confirmed the unchanged 370/368-node host closures, seven recipe hashes, exact inventories, log/lock hashes, three Carrier baseline scenarios, three separately compiled expected failures and four fresh relay/Carrier compilation witnesses. No downloaded executable or project tests were run locally. This accepts the bounded infrastructure-control foundation, not Kademlia/Identify driving, automatic relay selection, SDK discovery configuration, public-network smoke or P08 as a whole.
 
+## Surfaces without a control here
+
+The threat model §3.1 to §3.10 lists router mapping, the birthday trial, name resolution,
+pkarr relays and the trace, password-protected files, key rotation, the messenger window,
+linkable addresses, Client publication and bounds before authentication. They have tests
+beside their code, but no SEC control with an acceptance oracle yet. **Status:** not shown
+as controls.
+
+Open review item: whether signatures made with the one device key in the four networks are
+separated from each other has NOT been reviewed. It waits for a human cryptography reviewer.
+
 ## What requires a real rig and is not covered by unit tests
 
 - **SEC-PATH-01/02/03** — only P03/NAT rig with inspection of the actual network path.
@@ -338,5 +388,5 @@ Independent DATA validation also confirmed the unchanged 370/368-node host closu
 
 **Forbidden:** an oracle of the form "the code returns success" without external observation; mock-success;
 testing one's own constant (e.g., "the validator accepts a string that it itself
-considers valid") without negative mutations. Until the implementation exists, for all listed
-controls the status is "not done", not "passed".
+considers valid") without negative mutations. A control without a test or CI step stays
+"not shown", not "passed".

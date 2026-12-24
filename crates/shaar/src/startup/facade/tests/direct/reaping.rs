@@ -391,8 +391,8 @@ fn a_panicking_role_thread_is_joined_by_the_supervisor() {
     run_child(PANIC_CHILD, "panic");
 }
 
-/// The role thread panics before sending an outcome; `wait()` therefore keeps
-/// the existing `Closed` result while the acknowledgement records the panic.
+/// The role panics before sending an outcome; `wait()` reports the panic that
+/// the acknowledgement records.
 /// Catches: omitting the drop-guard exit notification or losing the join result.
 #[tokio::test]
 #[ignore = "runs only as a spawned child process"]
@@ -420,8 +420,8 @@ async fn panicking_role_join_reaches_the_supervisor_child() {
         .await
         .expect("the joined wait finishes");
     assert!(
-        matches!(&outcome, Err(SdkError::Closed)),
-        "no role outcome was sent: {outcome:?}"
+        matches!(&outcome, Err(SdkError::RolePanicked)),
+        "the role panic is typed: {outcome:?}"
     );
     let (supervisors, roles, joiners, joins) = counters();
     assert_eq!(supervisors, 1, "one supervisor");

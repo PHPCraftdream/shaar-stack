@@ -168,6 +168,8 @@ impl YggResources {
 }
 
 pub(crate) struct SharedState {
+    /// The key of this composition's identity, for the right of its hard side.
+    pub(crate) own_key: [u8; 32],
     /// The configured relay pair, when the signaling settings pin one;
     /// `None` is the relay-optional composition (L0) with no reservation
     /// phase.
@@ -248,11 +250,12 @@ pub(crate) struct SharedReadiness {
 #[derive(Clone)]
 pub(crate) struct SharedResources {
     shared: Arc<SharedState>,
+    /// Weak: a handle that the application keeps must not hold the owner's cleanup back.
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "Retained quiesced handoff command route")
     )]
-    owner_commands: mpsc::Sender<OwnerRequest>,
+    owner_commands: mpsc::WeakSender<OwnerRequest>,
 }
 
 impl fmt::Debug for SharedResources {
@@ -286,6 +289,10 @@ impl SharedResources {
     pub(crate) async fn transfer_native(&self) -> Result<Option<SignaledEndpoint>, StartupError> {
         let (reply, response) = tokio::sync::oneshot::channel();
         self.owner_commands
+            .upgrade()
+            .ok_or(StartupError::Close {
+                stage: "native-quiesce",
+            })?
             .send(OwnerRequest::QuiesceNative(reply))
             .await
             .map_err(|_| StartupError::Close {
@@ -341,7 +348,7 @@ impl SharedResources {
                 resources
                     .maintenance
                     .as_ref()
-                    .and_then(|maintenance| *maintenance.votes.borrow())
+                    .and_then(Maintenance::public_address)
             })
     }
 
@@ -368,6 +375,26 @@ impl SharedResources {
             .maintenance
             .as_ref()
             .map(|maintenance| PublicationControl::from_commands(maintenance.commands.clone()))
+    }
+
+    /// The gate of the program. In a test build a composition with a [`TrialWorld`] has the
+    /// world's own, so that cases side by side do not block each other.
+    fn hard_gate(&self) -> spray::HardGate {
+        #[cfg(test)]
+        if let Some(world) = self.trial_world() {
+            return world.hard.clone();
+        }
+        crate::startup::facade::program_hard_gate()
+    }
+
+    /// The right to run a hard side for an own Offer to `peer`.
+    pub(crate) fn offer_right(&self, peer: [u8; 32]) -> Option<spray::HardRight> {
+        self.hard_gate().offer(self.shared.own_key, peer)
+    }
+
+    /// The right to run a hard side for an Offer of `peer`.
+    pub(crate) fn answer_right(&self, peer: [u8; 32]) -> Option<spray::HardRight> {
+        self.hard_gate().answer(self.shared.own_key, peer)
     }
 
     /// The NAT role that a birthday trial of this composition plays. A test build never reads
@@ -397,7 +424,7 @@ impl SharedResources {
                     resources
                         .maintenance
                         .as_ref()
-                        .and_then(|maintenance| *maintenance.hint.borrow())
+                        .and_then(Maintenance::punch_hint)
                 })
         })
     }

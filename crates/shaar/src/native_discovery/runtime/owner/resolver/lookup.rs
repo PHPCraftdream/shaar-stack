@@ -5,7 +5,6 @@
 //! The network lookup of a record (leaf PKARR-4): the DHT and, beside it, the public pkarr relays.
 
 use std::future::Future;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use iroh_base::EndpointId;
@@ -204,7 +203,7 @@ impl RuntimeOwner {
             Ok(sample) => sample,
             Err(error) => {
                 self.resolver.note_terminal_clock_fault();
-                self.clock_fault.store(true, Ordering::Release);
+                self.clock_fault.raise();
                 let _ = tokio::time::timeout_at(deadline, self.withdraw())
                     .await
                     .map_err(|_| RuntimeError::DeadlineExceeded)?;

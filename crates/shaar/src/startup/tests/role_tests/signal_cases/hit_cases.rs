@@ -34,6 +34,7 @@ pub(super) fn options() -> RoleOptions {
             attempt_timeout: 15_000,
             backoff_base: 20,
             backoff_cap: 200,
+            maintenance_cap: 200,
             max_attempts: 2,
             stable_hold: 200,
         },

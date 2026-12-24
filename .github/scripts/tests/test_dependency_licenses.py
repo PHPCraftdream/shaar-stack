@@ -72,6 +72,7 @@ class DependencyLicenseTests(unittest.TestCase):
         def run(args, **kwargs):
             policy = tomllib.loads(Path(args[args.index("--config") + 1]).read_text(encoding="utf-8"))
             seen.append(policy["graph"]["targets"])
+            self.assertEqual(args[args.index("check"):], ["check", "licenses", "sources"])
             return subprocess.CompletedProcess([], 4 if len(seen) == 3 else 0, stdout=b"checked\n")
 
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"RUNNER_TEMP": tmp, "RUNNER_OS": "Linux"}), \

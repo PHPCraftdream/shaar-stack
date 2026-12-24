@@ -187,6 +187,7 @@ impl SharedResourcesStart {
         let (completion_tx, _) = watch::channel(None);
         let (owner_commands, mut owner_requests) = mpsc::channel(1);
         let shared = Arc::new(SharedState {
+            own_key: *crate::identity::PeerKey::of(identity).as_bytes(),
             #[cfg(test)]
             trial_world_for_tests: std::sync::OnceLock::new(),
             configured_relay,
@@ -255,7 +256,7 @@ impl SharedResourcesStart {
                             .owner_commands
                             .as_ref()
                             .expect("owner command route")
-                            .clone(),
+                            .downgrade(),
                     });
                 }
                 Status::Failed(error) => return Err(error.clone()),
@@ -423,6 +424,13 @@ async fn run_startup(
         ygg: None,
     });
 
+    let restart = super::maintain::replacement::restart(
+        identity,
+        mainline_bind,
+        &mainline_bootstrap,
+        address_key.as_ref(),
+        &mainline_relays,
+    );
     let owner = match RuntimeOwner::start_mirrored(
         identity.clone(),
         mainline_bind,
@@ -463,7 +471,8 @@ async fn run_startup(
             .map(SignaledEndpoint::native_addr_watcher)
             .expect("native endpoint stage installed")
     };
-    let maintenance = Maintenance::spawn(owner, watcher, publish, withheld);
+    let maintenance =
+        Maintenance::spawn_replacing(owner, watcher, publish, withheld, Some(restart));
     slot_lock(&shared.slot)
         .resources
         .as_mut()

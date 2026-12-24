@@ -1,17 +1,19 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
+use iroh::EndpointAddr;
 use iroh_base::TransportAddr;
 use tokio::sync::{oneshot, watch};
 use tokio::time::Instant;
 
-use super::{PublishFuture, StatusFuture};
+use super::{PublicationControlError, PublishFuture, StatusFuture, WithdrawFuture};
 use crate::config::PublishAddress;
 use crate::native_discovery::compose_published;
 use crate::native_discovery::runtime::owner::{PublicationHandle, RuntimeError};
 use crate::native_discovery::runtime::publisher::PublicationStatus;
 use crate::network::signaling::ports::chain::ChainState;
 use crate::network::signaling::ports::mapping::State;
+use crate::startup::resources::MAX_SNAPSHOT_ADDRESSES;
 
 pub(super) const RETRIES: [Duration; 4] = [
     Duration::from_secs(2),
@@ -376,6 +378,36 @@ pub(super) async fn chain_update(
     }
 }
 
+/// Consumes at most five IP candidates; over-cap and empty inputs produce an empty replacement.
+pub(super) fn snapshot(address: EndpointAddr) -> Vec<TransportAddr> {
+    let mut candidates: Vec<_> = address
+        .ip_addrs()
+        .take(MAX_SNAPSHOT_ADDRESSES + 1)
+        .map(|address| TransportAddr::Ip(*address))
+        .collect();
+    if candidates.len() > MAX_SNAPSHOT_ADDRESSES {
+        candidates.clear();
+    }
+    candidates
+}
+
+pub(super) async fn withdraw_result(
+    withdraw: &mut Option<WithdrawFuture>,
+) -> Result<(), PublicationControlError> {
+    match withdraw.as_mut() {
+        Some(future) => future.as_mut().await,
+        None => std::future::pending().await,
+    }
+}
+
+pub(super) fn publication_control_error(error: &RuntimeError) -> PublicationControlError {
+    match error {
+        RuntimeError::Closed => PublicationControlError::Closed,
+        RuntimeError::DeadlineExceeded => PublicationControlError::Timeout,
+        _ => PublicationControlError::Failed,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::tests::{list, started};
@@ -429,6 +461,7 @@ mod tests {
             min_renew: Duration::from_secs(30),
             retry: Duration::from_millis(100),
             silent_retry: Duration::from_millis(100),
+            recheck: Duration::from_secs(60),
         };
         // The mapped endpoint port: a held socket keeps the port taken while
         // the test runs; both keepers map exactly this port.

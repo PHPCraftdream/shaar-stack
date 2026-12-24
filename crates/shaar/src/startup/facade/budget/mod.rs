@@ -22,11 +22,12 @@ pub(crate) use transaction::{
 };
 
 use std::num::NonZeroU32;
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
 use std::task::{Wake, Waker};
 use std::time::Instant;
 
 use crate::identity::PeerKey;
+use crate::network::signaling::spray::HardGate;
 use crate::network::{RegistryBudget, RegistryBudgetError};
 
 /// Program-wide concurrent totals; an absent field inherits the installed
@@ -198,6 +199,14 @@ impl BudgetState {
 }
 
 static PROGRAM_BUDGET: OnceLock<Mutex<BudgetState>> = OnceLock::new();
+
+/// One hard side of a birthday trial at a time for the whole program, installed budget or not:
+/// the sockets and ports it takes are the process's.
+static PROGRAM_HARD_GATE: LazyLock<HardGate> = LazyLock::new(HardGate::default);
+
+pub(crate) fn program_hard_gate() -> HardGate {
+    PROGRAM_HARD_GATE.clone()
+}
 
 /// The installed Client-class work weight of the async-poll work gate; `None`
 /// keeps the default weight of one. Written only inside the validated

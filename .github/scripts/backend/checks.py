@@ -50,6 +50,8 @@ class PreparationChecks(unittest.TestCase):
             production = (ROOTS["noq-proto"] / relative).read_text(encoding="utf-8")
             gate = (ARGS.gate_noq / relative).read_text(encoding="utf-8")
             if relative == "src/connection/mod.rs":
+                production = prepare.runtime.transform_abort(
+                    production, prepare.proto_memory.PROTO_LIMIT_SWAPS[relative], reverse=True)
                 production = prepare.runtime.transform_abort(production, prepare.runtime.PROTO_ABORT_SWAPS, reverse=True)
                 production = policy.replace(production, policy.NATIVE_CID_FIRST, "")
                 production = policy.replace(production, policy.NATIVE_CID_READY, "")
@@ -312,6 +314,7 @@ class PreparationChecks(unittest.TestCase):
                     policy.apply(root)
                     policy.native_cid_events(root)
                     policy.native_path_retention(root)
+                    prepare.proto_memory.apply(root)
                 baseline = [(root / name).read_text(encoding="utf-8") for name in names]
                 apply(root)
                 actual = [(root / name).read_text(encoding="utf-8") for name in names]
@@ -329,6 +332,30 @@ class PreparationChecks(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     apply(root)
                 self.assertEqual([(root / name).read_bytes() for name in names], snapshot)
+
+    def test_protocol_memory_limits_are_exact_and_guarded(self):
+        limits = prepare.proto_memory
+        root = ROOTS["noq-proto"]
+        paths = [root / name for name in limits.PROTO_LIMIT_SWAPS]
+        before = [path.read_bytes() for path in paths]
+        connection = (root / "src/connection/mod.rs").read_text(encoding="utf-8")
+        self.assertEqual(connection.count("queue_retired(&mut pending.retire_cids, path_id, retired)?;"), 2)
+        self.assertNotIn(".push((path_id, frame.sequence))", connection)
+        with self.assertRaisesRegex(ValueError, "existing protocol memory limits"):
+            limits.apply(root)
+        self.assertEqual([path.read_bytes() for path in paths], before)
+        with tempfile.TemporaryDirectory(dir=ARGS.destination) as temporary:
+            clean = Path(temporary)
+            with tarfile.open(ARCHIVES["noq-proto"]) as archive:
+                archive.extractall(clean, filter="data")
+            clean = clean / f"noq-proto-{prepare.VERSION}"
+            # The last file drifts, so the earlier ones must stay unwritten.
+            (clean / "src/connection/assembler.rs").write_text("source anchor drift", encoding="utf-8")
+            paths = [clean / name for name in limits.PROTO_LIMIT_SWAPS]
+            before = [path.read_bytes() for path in paths]
+            with self.assertRaisesRegex(ValueError, "source mismatch"):
+                limits.apply(clean)
+            self.assertEqual([path.read_bytes() for path in paths], before)
 
     def test_driver_abort_returns_original_error_and_drops_resources_after_unlock(self):
         runtime = prepare.runtime

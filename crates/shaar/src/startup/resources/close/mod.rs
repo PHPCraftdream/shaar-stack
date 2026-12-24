@@ -32,6 +32,7 @@ use super::{
     readiness_view, slot_lock,
 };
 use crate::native_discovery::runtime::owner::RuntimeError;
+use crate::native_discovery::runtime::publisher::PublishError;
 use crate::startup::StartupError;
 
 const MAINTENANCE_BOUND: Duration = Duration::from_secs(5);
@@ -139,7 +140,9 @@ pub(crate) async fn quiesce_native(shared: &Arc<SharedState>) -> bool {
                         resources.withdrawal_done = true;
                         complete = true;
                     }
-                    Ok(Err(RuntimeError::Closed)) => {
+                    Ok(Err(
+                        RuntimeError::Closed | RuntimeError::Publish(PublishError::ClockFault),
+                    )) => {
                         // A terminal publisher answers withdrawal with
                         // Closed (revoked generation or dead command
                         // channel). Drive Mainline shutdown and retain its
@@ -250,7 +253,11 @@ pub(crate) async fn run_ordered_close(
         if let Some(owner) = resources.owner.as_mut() {
             if !resources.withdrawal_done {
                 match tokio::time::timeout(MAINTENANCE_BOUND, owner.withdraw()).await {
-                    Ok(Ok(())) | Ok(Err(RuntimeError::Closed)) => {
+                    // A clock-faulted publisher has revoked its publication already.
+                    Ok(Ok(()))
+                    | Ok(Err(
+                        RuntimeError::Closed | RuntimeError::Publish(PublishError::ClockFault),
+                    )) => {
                         resources.withdrawal_done = true;
                     }
                     Ok(Err(_)) | Err(_) => shared.record_error(StartupError::Close {

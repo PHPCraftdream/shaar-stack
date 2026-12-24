@@ -1,17 +1,19 @@
 //! Keeping one mapping alive for the life of a socket (leaf PORT-1, step 3): the keeper asks the
 //! gateway for the mapping, renews it at half its granted lifetime with the same nonce, tries
-//! again when the gateway failed or was silent, and deletes the mapping when it is stopped. A
-//! change of the outcome class is reported on stderr in one line without any address or port.
+//! again when the gateway failed or was silent, and deletes the mapping when it is stopped. While
+//! a home router's mapping is held it looks the router up again, and maps anew when the router or
+//! the local address changed. A change of the outcome class is reported on stderr in one line
+//! without any address or port.
 
 use std::{future::Future, net::SocketAddr, time::Duration};
 
 use tokio::{
     sync::{oneshot, watch},
     task::JoinHandle,
-    time::{sleep, sleep_until},
+    time::{Instant, sleep, sleep_until, timeout},
 };
 
-use super::{Gateway, MapError, Mapping, Protocol, home_gateway, map_any, release, renew};
+use super::{Gateway, MapError, Mapping, Protocol, home_gateway, map_any_noting, release, renew};
 use crate::network::observe::SinkContext;
 
 /// How the keeper paces itself.
@@ -27,6 +29,9 @@ pub struct Timing {
     pub retry: Duration,
     /// The wait before trying again when the gateway did not answer at all.
     pub silent_retry: Duration,
+    /// How often the home router is looked up while its mapping is held. The lookup is local,
+    /// and a few minutes bounds how long a changed network keeps a stale port published.
+    pub recheck: Duration,
 }
 
 /// The pace of the products: two hours asked and renewed at their half, three seconds per
@@ -37,7 +42,12 @@ pub const DEFAULT_TIMING: Timing = Timing {
     min_renew: Duration::from_secs(30),
     retry: Duration::from_secs(30),
     silent_retry: Duration::from_secs(600),
+    recheck: Duration::from_secs(180),
 };
+
+/// How long a stop waits for the answer of a first request that is in flight, so that a grant
+/// the gateway has made is learned and released. The release that follows has its own bound.
+const STOP_GRACE: Duration = Duration::from_millis(500);
 
 /// What the keeper holds now.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -98,7 +108,8 @@ fn announce(reported: &mut Option<Outcome>, result: &Result<Mapping, MapError>) 
 enum Source {
     /// This one.
     Fixed(Gateway),
-    /// The home router the system names, looked up by the task and again after a failure.
+    /// The home router the system names, looked up by the task, again after a failure and
+    /// periodically while its mapping is held.
     Home,
 }
 
@@ -137,7 +148,7 @@ impl RouterMapping {
 /// The task that keeps the mapping of one UDP port.
 pub struct Keeper {
     state: watch::Receiver<State>,
-    /// The first gateway the task uses, published as soon as it is known. The watch is a plain
+    /// The gateway the task uses, published as soon as it is known. The watch is a plain
     /// single-value cell: the reader never waits on it, so nothing is held across an await.
     gateway: watch::Receiver<Option<Gateway>>,
     stop: Option<oneshot::Sender<()>>,
@@ -204,7 +215,8 @@ impl Keeper {
         self.gateway.clone()
     }
 
-    /// Stops the task and deletes the mapping at the gateway, within a short bound.
+    /// Stops the task and deletes the mapping at the gateway, within a short bound: a first
+    /// request in flight gets `STOP_GRACE` for its answer before the deletion.
     /// cancel-safe: yes — a cancelled stop leaves the task to delete the mapping by itself.
     pub async fn stop(mut self) {
         if let Some(stop) = self.stop.take() {
@@ -238,38 +250,52 @@ fn publish_pending(pending: &mut bool, state: &watch::Sender<State>) {
     }
 }
 
-/// Waits until the renewal pace is due, leaving `Mapped` at the original grant's deadline even
-/// when that deadline comes first. Returns false when the keeper is stopped.
-async fn wait_for_renewal(
-    deadline: Option<tokio::time::Instant>,
-    pace: Duration,
-    stopped: &mut oneshot::Receiver<()>,
+/// Waits until `due`, leaving `Mapped` at the original grant's deadline even when that deadline
+/// comes first.
+async fn wait_until_due(
+    deadline: Option<Instant>,
+    due: Instant,
     state: &watch::Sender<State>,
     pending: &mut bool,
-) -> bool {
-    let now = tokio::time::Instant::now();
-    let due = now + pace;
+) {
     if let Some(deadline) = deadline.filter(|deadline| *deadline <= due) {
-        tokio::select! {
-            biased;
-            _ = &mut *stopped => return false,
-            () = sleep_until(deadline) => {}
-        }
+        sleep_until(deadline).await;
         publish_pending(pending, state);
     }
-    tokio::select! {
-        biased;
-        _ = &mut *stopped => return false,
-        () = sleep_until(due) => {}
+    sleep_until(due).await;
+}
+
+/// Looks the home router up at `next` and then `every` so often, until it names a gateway or a
+/// local address other than `granted`. A lookup that names none (a reconnect) keeps the grant.
+/// Never resolves without a grant to compare with.
+async fn relocation<F, Fut>(
+    granted: Option<Gateway>,
+    every: Duration,
+    next: &mut Instant,
+    lookup: &mut F,
+) -> Gateway
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Option<Gateway>>,
+{
+    let Some(granted) = granted else {
+        return std::future::pending().await;
+    };
+    loop {
+        sleep_until(*next).await;
+        let found = lookup().await;
+        *next = Instant::now() + every;
+        if let Some(found) = found.filter(|found| *found != granted) {
+            return found;
+        }
     }
-    true
 }
 
 /// Whether the grant of `mapping` is still live at the gateway.
 fn is_live(mapping: &Mapping) -> bool {
     match mapping.details.lease_deadline {
         None => true,
-        Some(deadline) => tokio::time::Instant::now() < deadline,
+        Some(deadline) => Instant::now() < deadline,
     }
 }
 
@@ -280,7 +306,7 @@ async fn keep<F, Fut>(
     port: u16,
     timing: Timing,
     state: watch::Sender<State>,
-    gateway: watch::Sender<Option<Gateway>>,
+    seen: watch::Sender<Option<Gateway>>,
     mut stopped: oneshot::Receiver<()>,
     mut lookup: F,
 ) where
@@ -295,6 +321,8 @@ async fn keep<F, Fut>(
     // Whether the last state published was `Pending`: watch receivers only keep the latest
     // value, so a consecutive identical `Pending` is suppressed until another state was seen.
     let mut pending = true;
+    // When a home router with a held mapping is looked up next.
+    let mut check_at = Instant::now() + timing.recheck;
     'keeping: loop {
         // A home router is looked up until one is named; the mapping starts after that.
         let gateway = if let Some(found) = known {
@@ -308,6 +336,7 @@ async fn keep<F, Fut>(
                     found = lookup() => found,
                 },
             };
+            check_at = Instant::now() + timing.recheck;
             let Some(found) = found else {
                 announce(&mut reported, &Err(MapError::NoGateway));
                 state.send_replace(State::Unavailable(MapError::NoGateway));
@@ -315,15 +344,31 @@ async fn keep<F, Fut>(
                 tokio::select! {
                     biased;
                     _ = &mut stopped => break,
-                    () = sleep(timing.silent_retry) => {}
+                    // A held mapping is not left unchecked for longer than `recheck`.
+                    () = sleep(if held.is_some() {
+                        timing.silent_retry.min(timing.recheck)
+                    } else {
+                        timing.silent_retry
+                    }) => {}
                 }
                 continue;
             };
             known = Some(found);
             // Expose the gateway as soon as it is known; a later lookup replaces the value.
-            gateway.send_replace(Some(found));
+            seen.send_replace(Some(found));
             found
         };
+        // A grant of another router or local address is dropped, never renewed here.
+        if let Some(old) = granted_at.filter(|old| *old != gateway)
+            && let Some(mapping) = held.take()
+        {
+            publish_pending(&mut pending, &state);
+            reported = None;
+            // At the same router address the deletion could reach another network's router.
+            if old.address != gateway.address && is_live(&mapping) {
+                let _ = release(old.address, old.local, &mapping).await;
+            }
+        }
         let result = if let Some(mapping) = held.as_ref() {
             let request = renew(
                 gateway.address,
@@ -355,14 +400,34 @@ async fn keep<F, Fut>(
                 },
             }
         } else {
-            tokio::select! {
-                biased;
-                _ = &mut stopped => break,
-                result = map_any(gateway, port, timing.lifetime, timing.request_budget) => result,
+            let mut made = None;
+            let answered = {
+                let request = map_any_noting(
+                    gateway,
+                    port,
+                    timing.lifetime,
+                    timing.request_budget,
+                    &mut made,
+                );
+                tokio::pin!(request);
+                tokio::select! {
+                    biased;
+                    _ = &mut stopped => Err(timeout(STOP_GRACE, &mut request).await),
+                    result = &mut request => Ok(result),
+                }
+            };
+            match answered {
+                Ok(result) => result,
+                // Stopped: what the gateway granted is released below.
+                Err(late) => {
+                    held = late.ok().and_then(Result::ok).or(made);
+                    granted_at = Some(gateway);
+                    break;
+                }
             }
         };
         announce(&mut reported, &result);
-        let wait = match result {
+        let (deadline, wait) = match result {
             Ok(mapping) => {
                 let wait = (mapping.lifetime / 2).max(timing.min_renew);
                 let live = is_live(&mapping);
@@ -375,10 +440,7 @@ async fn keep<F, Fut>(
                 let deadline = mapping.details.lease_deadline;
                 held = Some(mapping);
                 granted_at = Some(gateway);
-                if !wait_for_renewal(deadline, wait, &mut stopped, &state, &mut pending).await {
-                    break 'keeping;
-                }
-                continue;
+                (deadline, wait)
             }
             Err(error) => {
                 // A grant that is still live stays held: it is renewed again, and a stop
@@ -395,20 +457,27 @@ async fn keep<F, Fut>(
                 }
                 state.send_replace(State::Unavailable(error));
                 pending = false;
-                if matches!(
+                let wait = if matches!(
                     error,
                     MapError::Silent | MapError::Unsupported | MapError::NoGateway
                 ) {
                     timing.silent_retry
                 } else {
                     timing.retry
-                }
+                };
+                (None, wait)
             }
         };
+        let watched = granted_at.filter(|_| matches!(source, Source::Home) && held.is_some());
+        let due = Instant::now() + wait;
         tokio::select! {
             biased;
             _ = &mut stopped => break,
-            () = sleep(wait) => {}
+            found = relocation(watched, timing.recheck, &mut check_at, &mut lookup) => {
+                known = Some(found);
+                seen.send_replace(Some(found));
+            }
+            () = wait_until_due(deadline, due, &state, &mut pending) => {}
         }
     }
     if let (Some(mapping), Some(gateway)) = (held, granted_at)
@@ -418,6 +487,9 @@ async fn keep<F, Fut>(
     }
 }
 
+#[cfg(test)]
+#[path = "tests/relocation.rs"]
+mod relocation_tests;
 #[cfg(test)]
 #[path = "tests/keeper.rs"]
 mod tests;

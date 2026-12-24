@@ -5,8 +5,8 @@
 //! easy side of the trial runs in a task the responder owns; it is aborted with the responder, so
 //! nothing outlives the composition. When this device is the hard side (leaf BDAY-1b-4b, slice
 //! 4b-1), an easy Offer is answered with the public address of the device (port zero) and the hard
-//! side runs in the same way, a hit being dialed back to the peer. One trial at a time, one per
-//! peer per 600 s.
+//! side runs in the same way, a hit being dialed back to the peer. One trial per peer at a time
+//! and one per 600 s; a hard side also needs the program's [`HardGate`](spray::HardGate).
 
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
@@ -21,7 +21,7 @@ use tokio::time::Instant;
 
 use crate::network::observe::SinkContext;
 use crate::network::signaling::spray::{
-    self, Agreement, Cooldown, DEFAULT_SOCKETS, Kind, Rng, Role, Side, UdpOpener,
+    self, Agreement, Cooldown, DEFAULT_SOCKETS, HardRight, Kind, Rng, Role, Side, UdpOpener,
 };
 use crate::network::{HitDirection, HitSink};
 use crate::network::{
@@ -64,6 +64,9 @@ pub(super) trait Ground: Send + 'static {
     fn contest(&self, _peer: [u8; 32], _book: bool) -> Option<&'static str> {
         None
     }
+
+    /// The right to run a hard side for an Offer of `peer`; `None` while another trial holds it.
+    fn answer_right(&self, peer: [u8; 32]) -> Option<HardRight>;
 
     /// The hard side of an agreement with `peer`, to its end; a hit is dialed back to the peer.
     fn run_hard(
@@ -141,6 +144,10 @@ impl Ground for Real {
             IpAddr::V4(ip) => Some(ip),
             IpAddr::V6(_) => None,
         }
+    }
+
+    fn answer_right(&self, peer: [u8; 32]) -> Option<HardRight> {
+        self.resources.answer_right(peer)
     }
 
     fn run_hard(
@@ -405,6 +412,16 @@ impl<G: Ground> Spray<G> {
             self.drop_offer("address");
             return true;
         };
+        // Asked without booking first: only a side that the book lets answer may take over the
+        // right of its own Offer. A busy drop books nothing, so a later copy can be answered.
+        if let Some(reason) = self.ground.contest(peer, false) {
+            self.drop_offer(reason);
+            return true;
+        }
+        let Some(right) = self.ground.answer_right(peer) else {
+            self.drop_offer("busy");
+            return true;
+        };
         if let Some(reason) = self.ground.contest(peer, true) {
             self.drop_offer(reason);
             return true;
@@ -433,8 +450,13 @@ impl<G: Ground> Spray<G> {
             // SDK-owned trial task, same context capture and ownership boundary as
             // the easy side above.
             let context = SinkContext::capture();
+            let run = self.ground.run_hard(agreement, peer);
+            let trial = async move {
+                let _right = right;
+                run.await;
+            };
             self.trials
-                .spawn(context.wrap_gated(self.ground.run_hard(agreement, peer), WorkLane::Worker));
+                .spawn(context.wrap_gated(trial, WorkLane::Worker));
         }
         true
     }

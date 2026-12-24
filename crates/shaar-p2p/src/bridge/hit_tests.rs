@@ -20,7 +20,7 @@ use super::*;
 
 const ALPN: &[u8] = b"shaar/hit-test/1";
 
-fn never(_: &[u8]) -> bool {
+pub(super) fn never(_: &[u8]) -> bool {
     false
 }
 
@@ -29,7 +29,7 @@ fn trial(bytes: &[u8]) -> bool {
     bytes.starts_with(b"spr1")
 }
 
-async fn socket() -> (UdpSocket, SocketAddrV4) {
+pub(super) async fn socket() -> (UdpSocket, SocketAddrV4) {
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let SocketAddr::V4(address) = socket.local_addr().unwrap() else {
         unreachable!("bound to an IPv4 address");
@@ -56,7 +56,10 @@ async fn endpoint(transport: Arc<HitTransport>) -> Endpoint {
 
 /// The datagrams the bound endpoint hands to QUIC within `window`; empty when none comes. An error
 /// of the transport fails the case: it is never read as "nothing arrived".
-async fn receive(endpoint: &mut Box<dyn CustomEndpoint>, window: Duration) -> Vec<Vec<u8>> {
+pub(super) async fn receive(
+    endpoint: &mut Box<dyn CustomEndpoint>,
+    window: Duration,
+) -> Vec<Vec<u8>> {
     // The contract of the transport: at most `noq_udp::BATCH_SIZE` buffers per call (1 on Windows).
     let slots = noq_udp::BATCH_SIZE.min(4);
     let mut storage = vec![[0_u8; 2048]; slots];

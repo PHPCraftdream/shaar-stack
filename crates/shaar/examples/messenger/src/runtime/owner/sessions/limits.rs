@@ -7,7 +7,10 @@ use shaar::startup::facade::MAX_PEERS;
 use crate::core::proto::{DEDUP_WINDOW, MAX_OUTBOX_MESSAGES};
 /// The delays of the retries: the first one, doubling, and the longest.
 pub(super) use crate::core::proto::{RETRY_FIRST, RETRY_MAX, retry_delay};
+use crate::runtime::{MAX_UNSAVED, OWN_UNSAVED};
 
+/// Most texts of all contacts passed on and not yet durable.
+pub(super) const SESSION_UNSAVED: usize = (MAX_UNSAVED - OWN_UNSAVED) as usize;
 /// Most walks of one address at a time.
 pub(super) const MAX_WALKS: usize = 4;
 /// Most keys one address has dialed and not freed: what a Peer holds.

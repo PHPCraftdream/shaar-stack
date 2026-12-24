@@ -26,6 +26,29 @@ fn a_full_queue_hands_the_future_back_to_the_caller() {
 }
 
 #[tokio::test]
+async fn a_close_unfinished_at_the_role_end_is_left_to_the_final_drain() {
+    let queue = new_queue();
+    let (started_tx, started) = oneshot::channel::<()>();
+    let (gate, gated) = oneshot::channel::<()>();
+    let (closed_tx, mut closed) = oneshot::channel::<()>();
+    {
+        let _scope = enter(&queue);
+        let close = async move {
+            let _ = started_tx.send(());
+            let _ = gated.await;
+            let _ = closed_tx.send(());
+        };
+        assert!(submit(close).is_ok());
+    }
+    // The role ends only once the live drain is inside the close.
+    drain_beside(&queue, started).await.expect("the close runs");
+    assert!(closed.try_recv().is_err());
+    gate.send(()).expect("the close was kept, not dropped");
+    drain_and_quiesce(queue).await;
+    assert_eq!(closed.try_recv(), Ok(()));
+}
+
+#[tokio::test]
 async fn an_entered_scope_restores_the_previous_role_queue() {
     let outer = new_queue();
     let inner = new_queue();

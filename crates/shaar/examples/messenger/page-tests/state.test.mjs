@@ -1,6 +1,8 @@
-// The logic of state.js, bridge.js and the camera scanner. Namespace imports: a missing export
+// The logic of state.js, bridge.js and the camera scanner, and what a screen reader and the
+// eye need of the page. Namespace imports: a missing export
 // fails its own case, not the whole file.
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import {
   advance, answer, body, lastSent, outcome, sentCount, settled, withoutCore,
@@ -404,6 +406,14 @@ const startButton = (root) => root.find((node) => node.getAttribute('data-focus'
 const linkText = (root) => root.find((node) => node.classList.contains('conversation-link')).textContent;
 const says = (...keys) => keys.map((key) => t(key)).join('');
 
+test('a waiting address can be started from its conversation', (context) => {
+  chat('held', 'waiting');
+  state.openConversation('held', 'c');
+  const root = mount(context, createConversationScreen);
+  assert.equal(linkText(root).startsWith(t('chat.not_started')), true);
+  assert.ok(startButton(root));
+});
+
 test('a conversation says why nothing is sent and offers to start a stopped address', async (context) => {
   chat('why', 'stopped');
   state.openConversation('why', 'c');
@@ -498,4 +508,81 @@ test('a modal dialog of the vault stops the camera', async (context) => {
     open();
     assert.deepEqual([scanner.status, track.stopped], ['idle', true]);
   }
+});
+
+test('the message log is busy while a whole page is loaded and put in', async (context) => {
+  state.openConversation('busy', 'c');
+  const screen = createConversationScreen();
+  body.appendChild(screen.element);
+  const stop = state.subscribe((value) => screen.update(value));
+  context.after(() => {
+    stop();
+    screen.dispose();
+    body.removeChild(screen.element);
+  });
+  screen.update(state.getState());
+  const list = screen.element.find((node) => node.classList.contains('messages'));
+  const busy = () => list.getAttribute('aria-busy');
+  const page = (ids, more) => ({
+    type: 'conversation',
+    address_id: 'busy',
+    contact_id: 'c',
+    messages: ids.map((id) => ({ id, state: 'read', direction: 'incoming', text: id })),
+    has_more: more,
+  });
+  assert.equal(busy(), 'true');
+  await answer(lastSent('conversation_page'), page(['m2', 'm3'], true));
+  assert.equal(list.childNodes.length, 2);
+  assert.equal(busy(), 'true', 'still busy just after the insertion');
+  advance(100);
+  assert.equal(busy(), null);
+  screen.element.find((node) => node.getAttribute('data-focus') === 'conv:older').click();
+  assert.equal(busy(), 'true');
+  await answer(lastSent('conversation_page'), page(['m1'], false));
+  assert.equal(list.childNodes.length, 3);
+  advance(100);
+  assert.equal(busy(), null);
+  state.applyEvent(page(['m1', 'm2', 'm3', 'm4'], false));
+  assert.equal(list.childNodes.length, 4);
+  assert.equal(busy(), null, 'one new message is announced at once');
+});
+
+test('the password and keys dialogs are named by their titles', (context) => {
+  const host = globalThis.document.createElement('div');
+  body.appendChild(host);
+  context.after(() => body.removeChild(host));
+  const gate = createGate(globalThis.document.createElement('div'), () => {}, host);
+  for (const show of [gate.changePassword, gate.keysBackup]) show();
+  assert.equal(host.childNodes.length, 2);
+  const names = host.childNodes.map((node) => {
+    const title = node.find((child) => child.classList.contains('dialog-title'));
+    assert.ok(title.getAttribute('id'));
+    assert.equal(node.getAttribute('aria-labelledby'), title.getAttribute('id'));
+    return title.getAttribute('id');
+  });
+  assert.notEqual(names[0], names[1]);
+});
+
+/* The contrast of two `#rrggbb` colours by WCAG. */
+function contrast(first, second) {
+  const luminance = (hex) => [1, 3, 5]
+    .map((at) => parseInt(hex.slice(at, at + 2), 16) / 255)
+    .map((v) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4))
+    .reduce((sum, v, i) => sum + v * [0.2126, 0.7152, 0.0722][i], 0);
+  const [low, high] = [luminance(first), luminance(second)].sort((a, b) => a - b);
+  return (high + 0.05) / (low + 0.05);
+}
+
+test('field borders stand out by at least 3 to 1 in both themes', () => {
+  const css = (name) => readFileSync(new URL('../assets/styles/' + name, import.meta.url), 'utf8');
+  const themes = css('base.css').match(/:root \{[^}]*\}/g);
+  assert.equal(themes.length, 2);
+  for (const theme of themes) {
+    const colour = (name) => theme.match(new RegExp('--' + name + ': (#[0-9a-f]{6});'))[1];
+    for (const behind of ['bg', 'bg-elevated', 'bg-muted']) {
+      assert.ok(contrast(colour('field-border'), colour(behind)) >= 3, behind);
+    }
+  }
+  const fields = css('components.css').match(/\.text-input, \.text-area, \.select-input \{[^}]*\}/);
+  assert.ok(fields[0].includes('var(--field-border)'));
 });

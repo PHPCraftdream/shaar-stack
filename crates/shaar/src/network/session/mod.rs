@@ -346,8 +346,8 @@ impl fmt::Debug for Session {
 /// ends could cancel the close while the joined shutdown is acknowledged.
 /// This module gives every role thread one role-owned queue for such close
 /// futures. Registration is synchronous and never blocks a `Drop`; the
-/// role runtime drains the queue to completion before its role thread exits,
-/// so the joined teardown acknowledgement always follows the drained closes.
+/// role task drains the queue while the role lives and to completion at its
+/// end, so the joined teardown acknowledgement always follows the drained closes.
 /// The queue holds at most `MAX_QUEUED` closes: beyond that `submit` hands the
 /// future back and the caller's detached fallback takes over, so a long-lived
 /// role cannot accumulate close futures without bound.

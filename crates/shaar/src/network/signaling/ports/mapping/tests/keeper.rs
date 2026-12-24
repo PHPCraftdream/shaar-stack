@@ -14,9 +14,10 @@ const FAST: Timing = Timing {
     min_renew: Duration::from_millis(50),
     retry: Duration::from_millis(100),
     silent_retry: Duration::from_millis(100),
+    recheck: Duration::from_secs(60),
 };
 
-fn gateway(address: SocketAddr) -> Gateway {
+pub(super) fn gateway(address: SocketAddr) -> Gateway {
     Gateway {
         address,
         upnp: SocketAddr::new(LOCAL, 9),
@@ -24,13 +25,13 @@ fn gateway(address: SocketAddr) -> Gateway {
     }
 }
 
-fn grant(request: &[u8], external_port: u16, seconds: u32) -> Vec<u8> {
+pub(super) fn grant(request: &[u8], external_port: u16, seconds: u32) -> Vec<u8> {
     let mut answer = pcp_answer(request, 0, external_port);
     answer[4..8].copy_from_slice(&seconds.to_be_bytes());
     answer
 }
 
-async fn reaches(state: &mut watch::Receiver<State>, external_port: u16) {
+pub(super) async fn reaches(state: &mut watch::Receiver<State>, external_port: u16) {
     tokio::time::timeout(
         Duration::from_secs(8),
         state.wait_for(
@@ -129,11 +130,11 @@ async fn a_named_gateway_is_never_looked_up() {
     task.await.expect("keeper task joins");
 }
 
-struct ControlledGateway {
-    address: SocketAddr,
+pub(super) struct ControlledGateway {
+    pub(super) address: SocketAddr,
     requests: mpsc::Receiver<(Vec<u8>, oneshot::Sender<Vec<u8>>, tokio::time::Instant)>,
     /// The requests the gateway answers by itself: the releases.
-    releases: Arc<Mutex<Vec<Vec<u8>>>>,
+    pub(super) releases: Arc<Mutex<Vec<Vec<u8>>>>,
     task: JoinHandle<()>,
 }
 
@@ -146,7 +147,9 @@ impl Drop for ControlledGateway {
 impl ControlledGateway {
     /// The next request. The wait is bounded (in test time) so a request that never comes fails
     /// the case at once, instead of leaving a paused clock to spin.
-    async fn request(&mut self) -> (Vec<u8>, oneshot::Sender<Vec<u8>>, tokio::time::Instant) {
+    pub(super) async fn request(
+        &mut self,
+    ) -> (Vec<u8>, oneshot::Sender<Vec<u8>>, tokio::time::Instant) {
         tokio::time::timeout(Duration::from_secs(30), self.requests.recv())
             .await
             .expect("no further request reached the gateway")
@@ -154,7 +157,7 @@ impl ControlledGateway {
     }
 }
 
-async fn controlled_gateway() -> ControlledGateway {
+pub(super) async fn controlled_gateway() -> ControlledGateway {
     let socket = Arc::new(
         UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
@@ -201,7 +204,7 @@ async fn controlled_gateway() -> ControlledGateway {
     }
 }
 
-fn answer_grant(
+pub(super) fn answer_grant(
     request: &[u8],
     answer: oneshot::Sender<Vec<u8>>,
     external_port: u16,
@@ -210,7 +213,10 @@ fn answer_grant(
     answer.send(grant(request, external_port, seconds)).unwrap();
 }
 
-async fn mapped_state(state: &mut watch::Receiver<State>, external_port: u16) -> Mapping {
+pub(super) async fn mapped_state(
+    state: &mut watch::Receiver<State>,
+    external_port: u16,
+) -> Mapping {
     // Bounded in test time: a state that never comes fails the case instead of spinning.
     let mapped = tokio::time::timeout(
         Duration::from_secs(30),
@@ -244,6 +250,7 @@ fn paced(lifetime: Duration, min_renew: Duration) -> Timing {
         min_renew,
         retry: Duration::from_millis(100),
         silent_retry: Duration::from_millis(100),
+        recheck: Duration::from_secs(60),
     }
 }
 

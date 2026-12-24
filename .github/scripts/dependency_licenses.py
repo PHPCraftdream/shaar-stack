@@ -77,7 +77,7 @@ def check():
     reports, code = [], 0
     with tempfile.TemporaryDirectory(prefix="deny-policy-") as directory:
         for target, policy in target_policies(directory):
-            result = subprocess.run([str(executable), "--locked", "--config", str(policy), "check", "licenses"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=SUBPROCESS_TIMEOUT)
+            result = subprocess.run([str(executable), "--locked", "--config", str(policy), "check", "licenses", "sources"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=SUBPROCESS_TIMEOUT)
             code = code or result.returncode
             reports.append(f"== {target} (exit {result.returncode})\n" + result.stdout.decode("utf-8", errors="replace"))
     output = "".join(reports)

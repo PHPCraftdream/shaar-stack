@@ -3,6 +3,8 @@
 mod driver;
 mod hit;
 #[cfg(test)]
+mod hit_oversize_tests;
+#[cfg(test)]
 mod hit_tests;
 mod state;
 #[cfg(test)]
@@ -268,8 +270,9 @@ impl CustomEndpoint for Bound {
                 continue;
             }
             let bytes = input.received.packet.as_bytes();
+            // Lost, not an error: repeated errors stop the whole endpoint.
             if bytes.len() > bufs[count].len() {
-                return Poll::Ready(Err(io::ErrorKind::InvalidInput.into()));
+                continue;
             }
             bufs[count][..bytes.len()].copy_from_slice(bytes);
             metas[count] = noq_udp::RecvMeta::default();

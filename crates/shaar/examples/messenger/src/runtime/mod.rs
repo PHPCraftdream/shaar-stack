@@ -39,6 +39,10 @@ const MAX_QUEUED_ERRORS: usize = 8;
 const MAX_GATED_EFFECTS: usize = 64;
 /// Revisions not yet durable at which the owner takes on nothing new.
 const MAX_UNSAVED: Revision = 64;
+/// The part of [`MAX_UNSAVED`] that sessions leave to the user's own commands.
+const OWN_UNSAVED: Revision = 16;
+/// Most texts of one contact passed on and not yet durable.
+const CONTACT_UNSAVED: usize = 8;
 /// Most admitted streams waiting for the owner.
 const INBOUND_QUEUE: usize = 64;
 /// Most session notes waiting for the owner.

@@ -239,6 +239,7 @@ async fn a_session_that_panics_ends_without_its_conversation() {
         address: HOME,
         peer: PeerKey::of(&identity(0x72)),
         stream: Broken::at_once(),
+        queued: None,
     });
     assert!(owner.sessions.live_on(HOME));
     finish(&mut owner).await;
@@ -265,6 +266,7 @@ async fn a_session_that_panics_after_each_hello_is_dialed_ever_more_slowly() {
                 read: 0,
                 fuse,
             },
+            queued: None,
         });
         let note = bounded(notes.recv()).await;
         owner.on_note(note.expect("the Hello is reported"));

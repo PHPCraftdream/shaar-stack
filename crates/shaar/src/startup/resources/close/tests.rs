@@ -25,6 +25,7 @@ fn shared_with(resources: StartupResources) -> Arc<SharedState> {
     let (status_tx, status_rx) = watch::channel(Status::Pending);
     let (completion_tx, _) = watch::channel(None);
     Arc::new(SharedState {
+        own_key: [0; 32],
         trial_world_for_tests: std::sync::OnceLock::new(),
         configured_relay: Some(loopback_relay()),
         slot: std::sync::Mutex::new(super::super::CompositionSlot {
@@ -360,7 +361,7 @@ async fn public_address_follows_the_vote_watch_once_the_owner_moved_into_mainten
             withdrawal_done: false,
             ygg: None,
         }),
-        owner_commands,
+        owner_commands: owner_commands.downgrade(),
     };
     assert_eq!(resources.public_address(), None, "no vote yet");
     let vote: std::net::IpAddr = "203.0.113.2".parse().expect("documentation address");
@@ -390,7 +391,7 @@ async fn punch_address_prefers_the_confirmed_vote_and_falls_back_to_the_hint() {
             withdrawal_done: false,
             ygg: None,
         }),
-        owner_commands,
+        owner_commands: owner_commands.downgrade(),
     };
     assert_eq!(resources.punch_address(), None, "nothing observed yet");
     let hinted: std::net::IpAddr = "203.0.113.2".parse().expect("documentation address");

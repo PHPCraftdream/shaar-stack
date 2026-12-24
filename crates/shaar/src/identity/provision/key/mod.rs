@@ -23,6 +23,9 @@ pub use address::{export_address_key, import_address_key, refuse_key_text_path};
 /// The most bytes read for a key text: it takes at most 64 characters.
 const MAX_INPUT: u64 = 256;
 
+/// What `key encrypt` cannot undo.
+const PLAIN_COPIES_WARNING: &str = "Earlier plain copies of the key (backups, snapshots, old disk blocks) are not erased; replace a key whose plain file was ever copied.";
+
 fn describe(error: &IdentityError, what: &str) -> String {
     match error {
         IdentityError::AlreadyExists => {
@@ -181,7 +184,7 @@ fn check_cost(cost: KeyCost) -> Result<(), String> {
 
 /// Encrypts the plain key file `key_file` in place under `password`. The encrypted file is written
 /// next to it, read back and opened with the password, and only then moved over the plain one; on
-/// any failure the plain file stays as it was.
+/// any failure the plain file stays as it was. Older copies of the plain key are not erased.
 /// cancel-safe: NO - a running worker may finish the replacement after the waiter is dropped.
 pub async fn encrypt_key(
     key_file: &Path,
@@ -214,6 +217,7 @@ pub async fn encrypt_key(
         format!("encrypted: {}", key_file.display()),
         "the key file now asks for its password at every start: --password, SHAAR_KEY_PASSWORD, --password-file, the standard input or the terminal"
             .to_owned(),
+        PLAIN_COPIES_WARNING.to_owned(),
     ])
 }
 

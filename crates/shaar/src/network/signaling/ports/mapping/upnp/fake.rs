@@ -45,6 +45,8 @@ pub(crate) struct Script {
     /// The pause before an `AddPortMapping` answer; `Duration::ZERO` answers at once. Other
     /// actions are never delayed.
     pub soap_delay: Duration,
+    /// An action that is logged and never answered.
+    pub held_action: Option<&'static str>,
 }
 
 impl Script {
@@ -84,6 +86,7 @@ impl Script {
                 _ => fault(401),
             }),
             soap_delay: Duration::ZERO,
+            held_action: None,
         }
     }
 }
@@ -395,6 +398,9 @@ async fn connection(
         posts_notify.notify_waiters();
         if name == "AddPortMapping" && !script.soap_delay.is_zero() {
             tokio::time::sleep(script.soap_delay).await;
+        }
+        if script.held_action == Some(name.as_str()) {
+            std::future::pending::<()>().await;
         }
         (script.soap)(&name, body)
     };

@@ -12,6 +12,7 @@ use iroh_dns::endpoint_info::{EndpointData, EndpointInfo, UserData};
 use std::net::SocketAddr;
 use std::time::Duration;
 
+pub(crate) mod fault;
 pub(crate) mod relay;
 // Wired by leaf B2 of DHT-WARM-1; unused until then.
 #[allow(dead_code)]

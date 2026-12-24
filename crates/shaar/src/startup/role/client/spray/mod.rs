@@ -1,10 +1,10 @@
 //! The birthday trial on the Client side (leaf BDAY-1b, slice 4a-3). After the honest punch rounds
 //! have failed, a hard Client offers the trial to the Server over its punch link and, on an Answer,
-//! hands its side to a detached task; the dial goes on at once and its result is not touched. One
-//! Offer per peer per 600 s, so the exchange costs the dial its window (3 s) at most once in ten
-//! minutes, and the trial of 20 s never overlaps another. A lane's trial (leaf PDN-4) is
-//! the same round under the bounds of its composition ([`LaneOffers`]), with its task and
-//! mailbox owned by the lane.
+//! hands its side to a task of the dialer; the dial goes on at once and its result is not touched.
+//! One Offer per peer per 600 s, so the exchange costs the dial its window (3 s) at most once in
+//! ten minutes, and the trial of 20 s never overlaps another. A lane's trial (leaf PDN-4) is the
+//! same round under the bounds of its composition ([`LaneOffers`]), with its task and mailbox
+//! owned by the lane.
 
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
@@ -14,6 +14,7 @@ use std::time::Duration;
 use iroh_base::PublicKey;
 use tokio::net::UdpSocket;
 use tokio::sync::{OwnedSemaphorePermit, watch};
+use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use crate::network::observe::SinkContext;
@@ -21,8 +22,8 @@ use crate::startup::facade::WorkLane;
 
 use crate::network::signaling::punch::{EndReason, PunchLink};
 use crate::network::signaling::spray::{
-    self, Admit, Agreement, Cooldown, DEFAULT_PROBES, DEFAULT_SOCKETS, Found, MIN_EXCHANGE,
-    OverPunch, Rng, Role, Side, UdpOpener,
+    self, Admit, Agreement, Cooldown, DEFAULT_PROBES, DEFAULT_SOCKETS, Found, HardRight,
+    MIN_EXCHANGE, OverPunch, Rng, Role, Side, UdpOpener,
 };
 use crate::network::{Handover, HitDenial, HitDirection, HitSink, Session};
 use crate::startup::resources::SharedResources;
@@ -45,6 +46,9 @@ pub(in crate::startup::role) trait Ground: Send + 'static {
 
     /// The public IPv4 address of this device, from the host's DHT observation.
     fn public_ip(&self) -> Option<Ipv4Addr>;
+
+    /// The right to run a hard side for an own Offer to `peer`; `None` while a trial holds it.
+    fn offer_right(&self, peer: [u8; 32]) -> Option<HardRight>;
 
     /// The hard side of an agreement, to its end.
     fn run(&self, agreement: Agreement) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
@@ -118,6 +122,10 @@ impl Ground for Real {
         }
     }
 
+    fn offer_right(&self, peer: [u8; 32]) -> Option<HardRight> {
+        self.resources.offer_right(peer)
+    }
+
     fn run(&self, agreement: Agreement) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
         let sink = self.sink.clone();
         #[cfg(test)]
@@ -185,6 +193,8 @@ pub(in crate::startup::role) struct SprayDial<G: Ground> {
     noted: Option<&'static str>,
     /// The discovery ahead of an Offer and the socket it gave.
     early: Early<G::Port>,
+    /// The running trial of a dialer of its own; a lane's is with its bounds.
+    own: JoinSet<()>,
 }
 
 /// The operator line of one Offer round (leaf BDAY-5a): how it ended, the time the dial had left
@@ -248,6 +258,7 @@ impl<G: Ground> SprayDial<G> {
             denial: HitDenial::default(),
             noted: None,
             early: Early::new(),
+            own: JoinSet::new(),
         }
     }
 
@@ -264,6 +275,12 @@ impl<G: Ground> SprayDial<G> {
     /// Drops the discovery and its socket, for a link in hand, a lost one or the close.
     pub(in crate::startup::role) fn discard_early(&mut self) {
         self.early.discard();
+    }
+
+    /// Aborts and joins the trial of a dialer of its own, a handover of its hit included.
+    /// cancel-safe: YES — a dropped join has aborted it already.
+    pub(in crate::startup::role) async fn end_trial(&mut self) {
+        self.own.shutdown().await;
     }
 
     /// The line for an Offer that was not sent for `reason`, once until an Offer goes out: a round
@@ -486,6 +503,18 @@ impl<G: Ground> SprayDial<G> {
             self.skip("time", left);
             return false;
         }
+        // Taken before the Offer, so that the peer never runs against a side that cannot start.
+        // An easy side has one socket and needs no right.
+        let right = match role {
+            Role::Hard => match self.ground.offer_right(peer) {
+                Some(right) => Some(right),
+                None => {
+                    self.skip("busy", left);
+                    return false;
+                }
+            },
+            Role::Easy => None,
+        };
         // A lane takes its composition's one slot here, before an easy side costs anything.
         let offer = match &self.bounds {
             Bounds::Own { retry_at, .. } => {
@@ -611,17 +640,25 @@ impl<G: Ground> SprayDial<G> {
                 Some((lane, slot))
             }
         };
+        if right.as_ref().is_some_and(|right| !right.start()) {
+            crate::network::observe::emit(NOT_STARTED.to_owned());
+            return false;
+        }
         // The captured sink context routes the hit-delivery line to this role.
         let context = SinkContext::capture();
         let run = match port {
             Some(port) => self.ground.run_easy(agreement, port),
             None => self.ground.run(agreement),
         };
+        let run = async move {
+            let _right = right;
+            run.await;
+        };
         match held {
-            // SDK-owned detached trial task: the dial never joins it and the client's
-            // joined close aborts the composition that ends it.
+            // The dialer's task: the dial never joins it, the dialer's close ends it.
             None => {
-                tokio::spawn(context.wrap_gated(run, WorkLane::Worker));
+                while self.own.try_join_next().is_some() {}
+                self.own.spawn(context.wrap_gated(run, WorkLane::Worker));
             }
             // The lane's task: it holds the slot and ends with the lane, the pause or
             // the removal of the key.

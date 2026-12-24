@@ -424,6 +424,7 @@ const FAST: Timing = Timing {
     min_renew: Duration::from_millis(50),
     retry: Duration::from_millis(100),
     silent_retry: Duration::from_millis(100),
+    recheck: Duration::from_secs(60),
 };
 
 /// Waits within five seconds for a live `State::Mapped` satisfying `want`, and clones it so
@@ -607,7 +608,14 @@ async fn stopping_is_prompt_while_a_request_is_pending_and_deletes_nothing() {
         ..FAST
     };
     let keeper = Keeper::start(gateway_of(&gateway), INTERNAL, slow);
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while gateway.requests().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("a request reaches the gateway");
+    assert_eq!(keeper.state(), State::Pending, "the request is unanswered");
     let started = StdInstant::now();
     keeper.stop().await;
     assert!(

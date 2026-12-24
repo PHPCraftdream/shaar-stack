@@ -26,7 +26,7 @@ The window compiles and its parts that need no window are tested in CI (run 5126
 
 "Keys backup" in the open window writes the secret keys of the addresses with their contacts into one file under a password of its own, and imports such a file without changing what is there. Message history is not in it, and imported addresses arrive stopped.
 
-Present limits: a share code is imported from a PNG picture through the Windows open-file dialog, or pasted as text; a contact is reached by its key over a direct path only.
+Present limits: a share code is imported from a PNG picture through the Windows open-file dialog, scanned with a camera, or pasted as text; a contact is reached by its key, over a direct path or, when that is not available, over Yggdrasil standby (the window then says so). Neither path is promised on a real network.
 
 ## Choose a shape
 
@@ -52,7 +52,7 @@ A single unified binary is also built: `shaar <role> [<role arguments>...]` (`sh
 3. **Server machine:** `shaar-server allow add <CLIENT_KEY>`, then start the server: `shaar-server run` (the allowlist is read once at startup).
 4. **Client machine:** `shaar-client connect` prints `listening=<ip:port>`; connect your application there. With the unified binary the same steps are `shaar server init`, `shaar server config set target 127.0.0.1:8080`, `shaar server address`, `shaar client init <SERVER_KEY>`, `shaar server allow add <CLIENT_KEY>`, `shaar server run`, `shaar client connect`.
 
-`--private` writes direct-only files without public networks (the client then needs `--address ip:port`). `shaar-server config check` and `shaar-client config check` validate a configuration file and load the plain identity key it names before you start (with the unified binary: `shaar server config check`, `shaar client config check`). Contacting the public DHT and Yggdrasil peers is what the generated defaults do at startup; nothing in this guide proves a direct path through real NATs (see [limits-and-evidence.md](limits-and-evidence.md#nat-and-direct-quic)).
+`--private` writes direct-only files without public networks (the client then needs `--address ip:port`). `shaar-server config check` and `shaar-client config check` validate a configuration file and the files it names before you start (the server's allowlist, an address-key file when set, and the identity key; an encrypted identity key is checked for its form and access rights only, not opened) (with the unified binary: `shaar server config check`, `shaar client config check`). Contacting the public DHT and Yggdrasil peers is what the generated defaults do at startup; nothing in this guide proves a direct path through real NATs (see [limits-and-evidence.md](limits-and-evidence.md#nat-and-direct-quic)).
 
 ## Quick start (zero-configuration first run) **Source**
 
@@ -100,4 +100,4 @@ Same keys and allowlist (at most 256 entries; hole punching and Yggdrasil fallba
 
 ## Tests that keep this guide honest
 
-`crates/shaar/src/startup/facade/tests/guide.rs` compiles and runs `sdk-example.rs` and the program the SDK walkthrough quotes, `crates/shaar/examples/contacts.rs`; `crates/shaar/src/config/network/guide_examples_tests.rs` loads the five `.ktav` examples verbatim and asserts their values and the quoted validation messages; `crates/shaar-server/src/tests/allowlist.rs` parses `allowlist.txt` with the production parser; `crates/shaar/tests/sdk_network.rs` compiles `keygen.rs` and calls its `create_key` and `show_key` functions; `crates/shaar/src/identity/provision/tests.rs` covers the provisioning layer; binary first-run tests exercise the two binaries' first-run flows, and the ignored process case `process_smoke::startup::real_first_run_bootstrap_without_arguments` is run by CI's process-feedback job. The CI impact map (`.github/ci/policy.py`) selects them when an example changes.
+`crates/shaar/src/startup/facade/tests/guide.rs` compiles and runs `sdk-example.rs` and the program the SDK walkthrough quotes, `crates/shaar/examples/contacts.rs`; `crates/shaar/src/config/network/guide_examples_tests.rs` loads the five `.ktav` examples verbatim and asserts their values and the quoted validation messages; `crates/shaar-server/src/tests/allowlist.rs` parses `allowlist.txt` with the production parser; `crates/shaar/tests/sdk_network.rs` compiles `keygen.rs` and calls its `create_key` and `show_key` functions; `crates/shaar/src/identity/provision/tests/mod.rs` covers the provisioning layer; binary first-run tests exercise the two binaries' first-run flows, and the ignored process case `process_smoke::startup::real_first_run_bootstrap_without_arguments` is run by CI's process-feedback job. The CI impact map (`.github/ci/policy.py`) selects them when an example changes.

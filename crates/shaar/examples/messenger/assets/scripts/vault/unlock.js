@@ -2,7 +2,7 @@
 // to the core outside the typed bridge: `vault:<verb>`, then a newline and the argument. A
 // password goes only into that message and is kept nowhere.
 import { t } from '../strings/index.js';
-import { clear, el, loadingPanel, showModal, warningPanel } from '../dom.js';
+import { clear, el, loadingPanel, showModal, uniqueId, warningPanel } from '../dom.js';
 import { action, onEnter, passwordBox } from './fields.js';
 import { createKeysBackup } from './keys.js';
 
@@ -36,6 +36,7 @@ const CHANGE_KEYS = {
    until the core has answered: a change cannot be called back. */
 function createPasswordChange(host) {
   let dialog = null;
+  const titleId = uniqueId('dialog-title');
   // The password boxes of the form that is shown.
   let boxes = [];
   // The number of the change that is waited for. It is random: a reloaded page must not take
@@ -125,7 +126,7 @@ function createPasswordChange(host) {
       ? el('p', { class: 'field-error', role: 'alert', text: t(CHANGE_KEYS[problem] || 'vault.change.failed') })
       : null;
     dialog.appendChild(el('div', { class: 'dialog-body' }, [
-      el('h2', { class: 'dialog-title', text: t('vault.change.title') }),
+      el('h2', { id: titleId, class: 'dialog-title', text: t('vault.change.title') }),
       error,
       ...content.children,
     ]));
@@ -136,7 +137,7 @@ function createPasswordChange(host) {
     if (dialog) return;
     done = false;
     problem = '';
-    dialog = el('dialog', { class: 'dialog' });
+    dialog = el('dialog', { class: 'dialog', 'aria-labelledby': titleId });
     dialog.addEventListener('cancel', (event) => {
       event.preventDefault();
       close();

@@ -20,11 +20,9 @@ impl Core {
                 listener_id,
                 address,
             } => self.relay_listen_address(listener_id, address),
-            SwarmEvent::ListenerError { listener_id, error }
-                if listener_id == self.native_listener =>
-            {
-                return Err(error);
-            }
+            // The listener survives these; libp2p-tcp pauses 100 ms after each one.
+            SwarmEvent::ListenerError { listener_id, .. }
+                if listener_id == self.native_listener => {}
             SwarmEvent::ListenerError { listener_id, error } => {
                 self.relay_listener_failed(listener_id, error)
             }

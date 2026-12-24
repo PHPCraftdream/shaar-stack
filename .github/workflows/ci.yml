@@ -54,8 +54,7 @@ jobs:
           if ! git fetch --no-tags https://github.com/PHPCraftdream/shaar-stack.git refs/heads/main:refs/remotes/ci-upstream/main; then
             printf 'Upstream comparison unavailable; targeted selection requires a usable local base\n'
           fi
-      - run: python -I -m unittest discover -s .github/ci
-      - uses: ./.github/actions/dependency-advisories
+      - run: python -I .github/ci/workspace.py counted python -I -m unittest discover -s .github/ci
       - id: plan
         run: python -I .github/ci/plan.py
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -63,6 +62,24 @@ jobs:
           name: ci-selection
           path: ci-plan.json
           if-no-files-found: error
+  advisories:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11'
+      - uses: ./.github/actions/dependency-advisories
+        with:
+          full: ${{ fromJSON(needs.plan.outputs.selection).full }}
+  backend_gate:
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.native_graph_resolve) && fromJSON(needs.plan.outputs.selection).backend }}
+    needs: plan
+    uses: ./.github/workflows/iroh-gate.yml
   native_graph_resolve:
     if: github.event_name == 'workflow_dispatch' && inputs.native_graph_resolve
     runs-on: ubuntu-latest
@@ -186,7 +203,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python -I -m unittest discover -s .github/scripts/p2p/discovery/mainline/ci -p 'test_*.py'
+          python -I .github/ci/workspace.py counted python -I -m unittest discover -s .github/scripts/p2p/discovery/mainline/ci -p 'test_*.py'
           python -I -c 'import json,os; p=json.loads(os.environ["CI_PLAN_JSON"]); assert p["selection"]["mainline"] is True; assert p["head"] and p["scope"] in {"full","targeted"}; assert p["scope"] == "full" or p["base"]'
           mkdir -p target/mainline-archive
           curl --fail --location --max-time 120 --max-filesize 16777216 https://static.crates.io/crates/n0-mainline/n0-mainline-0.7.0.crate --output target/mainline-archive/n0-mainline-0.7.0.crate
@@ -222,7 +239,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python -I -m unittest discover -s .github/probes/iroh-paths/carrier -p checks.py
+          python -I .github/ci/workspace.py counted python -I -m unittest discover -s .github/probes/iroh-paths/carrier -p checks.py
           python -I .github/probes/iroh-paths/carrier/run.py
       - name: Verify real-carrier strict and allow-all bootstrap frames
         if: fromJSON(needs.plan.outputs.selection).carrier_frames && !cancelled() && steps.python.outcome == 'success' && steps.toolchain.outcome != 'failure' && steps.prepare_sources.outcome != 'failure'
@@ -474,10 +491,10 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p target/ingress-budget-tests
-          rustc --edition 2024 --test -D warnings .github/scripts/backend/ingress_budget.rs --out-dir target/ingress-budget-tests
+          rustc --edition 2024 --test -D warnings .github/scripts/backend/limits/ingress_budget.rs --out-dir target/ingress-budget-tests
           binary=target/ingress-budget-tests/ingress_budget
           if [ "$RUNNER_OS" = Windows ]; then binary="$binary.exe"; fi
-          "$binary"
+          python -I .github/ci/workspace.py counted "$binary"
       - name: Verify Noq fatal driver exit and cancellation
         if: fromJSON(needs.plan.outputs.selection).backend && !cancelled() && steps.python.outcome == 'success' && steps.toolchain.outcome != 'failure' && steps.prepare_sources.outcome != 'failure'
         shell: bash
@@ -513,7 +530,7 @@ jobs:
           set -euo pipefail
           script=.github/scripts/tests/noq_driver/prepare.py
           if [[ "$RUNNER_OS" == Windows ]]; then host=x86_64-pc-windows-msvc; else host=x86_64-unknown-linux-gnu; fi
-          python -I -m unittest discover -s .github/scripts/tests/noq_driver
+          python -I .github/ci/workspace.py counted python -I -m unittest discover -s .github/scripts/tests/noq_driver
           cargo metadata --locked --format-version 1 --filter-platform "$host" > target/noq-driver-baseline.json
           python -I "$script" product --backend target/backend --product-lock Cargo.lock --baseline-metadata target/noq-driver-baseline.json --destination target/noq-driver-product
           # Mirror all resolved driver-closure features, then verify before compilation.
@@ -551,39 +568,16 @@ jobs:
             cargo clippy --workspace --all-targets --locked --features shaar/peer-probe,shaar-server/unified -- -D warnings
             cargo clippy --locked --target-dir target --manifest-path crates/shaar-ygg-core/Cargo.toml --all-targets -- -D warnings
           else
-            bash .github/ci/product.sh lint
+            python -I .github/ci/run.py lint
+            python -I .github/ci/workspace.py dependents
           fi
       - name: Verify actor abort joins native resource destruction
         if: fromJSON(needs.plan.outputs.selection).sdk && !cancelled() && steps.python.outcome == 'success' && steps.toolchain.outcome != 'failure' && steps.prepare_sources.outcome != 'failure'
-        run: cargo test -p shaar --locked --test backend_gate actor_shutdown::tests
+        run: python -I .github/ci/workspace.py counted cargo test -p shaar --locked --test backend_gate actor_shutdown::tests
       - name: Verify native path retention against the reviewed protocol archive lock
         if: fromJSON(needs.plan.outputs.selection).backend && !cancelled() && steps.python.outcome == 'success' && steps.toolchain.outcome != 'failure' && steps.prepare_sources.outcome != 'failure'
         shell: bash
-        run: |
-          set -euo pipefail
-          python -I - <<'PY'
-          import hashlib
-          from pathlib import Path
-          import shutil
-          source = Path("target/backend/noq-proto/noq-proto-1.3.0")
-          destination = Path("target/native-retention/noq-proto-1.3.0")
-          shutil.copytree(source, destination, ignore=shutil.ignore_patterns("target", "__pycache__"))
-          module = destination / "src/tests/mod.rs"
-          text = module.read_text(encoding="utf-8")
-          if "mod native_retention;" in text:
-              raise ValueError("unexpected existing native retention tests")
-          module.write_text(text + "\nmod native_retention;\n", encoding="utf-8")
-          shutil.copyfile(
-              ".github/probes/iroh-paths/gate/bridge/support/native_retention.rs",
-              destination / "src/tests/native_retention.rs",
-          )
-          original_lock = (source / "Cargo.lock").read_bytes()
-          if (destination / "Cargo.lock").read_bytes() != original_lock:
-              raise ValueError("protocol archive test lock changed")
-          print("Protocol archive test lock SHA256:", hashlib.sha256(original_lock).hexdigest())
-          PY
-          log="$RUNNER_TEMP/shaar-native-retention.log"
-          bash .github/scripts/p2p/discovery/owned_dns/cargo.sh tests::native_retention:: native-retention "$log" noq_proto target/native-retention/noq-proto-1.3.0/src/lib.rs target/native-retention/noq-proto-1.3.0/target normal --locked --manifest-path target/native-retention/noq-proto-1.3.0/Cargo.toml --lib
+        run: bash .github/probes/iroh-paths/ci/native_retention.sh
       - name: cargo test
         if: fromJSON(needs.plan.outputs.selection).full && !cancelled() && steps.python.outcome == 'success' && steps.toolchain.outcome != 'failure' && steps.prepare_sources.outcome != 'failure'
         shell: bash
@@ -591,16 +585,20 @@ jobs:
           set -euo pipefail
           log="$RUNNER_TEMP/shaar-test.log"
           status=0
-          cargo test --workspace --locked --features shaar/peer-probe,shaar-server/unified --no-fail-fast >"$log" 2>&1 || status=$?
+          mapfile -t skips < <(python -I .github/ci/workspace.py isolated-skips)
+          cargo test --workspace --locked --features shaar/peer-probe,shaar-server/unified --no-fail-fast -- "${skips[@]}" >"$log" 2>&1 || status=$?
           cargo test --locked --target-dir target --manifest-path crates/shaar-ygg-core/Cargo.toml --no-fail-fast >>"$log" 2>&1 || status=$?
           if ! python -I -X utf8 .github/scripts/scan_identity_output.py "$log"; then exit 1; fi
           cat "$log"
+          alone=0
+          python -I .github/ci/workspace.py isolated || alone=$?
           if [[ "$status" -ne 0 ]]; then exit "$status"; fi
+          if [[ "$alone" -ne 0 ]]; then exit "$alone"; fi
           python -I .github/ci/run.py process-feedback
       - name: Targeted project test cases
         if: fromJSON(needs.plan.outputs.selection).product && !fromJSON(needs.plan.outputs.selection).full && !cancelled() && steps.python.outcome == 'success' && steps.toolchain.outcome != 'failure' && steps.prepare_sources.outcome != 'failure'
         shell: bash
-        run: bash .github/ci/product.sh test
+        run: python -I .github/ci/run.py test
       - name: Preserve selected-test inventories and execution receipts
         if: always() && (fromJSON(needs.plan.outputs.selection).product || fromJSON(needs.plan.outputs.selection).ci_policy)
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -645,7 +643,7 @@ jobs:
         run: python -I -X utf8 .github/scripts/check_structure.py
       - name: Structural guard tests
         if: fromJSON(needs.plan.outputs.selection).ci_policy && !cancelled() && steps.python.outcome == 'success' && steps.toolchain.outcome != 'failure'
-        run: python -I -X utf8 -m unittest discover -s .github/scripts/tests
+        run: python -I .github/ci/workspace.py counted python -I -X utf8 -m unittest discover -s .github/scripts/tests
       - name: Verify high-PTO shutdown negative control after production proofs
         if: fromJSON(needs.plan.outputs.selection).backend && !cancelled() && steps.python.outcome == 'success' && steps.toolchain.outcome != 'failure' && steps.prepare_sources.outcome != 'failure'
         shell: bash
@@ -671,7 +669,7 @@ jobs:
           python -I .github/scripts/p2p/checks.py
           if [[ "$RUNNER_OS" == Windows ]]; then binary="$RUNNER_TEMP/p08-lease.exe"; else binary="$RUNNER_TEMP/p08-lease"; fi
           rustc --edition 2024 --test -D warnings .github/scripts/p2p/lease.rs -o "$binary"
-          "$binary"
+          python -I .github/ci/workspace.py counted "$binary"
           relay=target/p08/relay/libp2p-relay-0.22.0
           swarm=target/p08/swarm/libp2p-swarm-0.48.0
           python -I .github/scripts/p2p/graph.py create --repository . --destination target/p08/workspace --relay-source "$relay" --swarm-source "$swarm" --kad-source target/p2p/kad/libp2p-kad-0.49.0 --dns-source target/p2p/dns/libp2p-dns-0.45.0 --resolver-source target/p2p/resolver/hickory-resolver-0.26.3

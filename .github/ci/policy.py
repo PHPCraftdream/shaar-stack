@@ -43,7 +43,8 @@ SUITES = {
     "protocols": ("shaar-p2p", ("carrier::driver::protocols::", "infrastructure::tests::identification::")),
     "carrier-core": ("shaar-p2p", ("carrier::driver::tests::", "carrier::driver::fault_tests::", "carrier::driver::boundary::tests::", "carrier::driver::events::request_owner::tests::")),
     "infrastructure": ("shaar-p2p", ("carrier::driver::infrastructure::tests::",)),
-    "carrier-admission": ("shaar-p2p", ("carrier_destination_",)),
+    "carrier-admission": ("shaar-p2p", ("carrier_destination_", "carrier::driver::admission_tests::")),
+    "carrier-circuit": ("shaar-p2p", ("carrier::driver::circuit_io::",)),
     "roles": ("shaar-p2p", ("discovery::roles::",)),
     "contacts": ("shaar-p2p", ("discovery::roles::infrastructure::tests::contacts::",)),
     "discovery-config": ("shaar-p2p", (
@@ -51,7 +52,7 @@ SUITES = {
     )),
     "addresses": ("shaar-p2p", ("discovery_address_",)),
     "destination-guard": ("shaar-p2p", ("destination_guard_",)),
-    "owned-dns": ("shaar-p2p", ("owned_dns_", "wire_dns_")),
+    "owned-dns": ("shaar-p2p", ("owned_dns_", "wire_dns_", "dns::tests::support::")),
     "carrier-relay": ("shaar-p2p", (
         "carrier::driver::relay::", "carrier::driver::relay_retention_tests::",
         "carrier::driver::relay_roles_tests::",
@@ -61,7 +62,8 @@ SUITES = {
     "relay-measure": ("shaar-p2p", ("carrier::driver::relay_measure_budget::",)),
     "p2p-bridge": ("shaar-p2p", ("bridge::",)),
     "p2p-executor": ("shaar-p2p", ("executor::",)),
-    "p2p-packet": ("shaar-p2p", ("packet::",)),
+    # The codec has no unit cases: the bridge drives it in the library, `tests/packet.rs` states its contract.
+    "p2p-packet": ("shaar-p2p", ("bridge::",)),
     "sdk-network": ("shaar", ("network::",)),
     "sdk-identity": ("shaar", ("identity::",)),
     "sdk-config": ("shaar", ("config::",)),
@@ -96,6 +98,27 @@ SUITES = {
         "startup::facade::runtime::generation_tests::threads::config::weight_presence_",
     )),
     "sdk-startup": ("shaar", ("startup::",)),
+    # The encrypted resolver and its cache, with every test outside it that resolves through it or builds its plan.
+    "sdk-bootstrap-dns": ("shaar", (
+        "startup::preflight::",
+        "startup::tests::preflight_tests::",
+        "startup::tests::role_tests::lifecycle_cases::efficiency::",
+        "identity::provision::network::tests::",
+    )),
+    # Addresses, live keys and rotation: every facade server run holds its lease and control cell.
+    "sdk-flex": ("shaar", (
+        "startup::facade::server::",
+        "startup::facade::tests::",
+        "startup::facade::runtime::",
+        "startup::role::server::dispatch::",
+        "startup::tests::role_tests::lifecycle_cases::",
+    )),
+    # The shared runtime: everything that starts a facade role, and the budgets that size it.
+    "sdk-runtime": ("shaar", (
+        "startup::facade::",
+        "startup::role::server::dispatch::",
+        "startup::tests::role_tests::lifecycle_cases::",
+    )),
     "startup-dht-contract": ("shaar", (
         "startup::tests::role_tests::lifecycle_cases::efficiency::"
         "known_and_cold_startup_measure_first_target_bytes_without_ready_route_bias",
@@ -112,6 +135,9 @@ RULES = (
     ("crates/shaar-p2p/src/bridge/", ("p2p-bridge",)),
     ("crates/shaar-p2p/src/executor.rs", ("p2p-executor",)),
     ("crates/shaar-p2p/src/packet.rs", ("p2p-packet",)),
+    # Mounted by `#[path]`: the relay uses the circuit budget, the retention tests include the codec.
+    ("crates/shaar-p2p/src/carrier/circuit_io.rs", ("carrier-circuit", "carrier-relay")),
+    ("crates/shaar-p2p/tests/relay_expiry/codec.rs", ("carrier-relay",)),
     ("crates/shaar/src/network/mod.rs", ("sdk-network",)),
     ("crates/shaar/src/network/session", ("sdk-network",)),
     ("crates/shaar/src/network/error.rs", ("sdk-network",)),
@@ -153,9 +179,11 @@ RULES = (
      ("native-discovery",)),
     ("crates/shaar/src/native_discovery/", ("native-discovery",)),
     ("crates/shaar/src/path/", ("sdk-path",)),
-    ("crates/shaar/src/startup/preflight/secure/select/", ("sdk-startup",)),
-    ("crates/shaar/src/startup/preflight/persist/", ("sdk-startup",)),
-    ("crates/shaar/src/startup/preflight/secure/catalog/", ("sdk-startup",)),
+    # `preflight/mod.rs` and `resolve.rs` sit on every role start and stay with the whole startup suite.
+    ("crates/shaar/src/startup/preflight/secure/", ("sdk-bootstrap-dns",)),
+    ("crates/shaar/src/startup/preflight/persist/", ("sdk-bootstrap-dns",)),
+    ("crates/shaar/src/startup/preflight/resolve_", ("sdk-bootstrap-dns",)),
+    ("crates/shaar/src/startup/facade/server/flex/", ("sdk-flex",)),
     ("crates/shaar/src/startup/role/server/dispatch/tests/", ("server-dispatch",)),
     (
         "crates/shaar/src/startup/role/server/dispatch/dispatch_tests.rs",
@@ -170,7 +198,6 @@ RULES = (
         ("server-overlay",),
     ),
     ("crates/shaar/src/startup/role/server/dispatch/", ("server-dispatch", "sdk-startup")),
-    ("crates/shaar/src/startup/preflight/secure/", ("sdk-startup",)),
     # The B1b budget work sources and their accounts test module keep their own
     # narrower entries ahead of the broad facade runtime/ and startup prefixes.
     ("crates/shaar/src/startup/facade/budget/", ("sdk-work-gate-b1b", "sdk-startup")),
@@ -190,7 +217,7 @@ RULES = (
      ("sdk-work-gate-b1b", "sdk-startup")),
     ("crates/shaar/src/startup/facade/runtime/tests/work/mod.rs",
      ("sdk-work-gate-b1b", "sdk-startup")),
-    ("crates/shaar/src/startup/facade/runtime/", ("sdk-startup",)),
+    ("crates/shaar/src/startup/facade/runtime/", ("sdk-runtime",)),
     ("crates/shaar/src/startup/facade/tests/sink.rs", ("sdk-startup",)),
     # The direct reaping suite keeps its own narrower entry ahead of the broad facade tests prefix.
     ("crates/shaar/src/startup/facade/tests/direct/reaping.rs", ("sdk-startup",)),
@@ -240,6 +267,11 @@ PROOFS = (
     # The noq-proto cases the backend step installs into the prepared protocol archive.
     (".github/probes/iroh-paths/gate/bridge/support/native_retention.rs", "backend"),
     (".github/probes/iroh-paths/gate/bridge/support/packet_identity.py", "carrier_frames"),
+    (".github/probes/iroh-paths/ci/native_retention.sh", "backend"),
+    # The payload gate's source recipe and its policy cases.
+    (".github/probes/iroh-paths/gate/prepare.py", "backend"),
+    (".github/probes/iroh-paths/gate/transform.py", "backend"),
+    (".github/probes/iroh-paths/gate/payload_policy", "backend"),
     (".github/scripts/p2p/carrier-wire-proof/", "carrier"),
     (".github/scripts/p2p/relay/", "relay"),
     (".github/scripts/p2p/discovery/mainline/ci/publication/", "publication"),
@@ -346,8 +378,8 @@ def select(paths, *, full=False):
             owned = ["full"]
         elif path == "crates/shaar/resolver-catalog/entries/eligible.json":
             flags["resolver"] = True
-            add(target("shaar", SUITES["sdk-startup"][1]))
-            owned = ["resolver", "sdk-startup"]
+            add(target("shaar", SUITES["sdk-bootstrap-dns"][1]))
+            owned = ["resolver", "sdk-bootstrap-dns"]
         elif path.startswith("crates/shaar/resolver-catalog/"):
             flags["resolver"] = True
             owned = ["resolver"]
@@ -405,6 +437,8 @@ def select(paths, *, full=False):
                         package, filters = SUITES[name]
                         add(target(package, filters))
                     owned = list(names)
+                    if prefix == "crates/shaar-p2p/src/packet.rs":
+                        add(target("shaar-p2p", kind="test", name="packet"))
                     if prefix == MESSENGER_DIR:
                         flags["apps"] = True
                         if path.endswith("Cargo.toml"):
@@ -476,6 +510,9 @@ def select(paths, *, full=False):
                                 flags["license"] = True
                             owned = ["package:" + package]
                             break
+        # A change of the gate workflow itself must also run the job CI calls from it.
+        if path == ".github/workflows/iroh-gate.yml":
+            flags["backend"] = True
         if not owned:
             raise ValueError("No test impact rule for " + path + "; add its owner mapping (no automatic full fallback)")
         # The detached composed SDK case: its exact shared wire source and the

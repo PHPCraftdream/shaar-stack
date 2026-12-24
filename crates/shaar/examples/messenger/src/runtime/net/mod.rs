@@ -11,7 +11,9 @@ pub use crate::core::rotation::{Progress, RotationId};
 pub use rotation::{KeyGroup, Rotation, Rotations, ViewChanges};
 pub use sdk::{Directory, SdkHost, SdkNet};
 
+use std::collections::HashMap;
 use std::future::Future;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use shaar::identity::Identity;
 use shaar::{
@@ -29,6 +31,47 @@ pub trait Wire: AsyncRead + AsyncWrite + Unpin + Send + 'static {}
 
 impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> Wire for T {}
 
+/// Most streams of one key of one address that wait for the owner: one, and the redial that
+/// replaces it.
+const WAITING_PER_KEY: u8 = 2;
+
+/// How many streams of each key wait. A lock, held for one lookup: hosts deliver from any
+/// thread. At most as many entries as streams wait.
+type Waiting = Arc<Mutex<HashMap<PeerKey, u8>>>;
+
+/// One of the places of a key among the waiting streams; dropping it frees it.
+pub struct Queued {
+    waiting: Waiting,
+    peer: PeerKey,
+}
+
+impl Queued {
+    fn take(waiting: &Waiting, peer: PeerKey) -> Option<Self> {
+        let mut counts = waiting.lock().unwrap_or_else(PoisonError::into_inner);
+        let count = counts.entry(peer).or_default();
+        if *count >= WAITING_PER_KEY {
+            return None;
+        }
+        *count += 1;
+        Some(Self {
+            waiting: Arc::clone(waiting),
+            peer,
+        })
+    }
+}
+
+impl Drop for Queued {
+    fn drop(&mut self) {
+        let mut counts = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = counts.get_mut(&self.peer) {
+            *count -= 1;
+            if *count == 0 {
+                counts.remove(&self.peer);
+            }
+        }
+    }
+}
+
 /// One admitted stream on its way to the owner.
 pub struct Inbound<S> {
     /// The address that admitted it.
@@ -37,26 +80,38 @@ pub struct Inbound<S> {
     pub peer: PeerKey,
     /// The stream.
     pub stream: S,
+    /// Its place in the queue, freed when the owner takes it.
+    pub queued: Option<Queued>,
 }
 
 /// Where one host hands over the streams it admits.
 pub struct Inbox<S> {
     address: AddressId,
     sender: mpsc::Sender<Inbound<S>>,
+    waiting: Waiting,
 }
 
 impl<S> Inbox<S> {
     /// The inbox of the host of `address`.
     pub fn new(address: AddressId, sender: mpsc::Sender<Inbound<S>>) -> Self {
-        Self { address, sender }
+        Self {
+            address,
+            sender,
+            waiting: Waiting::default(),
+        }
     }
 
-    /// Hands one stream over without waiting: a full or closed channel drops it.
+    /// Hands one stream over without waiting. It is dropped when the channel is full or
+    /// closed, or when `WAITING_PER_KEY` streams of the key wait already.
     pub fn deliver(&self, peer: PeerKey, stream: S) {
+        let Some(queued) = Queued::take(&self.waiting, peer) else {
+            return;
+        };
         let _ = self.sender.try_send(Inbound {
             address: self.address,
             peer,
             stream,
+            queued: Some(queued),
         });
     }
 }
@@ -151,4 +206,28 @@ pub trait Host: Dialer + Send + Sync + 'static {
     ///
     /// cancel-safe: NO: a dropped call drops the host, see above.
     fn join(self) -> impl Future<Output = Result<(), SdkError>> + Send;
+}
+
+#[cfg(test)]
+mod tests {
+    use shaar::identity::Identity;
+
+    use super::*;
+
+    #[test]
+    fn one_key_leaves_room_in_the_queue_for_another() {
+        let key = |seed| PeerKey::of(&Identity::from_seed([seed; 32]));
+        let (sender, mut inbound) = mpsc::channel(8);
+        let inbox = Inbox::new(AddressId::new(1), sender);
+        for number in 0..16 {
+            inbox.deliver(key(1), number);
+        }
+        inbox.deliver(key(2), 100);
+        let mut taken = || inbound.try_recv().ok().map(|found| found.stream);
+        let waiting = [taken(), taken(), taken(), taken()];
+        assert_eq!(waiting, [Some(0), Some(1), Some(100), None]);
+        // What was taken holds no place any more.
+        inbox.deliver(key(1), 200);
+        assert_eq!(taken(), Some(200));
+    }
 }

@@ -177,6 +177,7 @@ pub(super) fn test_config() -> PolicyConfig {
         attempt_timeout: 1500,
         backoff_base: 100,
         backoff_cap: 400,
+        maintenance_cap: 400,
         max_attempts: 6,
         stable_hold: 1200,
     };

@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-SPEC = importlib.util.spec_from_file_location("batch_runner", Path(__file__).resolve().parents[1] / "run.py")
+SPEC = importlib.util.spec_from_file_location("batch_runner", Path(__file__).resolve().parents[2] / "run.py")
 RUN = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(RUN)
 

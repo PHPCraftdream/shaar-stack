@@ -156,6 +156,9 @@ pub(in crate::startup::facade) struct ControlCell {
     /// Paused by a call of `pause` and not resumed since; written under the
     /// state watch's write lock.
     held: AtomicBool,
+    /// Whether the state asks for no record: true while `Paused`, written under
+    /// the same lock and read by the publication owner on each command.
+    withheld: Arc<AtomicBool>,
     /// The live allowed-key table the endpoints, the ingress and the public access
     /// calls share.
     allowlist: Allowlist,
@@ -186,6 +189,7 @@ impl ControlCell {
             stop,
             gate,
             held: AtomicBool::new(false),
+            withheld: Arc::new(AtomicBool::new(initial == ServingState::Paused)),
             allowlist,
             confirms: false,
             publication: OnceLock::new(),
@@ -221,6 +225,7 @@ impl ControlCell {
     /// Installs the composition's publication control once; later calls are
     /// ignored. A Direct Server never installs one.
     pub(in crate::startup::facade) fn install_publication(&self, control: PublicationControl) {
+        let control = control.following(Arc::clone(&self.withheld));
         let _ = self.publication.set(control);
     }
 
@@ -268,6 +273,7 @@ impl ControlCell {
             ServingState::Serving => {
                 self.held.store(true, Ordering::SeqCst);
                 self.gate.close();
+                self.withheld.store(true, Ordering::SeqCst);
                 *current = ServingState::Paused;
                 let _ = self.events.send(ServerEvent::State(ServingState::Paused));
                 result = Ok(());
@@ -325,6 +331,7 @@ impl ControlCell {
                 self.held.store(false, Ordering::SeqCst);
                 *current = ServingState::Serving;
                 self.gate.open();
+                self.withheld.store(false, Ordering::SeqCst);
                 let _ = self.events.send(ServerEvent::State(ServingState::Serving));
                 result = Ok(());
                 true
@@ -456,6 +463,9 @@ impl ServerControl {
     /// The pause holds the Server, also one that was `Paused` already (a
     /// start-paused one): the publish gate of a
     /// [`Rotator`](crate::Rotator) does not open it until `resume` is called.
+    /// A `resume` that overtakes this pause wins: the record follows the later
+    /// call, and a pause whose withdraw had not started yet answers `Ok(())`
+    /// without one.
     /// cancel-safe: YES — the state change and the admission gate flip commit
     /// before the first `.await`; once its command is queued the maintenance
     /// task owns the withdraw, so a dropped future leaves the Server `Paused`
@@ -476,7 +486,9 @@ impl ServerControl {
     /// reported by `resume`. A Direct Server has no publication, so
     /// only its state and admission gate change. A stop requested after a
     /// pause is terminal: `resume` then fails with `Closed`. It lifts the hold
-    /// of an earlier `pause`.
+    /// of an earlier `pause`. A `pause` that overtakes this resume wins: the
+    /// record stays withdrawn and `resume` fails with `Superseded` unless its
+    /// publication had already finished.
     /// cancel-safe: YES — the state change and the admission gate flip commit
     /// before the first `.await`; once its command is queued the maintenance
     /// task owns the republish, so a dropped future leaves the Server

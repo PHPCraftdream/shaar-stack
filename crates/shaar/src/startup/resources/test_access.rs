@@ -7,7 +7,7 @@ use crate::config::PublishAddress;
 use crate::identity::Identity;
 use crate::network::Limits;
 use crate::network::observe::SinkContext;
-use crate::network::signaling::spray::Role;
+use crate::network::signaling::spray::{HardGate, Role};
 use crate::startup::preflight::ComposedStartupPlan;
 use iroh::{EndpointAddr, Watcher};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
@@ -22,6 +22,7 @@ pub(super) fn detached_shared_state() -> std::sync::Arc<super::SharedState> {
     let (status_tx, status_rx) = watch::channel(super::Status::Pending);
     let (completion_tx, _) = watch::channel(None);
     std::sync::Arc::new(super::SharedState {
+        own_key: [0; 32],
         configured_relay: None,
         slot: std::sync::Mutex::new(super::CompositionSlot {
             resources: None,
@@ -56,6 +57,8 @@ pub(crate) struct TrialWorld {
     socket: std::sync::Mutex<Option<UdpSocket>>,
     /// Signalled as a trial reaches its wait for the hit.
     pub(crate) started: Notify,
+    /// The composition's own gate of hard sides, in place of the program's.
+    pub(crate) hard: HardGate,
 }
 
 impl TrialWorld {
@@ -68,6 +71,7 @@ impl TrialWorld {
             peer,
             socket: std::sync::Mutex::new(Some(socket)),
             started: Notify::new(),
+            hard: HardGate::default(),
         })
     }
 
@@ -113,12 +117,10 @@ impl TrialWorld {
 }
 
 /// The detached owner-command channel: no test of these seams sends a request, so the bounded
-/// receiver is dropped normally (nothing can block on a send).
+/// channel is gone at once (nothing can block on a send).
 #[cfg(test)]
-fn detached_owner_commands() -> mpsc::Sender<super::OwnerRequest> {
-    let (commands, commands_rx) = mpsc::channel(1);
-    drop(commands_rx);
-    commands
+fn detached_owner_commands() -> mpsc::WeakSender<super::OwnerRequest> {
+    mpsc::channel(1).0.downgrade()
 }
 
 impl SharedResources {
@@ -333,6 +335,7 @@ impl Maintenance {
             commands,
             votes: watch::channel(None).1,
             hint: watch::channel(None).1,
+            renewed: watch::channel(None).1,
             mapping_watch: watch::channel(None).0,
             chain_watch: watch::channel(None).0,
             stop: Some(stop),
@@ -378,6 +381,7 @@ impl Maintenance {
                 (install, chain_install),
                 Some(loop_votes),
                 withheld,
+                (None, watch::channel(None).0),
             )
             .await;
             let _ = watcher_stopped_tx.send(());
@@ -390,6 +394,7 @@ impl Maintenance {
             commands,
             votes,
             hint: watch::channel(None).1,
+            renewed: watch::channel(None).1,
             mapping_watch,
             chain_watch,
             stop: Some(stop),

@@ -163,6 +163,12 @@ impl PeerDatagrams {
         }
     }
 
+    /// Counts one datagram that did not fit the receive buffer.
+    pub(crate) fn note_dropped(&self) {
+        let dropped = &self.sender.shared.dropped_datagrams;
+        dropped.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Revoke this local registration. Previously returned or transmitted data is not recalled.
     pub fn close(&mut self) {
         self.sender.live.store(false, Ordering::Release);

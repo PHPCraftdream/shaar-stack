@@ -3,13 +3,13 @@
 #[path = "mod.rs"]
 mod cli;
 
+mod coordinator;
 mod legacy;
 
+use coordinator::coordinate;
 use legacy::{Invocation, parse_invocation};
 
-use std::{
-    error::Error, fmt::Write as _, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration,
-};
+use std::{error::Error, fmt::Write as _, path::PathBuf};
 
 use shaar::{
     config::{
@@ -20,20 +20,19 @@ use shaar::{
         Identity,
         provision::{Role, default_data_dir, first_run_summary_lines, provision},
     },
-    network::{
-        Allowlist, Endpoint, ForwardError, ForwardStats, Limits, NetworkError, Session, observe,
-    },
+    network::{Allowlist, Endpoint, Limits},
 };
-use tokio::{
-    net::{TcpListener, TcpStream},
-    task::JoinSet,
-    time::sleep,
-};
+use tokio::net::TcpListener;
 
-const MAX_CLIENTS: usize = 16;
-const MAX_ATTEMPTS: u32 = 3;
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
-const BACKOFF: Duration = Duration::from_millis(250);
+// What the tests of the crate root reach through `use super::*`.
+#[cfg(test)]
+use coordinator::{
+    abort_workers, admission_live, coordinate_until, coordinate_with_workers, worker_failure,
+};
+#[cfg(test)]
+use shaar::network::{ForwardError, ForwardStats, NetworkError};
+#[cfg(test)]
+use tokio::{net::TcpStream, task::JoinSet};
 
 async fn read_config(
     path: &std::path::Path,
@@ -75,80 +74,6 @@ fn composed_banner(identity: &Identity, server_hex: &str, fallback: &str, hint: 
     format!(
         "composed startup: public_key={own} server={server_hex} fallback={fallback} server_address={hint}"
     )
-}
-
-async fn dial(
-    endpoint: &Endpoint,
-    key_hex: &str,
-    address: SocketAddr,
-) -> Result<Session, NetworkError> {
-    let mut retry = 0u32;
-    loop {
-        let attempt = async {
-            let peer = key_hex.parse().map_err(|_| NetworkError::InvalidAddress)?;
-            endpoint.connect(peer, address).await
-        };
-        match tokio::time::timeout(CONNECT_TIMEOUT, attempt).await {
-            Ok(Ok(session)) => return Ok(session),
-            Ok(Err(error @ NetworkError::AccessDenied))
-            | Ok(Err(error @ NetworkError::PeerMismatch)) => return Err(error),
-            Ok(Err(error)) if retry + 1 >= MAX_ATTEMPTS => return Err(error),
-            Err(_) if retry + 1 >= MAX_ATTEMPTS => return Err(NetworkError::Deadline),
-            _ => {
-                retry += 1;
-                sleep(BACKOFF * retry).await;
-            }
-        }
-    }
-}
-
-async fn admission_live(session: &Session) -> bool {
-    tokio::select! {
-        biased;
-        _ = session.closed() => false,
-        _ = std::future::ready(()) => true,
-    }
-}
-
-async fn handle_stream(
-    session: Arc<Session>,
-    stream: TcpStream,
-) -> Result<ForwardStats, ForwardError> {
-    session.forward(stream).await
-}
-
-fn worker_failure(
-    result: Result<Result<ForwardStats, ForwardError>, tokio::task::JoinError>,
-    cancelling: bool,
-) -> Option<Box<dyn Error + Send + Sync>> {
-    match result {
-        Ok(outcome) => {
-            observe::emit(observe::session_line(
-                observe::Product::Client,
-                observe::RoutePath::Native,
-                observe::SessionOutcome::of_worker(&outcome),
-            ));
-            match outcome {
-                Err(ForwardError::TaskFailure) => Some(Box::new(ForwardError::TaskFailure)),
-                _ => None,
-            }
-        }
-        Err(error) if !cancelling || !error.is_cancelled() => Some(Box::new(error)),
-        Err(_) => None,
-    }
-}
-
-async fn abort_workers(
-    workers: &mut JoinSet<Result<ForwardStats, ForwardError>>,
-) -> Option<Box<dyn Error + Send + Sync>> {
-    workers.abort_all();
-    let mut failure = None;
-    while let Some(result) = workers.join_next().await {
-        if let Some(error) = worker_failure(result, true) {
-            failure.get_or_insert(error);
-        }
-    }
-    failure
 }
 
 /// cancel-safe: NO — dropping the binary future can abandon joined cleanup.
@@ -435,25 +360,6 @@ async fn run_first_run(
     }
 }
 
-async fn coordinate(
-    listener: TcpListener,
-    endpoint: Endpoint,
-    key_hex: String,
-    address: SocketAddr,
-    program: &'static str,
-) -> Result<(), Box<dyn Error>> {
-    coordinate_until(
-        listener,
-        endpoint,
-        key_hex,
-        address,
-        shutdown_signal(),
-        program,
-    )
-    .await
-    .map_err(|error| error as Box<dyn Error>)
-}
-
 /// cancel-safe: NO — dropping a listener can discard a notification.
 async fn shutdown_signal() -> std::io::Result<()> {
     #[cfg(windows)]
@@ -478,101 +384,6 @@ async fn shutdown_signal() -> std::io::Result<()> {
     {
         tokio::signal::ctrl_c().await
     }
-}
-
-async fn coordinate_until<F: std::future::Future<Output = Result<(), std::io::Error>>>(
-    listener: TcpListener,
-    endpoint: Endpoint,
-    key_hex: String,
-    address: SocketAddr,
-    shutdown: F,
-    program: &'static str,
-) -> Result<(), Box<dyn Error + Send + Sync>> {
-    coordinate_with_workers(
-        listener,
-        endpoint,
-        key_hex,
-        address,
-        shutdown,
-        JoinSet::new(),
-        program,
-    )
-    .await
-}
-
-async fn coordinate_with_workers<F: std::future::Future<Output = Result<(), std::io::Error>>>(
-    listener: TcpListener,
-    endpoint: Endpoint,
-    key_hex: String,
-    address: SocketAddr,
-    shutdown: F,
-    mut workers: JoinSet<Result<ForwardStats, ForwardError>>,
-    program: &'static str,
-) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let mut session: Option<Arc<Session>> = None;
-    let mut stopping = Box::pin(shutdown);
-    let mut failure: Option<Box<dyn Error + Send + Sync>> = None;
-    'coordinator: loop {
-        let monitored = session.clone();
-        tokio::select! {
-            biased;
-            signal = &mut stopping => { if let Err(error) = signal { failure = Some(Box::new(error)); } break; }
-            _ = async { if let Some(active) = monitored { active.closed().await; } }, if session.is_some() => {
-                session = None;
-                if let Some(error) = abort_workers(&mut workers).await { failure = Some(error); break; }
-            }
-            result = workers.join_next(), if !workers.is_empty() => {
-                if let Some(error) = result.and_then(|result| worker_failure(result, false)) { failure = Some(error); break; }
-            }
-            incoming = listener.accept(), if workers.len() < MAX_CLIENTS => {
-                let (stream, _) = match incoming { Ok(value) => value, Err(error) => { failure = Some(Box::new(error)); break; } };
-                // Admission liveness is checked before forwarding begins. If closure
-                // raced with accept, retire this generation and dial for this socket.
-                if let Some(active) = session.clone()
-                    && !admission_live(&active).await
-                {
-                    session = None;
-                    if let Some(error) = abort_workers(&mut workers).await {
-                        failure = Some(error);
-                        break 'coordinator;
-                    }
-                }
-                if session.is_none() {
-                    let route_started = std::time::Instant::now();
-                    let connected = tokio::select! {
-                        signal = &mut stopping => {
-                            if let Err(error) = signal { failure = Some(Box::new(error)); }
-                            break 'coordinator;
-                        }
-                        result = dial(&endpoint, &key_hex, address) => match result {
-                            Ok(value) => Some(value),
-                            Err(error) => { eprintln!("{program}: dial failed: {error}"); None }
-                        }
-                    };
-                    let Some(connected) = connected else { continue; };
-                    observe::emit(observe::client_route(
-                        observe::RoutePath::Native,
-                        observe::ResolveObservation::cached(0, 1),
-                        observe::elapsed_ms(route_started),
-                    ));
-                    session = Some(Arc::new(connected));
-                }
-                workers.spawn(handle_stream(session.as_ref().expect("session established").clone(), stream));
-            }
-        }
-    }
-    if let Some(error) = abort_workers(&mut workers).await {
-        failure.get_or_insert(error);
-    }
-    if let Some(session) = session.take() {
-        drop(session);
-    }
-    drop(listener);
-    endpoint.close().await;
-    if let Some(error) = failure {
-        return Err(error);
-    }
-    Ok(())
 }
 
 /// cancel-safe: NO — a losing startup waiter is dropped; its owner must join cleanup.
@@ -678,5 +489,5 @@ mod operator_tests;
 mod first_run_tests;
 
 #[cfg(test)]
-#[path = "legacy_tests.rs"]
+#[path = "tests/legacy.rs"]
 mod tests;

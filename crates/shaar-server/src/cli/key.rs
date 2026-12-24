@@ -32,25 +32,37 @@ impl CostArgs {
     }
 }
 
-/// The password of an encrypted key file as the command line gave it.
-#[derive(Clone, Default, PartialEq, Eq)]
-pub(crate) struct PasswordArgs {
-    pub(crate) password: Option<String>,
-    pub(crate) file: Option<PathBuf>,
-}
+/// The password of an encrypted key file as the command line gave it, held wiped on drop.
+#[derive(Clone, Default)]
+pub(crate) struct PasswordArgs(PasswordSources);
 
 impl PasswordArgs {
+    pub(crate) fn new(password: Option<String>, file: Option<PathBuf>) -> Self {
+        Self(PasswordSources::new(password, file))
+    }
+
     pub(super) fn sources(&self) -> PasswordSources {
-        PasswordSources::new(self.password.clone(), self.file.clone())
+        self.0.clone()
     }
 }
+
+impl PartialEq for PasswordArgs {
+    fn eq(&self, other: &Self) -> bool {
+        fn parameter(args: &PasswordArgs) -> Option<&str> {
+            args.0.parameter.as_ref().map(|text| text.as_str())
+        }
+        parameter(self) == parameter(other) && self.0.file == other.0.file
+    }
+}
+
+impl Eq for PasswordArgs {}
 
 // A password given as an argument is a secret: the debug form never shows it.
 impl fmt::Debug for PasswordArgs {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         out.debug_struct("PasswordArgs")
-            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
-            .field("file", &self.file)
+            .field("password", &self.0.parameter.as_ref().map(|_| "<redacted>"))
+            .field("file", &self.0.file)
             .finish()
     }
 }
@@ -102,10 +114,10 @@ pub(super) fn encrypt_of(args: &ArgMatches) -> Result<Option<PasswordArgs>, Stri
                 .to_owned(),
         );
     }
-    Ok(Some(PasswordArgs {
-        password: None,
-        file: args.get_one::<PathBuf>("password-file").cloned(),
-    }))
+    Ok(Some(PasswordArgs::new(
+        None,
+        args.get_one::<PathBuf>("password-file").cloned(),
+    )))
 }
 
 fn cost_args(command: Command) -> Command {
@@ -190,10 +202,10 @@ pub(super) fn parse(sub: &ArgMatches) -> Result<KeyCommand, String> {
         memory_kib: args.get_one::<u32>("memory-kib").copied(),
         passes: args.get_one::<u32>("passes").copied(),
     };
-    let passwords = PasswordArgs {
-        password: args.get_one::<String>("password").cloned(),
-        file: args.get_one::<PathBuf>("password-file").cloned(),
-    };
+    let passwords = PasswordArgs::new(
+        args.get_one::<String>("password").cloned(),
+        args.get_one::<PathBuf>("password-file").cloned(),
+    );
     Ok(match what {
         "export" => KeyCommand::Export {
             out: args.get_one::<PathBuf>("out").cloned(),
@@ -212,10 +224,10 @@ pub(super) fn parse(sub: &ArgMatches) -> Result<KeyCommand, String> {
         "password" => KeyCommand::Password {
             cost: cost(),
             passwords,
-            new_password: PasswordArgs {
-                password: args.get_one::<String>("new-password").cloned(),
-                file: args.get_one::<PathBuf>("new-password-file").cloned(),
-            },
+            new_password: PasswordArgs::new(
+                args.get_one::<String>("new-password").cloned(),
+                args.get_one::<PathBuf>("new-password-file").cloned(),
+            ),
         },
         _ => KeyCommand::Public,
     })

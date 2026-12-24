@@ -45,6 +45,7 @@ pub use password::{
 };
 
 use std::fmt;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 
 use tokio::io::AsyncWriteExt;
@@ -308,10 +309,22 @@ pub fn allowlist_template_text() -> &'static str {
 /// Writes `text` to `path` only if the file does not exist; returns whether
 /// it was created.
 async fn write_if_missing(path: PathBuf, text: &str) -> Result<FileState, ProvisionError> {
+    create_filled(path, |file| fill_file(file, text)).await
+}
+
+/// Creates `path` and lets `fill` write it; a file this call created does not stay
+/// behind half-written when `fill` fails.
+async fn create_filled<F>(
+    path: PathBuf,
+    fill: impl FnOnce(tokio::fs::File) -> F,
+) -> Result<FileState, ProvisionError>
+where
+    F: Future<Output = Result<(), ProvisionError>>,
+{
     if tokio::fs::metadata(&path).await.is_ok() {
         return Ok(FileState::Kept);
     }
-    let mut file = tokio::fs::OpenOptions::new()
+    let file = tokio::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&path)
@@ -320,17 +333,27 @@ async fn write_if_missing(path: PathBuf, text: &str) -> Result<FileState, Provis
             context: "create config file",
             source: e,
         })?;
-    file.write_all(text.as_bytes())
-        .await
-        .map_err(|e| ProvisionError::Io {
-            context: "write config file",
-            source: e,
-        })?;
+    if let Err(error) = fill(file).await {
+        let _ = tokio::fs::remove_file(&path).await;
+        return Err(error);
+    }
+    Ok(FileState::Created)
+}
+
+async fn fill_file(mut file: tokio::fs::File, text: &str) -> Result<(), ProvisionError> {
+    // tokio reports a failed background write on flush; `sync_all` would drop it.
+    let written = match file.write_all(text.as_bytes()).await {
+        Ok(()) => file.flush().await,
+        failed => failed,
+    };
+    written.map_err(|e| ProvisionError::Io {
+        context: "write config file",
+        source: e,
+    })?;
     file.sync_all().await.map_err(|e| ProvisionError::Io {
         context: "sync config file",
         source: e,
-    })?;
-    Ok(FileState::Created)
+    })
 }
 
 /// Creates the role directory if missing. Unix: 0o700 via `DirBuilder` with

@@ -248,6 +248,7 @@ impl Core {
             let deadline = self
                 .closing
                 .values()
+                .filter(|closing| closing.reply.is_some())
                 .map(|closing| closing.deadline)
                 .chain(self.requests.queued().map(|request| request.deadline))
                 .chain(self.requests.next_deadline())
@@ -288,22 +289,31 @@ impl Core {
     }
 
     fn expire(&mut self, now: tokio::time::Instant) -> io::Result<()> {
-        if self.closing.values().any(|closing| closing.deadline <= now) {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "carrier disconnect deadline",
-            ));
+        // A missed disconnect costs only its peer: the entry keeps it quarantined
+        // (no links, sends or delivery) until the close event.
+        for closing in self.closing.values_mut() {
+            if closing.deadline <= now
+                && let Some(reply) = closing.reply.take()
+            {
+                let _ = reply.send(Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "carrier disconnect deadline",
+                )));
+            }
         }
         let expired = self.requests.retain_submitted(now);
         self.requests.expire_queued(now);
         self.requests.cancel_queued();
         for peer in expired {
-            if let std::collections::hash_map::Entry::Vacant(entry) = self.closing.entry(peer) {
-                let _ = self.swarm.disconnect_peer_id(peer);
-                entry.insert(Closing {
-                    deadline: now + DEADLINE,
-                    reply: None,
-                });
+            // A refused disconnect (peer already gone) brings no close event.
+            if !self.closing.contains_key(&peer) && self.swarm.disconnect_peer_id(peer).is_ok() {
+                self.closing.insert(
+                    peer,
+                    Closing {
+                        deadline: now + DEADLINE,
+                        reply: None,
+                    },
+                );
                 self.publish_links();
             }
         }

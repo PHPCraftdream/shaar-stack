@@ -362,7 +362,11 @@ async fn a_dead_relay_does_not_delay_the_others_and_the_hand_over_never_blocks()
         started.elapsed() < Duration::from_millis(500),
         "a thousand hand-overs while a relay hangs"
     );
-    wait_until(|| live.count() >= 1).await;
+    wait_until(|| hung.count() >= 1 && live.count() >= 1).await;
+    let delivered = live.count();
+    mirror.offer(&[7; 40], true);
+    // The live relay takes a later packet while the request to the hung one is still open.
+    wait_until(|| live.count() > delivered).await;
     assert_eq!(hung.count(), 1, "one request in flight per relay");
 }
 

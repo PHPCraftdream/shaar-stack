@@ -140,6 +140,27 @@ const KEYS: Kind = Kind {
     name: "shaar-keys.shaarkeys",
 };
 
+/// Runs `show` and puts the process's current directory back, which the open dialog can move
+/// despite any flag. A directory that cannot be read or restored is left as it is.
+#[cfg(all(windows, any(test, feature = "file-dialog")))]
+fn keeping_current_dir<T>(show: impl FnOnce() -> T) -> T {
+    restoring(std::env::current_dir, std::env::set_current_dir, show)
+}
+
+#[cfg(all(windows, any(test, feature = "file-dialog")))]
+fn restoring<T>(
+    read: impl FnOnce() -> io::Result<PathBuf>,
+    set: impl FnOnce(PathBuf) -> io::Result<()>,
+    show: impl FnOnce() -> T,
+) -> T {
+    let before = read();
+    let shown = show();
+    if let Ok(before) = before {
+        let _ = set(before);
+    }
+    shown
+}
+
 /// The path the dialog wrote, up to its zero. Unpaired surrogates of a name are kept.
 #[cfg(all(windows, any(test, feature = "file-dialog")))]
 fn chosen_path(buffer: &[u16]) -> io::Result<PathBuf> {
@@ -170,7 +191,41 @@ mod tests {
     use std::io::ErrorKind;
     use std::os::windows::ffi::OsStringExt;
 
-    use super::{BUFFER_TOO_SMALL, KEYS, PICTURE, chosen_path, no_file};
+    use super::{BUFFER_TOO_SMALL, KEYS, PICTURE, chosen_path, no_file, restoring};
+
+    /// The process's directory is not touched: other tests share it.
+    #[test]
+    fn the_directory_read_before_a_dialog_is_set_after_it_whatever_it_answers() {
+        use std::cell::RefCell;
+        use std::io;
+        use std::path::PathBuf;
+
+        for answer in [Ok(Some(1)), Ok(None), Err(ErrorKind::Other)] {
+            let steps = RefCell::new(Vec::new());
+            let got = restoring(
+                || {
+                    steps.borrow_mut().push("read".to_owned());
+                    Ok(PathBuf::from("before"))
+                },
+                |path| {
+                    steps.borrow_mut().push(format!("set {}", path.display()));
+                    Err(io::ErrorKind::NotFound.into())
+                },
+                || {
+                    steps.borrow_mut().push("show".to_owned());
+                    answer
+                },
+            );
+            assert_eq!(got, answer);
+            assert_eq!(steps.into_inner(), ["read", "show", "set before"]);
+        }
+        let unread = restoring(
+            || Err(io::ErrorKind::NotFound.into()),
+            |_| panic!("nothing to restore"),
+            || 7,
+        );
+        assert_eq!(unread, 7);
+    }
 
     #[test]
     fn the_path_ends_at_the_first_zero_and_keeps_any_name() {

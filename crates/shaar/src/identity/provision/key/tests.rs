@@ -186,6 +186,12 @@ async fn an_encrypted_key_file_needs_its_password_and_keeps_the_identity() {
     let (key, identity) = key_in(&dir).await;
     let lines = encrypt_key(&key, "correct horse", FAST).await.unwrap();
     assert!(lines[0].starts_with("encrypted: "), "{lines:?}");
+    assert_eq!(
+        lines.last().map(String::as_str),
+        Some(
+            "Earlier plain copies of the key (backups, snapshots, old disk blocks) are not erased; replace a key whose plain file was ever copied."
+        )
+    );
     assert_eq!(std::fs::metadata(&key).unwrap().len(), 94);
     assert!(!dir.join("key.new").exists(), "no staging file is left");
     assert!(Identity::is_encrypted(&key).await.unwrap());

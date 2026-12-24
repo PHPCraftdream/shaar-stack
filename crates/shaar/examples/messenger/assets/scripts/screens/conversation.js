@@ -17,6 +17,8 @@ import {
 const MESSAGE_MAX_BYTES = 8192;
 /* The least height of the newest message's end that counts as visible. */
 const SEEN_MIN_PX = 16;
+/* How long the log stays busy after a page was put in, for a screen reader to see it. */
+const BUSY_SETTLE_MS = 100;
 const LINK_KEYS = {
   direct: 'chat.path.direct',
   standby: 'chat.path.standby',
@@ -57,6 +59,21 @@ export function createConversationScreen() {
   let lastContactName = null;
   let shown = new Map();
   let readCheck = 0;
+  let settleTimer = 0;
+
+  /* The log is busy while a whole page is under way or being put in. */
+  function holdBusy(busy) {
+    if (busy) {
+      window.clearTimeout(settleTimer);
+      settleTimer = 0;
+      list.setAttribute('aria-busy', 'true');
+    } else if (list.getAttribute('aria-busy') && !settleTimer) {
+      settleTimer = window.setTimeout(() => {
+        settleTimer = 0;
+        if (list) list.removeAttribute('aria-busy');
+      }, BUSY_SETTLE_MS);
+    }
+  }
 
   /* A shown, focused window whose message list and viewport hold the newest message's end. */
   function newestIsSeen() {
@@ -140,7 +157,7 @@ export function createConversationScreen() {
       return [LINK_KEYS[contact.path], address.state === 'serving' ? 'chat.may_pause' : null,
         address.state === 'paused' ? 'chat.paused_open' : null].filter(Boolean);
     }
-    if (address.state === 'stopped' || address.state === 'stopping') return ['chat.not_started'];
+    if (['stopped', 'stopping', 'waiting'].includes(address.state)) return ['chat.not_started'];
     if (address.state === 'starting') return ['chat.starting'];
     if (address.state === 'paused') return ['chat.not_connected', 'chat.paused_closed'];
     return ['chat.not_connected', 'chat.both_add'];
@@ -153,7 +170,7 @@ export function createConversationScreen() {
     const items = state.addresses && Array.isArray(state.addresses.items) ? state.addresses.items : [];
     const address = items.find((item) => item.id === addressId) || null;
     const lines = linkLines(contactOf(state, addressId), address);
-    const offered = lines[0] === 'chat.not_started' && address.state === 'stopped';
+    const offered = lines[0] === 'chat.not_started' && address.state !== 'stopping';
     const failed = offered && startError && startError.addressId === addressId ? startError.code : null;
     // Rebuilt only on a change, so that a screen reader is not told the same again.
     const next = [state.language, lines.join(), offered, offered && starting, failed].join('|');
@@ -273,6 +290,10 @@ export function createConversationScreen() {
     });
   }
 
+  function stateText(message) {
+    return t(MESSAGE_STATE_KEYS[message.state] || 'common.unknown');
+  }
+
   function renderMessage(message) {
     const outgoing = message.direction === 'outgoing';
     const item = el('li', {
@@ -285,7 +306,7 @@ export function createConversationScreen() {
     head.appendChild(el('span', {
       class: 'message-state',
       dataset: { state: message.state || 'unknown' },
-      text: t(MESSAGE_STATE_KEYS[message.state] || 'common.unknown'),
+      text: stateText(message),
     }));
     item.appendChild(head);
     item.appendChild(el('p', { class: 'bubble', dir: 'auto', text: message.text }));
@@ -296,26 +317,39 @@ export function createConversationScreen() {
     return item;
   }
 
+  /* Changes a shown message in place: a new node would be read again as a whole. */
+  function refreshMessage(known, message) {
+    const state = message.state || 'unknown';
+    if (known.state !== message.state) {
+      const label = known.node.querySelector('.message-state');
+      known.node.dataset.state = state;
+      label.dataset.state = state;
+      label.textContent = stateText(message);
+    }
+    if (known.name !== lastContactName && message.direction !== 'outgoing') {
+      known.node.querySelector('.message-author').textContent =
+        lastContactName || t('conversation.contact_unknown');
+    }
+  }
+
   function updateMessages(messages) {
     if (!scroller || !list) return;
     const fromBottom = scroller.scrollHeight - scroller.scrollTop;
     const nearBottom = fromBottom - scroller.clientHeight <= 32;
     const previousTop = scroller.scrollTop;
     const first = list.firstChild;
-    // Unchanged messages keep their node, so a screen reader announces only new ones.
+    // A shown message keeps its node, so a screen reader announces only new ones.
+    const whole = !first && messages.length > 1;
+    if (whole) holdBusy(true);
     const next = new Map();
     let place = list.firstChild;
     for (const message of messages) {
       const known = shown.get(message.id);
-      const same = known && known.state === message.state && known.name === lastContactName;
-      const node = same ? known.node : renderMessage(message);
+      if (known) refreshMessage(known, message);
+      const node = known ? known.node : renderMessage(message);
       next.set(message.id, { node, state: message.state, name: lastContactName });
       if (node === place) {
         place = place.nextSibling;
-      } else if (known && known.node === place) {
-        // A changed message takes the place of its old node: the later ones stay.
-        list.replaceChild(node, place);
-        place = node.nextSibling;
       } else {
         list.insertBefore(node, place);
       }
@@ -326,6 +360,7 @@ export function createConversationScreen() {
       place = rest;
     }
     shown = next;
+    if (whole) holdBusy(false);
     if (nearBottom) scroller.scrollTop = scroller.scrollHeight;
     // Older messages were put above: the text the reader sees stays where it is.
     else if (first && list.firstChild !== first) scroller.scrollTop = scroller.scrollHeight - fromBottom;
@@ -333,6 +368,8 @@ export function createConversationScreen() {
   }
 
   function buildShell() {
+    window.clearTimeout(settleTimer);
+    settleTimer = 0;
     clear(root);
     list = null;
     textarea = null;
@@ -451,10 +488,14 @@ export function createConversationScreen() {
       }
     });
     updateLink(state);
+    const loading = Boolean(slice.loadingOlder) || (slice.status === 'loading' && messages.length === 0);
+    // Set before the insertion, and left a moment after it.
+    if (list && loading) holdBusy(true);
     if (messages !== lastMessages) {
       lastMessages = messages;
       updateMessages(messages);
     }
+    if (list && !loading) holdBusy(false);
     scheduleReadCheck();
   }
 
@@ -499,6 +540,7 @@ export function createConversationScreen() {
     dispose() {
       for (const [target, type] of sightings) target.removeEventListener(type, scheduleReadCheck, true);
       window.cancelAnimationFrame(readCheck);
+      window.clearTimeout(settleTimer);
     },
   };
 }

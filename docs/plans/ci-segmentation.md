@@ -17,10 +17,21 @@ lifecycle's tests. They do not automatically rerun relay archive counterfactuals
 resolver matrices, Kademlia archive fixtures, SDK suites or application packages.
 
 Feature revisions compare integration merge-base to head cumulatively; pull
-requests use their base/head merge base; `develop` integration uses before/after.
+requests use their base/head merge base; a push to `main` uses before/after.
 Both sides of renames and deleted paths participate. Missing history or unmapped
 source ownership fails with an actionable error, not a broad/full fallback.
 Documentation-only cumulative changes run lightweight CI policy/structural checks.
+
+## Gates beside the selected cases
+
+- `backend` (and a full run) calls the backend job of `iroh-gate.yml`: payload
+  policy cases and the upstream library suite of the patched QUIC engine.
+- A targeted run with a library target also runs
+  `cargo clippy --workspace --lib --bins`, so dependents still compile.
+- A full run skips each isolated case in the parallel runs and runs it alone.
+- A test command that succeeds without running a test fails.
+- Every advisory entry is annotated. An entry without a live acceptance in
+  `.github/actions/dependency-advisories/accepted.toml` fails a full run.
 
 ## Exactly two full-run triggers
 

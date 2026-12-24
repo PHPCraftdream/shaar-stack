@@ -12,6 +12,8 @@ use crate::startup::facade::runtime::probe;
 const LIFECYCLE_CHILD: &str =
     "startup::facade::runtime::generation_tests::lifecycle::lifecycle_restart_never_overlaps_child";
 const DISTINCT_CHILD: &str = "startup::facade::runtime::generation_tests::lifecycle::distinct_roles_exchange_and_stop_independently_child";
+const DRAIN_ONCE_CHILD: &str =
+    "startup::facade::runtime::generation_tests::lifecycle::only_the_last_role_drains_child";
 
 /// The lifecycle roles' fixed names.
 fn name_of(index: usize) -> &'static str {
@@ -418,4 +420,30 @@ async fn distinct_roles_exchange_and_stop_independently_child() {
         .expect("the second Client A stops");
     server_a.shutdown().await.expect("the Server A stops");
     server_b.shutdown().await.expect("the Server B stops");
+}
+
+#[test]
+fn only_the_last_role_drains() {
+    run_child(DRAIN_ONCE_CHILD, "drain-once");
+}
+
+/// Of two finishing roles only the last one drains the bootstrap DNS writer.
+#[tokio::test]
+#[ignore = "runs only as a spawned child process"]
+async fn only_the_last_role_drains_child() {
+    marker("drain-once");
+    let mut first = spawn(name_of(0), None, waiter_ready())
+        .await
+        .expect("the role starts");
+    let mut second = spawn(name_of(1), None, waiter_ready())
+        .await
+        .expect("the role starts");
+    bounded("the first role stops", first.shutdown())
+        .await
+        .expect("a clean stop");
+    assert_eq!(probe::LAST_ROLE_DRAINS.load(Ordering::SeqCst), 0);
+    bounded("the last role stops", second.shutdown())
+        .await
+        .expect("a clean stop");
+    assert_eq!(probe::LAST_ROLE_DRAINS.load(Ordering::SeqCst), 1);
 }

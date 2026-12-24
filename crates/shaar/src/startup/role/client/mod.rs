@@ -57,7 +57,7 @@ use crate::startup::resources::{SharedResources, SharedResourcesStart};
 use crate::startup::role::RoleOptions;
 pub(super) mod candidates;
 pub(super) mod route_link;
-mod run_loop;
+pub(in crate::startup) mod run_loop;
 pub(super) mod spray;
 #[cfg(test)]
 mod spray_tests;

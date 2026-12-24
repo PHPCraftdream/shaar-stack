@@ -154,6 +154,28 @@ async fn a_started_trial_is_not_waited_beside() {
     }
 }
 
+/// A stop does not wait for the trial of an own dialer: its close aborts and joins it.
+#[tokio::test]
+async fn the_close_of_a_dialer_ends_its_running_trial() {
+    let dialer = dialer(&RoleEventLog::new(), Link::Answering).await;
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("loopback bind");
+    // A trial that never ends by itself.
+    let world = TrialWorld::new(Role::Hard, socket, None);
+    dialer.resources.set_trial_world(Arc::clone(&world));
+    let (_, mut dialer) = pending_dial(dialer).await;
+    timeout(Duration::from_secs(5), world.started.notified())
+        .await
+        .expect("the trial runs");
+    assert!(!world.hard.is_free());
+    timeout(Duration::from_secs(1), dialer.close())
+        .await
+        .expect("the close is prompt")
+        .expect("the dialer closes");
+    assert!(world.hard.is_free(), "the trial and its right are gone");
+}
+
 /// A record that arrives during the punch or the wait after it is dialed in that attempt. With
 /// less than a candidate slice left, the failure does not count against the record.
 #[tokio::test]

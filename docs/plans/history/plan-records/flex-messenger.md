@@ -75,7 +75,9 @@ subset exactly, targets are distinct and never the source, bounds hold) and retu
 
 - A contact learns the old key (already known), the target key of its group, the rotation id and its own proof. Contacts
   of one group see the same target key and may correlate; the server knows the grouping. A distinct key per contact
-  removes key-based correlation between contacts; timing correlation remains. The DHT shows the old record (still
+  removes key-based correlation between contacts; timing correlation remains. It does not hide the device:
+  all addresses of one device publish the same IP addresses unsealed, so contacts can see that they lead to the same
+  device or network. The DHT shows the old record (still
   present for unchosen contacts) and each target record signed by its own key; no public cryptographic link old to new
   is published. The interface must warn about shared keys and that the old key stays valid until it is explicitly removed or refused.
 - The application owns a durable journal (atomic write, schema version, public keys and key-store labels only, never a

@@ -18,7 +18,8 @@ use super::spray::{Ground, Opening, SprayDial, offer_line};
 use crate::identity::Identity;
 use crate::network::signaling::punch::{EndReason, PunchLink, PunchMessage, SendError};
 use crate::network::signaling::spray::{
-    self, Agreement, DEFAULT_SOCKETS, Found, Kind, MIN_EXCHANGE, MIN_INTERVAL, Role, SprayMessage,
+    self, Agreement, DEFAULT_SOCKETS, Found, HardGate, HardRight, Kind, MIN_EXCHANGE, MIN_INTERVAL,
+    Role, SprayMessage,
 };
 use crate::network::{Handover, HitDirection, HitSink, Limits, Session};
 
@@ -152,6 +153,10 @@ impl Ground for Fake {
 
     fn public_ip(&self) -> Option<Ipv4Addr> {
         self.ip
+    }
+
+    fn offer_right(&self, peer: [u8; 32]) -> Option<HardRight> {
+        HardGate::default().offer([0; 32], peer)
     }
 
     fn run(&self, agreement: Agreement) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
