@@ -158,6 +158,7 @@ const FAST: Timing = Timing {
     min_renew: Duration::from_millis(50),
     retry: Duration::from_millis(100),
     silent_retry: Duration::from_millis(100),
+    recheck: Duration::from_secs(60),
 };
 
 /// A test-only gateway script for the lease-expiry race: the first `AddPortMapping` (the

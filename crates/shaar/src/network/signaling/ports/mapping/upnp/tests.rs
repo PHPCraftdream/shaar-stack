@@ -299,6 +299,7 @@ async fn a_kept_delayed_upnp_mapping_goes_pending_at_the_request_based_deadline(
             min_renew: Duration::from_millis(100),
             retry: Duration::from_millis(100),
             silent_retry: Duration::from_millis(100),
+            recheck: Duration::from_secs(60),
         },
     );
     let mut state = keeper.watch();
@@ -400,6 +401,7 @@ async fn a_gateway_that_grants_only_permanent_leases_stays_mapped_past_the_reque
             min_renew: Duration::from_secs(3),
             retry: Duration::from_millis(100),
             silent_retry: Duration::from_millis(100),
+            recheck: Duration::from_secs(60),
         },
     );
     let mut state = keeper.watch();

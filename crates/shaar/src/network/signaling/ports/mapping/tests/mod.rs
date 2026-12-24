@@ -424,6 +424,7 @@ const FAST: Timing = Timing {
     min_renew: Duration::from_millis(50),
     retry: Duration::from_millis(100),
     silent_retry: Duration::from_millis(100),
+    recheck: Duration::from_secs(60),
 };
 
 /// Waits within five seconds for a live `State::Mapped` satisfying `want`, and clones it so
