@@ -1,5 +1,6 @@
 //! Pause, resume and start-paused tests over the composed fake-DHT fixture.
 
+use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
@@ -10,9 +11,10 @@ use tokio::time::timeout;
 use crate::identity::PeerKey;
 use crate::native_discovery::runtime::owner::LoopbackPeer;
 use crate::native_discovery::runtime::publisher::PublicationStatus;
+use crate::startup::facade::RunningServer;
 use crate::startup::facade::tests::composed::local_transit_listener_seed;
 use crate::startup::facade::tests::direct::WAIT;
-use crate::startup::resources::Maintenance;
+use crate::startup::resources::{Maintenance, PublicationControl};
 use crate::{ControlError, PublicationFailure, ServerEvent, ServingState};
 
 use super::pause_fixture::{
@@ -201,7 +203,7 @@ async fn a_dropped_pause_future_leaves_the_server_paused_and_completes_the_withd
         // not the withdraw already finished.
         let mut pause = Box::pin(control.pause());
         let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-        let _ = std::future::Future::poll(pause.as_mut(), &mut context);
+        let _ = Future::poll(pause.as_mut(), &mut context);
     }
     assert_eq!(control.state(), ServingState::Paused);
     assert_eq!(*status.borrow_and_update(), ServingState::Paused);
@@ -398,4 +400,148 @@ async fn a_pause_overtaking_a_held_resume_supersedes_it_through_server_control()
         .expect("the transit closes in time")
         .expect("the transit closes");
     drop(bootstrap);
+}
+
+/// A Server whose first record is published, with the publication control
+/// that its `ServerControl` uses.
+async fn published_server(
+    tag: u8,
+) -> (
+    LoopbackPeer,
+    RunningServer,
+    PublicationControl,
+    u64,
+    impl Future<Output = ()>,
+) {
+    let mut bootstrap = LoopbackPeer::bind().await;
+    let SocketAddr::V4(bootstrap_address) = bootstrap.address else {
+        unreachable!("the bootstrap fixture is IPv4 loopback");
+    };
+    let (transit, transit_port) = local_transit_listener_seed(pause_transit_seed(tag)).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let builder = composed_server(
+        composed_identity(tag),
+        &[composed_key(tag + 1)],
+        bootstrap_address,
+        transit_port,
+        calls,
+    );
+    let (server, _addresses, _sequence) = start_composed_recording(builder, &mut bootstrap).await;
+    let resources = server
+        .resources()
+        .expect("the composed Server retains its resources")
+        .clone();
+    let published = wait_publication(&resources, |status| {
+        matches!(status, PublicationStatus::Published { .. })
+    })
+    .await;
+    let publication = server
+        .control()
+        .cell
+        .publication()
+        .expect("the composed Server has a publication control")
+        .clone();
+    let close = async move {
+        timeout(WAIT, transit.close())
+            .await
+            .expect("the transit closes in time")
+            .expect("the transit closes");
+    };
+    (
+        bootstrap,
+        server,
+        publication,
+        published.generation(),
+        close,
+    )
+}
+
+/// The two halves of `pause` are split around a whole `resume`: the pause
+/// commits first and its command arrives last.
+#[tokio::test]
+async fn a_late_pause_command_does_not_withdraw_a_resumed_server() {
+    let (bootstrap, server, publication, generation, close) = published_server(0xA1).await;
+    let control = server.control();
+    control.cell.pause().expect("the pause commits");
+    timeout(WAIT, control.resume())
+        .await
+        .expect("resume resolves in time")
+        .expect("resume resolves");
+    let overtaken = timeout(WAIT, publication.pause())
+        .await
+        .expect("the late command resolves in time");
+    overtaken.expect("an overtaken pause answers Ok");
+    assert_eq!(control.state(), ServingState::Serving);
+    let resources = server.resources().expect("resources").clone();
+    let after = wait_publication(&resources, |status| {
+        matches!(status, PublicationStatus::Published { .. })
+    })
+    .await;
+    assert_eq!(after.generation(), generation, "nothing was withdrawn");
+    bootstrap.assert_no_put_for(QUIET).await;
+    clean_shutdown(server).await;
+    close.await;
+}
+
+/// The mirror order: a resume commits first and its command arrives after a
+/// whole `pause`.
+#[tokio::test]
+async fn a_late_resume_command_does_not_publish_a_paused_server() {
+    let (bootstrap, server, publication, generation, close) = published_server(0xB1).await;
+    let control = server.control();
+    timeout(WAIT, control.pause())
+        .await
+        .expect("pause resolves in time")
+        .expect("pause resolves");
+    control.cell.resume().expect("the resume commits");
+    timeout(WAIT, control.pause())
+        .await
+        .expect("the later pause resolves in time")
+        .expect("the later pause resolves");
+    let overtaken = timeout(WAIT, publication.resume())
+        .await
+        .expect("the late command resolves in time")
+        .map_err(ControlError::from);
+    assert_eq!(overtaken, Err(ControlError::Superseded));
+    assert_eq!(control.state(), ServingState::Paused);
+    let resources = server.resources().expect("resources").clone();
+    let after = wait_publication(&resources, |status| {
+        matches!(status, PublicationStatus::Unavailable { .. })
+    })
+    .await;
+    assert_eq!(after.generation(), generation + 1, "one withdraw only");
+    bootstrap.assert_no_put_for(QUIET).await;
+    clean_shutdown(server).await;
+    close.await;
+}
+
+/// An overtaken command whose caller dropped it is still ignored.
+#[tokio::test]
+async fn a_dropped_overtaken_pause_leaves_the_record_published() {
+    let (bootstrap, server, publication, generation, close) = published_server(0xC1).await;
+    let control = server.control();
+    control.cell.pause().expect("the pause commits");
+    timeout(WAIT, control.resume())
+        .await
+        .expect("resume resolves in time")
+        .expect("resume resolves");
+    {
+        let mut late = Box::pin(publication.pause());
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        let _ = Future::poll(late.as_mut(), &mut context);
+    }
+    // Commands are taken in order: this one is answered after the dropped one.
+    timeout(WAIT, control.resume())
+        .await
+        .expect("the barrier resolves in time")
+        .expect("the record is still published");
+    let resources = server.resources().expect("resources").clone();
+    let after = wait_publication(&resources, |status| {
+        matches!(status, PublicationStatus::Published { .. })
+    })
+    .await;
+    assert_eq!(after.generation(), generation, "nothing was withdrawn");
+    bootstrap.assert_no_put_for(QUIET).await;
+    clean_shutdown(server).await;
+    close.await;
 }

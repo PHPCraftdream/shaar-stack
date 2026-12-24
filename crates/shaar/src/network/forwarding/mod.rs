@@ -15,7 +15,7 @@ use std::{
 use iroh::endpoint::{Connection, RecvStream, SendStream, VarInt};
 use tokio::{
     net::TcpStream,
-    sync::{OwnedSemaphorePermit, Semaphore, oneshot},
+    sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot},
     task::{JoinError, JoinSet},
 };
 
@@ -358,15 +358,25 @@ async fn admit_to_service(
     }
 }
 
-/// Clears the single extra setup-only flag: explicitly once the extra worker is
+/// The single extra setup-only place: taken while all service slots are busy.
+#[derive(Default)]
+struct ExtraPlace {
+    busy: AtomicBool,
+    /// Wakes the serve loop, whose accept arm is off while the place is taken.
+    freed: Notify,
+}
+
+/// Frees the single extra setup-only place: explicitly once the extra worker is
 /// admitted as a service worker, and on every other end of the worker, panic
 /// included, through `Drop`.
-struct ExtraFlag(Option<Arc<AtomicBool>>);
+struct ExtraFlag(Option<Arc<ExtraPlace>>);
 
 impl ExtraFlag {
     fn clear(&mut self) {
-        if let Some(flag) = self.0.take() {
-            flag.store(false, Ordering::Relaxed);
+        if let Some(place) = self.0.take() {
+            place.busy.store(false, Ordering::Relaxed);
+            // Stored as a permit if the loop is not waiting now: never lost.
+            place.freed.notify_one();
         }
     }
 }
@@ -406,12 +416,12 @@ fn spawn_worker<S: Send + 'static>(
     pair: (SendStream, RecvStream),
     gate: Option<Arc<StreamGate>>,
     extra: bool,
-    extra_busy: Arc<AtomicBool>,
+    extra_place: Arc<ExtraPlace>,
     setup: SetupFactory<S>,
     run: RunFactory<S>,
 ) -> Pin<Box<dyn Future<Output = WorkerResult> + Send>> {
     Box::pin(async move {
-        let mut extra_flag = ExtraFlag(extra.then(|| Arc::clone(&extra_busy)));
+        let mut extra_flag = ExtraFlag(extra.then(|| Arc::clone(&extra_place)));
         let mut stream = pump::Stream::new(pair);
         let (stream, artifact, _slot) = tokio::time::timeout(protocol::SETUP_TIMEOUT, async {
             // The one-byte OPEN is read exactly once, before any budget
@@ -599,7 +609,7 @@ impl Session {
         tokio::pin!(stop);
         let gate = gate.cloned().map(Arc::new);
         // At most one extra setup-only worker while all service slots are busy.
-        let extra_busy = Arc::new(AtomicBool::new(false));
+        let extra_place = Arc::new(ExtraPlace::default());
         let mut stopped = false;
         let mut outcome = loop {
             tokio::select! {
@@ -614,23 +624,24 @@ impl Session {
                         break Err(error);
                     }
                 }
+                () = extra_place.freed.notified() => {}
                 pair = self.connection.accept_bi(),
                     if tasks.len() < usize::from(STREAM_LIMIT)
                         || (gate.is_some()
                             && tasks.len() == usize::from(STREAM_LIMIT)
-                            && !extra_busy.load(Ordering::Relaxed)) => {
+                            && !extra_place.busy.load(Ordering::Relaxed)) => {
                     match pair {
                         Ok(pair) => {
                             let extra =
                                 gate.is_some() && tasks.len() == usize::from(STREAM_LIMIT);
                             if extra {
-                                extra_busy.store(true, Ordering::Relaxed);
+                                extra_place.busy.store(true, Ordering::Relaxed);
                             }
                             tasks.spawn(context.clone().wrap_gated(spawn_worker(
                                 pair,
                                 gate.clone(),
                                 extra,
-                                Arc::clone(&extra_busy),
+                                Arc::clone(&extra_place),
                                 Arc::clone(&setup),
                                 Arc::clone(&run),
                             ), WorkLane::Worker));

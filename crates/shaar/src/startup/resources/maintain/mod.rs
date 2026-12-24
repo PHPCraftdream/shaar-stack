@@ -21,8 +21,8 @@ use crate::network::signaling::ports::mapping::State;
 use super::MAX_SNAPSHOT_ADDRESSES;
 
 mod handle;
-use handle::abandoned;
 pub(crate) use handle::{PublicationControl, PublicationControlError};
+use handle::{Withheld, abandoned, received};
 pub(super) mod held_lookup;
 mod publication;
 use held_lookup::{resolve_owned, resolve_result};
@@ -37,6 +37,7 @@ pub(super) const COMMANDS: usize = 8;
 const WITHDRAW_BOUND: Duration = Duration::from_secs(5);
 const CONTROL_WAITERS: usize = COMMANDS;
 
+type ControlReply = oneshot::Sender<Result<(), PublicationControlError>>;
 type ResolveReply = oneshot::Sender<Result<ResolvedAddresses, RuntimeError>>;
 type ResolveFuture<'a> = Pin<
     Box<
@@ -71,9 +72,9 @@ pub(crate) enum MaintenanceCommand {
     /// lookup bound.
     Resolve(EndpointId, bool, tokio::time::Instant, ResolveReply),
     /// Pause publication: mark the loop withheld and withdraw the record.
-    Pause(oneshot::Sender<Result<(), PublicationControlError>>),
+    Pause(ControlReply, Option<Withheld>),
     /// Resume publication: force a fresh publish from the current inputs.
-    Resume(oneshot::Sender<Result<(), PublicationControlError>>),
+    Resume(ControlReply, Option<Withheld>),
     #[cfg(test)]
     Submit(EndpointAddr, oneshot::Sender<Result<(), RuntimeError>>),
     #[cfg(test)]
@@ -276,7 +277,7 @@ pub(crate) async fn maintain(
             }
             command = commands.recv(),
                 if pause_waiters.len() < CONTROL_WAITERS
-                    && resume_waiters.len() < CONTROL_WAITERS => Event::Command(command),
+                    && resume_waiters.len() < CONTROL_WAITERS => received(command),
             _ = retry(publication.retry_at()) => Event::Retry,
             _ = resolve_result(&mut resolve, &mut resolve_output), if resolve.is_some() => {
                 Event::Resolved
@@ -317,7 +318,7 @@ pub(crate) async fn maintain(
                     resolve_reply = Some(reply);
                 }
             }
-            Event::Command(Some(MaintenanceCommand::Pause(reply))) => {
+            Event::Command(Some(MaintenanceCommand::Pause(reply, _))) => {
                 withheld = true;
                 publication.withhold();
                 if withdraw.is_some() {
@@ -337,7 +338,7 @@ pub(crate) async fn maintain(
                     }));
                 }
             }
-            Event::Command(Some(MaintenanceCommand::Resume(reply))) => {
+            Event::Command(Some(MaintenanceCommand::Resume(reply, _))) => {
                 resume_waiters.retain(|waiter| !waiter.is_closed());
                 if withheld {
                     withheld = false;
@@ -445,7 +446,7 @@ pub(crate) async fn maintain(
                 }
             }
             // Dropped at the top of the loop.
-            Event::VoteIgnored | Event::Abandoned => {}
+            Event::VoteIgnored | Event::Abandoned | Event::Overtaken => {}
             Event::Retry => publication.retry_elapsed(),
             Event::Published(result) => {
                 publish = None;
@@ -635,6 +636,8 @@ enum Event {
     VoteIgnored,
     /// A resume caller gave up while the waiters were at their bound.
     Abandoned,
+    /// A pause or resume was answered on receipt: its opposite overtook it.
+    Overtaken,
     Retry,
     Published(Result<(), RuntimeError>),
     Withdrawn(Result<(), PublicationControlError>),

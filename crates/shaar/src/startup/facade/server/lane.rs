@@ -21,7 +21,7 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -41,6 +41,10 @@ use crate::startup::facade::{
     Client, Network, OpenedStream, PeerKey, RunningClient, SdkError, StreamPath,
 };
 use crate::startup::resources::SharedResources;
+
+mod handle;
+pub(super) use handle::LaneHandle;
+use handle::gone_error;
 
 /// The first and the longest pause before a held resolver is asked again.
 const BUSY_PAUSE: Duration = Duration::from_millis(20);
@@ -202,16 +206,6 @@ pub(super) struct Lane {
     pub(super) builds: std::sync::atomic::AtomicUsize,
 }
 
-/// The two per-lane signals of one started destination: the bounded open queue
-/// and the stop signal that never travels through that queue.
-#[derive(Clone)]
-pub(super) struct LaneHandle {
-    pub(super) opens: mpsc::Sender<OpenReply>,
-    pub(super) stop: watch::Sender<bool>,
-    /// The path watch of a key-only lane.
-    pub(super) paths: Option<watch::Receiver<Option<StreamPath>>>,
-}
-
 /// One queued open: the caller's answer channel.
 pub(super) type OpenReply = oneshot::Sender<Result<OpenedStream, SdkError>>;
 
@@ -364,39 +358,6 @@ fn session_gone(direct: bool, error: &SdkError) -> bool {
             ForwardError::PeerClosed | ForwardError::PathUnavailable | ForwardError::AccessDenied,
         ) => direct,
         _ => false,
-    }
-}
-
-/// The answer to the opens of an ended lane, given the error of the open that found
-/// it gone and the joined client outcome: a Direct lane keeps the typed denial that
-/// the open or its role heard and otherwise reports the destination down; an
-/// attached lane reports `Closed`.
-fn gone_error(direct: bool, found: &SdkError, joined: &Result<(), SdkError>) -> SdkError {
-    // The stop of the client can win over its role's own report of the denial.
-    if direct && matches!(found, SdkError::Forward(ForwardError::AccessDenied)) {
-        return SdkError::Network(NetworkError::AccessDenied);
-    }
-    match joined {
-        Err(SdkError::Network(NetworkError::AccessDenied)) if direct => {
-            SdkError::Network(NetworkError::AccessDenied)
-        }
-        Err(SdkError::Network(NetworkError::PeerMismatch)) if direct => {
-            SdkError::Network(NetworkError::PeerMismatch)
-        }
-        _ if direct => SdkError::Peer(PeerError::PeerDown),
-        _ => SdkError::Closed,
-    }
-}
-
-/// The error of an open whose lane handle vanished: a lane `cut` by a stopping
-/// Peer or by `forget` answers [`SdkError::Closed`]; otherwise a Direct
-/// destination is reported down and a key-only destination stays
-/// [`SdkError::Closed`].
-pub(super) fn unavailable_lane(cut: bool, direct: bool) -> SdkError {
-    if !cut && direct {
-        SdkError::Peer(PeerError::PeerDown)
-    } else {
-        SdkError::Closed
     }
 }
 
@@ -571,7 +532,8 @@ fn leave(gone: bool, commands: &mpsc::Receiver<OpenReply>, lane: &Weak<Lane>) ->
 /// Owns one started destination client: opens streams in arrival order, answers
 /// every queued open, stops on the lane stop signal or a stop request of the
 /// Server, clears the lane handle when the client role ended on its own, ends a
-/// lane that found neither a record nor a route, and joins the client.
+/// lane that found neither a record nor a route, and joins the client. A denial
+/// that ends the lane is kept in `denial` for the opens it no longer takes.
 pub(super) async fn run_lane(
     mut client: LaneClient,
     mut search: Option<Search>,
@@ -579,6 +541,7 @@ pub(super) async fn run_lane(
     mut stopped: watch::Receiver<bool>,
     mut server_stopped: watch::Receiver<bool>,
     lane: Weak<Lane>,
+    denial: Arc<OnceLock<NetworkError>>,
 ) -> Result<(), SdkError> {
     let direct = matches!(&client, LaneClient::Direct(_));
     loop {
@@ -638,6 +601,11 @@ pub(super) async fn run_lane(
                 }
                 client.request_stop();
                 let joined = client.wait().await;
+                // Recorded, then the queue closed: a later open still learns why.
+                if let SdkError::Network(reason) = gone_error(direct, &error, &joined) {
+                    let _ = denial.set(reason);
+                }
+                commands.close();
                 let _ = reply.send(Err(gone_error(direct, &error, &joined)));
                 while let Ok(queued) = commands.try_recv() {
                     let _ = queued.send(Err(gone_error(direct, &error, &joined)));
@@ -673,5 +641,4 @@ pub(super) async fn run_lane(
 }
 
 #[cfg(test)]
-#[path = "lane_tests.rs"]
 mod tests;
