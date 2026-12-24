@@ -180,7 +180,7 @@ async fn native_app_and_both_joined_backends_close_with_sessions_and_factories_r
                 .unwrap();
         let native = [client.local_addr(), server.local_addr()];
         let signaling = [client.signaling_addr(), server.signaling_addr()];
-        let retained = client.signaling.factory.clone();
+        let retained = client.signaling_owner().unwrap().factory.clone();
         phase.set("custom negotiation");
         let server_id = server.id();
         let server_signaling = server.signaling_addr();

@@ -78,7 +78,7 @@ pub(super) async fn bound_shared(
     SignaledEndpoint::bind_native_for_tests_with_allowlist(
         identity,
         loopback(),
-        loopback(),
+        Some(loopback()),
         Allowlist::new(allowed).expect("allowlist builds"),
         limits,
         Some(slots),

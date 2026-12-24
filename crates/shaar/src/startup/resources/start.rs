@@ -400,9 +400,11 @@ async fn run_startup(
             Err(_) => return finish_fatal(shared, StartupError::NativeBind, owner_requests).await,
         },
     };
+    // Every use of the carrier needs a relay: without one none starts and nothing listens.
+    let carrier_bind = shared.configured_relay.map(|_| signaling_bind);
     let endpoint_result = super::native::bind(
         identity,
-        signaling_bind,
+        carrier_bind,
         allowlist.clone(),
         limits,
         shared_slots.clone(),

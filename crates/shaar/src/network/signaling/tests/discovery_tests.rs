@@ -123,9 +123,9 @@ async fn configured_and_default_endpoints_keep_identity_and_join_with_factories_
                 SignaledEndpoint::bind(&identity, loopback(), loopback(), &[], Limits::default()).await.unwrap()
             };
             assert_eq!(endpoint.id(), public(&identity));
-            assert_eq!(endpoint.signaling.handle.peer_id().to_bytes(), identity.peer_id_bytes());
+            assert_eq!(endpoint.signaling_owner().unwrap().handle.peer_id().to_bytes(), identity.peer_id_bytes());
             assert!(endpoint.relay_leases().borrow().is_empty());
-            assert!(endpoint.signaling.handle.links().borrow().is_empty());
+            assert!(endpoint.signaling_owner().unwrap().handle.links().borrow().is_empty());
             let mut buffer = [0; 512];
             assert!(matches!(dns.try_recv_from(&mut buffer), Err(ref error) if error.kind() == io::ErrorKind::WouldBlock),
                 "startup issued DNS before explicit discovery");
@@ -135,8 +135,8 @@ async fn configured_and_default_endpoints_keep_identity_and_join_with_factories_
             }
             let native = endpoint.local_addr();
             let signaling = endpoint.signaling_addr();
-            let retained = endpoint.signaling.factory.clone();
-            let handle = endpoint.signaling.handle.clone();
+            let retained = endpoint.signaling_owner().unwrap().factory.clone();
+            let handle = endpoint.signaling_owner().unwrap().handle.clone();
             endpoint.close().await.unwrap();
             assert!(handle.local_addr().await.is_err());
             drop(TcpListener::bind(signaling).await.unwrap());
@@ -158,7 +158,7 @@ async fn configured_endpoint_explicit_discovery_uses_owned_dns_and_joins_after_w
         ).await.unwrap();
         let native = endpoint.local_addr();
         let signaling = endpoint.signaling_addr();
-        let retained = endpoint.signaling.factory.clone();
+        let retained = endpoint.signaling_owner().unwrap().factory.clone();
         let dns_client = {
             let discovery = endpoint.discover_relays();
             tokio::pin!(discovery);
@@ -167,7 +167,7 @@ async fn configured_endpoint_explicit_discovery_uses_owned_dns_and_joins_after_w
                 result = &mut discovery => panic!("discovery completed before the held DNS question: {result:?}"),
             }
         };
-        assert!(endpoint.signaling.handle.links().borrow().is_empty());
+        assert!(endpoint.signaling_owner().unwrap().handle.links().borrow().is_empty());
         endpoint.close().await.unwrap();
         drop(TcpListener::bind(signaling).await.unwrap());
         drop(UdpSocket::bind(native).await.unwrap());

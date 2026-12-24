@@ -36,7 +36,8 @@ infrastructure (DNS, iroh relay) is disabled. Data path priority: direct QUIC, t
 Yggdrasil standby.
 
 libp2p relay, two states. Today a libp2p relay never carries application data; it is used
-for signaling only. The owner's decision of 2026-11-26 allows a public relay as a backup
+for signaling only. Without a configured relay (the default) a node runs no libp2p
+carrier and opens no signaling TCP listener. The owner's decision of 2026-11-26 allows a public relay as a backup
 data path, never as the primary one. No such adapter exists. It may ship only with its
 own oracle (see I5).
 
