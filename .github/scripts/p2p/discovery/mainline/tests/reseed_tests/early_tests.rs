@@ -151,7 +151,10 @@ async fn an_unusable_greatest_sequence_is_not_handed_over() {
     let reply = record_get_response(asked[1], &record);
     answer(&peers[1], &mut owner, reply).await;
     pass(&mut owner, &walk, 160).await;
-    assert!(owner.owned_walk_active(&walk), "a newer item stands above it");
+    assert!(
+        owner.owned_walk_active(&walk),
+        "a newer item stands above it"
+    );
 }
 
 #[tokio::test]

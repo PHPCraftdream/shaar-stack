@@ -22,8 +22,8 @@ use crate::startup::role::{ClientRole, RoleEvent, ServerRole};
 
 use super::fixtures::{
     bootstrap_v4, client_role_config, dead_relay_address, echo_target, forward_and_echo, identity,
-    probe_claim_free, pub_key_hex, role_logs, server_role_config, start_listener, start_unpublished,
-    tuned_policy,
+    probe_claim_free, pub_key_hex, role_logs, server_role_config, start_listener,
+    start_unpublished, tuned_policy,
 };
 
 // Unique seeds: server 0x57, allowed client 0x58, denied client 0x59,
