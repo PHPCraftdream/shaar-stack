@@ -143,6 +143,12 @@ async fn a_walk_cut_by_its_deadline_is_judged_like_a_completed_one() {
 async fn a_new_record_is_delivered_early_and_only_once() {
     let (mut peer, mut owner, _clock) = setup().await;
     let address = "127.0.0.1:9001".parse::<SocketAddr>().expect("socket");
+    // One ordinary lookup first, so that the node is past its own start when the clock stops.
+    drop(
+        resolve(&mut owner, &mut peer, &record(0xc6, WALL))
+            .await
+            .expect("complete walk"),
+    );
     let item = record_at(0xc3, WALL, address);
     let key = EndpointId::from_bytes(item.key()).expect("record key");
     let target = MutableItem::target_from_key(item.key(), None);
