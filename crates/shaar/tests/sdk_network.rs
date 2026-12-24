@@ -6,7 +6,13 @@ use shaar::{
     identity::{Identity, IdentityError},
     network::{Allowlist, Endpoint, ForwardError, ForwardStats, Limits, NetworkError, Session},
 };
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream, UdpSocket},
@@ -137,43 +143,89 @@ async fn authorized_public_sessions_forward_exactly_two_fixed_target_connections
 #[tokio::test(flavor = "multi_thread")]
 async fn denied_or_impersonated_peers_open_zero_target_tcp_connections() {
     tokio::time::timeout(Duration::from_secs(45), async {
-        for impersonated in [false, true] {
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_address = target.local_addr().unwrap();
+        let reached = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&reached);
+        let service = tokio::spawn(async move {
+            loop {
+                let (mut tcp, _) = target.accept().await.unwrap();
+                counter.fetch_add(1, Ordering::SeqCst);
+                let mut bytes = Vec::new();
+                let _ = tcp.read_to_end(&mut bytes).await;
+                let _ = tcp.write_all(&bytes).await;
+                let _ = tcp.shutdown().await;
+            }
+        });
+        for (round, impersonated) in [false, true].into_iter().enumerate() {
             let mut server = endpoint(81, &[key(83)]).await;
             let client = endpoint(82, &[]).await;
-            let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let allowed = endpoint(83, &[]).await;
             let address = server.local_addr();
             let expected = if impersonated { key(84) } else { key(81) };
-            let (accepted, connected) =
-                tokio::join!(server.accept(), client.connect(expected, address));
+            // A session that the server wrongly yields is served to the real target.
+            let (stop, stopped) = oneshot::channel::<()>();
+            let accepting = async {
+                match server.accept().await {
+                    Ok(mut session) => {
+                        let stop = async {
+                            let _ = stopped.await;
+                        };
+                        let _ = session.serve(target_address, stop).await;
+                        None
+                    }
+                    Err(error) => Some(error),
+                }
+            };
+            let attempting = async {
+                let outcome = match client.connect(expected, address).await {
+                    Ok(session) => {
+                        let (mut app, bridge) = tcp_pair().await;
+                        app.shutdown().await.unwrap();
+                        Ok(session.forward(bridge).await)
+                    }
+                    Err(error) => Err(error),
+                };
+                let _ = stop.send(());
+                outcome
+            };
+            let (refusal, outcome) = tokio::join!(accepting, attempting);
             if impersonated {
-                assert!(matches!(accepted, Err(NetworkError::Handshake { .. })));
+                assert!(matches!(refusal, Some(NetworkError::Handshake { .. })));
                 assert!(matches!(
-                    connected,
+                    outcome,
                     Err(NetworkError::Connect { .. } | NetworkError::PeerMismatch)
                 ));
             } else {
-                assert!(matches!(accepted, Err(NetworkError::AccessDenied)));
-                match connected {
-                    Ok(session) => {
-                        let (_app, bridge) = tcp_pair().await;
-                        assert!(matches!(
-                            session.forward(bridge).await,
-                            Err(ForwardError::AccessDenied)
-                        ));
-                    }
-                    Err(error) => assert!(matches!(error, NetworkError::AccessDenied)),
-                }
+                assert!(matches!(refusal, Some(NetworkError::AccessDenied)));
+                assert!(matches!(
+                    outcome,
+                    Ok(Err(ForwardError::AccessDenied)) | Err(NetworkError::AccessDenied)
+                ));
             }
-            // Authentication attempt is terminal, not just a timeout readiness guess.
-            let count =
-                match tokio::time::timeout(Duration::from_millis(100), target.accept()).await {
-                    Err(_) => 0,
-                    Ok(Ok(_)) => 1,
-                    Ok(Err(error)) => panic!("target listener failed: {error}"),
-                };
-            assert_eq!(count, 0);
-            tokio::join!(server.close(), client.close());
+
+            // Control: an allowed peer does reach the same target through the same server.
+            let (accepted, connected) =
+                tokio::join!(server.accept(), allowed.connect(key(81), address));
+            let (mut accepted, connected) = (accepted.unwrap(), connected.unwrap());
+            let (stop, stopped) = oneshot::channel::<()>();
+            let request = async {
+                exchange(&connected, b"allowed control peer").await;
+                stop.send(()).unwrap();
+            };
+            let (report, ()) = tokio::join!(
+                accepted.serve(target_address, async {
+                    stopped.await.unwrap();
+                }),
+                request
+            );
+            report.unwrap();
+            // The listener accepts in arrival order, so an earlier connection of the refused
+            // peer would be counted before the control one.
+            assert_eq!(reached.load(Ordering::SeqCst), round + 1);
+            tokio::join!(server.close(), client.close(), allowed.close());
         }
+        service.abort();
     })
     .await
     .expect("public authorization/target counter deadline");

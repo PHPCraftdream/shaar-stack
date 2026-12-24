@@ -249,7 +249,12 @@ async fn cancellation_mid_handshake_leaves_no_socket() {
         tokio::pin!(attempt);
         tokio::select! {
             result = &mut attempt => panic!("stalled TLS must not complete: {result:?}"),
-            _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+            // Drop only once the server holds the socket, or "all closed" proves nothing.
+            () = async {
+                while server.opens.load(Ordering::SeqCst) == 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            } => {}
         }
         // The block's end drops the attempt future, closing its socket.
     }
