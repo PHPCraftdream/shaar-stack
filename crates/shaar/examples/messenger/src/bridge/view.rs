@@ -343,6 +343,8 @@ closed_code_enum! {
         Stopping => "stopping",
         /// The server has stopped.
         Stopped => "stopped",
+        /// The server is down for a passing reason and will be started again.
+        Waiting => "waiting",
     }
 }
 

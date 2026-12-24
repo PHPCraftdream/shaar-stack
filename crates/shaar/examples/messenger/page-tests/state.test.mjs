@@ -404,6 +404,14 @@ const startButton = (root) => root.find((node) => node.getAttribute('data-focus'
 const linkText = (root) => root.find((node) => node.classList.contains('conversation-link')).textContent;
 const says = (...keys) => keys.map((key) => t(key)).join('');
 
+test('a waiting address can be started from its conversation', (context) => {
+  chat('held', 'waiting');
+  state.openConversation('held', 'c');
+  const root = mount(context, createConversationScreen);
+  assert.equal(linkText(root).startsWith(t('chat.not_started')), true);
+  assert.ok(startButton(root));
+});
+
 test('a conversation says why nothing is sent and offers to start a stopped address', async (context) => {
   chat('why', 'stopped');
   state.openConversation('why', 'c');

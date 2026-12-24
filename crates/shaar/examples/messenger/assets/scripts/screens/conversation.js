@@ -140,7 +140,7 @@ export function createConversationScreen() {
       return [LINK_KEYS[contact.path], address.state === 'serving' ? 'chat.may_pause' : null,
         address.state === 'paused' ? 'chat.paused_open' : null].filter(Boolean);
     }
-    if (address.state === 'stopped' || address.state === 'stopping') return ['chat.not_started'];
+    if (['stopped', 'stopping', 'waiting'].includes(address.state)) return ['chat.not_started'];
     if (address.state === 'starting') return ['chat.starting'];
     if (address.state === 'paused') return ['chat.not_connected', 'chat.paused_closed'];
     return ['chat.not_connected', 'chat.both_add'];
@@ -153,7 +153,7 @@ export function createConversationScreen() {
     const items = state.addresses && Array.isArray(state.addresses.items) ? state.addresses.items : [];
     const address = items.find((item) => item.id === addressId) || null;
     const lines = linkLines(contactOf(state, addressId), address);
-    const offered = lines[0] === 'chat.not_started' && address.state === 'stopped';
+    const offered = lines[0] === 'chat.not_started' && address.state !== 'stopping';
     const failed = offered && startError && startError.addressId === addressId ? startError.code : null;
     // Rebuilt only on a change, so that a screen reader is not told the same again.
     const next = [state.language, lines.join(), offered, offered && starting, failed].join('|');

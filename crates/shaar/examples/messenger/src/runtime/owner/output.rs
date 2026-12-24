@@ -67,6 +67,8 @@ pub(super) struct Output {
     errors: VecDeque<ErrorCode>,
     /// The addresses changed.
     pub(super) addresses: bool,
+    /// The addresses that wait to be tried again. They outlive a reload of the page.
+    pub(super) waiting: BTreeSet<AddressId>,
     /// The contacts of these addresses changed.
     pub(super) contacts: BTreeSet<AddressId>,
     /// These messages of watched conversations advanced.
@@ -282,7 +284,7 @@ impl Output {
                 Reply::Addresses => {
                     self.addresses = false;
                     self.rotations |= !self.view.is_empty();
-                    addresses_body(model)
+                    addresses_body(model, &self.waiting)
                 }
                 Reply::Rotations => {
                     self.rotations = false;
@@ -302,7 +304,7 @@ impl Output {
         if std::mem::take(&mut self.addresses) {
             // They show the state of the addresses of each change.
             self.rotations |= !self.view.is_empty();
-            return Some(Event::push(addresses_body(model)));
+            return Some(Event::push(addresses_body(model, &self.waiting)));
         }
         // Before the lists, so that the page takes an open conversation along.
         if let Some((contact, from, to)) = self.moved.pop_front() {
@@ -358,13 +360,17 @@ pub(super) fn fingerprint(key: PeerKey) -> Option<Fingerprint> {
     Fingerprint::new(&text).ok()
 }
 
-fn addresses_body(model: &Model) -> EventBody {
+fn addresses_body(model: &Model, waiting: &BTreeSet<AddressId>) -> EventBody {
     let addresses = model
         .addresses()
         .map(|address| AddressView {
             id: address.id().into(),
             name: address.label().clone(),
-            state: address_state(address.serving()),
+            state: if waiting.contains(&address.id()) {
+                AddressState::Waiting
+            } else {
+                address_state(address.serving())
+            },
         })
         .collect();
     EventBody::Addresses(AddressesView {

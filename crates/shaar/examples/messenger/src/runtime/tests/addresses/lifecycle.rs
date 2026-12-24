@@ -2,6 +2,7 @@
 
 mod gated;
 mod races;
+mod retry;
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering::SeqCst;
@@ -19,7 +20,7 @@ use crate::core::contacts::{ContactId, ConversationId, TrustState};
 use crate::core::state::{self, Command, Model, RunState, Snapshot};
 use crate::runtime::data::KeyStore;
 
-use AddressState::{Paused, Serving, Starting, Stopped, Stopping};
+use AddressState::{Paused, Serving, Starting, Stopped, Stopping, Waiting};
 
 /// A ready page with these addresses made and down.
 async fn with_addresses(net: &GatedNet, names: &[&str]) -> App {
@@ -343,7 +344,7 @@ async fn only_the_keys_of_accepted_contacts_are_admitted() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_failed_start_leaves_the_address_stopped() {
+async fn a_start_that_failed_for_a_passing_reason_keeps_the_wish() {
     let net = GatedNet::default();
     let mut app = with_addresses(&net, &["Home"]).await;
     let host = first_host(&app).await;
@@ -354,12 +355,12 @@ async fn a_failed_start_leaves_the_address_stopped() {
         events,
         [
             listed(id, home(Starting)),
-            pushed(home(Stopped)),
+            pushed(home(Waiting)),
             Event::push_error(ErrorCode::StartFailed),
         ]
     );
-    agree(&mut app, &net, &[Stopped]).await;
-    assert_eq!(wishes(&app.journal).await, [RunState::Stopped]);
+    agree(&mut app, &net, &[Waiting]).await;
+    assert_eq!(wishes(&app.journal).await, [RunState::Running]);
 
     let (id, events) = app.ask(start("1")).await;
     assert_eq!(events, [listed(id, home(Starting)), pushed(home(Serving))]);
@@ -381,12 +382,12 @@ async fn a_failed_restart_is_reported_to_the_first_page() {
     assert_eq!(
         events,
         [
-            listed(id, home(Stopped)),
+            listed(id, home(Waiting)),
             contacts_of("1", Vec::new()),
             Event::push_error(ErrorCode::StartFailed),
         ]
     );
-    assert_eq!(wishes(&app.journal).await, [RunState::Stopped]);
+    assert_eq!(wishes(&app.journal).await, [RunState::Running]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -415,21 +416,21 @@ async fn a_key_that_cannot_be_loaded_fails_the_start() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_host_that_ends_by_itself_is_joined_and_reported() {
+async fn a_host_that_ends_by_itself_is_joined_reported_and_waits() {
     let net = GatedNet::default();
     let mut app = with_addresses(&net, &["Home"]).await;
     let host = first_host(&app).await;
     let ended = [
         pushed(home(Stopping)),
-        pushed(home(Stopped)),
+        pushed(home(Waiting)),
         Event::push_error(ErrorCode::Internal),
     ];
 
     app.ask(start("1")).await;
     net.inner.drive(host, ServingState::Stopped);
     assert_eq!(app.quiet().await, ended);
-    agree(&mut app, &net, &[Stopped]).await;
-    assert_eq!(wishes(&app.journal).await, [RunState::Stopped]);
+    agree(&mut app, &net, &[Waiting]).await;
+    assert_eq!(wishes(&app.journal).await, [RunState::Running]);
     assert_eq!(net.calls().last(), Some(&Call::Join(host)));
 
     // The same with a pause that never answers.
@@ -438,7 +439,8 @@ async fn a_host_that_ends_by_itself_is_joined_and_reported() {
     app.ask(pause("1")).await;
     net.inner.drive(host, ServingState::Stopped);
     assert_eq!(app.quiet().await, ended);
-    agree(&mut app, &net, &[Stopped]).await;
+    agree(&mut app, &net, &[Waiting]).await;
+    assert_eq!(wishes(&app.journal).await, [RunState::Paused]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -525,7 +527,7 @@ async fn a_call_that_panics_frees_its_address() {
         events,
         [
             listed(id, home(Starting)),
-            pushed(home(Stopped)),
+            pushed(home(Waiting)),
             lost.clone(),
         ]
     );

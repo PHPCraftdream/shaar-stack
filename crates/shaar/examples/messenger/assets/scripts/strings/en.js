@@ -51,6 +51,7 @@ export const en = {
   'state.address.paused': 'Paused',
   'state.address.stopping': 'Stopping',
   'state.address.stopped': 'Stopped',
+  'state.address.waiting': 'Waiting to retry',
   'state.address.failed': 'Failed',
   'share.loading': 'Loading the share code…',
   'share.address_missing': 'Choose an address to share first.',
