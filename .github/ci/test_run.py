@@ -683,7 +683,7 @@ class WorkflowStructureTests(unittest.TestCase):
         self.assertIn("  bridge:\n", merged)
         self.assertIn("  backend:\n", merged)
         self.assertEqual(merged.count("fail-fast: false"), 2)
-        self.assertIn("group: iroh-gate-${{ github.ref }}", merged)
+        self.assertIn("group: iroh-gate-${{ github.ref }}-${{ github.workflow }}", merged)
         self.assertIn("cargo test --manifest-path \"$manifest\" --locked --lib payload_policy -- --nocapture", merged)
         self.assertIn("cargo build --manifest-path \"$manifest\" --locked --bin nat-peer", merged)
         self.assertIn("name: noq-gate-evidence-${{ matrix.os }}", merged)

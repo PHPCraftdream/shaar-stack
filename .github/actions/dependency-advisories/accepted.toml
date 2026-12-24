@@ -1,0 +1,26 @@
+# Reviewed RustSec entries. A full run fails on an entry that is not listed here or whose date has passed.
+# `expires` is the last day of the acceptance. Review the reason again before extending it.
+
+[[accepted]]
+id = "RUSTSEC-2026-0620"
+package = "curve25519-dalek"
+reason = "4.1.3 is affected only when built by a nightly compiler with AVX-512; the project builds with stable Rust."
+expires = 2027-03-31
+
+[[accepted]]
+id = "RUSTSEC-2026-0715"
+package = "serde_bencode"
+reason = "Nested bencode overflow does not reach the DHT socket: the local patch bounds size and depth and tests it."
+expires = 2027-03-31
+
+[[accepted]]
+id = "RUSTSEC-2024-0436"
+package = "paste"
+reason = "Unmaintained, no known defect; a transitive build-time macro."
+expires = 2027-03-31
+
+[[accepted]]
+id = "RUSTSEC-2026-0543"
+package = "chrono"
+reason = "Unmaintained, no known defect; a transitive dependency."
+expires = 2027-03-31

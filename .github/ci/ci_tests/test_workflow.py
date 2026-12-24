@@ -625,7 +625,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("cargo test --workspace --locked", steps["cargo test"])
         targeted = steps["Targeted project test cases"]
         self.assertIn("selection).product && !fromJSON(needs.plan.outputs.selection).full", targeted)
-        self.assertIn("bash .github/ci/product.sh test", targeted)
+        self.assertIn("python -I .github/ci/run.py test", targeted)
         for name in ("Diagnose native-after-signaling path lifecycle (Windows only)",
                      "Diagnose unreachable native lifecycle under SDK parallelism (Windows only)"):
             self.assertIn("selection).full", steps[name])

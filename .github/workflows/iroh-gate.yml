@@ -1,13 +1,13 @@
 name: iroh and noq payload gates
 
 on:
+  # CI calls the backend job when its plan selects `backend`; the bridge job stays manual and pull-request only.
+  workflow_call:
+    inputs:
+      backend_only:
+        type: boolean
+        default: true
   workflow_dispatch:
-  push:
-    branches: [develop]
-    paths:
-      - ".github/probes/iroh-paths/**"
-      - ".github/scripts/backend/**"
-      - ".github/workflows/iroh-gate.yml"
   pull_request:
     paths:
       - ".github/probes/iroh-paths/**"
@@ -18,11 +18,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: iroh-gate-${{ github.ref }}
+  group: iroh-gate-${{ github.ref }}-${{ github.workflow }}
   cancel-in-progress: true
 
 jobs:
   bridge:
+    if: ${{ !inputs.backend_only }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
@@ -158,10 +159,10 @@ jobs:
           set -euo pipefail
           manifest=target/noq-gate/source/noq-proto-1.3.0/Cargo.toml
           cargo fmt --manifest-path "$manifest" --all
-          cargo test --manifest-path "$manifest" --locked --lib payload_policy -- --nocapture
+          python3 -I .github/ci/workspace.py counted cargo test --manifest-path "$manifest" --locked --lib payload_policy -- --nocapture
       - name: Run upstream backend regression suite with default behavior preserved
         run: |
-          cargo test --manifest-path target/noq-gate/source/noq-proto-1.3.0/Cargo.toml --locked --lib
+          python3 -I .github/ci/workspace.py counted cargo test --manifest-path target/noq-gate/source/noq-proto-1.3.0/Cargo.toml --locked --lib
       - name: Upload exact backend lock and policy test source
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
