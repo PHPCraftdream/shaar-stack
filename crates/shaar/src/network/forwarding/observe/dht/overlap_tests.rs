@@ -46,6 +46,8 @@ fn through_trace(votes: &'static Votes, emit: impl FnOnce()) -> Vec<String> {
         start: Instant::now(),
         sink: move |line: String| sink.lock().unwrap().push(line),
         votes,
+        walks: tokio::sync::watch::channel(()).0,
+        outcomes: false,
     };
     tracing::subscriber::with_default(trace, emit);
     let guard = lines.lock().unwrap();

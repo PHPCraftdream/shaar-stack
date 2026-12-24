@@ -11,7 +11,9 @@ use super::super::tests::fixture::LoopbackPeer;
 use super::super::{RuntimeOwner, endpoint_key};
 use crate::identity::Identity;
 use crate::native_discovery::runtime::clock::TestClock;
-use crate::native_discovery::runtime::owner::resolver::ReflexiveTally;
+use crate::native_discovery::runtime::owner::resolver::{
+    ReflexiveSinks, ReflexiveTally, reflexive_loop,
+};
 use n0_mainline::MutableItem;
 
 const WALL: i64 = 1_700_000_000_000_000;
@@ -312,6 +314,69 @@ async fn fixture_vote_absence_keeps_none_and_first_lookup_is_windowed() {
         assert_stays_none(&owner).await;
     }
     assert_eq!(gets.load(Ordering::Relaxed), 2);
+    owner.close().await.expect("bounded close");
+}
+
+/// Advances the paused clock, then lets the loop and the loopback exchange run.
+async fn advance_settled(seconds: u64) {
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(seconds)).await;
+    tokio::time::resume();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+}
+
+// A walk of the same owner stands in for the self-lookup: it is a window of its own,
+// the next lookup is put off, and without further walks the lookups come back.
+#[tokio::test]
+async fn fixture_another_walk_stands_in_for_the_self_lookup() {
+    let target = own_target(0x5C);
+    let peer = LoopbackPeer::bind().await;
+    let gets = Arc::new(AtomicUsize::new(0));
+    let vote = "203.0.113.5".parse::<Ipv4Addr>().expect("vote A");
+    let address = spawn_voter(peer, target, Some(vote), Arc::clone(&gets)).await;
+    let (mut owner, _watch) = start_owner(0x5C, &[address]).await;
+    // Replace the owner's watcher by one whose walk signal the test drives.
+    owner.reflexive.take().expect("watcher").abort();
+    let handle = owner.dht.as_ref().expect("actor").handle();
+    let (walks, walk_receiver) = tokio::sync::watch::channel(());
+    let (sender, watch) = tokio::sync::watch::channel(None);
+    let (hint, _hint) = tokio::sync::watch::channel(None);
+    let (stop, stop_receiver) = tokio::sync::oneshot::channel();
+    let watcher = tokio::spawn(reflexive_loop(
+        handle,
+        target,
+        ReflexiveTally::new(),
+        ReflexiveSinks { sender, hint },
+        stop_receiver,
+        false,
+        walk_receiver,
+    ));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Nothing walked: the lookup runs at the window boundary.
+    advance_settled(60).await;
+    assert_eq!(gets.load(Ordering::Relaxed), 1);
+    assert_eq!(*watch.borrow(), None, "one window is no majority");
+
+    // Another walk: the second agreeing observation, without a lookup.
+    advance_settled(50).await;
+    walks.send_replace(());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(*watch.borrow(), Some(IpAddr::V4(vote)));
+    assert_eq!(gets.load(Ordering::Relaxed), 1);
+
+    // Past the old boundary and a whole window after the walk: still none.
+    advance_settled(65).await;
+    assert_eq!(gets.load(Ordering::Relaxed), 1);
+    // The window and its grace passed without a walk: the lookup is back.
+    advance_settled(15).await;
+    assert_eq!(gets.load(Ordering::Relaxed), 2);
+    // And keeps the plain rhythm afterwards.
+    advance_settled(60).await;
+    assert_eq!(gets.load(Ordering::Relaxed), 3);
+
+    stop.send(()).expect("watcher listens");
+    watcher.await.expect("watcher ends");
     owner.close().await.expect("bounded close");
 }
 

@@ -311,6 +311,10 @@ pub(super) const fn fast_start_pause(observation: Option<Option<IpAddr>>) -> Dur
 /// Bound on the `info()` read that follows the window's own lookup.
 const INFO_READ_BOUND: Duration = Duration::from_secs(2);
 
+/// Extra wait after another walk before the self-lookup is due again: a publication walk
+/// every `REFRESH` keeps it from running despite the jitter of the walk's duration.
+pub(super) const WALK_GRACE: Duration = Duration::from_secs(15);
+
 /// How a window's own self-lookup ended (a trace token, never an address).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Lookup {
@@ -318,6 +322,8 @@ pub(super) enum Lookup {
     Incomplete,
     Bounded,
     Failed(n0_mainline::ResourceError),
+    /// No own lookup: another walk of this owner finished with votes.
+    Shared,
 }
 
 impl std::fmt::Display for Lookup {
@@ -327,6 +333,7 @@ impl std::fmt::Display for Lookup {
             Self::Incomplete => out.write_str("incomplete"),
             Self::Bounded => out.write_str("bounded"),
             Self::Failed(error) => write!(out, "failed:{error:?}"),
+            Self::Shared => out.write_str("shared"),
         }
     }
 }
@@ -395,6 +402,15 @@ async fn reflexive_probe(
             Err(error) => Lookup::Failed(error),
         },
     };
+    read_window(handle, lookup, stop).await
+}
+
+/// The `info()` read of one window, raced like the lookup. `None` means stopped.
+async fn read_window(
+    handle: &OwnedDhtHandle,
+    lookup: Lookup,
+    stop: &mut oneshot::Receiver<()>,
+) -> Option<Window> {
     let info_bound = tokio::time::Instant::now() + INFO_READ_BOUND;
     let read = tokio::select! {
         biased;
@@ -510,10 +526,13 @@ pub(super) struct ReflexiveSinks {
 /// Advisory reflexive-address watcher. Never published anywhere (record,
 /// publisher and dial behavior are untouched): publication is leaf L3.
 ///
-/// Resource bounds: one GET query per `REFRESH` window (60 s) after an optional
+/// Resource bounds: at most one GET query per `REFRESH` window (60 s) after an optional
 /// fast start (at most seven lookups within the first 30 s, only until a vote is
 /// exposed), each lookup hard-bounded by `REFLEXIVE_LOOKUP_BOUND` (10 s), no queues — the watch
-/// channel is a single bounded slot. `firewalled()` is deliberately never
+/// channel is a single bounded slot. After the fast start, a walk signalled on `walks`
+/// (any finished query of this owner's actor that collected enough votes) is a window
+/// by itself: `info()` is read without a lookup and the next own lookup is put off by
+/// `REFRESH + WALK_GRACE`. `firewalled()` is deliberately never
 /// read: its confirm-by-ping branch is dead code in the pinned crate
 /// (compares the address with itself, core.rs:391-408), so only
 /// `public_address()` is trusted (Info::public_address, info.rs:35-37,
@@ -546,6 +565,7 @@ pub(super) async fn reflexive_loop(
     sinks: ReflexiveSinks,
     mut stop: oneshot::Receiver<()>,
     fast_start: bool,
+    mut walks: watch::Receiver<()>,
 ) {
     let ReflexiveSinks { sender, hint } = sinks;
     let mut sent: Option<IpAddr> = None;
@@ -582,27 +602,37 @@ pub(super) async fn reflexive_loop(
     // Consume the immediate first tick (publisher_loop.rs:44-46) so the first
     // lookup happens at the first window boundary.
     window.tick().await;
+    // Walks finished before the windows begin stand in for none of them.
+    walks.borrow_and_update();
     loop {
-        tokio::select! {
+        let probe = tokio::select! {
             biased;
             _ = &mut stop => return,
-            _ = window.tick() => {
-                let Some(probe) = reflexive_probe(&handle, target, &mut stop).await else {
-                    return;
-                };
-                probe.note(start);
-                // No observation this window (bounded out, failed or no vote learned).
-                let Some(observed) = probe.observation() else {
-                    continue;
-                };
-                let value = tally.observe(observed);
-                note_hint(&hint, observed, value);
-                if value != sent {
-                    sender.send_replace(value);
-                    sent = value;
-                    observe::emit(window_line("exposed", start.elapsed().as_millis()));
-                }
+            Ok(()) = walks.changed() => {
+                window.reset_after(super::loop_state::REFRESH + WALK_GRACE);
+                read_window(&handle, Lookup::Shared, &mut stop).await
             }
+            _ = window.tick() => {
+                let probe = reflexive_probe(&handle, target, &mut stop).await;
+                // The own walk, and any that ran beside it, is covered by this window.
+                walks.borrow_and_update();
+                probe
+            }
+        };
+        let Some(probe) = probe else {
+            return;
+        };
+        probe.note(start);
+        // No observation this window (bounded out, failed or no vote learned).
+        let Some(observed) = probe.observation() else {
+            continue;
+        };
+        let value = tally.observe(observed);
+        note_hint(&hint, observed, value);
+        if value != sent {
+            sender.send_replace(value);
+            sent = value;
+            observe::emit(window_line("exposed", start.elapsed().as_millis()));
         }
     }
 }
