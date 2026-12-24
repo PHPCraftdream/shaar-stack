@@ -17,9 +17,9 @@ pub(crate) mod ygg_start;
 pub(crate) use facade::layout_for_total as serving_thread_layout;
 pub(crate) use facade::{BudgetError, ServerBudget};
 
-/// Direct CLI serving runs on a dedicated pool while this entry waits; the
-/// caller's current-thread bootstrap runtime remains alive but idle. Composed
-/// role serving instead uses the SDK shared generation, without another pool.
+/// With a total, command-line Server serving (direct or composed) runs on a
+/// dedicated multi-thread runtime while this entry blocks the caller's bootstrap
+/// runtime. Without one, `serve` runs on the caller's runtime.
 pub async fn run_with_thread_total<F, Fut>(total: Option<u32>, serve: F) -> Result<(), String>
 where
     F: FnOnce() -> Fut + Send + 'static,
