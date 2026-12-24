@@ -118,12 +118,10 @@ impl RuntimeOwner {
         // in, at admission, through `resolve_mutable_until_reseeded` — the design's
         // public sibling of `resolve_mutable_until_with_hint` on the recipe-generated
         // `n0-mainline` `OwnedDhtHandle` (`.github/scripts/p2p/discovery/mainline/owner.rs`).
-        // The freshness hint only reports the policy freshness window applied to each
-        // item's `seq` with the exact clock sample this lookup already acquired; it
-        // never gates the conditional re-seed of a normally finished empty walk.
-        let hint = Some(crate::native_discovery::policy::freshness_hint_for_seq(
-            sample.wall_us,
-        ));
+        // The hint applies the policy to each item with the clock sample this lookup already
+        // acquired: the freshness window for the round cap, and the early hand-over of a
+        // new record. It never gates the conditional re-seed of an empty walk.
+        let hint = Some(self.resolver.lookup_hint(key, sample.wall_us));
         let dht = handle.resolve_mutable_until_reseeded(target, deadline, hint);
         tokio::pin!(dht);
         let result = loop {
@@ -222,7 +220,8 @@ impl RuntimeOwner {
                 ResolveError::Policy(
                     RecordError::ClockFault | RecordError::EqualSequenceConflict,
                 ) => RuntimeError::Resolve(error),
-                // A walk cut by its deadline that fails validation ends as the deadline does.
+                // A partial walk that fails validation ends as its deadline does. An early
+                // hand-over holds a record that passed these checks already.
                 ResolveError::Policy(_) | ResolveError::Decode(_) if partial => {
                     RuntimeError::DeadlineExceeded
                 }
