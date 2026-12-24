@@ -267,6 +267,14 @@ async fn run_first_run_in(
     }
 }
 
+/// The thread total of the serving runtime, for both shapes. A composed total
+/// below four stays on the caller's runtime: the role refuses it with its own line.
+fn serving_total(config: &shaar::config::ServerConfig) -> Option<u32> {
+    let direct = config.network().is_none();
+    let total = config.program_threads().map(std::num::NonZeroU32::get);
+    total.filter(|total| direct || *total >= 4)
+}
+
 async fn run_configured(
     config: shaar::config::ServerConfig,
     identity: Identity,
@@ -274,12 +282,11 @@ async fn run_configured(
     announce: Option<Vec<String>>,
     program: &'static str,
 ) -> Result<(), String> {
-    let direct = config.network().is_none();
-    let total = config.program_threads().filter(|_| direct);
+    let total = serving_total(&config);
     let serve = move || async move {
         run_configured_inner(config, identity, keys, announce.as_deref(), program).await
     };
-    shaar::startup::run_with_thread_total(total.map(|threads| threads.get()), serve).await
+    shaar::startup::run_with_thread_total(total, serve).await
 }
 
 async fn run_configured_inner(
