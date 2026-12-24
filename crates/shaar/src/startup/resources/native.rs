@@ -156,7 +156,7 @@ mod tests {
 
         let endpoint = bind(
             &Identity::from_seed([0x9D; 32]),
-            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            None,
             Allowlist::new(&[]).expect("the empty allowlist is valid"),
             Limits::default(),
             None,
