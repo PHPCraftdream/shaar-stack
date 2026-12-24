@@ -38,7 +38,7 @@ This page separates source-verified limits, what ran in GitHub CI, local device 
 
 ### FFI and unsafe
 
-- Every ordinary crate root, test and binary carries `#![forbid(unsafe_code)]`. The only FFI is the Windows key-file ACL code in `crates/shaar-platform`, isolated behind a safe interface. The Yggdrasil adapter has no unsafe code, no Go and no FFI. Dependencies are not audited for their own unsafe code.
+- Every ordinary crate root, test and binary carries `#![forbid(unsafe_code)]`. All FFI is in `crates/shaar-platform`, isolated behind safe interfaces: the Windows key-file ACL code, the Windows file dialog of the messenger example, and the trace used by router mapping (Windows, Linux and Android). The Yggdrasil adapter has no unsafe code, no Go and no FFI. Dependencies are not audited for their own unsafe code.
 
 ### Resources and performance
 

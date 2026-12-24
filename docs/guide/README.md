@@ -26,7 +26,7 @@ The window compiles and its parts that need no window are tested in CI (run 5126
 
 "Keys backup" in the open window writes the secret keys of the addresses with their contacts into one file under a password of its own, and imports such a file without changing what is there. Message history is not in it, and imported addresses arrive stopped.
 
-Present limits: a share code is imported from a PNG picture through the Windows open-file dialog, or pasted as text; a contact is reached by its key over a direct path only.
+Present limits: a share code is imported from a PNG picture through the Windows open-file dialog, or pasted as text; a contact is reached by its key, over a direct path or, when that is not available, over Yggdrasil standby (the window then says so). Neither path is promised on a real network.
 
 ## Choose a shape
 
