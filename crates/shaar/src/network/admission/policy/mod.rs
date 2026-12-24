@@ -20,11 +20,11 @@ use crate::network::{ALPN, Accepted, CONTROL_ALPN, ControlPort, classify_control
 
 #[cfg(test)]
 use super::preflight_oracle::signal_preflight_probe_for_tests;
-use super::{
-    Endpoint, HandshakeOutcome, NetworkError, Session, park_handshake, source_matches_custom,
-};
+use super::{Endpoint, HandshakeOutcome, NetworkError, Session, source_matches_custom};
 
+pub(super) mod pending;
 mod places;
+use pending::Verdict;
 pub(crate) use places::FALLBACK_PLACES;
 
 /// The most keys one table holds.
@@ -562,7 +562,9 @@ impl Endpoint {
     /// (`pending_cap`, the configured session limit kept separate from the slot
     /// pool): a silent or unauthenticated Initial parks without a session slot,
     /// so it never delays or displaces another peer's admission and cannot
-    /// exhaust the authenticated session pool. An attempt beyond the cap is
+    /// exhaust the authenticated session pool. From half of the cap upward an
+    /// unproven IP source gets a QUIC Retry instead of a place, and one proven
+    /// IP source holds a few places at most. An attempt beyond the cap is
     /// refused immediately, and so is one that arrives while the session pool is
     /// saturated ([`NetworkError::Capacity`], before any handshake work); a peer
     /// that authenticates after the pool filled up meanwhile is closed with the
@@ -609,11 +611,16 @@ impl Endpoint {
                         };
                         #[cfg(test)]
                         signal_preflight_probe_for_tests(self.address);
-                        if self.pending.len() >= self.pending_cap {
-                            incoming.refuse();
-                            continue;
+                        match self.pending.verdict(self.pending_cap, &incoming) {
+                            Verdict::Park => self.pending.park(incoming, offer),
+                            // A Retry is refused only for a source that one has proven.
+                            Verdict::Retry => {
+                                if let Err(error) = incoming.retry() {
+                                    error.into_incoming().refuse();
+                                }
+                            }
+                            Verdict::Refuse => incoming.refuse(),
                         }
-                        self.pending.push(park_handshake(incoming, offer));
                     }
                     None => return Err(NetworkError::Closed),
                 },
