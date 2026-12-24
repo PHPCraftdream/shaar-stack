@@ -438,7 +438,7 @@ impl ServerRole {
                             });
                             parts.mapping = keeper;
                             parts.endpoint = Some(endpoint);
-                            parts.relay_ops = Some(relay_ops);
+                            parts.relay_ops = relay_ops;
                             // The account counts toward the shares only while its role can serve.
                             match parts
                                 .budget

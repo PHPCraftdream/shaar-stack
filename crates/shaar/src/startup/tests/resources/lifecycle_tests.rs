@@ -295,7 +295,7 @@ async fn cancelled_native_transfer_retains_owners_and_retry_transfers_usable_end
     // Actual post-transfer native operation through the transferred endpoint's real signaling route.
     let fixture = crate::network::RelayFixture::start().await;
     let fixture_relay = fixture.address;
-    let operations = endpoint.relay_operations();
+    let operations = endpoint.relay_operations().expect("a configured relay");
     let lease = tokio::time::timeout(BUDGET, operations.reserve(fixture_relay))
         .await
         .expect("relay reserve completes")

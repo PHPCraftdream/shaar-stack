@@ -324,6 +324,7 @@ async fn joined_close_error_after_terminal_withdrawal_permits_quiescence() {
             .as_ref()
             .expect("native endpoint stays owned")
             .relay_operations()
+            .expect("a carrier")
     };
     let lease = tokio::time::timeout(MAINTENANCE_BOUND, operations.reserve(fixture_relay))
         .await

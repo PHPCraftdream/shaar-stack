@@ -346,7 +346,7 @@ impl ClientRole {
         let mut seed: Option<StartupError> = None;
         // Live-role transfer; `None` is a truthful failure, never a fallback; the ops handle keeps relay reserve/release possible.
         let (native, ops) = match resources.take_native_live() {
-            Some((endpoint, ops)) => (Some(endpoint), Some(ops)),
+            Some((endpoint, ops)) => (Some(endpoint), ops),
             None => {
                 seed.get_or_insert(StartupError::Close {
                     stage: "native-transfer",

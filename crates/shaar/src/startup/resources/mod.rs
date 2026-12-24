@@ -120,14 +120,15 @@ pub(crate) fn readiness_view(
     let relay_reserved = shared.configured_relay.is_some_and(|relay| {
         resources
             .and_then(|resources| resources.endpoint.as_ref())
-            .is_some_and(|endpoint| endpoint.relay_operations().has_reservation(relay))
+            .and_then(SignaledEndpoint::relay_operations)
+            .is_some_and(|operations| operations.has_reservation(relay))
     });
     (
         resources.is_some_and(|resources| resources.endpoint.is_some()),
         resources.is_some_and(|resources| resources.native_transferred),
         resources
             .and_then(|resources| resources.endpoint.as_ref())
-            .map(SignaledEndpoint::signaling_addr),
+            .and_then(SignaledEndpoint::carrier_address),
         relay_reserved,
         resources.map_or(YggPhase::None, |resources| {
             resources
@@ -461,7 +462,7 @@ impl SharedResources {
             slot.resources
                 .as_ref()
                 .and_then(|resources| resources.endpoint.as_ref())
-                .map(SignaledEndpoint::relay_operations)
+                .and_then(SignaledEndpoint::relay_operations)
                 .ok_or(NetworkError::Closed)?
         };
         operation.reserve(relay).await
@@ -480,7 +481,7 @@ impl SharedResources {
             slot.resources
                 .as_ref()
                 .and_then(|resources| resources.endpoint.as_ref())
-                .map(SignaledEndpoint::relay_operations)
+                .and_then(SignaledEndpoint::relay_operations)
                 .ok_or(NetworkError::Closed)?
         };
         operation.reserve(relay).await
@@ -505,7 +506,7 @@ impl SharedResources {
             slot.resources
                 .as_ref()
                 .and_then(|resources| resources.endpoint.as_ref())
-                .map(SignaledEndpoint::relay_operations)
+                .and_then(SignaledEndpoint::relay_operations)
                 .ok_or(NetworkError::Closed)?
         };
         operation.release(relay).await
@@ -524,7 +525,7 @@ impl SharedResources {
             slot.resources
                 .as_ref()
                 .and_then(|resources| resources.endpoint.as_ref())
-                .map(SignaledEndpoint::relay_operations)
+                .and_then(SignaledEndpoint::relay_operations)
                 .ok_or(NetworkError::Closed)?
         };
         operation.release(relay).await

@@ -64,7 +64,7 @@ pub(crate) async fn load_address_key(source: AddressKeySource) -> Result<Option<
 /// cancel-safe: NO — the retained startup owner must join construction cleanup.
 pub(super) async fn bind(
     identity: &Identity,
-    signaling: SocketAddr,
+    signaling: Option<SocketAddr>,
     allowlist: Allowlist,
     limits: Limits,
     slots: Option<AdmissionSlots>,
@@ -91,7 +91,7 @@ pub(super) async fn bind(
 /// cancel-safe: NO — see [`bind`].
 async fn open(
     identity: &Identity,
-    signaling: SocketAddr,
+    signaling: Option<SocketAddr>,
     allowlist: Allowlist,
     limits: Limits,
     slots: Option<AdmissionSlots>,
