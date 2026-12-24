@@ -51,6 +51,7 @@ export const he = {
   'state.address.paused': 'מושהית',
   'state.address.stopping': 'נעצרת',
   'state.address.stopped': 'עצורה',
+  'state.address.waiting': 'ממתינה לניסיון נוסף',
   'state.address.failed': 'כשלה',
   'share.loading': 'טוען את קוד השיתוף…',
   'share.address_missing': 'בחר כתובת שתשותף קודם.',

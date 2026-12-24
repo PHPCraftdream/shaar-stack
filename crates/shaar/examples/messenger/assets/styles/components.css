@@ -163,7 +163,7 @@
   --state-bg: var(--ok-bg);
   --state-fg: var(--ok-text);
 }
-[data-state="starting"], [data-state="queued"], [data-state="redirecting"], [data-state="paused"] {
+[data-state="starting"], [data-state="queued"], [data-state="redirecting"], [data-state="paused"], [data-state="waiting"] {
   --state-bg: var(--warn-bg);
   --state-fg: var(--warn-text);
 }

@@ -130,10 +130,15 @@ pub(super) async fn run<N: Net, K: KeyStore, J: Journal, P: PicturePicker, C: Cl
         let saved = *durable.borrow();
         owner.release_gate(saved);
         let sessions: Option<Instant> = owner.sessions.next_due();
-        let due = [sessions, owner.changes.next_due(), owner.follows.next_due()]
-            .into_iter()
-            .flatten()
-            .min();
+        let due = [
+            sessions,
+            owner.changes.next_due(),
+            owner.follows.next_due(),
+            owner.lifecycle.next_start_due(),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
         // Not stopped by the journal: a block or a removal is always read.
         let reads = owner.output.accepts_input();
         tokio::select! {
@@ -166,6 +171,7 @@ pub(super) async fn run<N: Net, K: KeyStore, J: Journal, P: PicturePicker, C: Cl
                 owner.on_due();
                 owner.on_key_due();
                 owner.on_follow_due();
+                owner.on_start_due();
             }
             command = input.recv(), if reads => match command {
                 Some(text) if !sink.is_closed() => owner.command(&text),

@@ -92,7 +92,8 @@ fn touch_address_state(state: AddressState) -> &'static str {
         | AddressState::Serving
         | AddressState::Paused
         | AddressState::Stopping
-        | AddressState::Stopped => state.as_str(),
+        | AddressState::Stopped
+        | AddressState::Waiting => state.as_str(),
     }
 }
 
@@ -282,6 +283,7 @@ fn public_types_have_no_secret_fields_by_construction() {
         AddressState::Paused,
         AddressState::Stopping,
         AddressState::Stopped,
+        AddressState::Waiting,
     ];
     for state in address_states {
         assert_eq!(touch_address_state(state), state.as_str());

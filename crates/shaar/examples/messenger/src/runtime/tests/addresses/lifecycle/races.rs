@@ -19,7 +19,7 @@ use crate::core::contacts::{ContactId, TrustState};
 use crate::core::proto::{MessageId, RETRY_FIRST};
 use crate::core::state::RunState;
 
-use AddressState::{Paused, Serving, Starting, Stopped, Stopping};
+use AddressState::{Paused, Serving, Starting, Stopped, Stopping, Waiting};
 
 /// Home, stopped, with an accepted contact 1 and a pending contact 2.
 async fn with_contacts(net: &GatedNet) -> (App, PeerKey, [PeerKey; 2]) {
@@ -383,5 +383,5 @@ async fn the_end_of_a_host_is_shown_before_its_join() {
 
     net.joins.open();
     let lost = Event::push_error(ErrorCode::Internal);
-    assert_eq!(app.quiet().await, [pushed(home(Stopped)), lost]);
+    assert_eq!(app.quiet().await, [pushed(home(Waiting)), lost]);
 }

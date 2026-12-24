@@ -127,6 +127,31 @@ impl From<&SdkError> for ErrorCode {
     }
 }
 
+/// Whether a retry cannot heal a failed host. Only what the SDK documents as a rejected
+/// setting, list, budget or builder is named; everything else may pass.
+pub(super) fn lasting(error: &SdkError) -> bool {
+    matches!(
+        error,
+        SdkError::Config(_)
+            | SdkError::AllowList(_)
+            | SdkError::Budget(_)
+            | SdkError::Setup(_)
+            | SdkError::Network(
+                NetworkError::InvalidLimits
+                    | NetworkError::AllowlistTooLarge
+                    | NetworkError::InvalidAddress
+            )
+            | SdkError::Startup(
+                StartupError::NetworkRequired
+                    | StartupError::TooManyAppPeers { .. }
+                    | StartupError::IdentityConflict { .. }
+                    | StartupError::InvalidPolicy
+                    | StartupError::AddressKey
+                    | StartupError::Budget(_)
+            )
+    )
+}
+
 /// A failed pause or resume. `Err` means there is nothing to report: a later pause overtook
 /// the resume.
 impl TryFrom<&ControlError> for ErrorCode {
@@ -239,6 +264,31 @@ mod tests {
             (RotatorError::Window, ErrorCode::RotationRefused),
         ] {
             assert_eq!(ErrorCode::from(&error), code, "{error}");
+        }
+    }
+
+    #[test]
+    fn only_rejected_settings_outlast_a_retry() {
+        for error in [
+            SdkError::Setup("no handler"),
+            SdkError::AllowList(AllowListError::TooMany),
+            SdkError::Network(NetworkError::AllowlistTooLarge),
+            SdkError::Startup(StartupError::AddressKey),
+            SdkError::Startup(StartupError::TooManyAppPeers { count: 17 }),
+        ] {
+            assert!(lasting(&error), "{error}");
+        }
+        for error in [
+            SdkError::Startup(StartupError::BootstrapUnresolved),
+            SdkError::Startup(StartupError::NativeBind),
+            SdkError::Startup(StartupError::MainlineStart),
+            SdkError::Network(NetworkError::Deadline),
+            SdkError::Address(AddressError::KeyInUse),
+            SdkError::Io(std::io::ErrorKind::AddrInUse.into()),
+            SdkError::Closed,
+            SdkError::RolePanicked,
+        ] {
+            assert!(!lasting(&error), "{error}");
         }
     }
 

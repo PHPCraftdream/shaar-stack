@@ -1,9 +1,10 @@
 //! The addresses of the program: making, naming and removing them, and their lifecycle.
 //!
-//! An address that is not down is starting, up or stopping; `hosts` holds only those that are
-//! up.
+//! An address that is not down is starting, up, stopping or waiting to be tried again;
+//! `hosts` holds only those that are up.
 
 mod hosts;
+mod retry;
 
 pub(super) use hosts::{MAX_LIVE_ADDRESSES, ending};
 
@@ -13,6 +14,7 @@ use std::sync::Arc;
 use shaar::PeerKey;
 use shaar::identity::Identity;
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 
 use super::output::{Reply, Ticket};
 use super::{Env, Owner};
@@ -39,6 +41,8 @@ enum Stage<H> {
     /// The host was asked to stop and is joined once nothing else holds it; `ended` when it
     /// began to end on its own.
     Stopping { host: Option<Arc<H>>, ended: bool },
+    /// Down for a passing reason; tried again at `due`.
+    Waiting { due: Instant },
 }
 
 /// What the owner keeps about its addresses beside the model.
@@ -60,6 +64,8 @@ pub(super) struct Lifecycle<N: Net> {
     starts: u64,
     /// Likewise for pauses and resumes.
     toggles: u64,
+    /// The failures of addresses that are tried again.
+    retries: HashMap<AddressId, retry::Retry>,
     inbound: mpsc::Sender<Inbound<N::Stream>>,
 }
 
@@ -75,11 +81,12 @@ impl<N: Net> Lifecycle<N> {
             live: HashMap::new(),
             starts: 0,
             toggles: 0,
+            retries: HashMap::new(),
             inbound,
         }
     }
 
-    /// How many addresses are starting, up or stopping.
+    /// How many addresses are starting, up, stopping or waiting.
     pub(super) fn live_count(&self) -> usize {
         self.live.len()
     }
@@ -204,6 +211,7 @@ impl<E: Env> Owner<E> {
             .contacts_of(address)
             .map(|contact| (contact.id(), contact.conversation()))
             .collect();
+        self.drop_waiting(address);
         if let Err(error) = self.model.apply(Command::RemoveAddress { address }) {
             return self.output.fail(ticket, (&error).into());
         }

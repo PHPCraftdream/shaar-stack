@@ -51,6 +51,7 @@ export const ru = {
   'state.address.paused': 'На паузе',
   'state.address.stopping': 'Останавливается',
   'state.address.stopped': 'Остановлен',
+  'state.address.waiting': 'Ждёт повторной попытки',
   'state.address.failed': 'Ошибка',
   'share.loading': 'Загрузка кода для обмена…',
   'share.address_missing': 'Сначала выберите адрес, которым хотите поделиться.',

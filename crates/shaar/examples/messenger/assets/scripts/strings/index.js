@@ -16,6 +16,7 @@ export const ADDRESS_STATE_KEYS = {
   'paused': 'state.address.paused',
   'stopping': 'state.address.stopping',
   'stopped': 'state.address.stopped',
+  'waiting': 'state.address.waiting',
   'failed': 'state.address.failed',
 };
 

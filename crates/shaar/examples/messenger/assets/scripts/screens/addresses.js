@@ -214,17 +214,19 @@ export function createAddressesScreen() {
     const state = address.state;
     if (state === 'stopped') {
       actions.appendChild(make('start', t('addresses.action.start'), 'play', 'primary', () => runAction(address.id, 'start')));
+    } else if (state === 'waiting') {
+      actions.appendChild(make('start', t('addresses.action.start'), 'play', 'primary', () => runAction(address.id, 'start')));
     } else if (state === 'serving') {
       actions.appendChild(make('pause', t('addresses.action.pause'), 'pause', 'secondary', () => runAction(address.id, 'pause')));
     } else if (state === 'paused') {
       actions.appendChild(make('resume', t('addresses.action.resume'), 'play', 'primary', () => runAction(address.id, 'resume')));
     }
-    if (state === 'serving' || state === 'starting' || state === 'paused') {
+    if (state === 'serving' || state === 'starting' || state === 'paused' || state === 'waiting') {
       actions.appendChild(make('stop', t('addresses.action.stop'), 'stop', 'danger', () => confirmStop(address)));
     }
     actions.appendChild(make('share', t('addresses.action.share'), 'share', 'secondary', () => setRoute('share', { addressId: address.id })));
     actions.appendChild(make('rename', t('addresses.action.rename'), 'edit', 'ghost', () => askRename(address)));
-    if (state === 'stopped') {
+    if (state === 'stopped' || state === 'waiting') {
       actions.appendChild(make('remove', t('addresses.action.remove'), 'trash', 'danger', () => confirmRemove(address)));
     }
     card.appendChild(actions);
