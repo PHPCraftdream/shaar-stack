@@ -13,6 +13,7 @@ use tokio::sync::{oneshot, watch};
 use super::super::super::address::SnapshotError;
 use super::super::clock::Clock;
 use super::super::owner::{RuntimeError, to_mutable};
+use super::super::publisher::fault::{ClockLatch, is_clock_error};
 use super::super::publisher::relay::RelayMirror;
 use super::super::publisher::{PublicationStatus, PublishError, PublisherState, SignedSnapshot};
 use super::ResolveError;
@@ -36,6 +37,7 @@ pub(super) struct PublicationServices<'a> {
     pub(super) timer: &'a mut tokio::time::Interval,
     pub(super) terminal: &'a mut bool,
     pub(super) clock: &'a Clock,
+    pub(super) fault: &'a ClockLatch,
     pub(super) publication: &'a watch::Sender<PublicationStatus>,
 }
 
@@ -64,6 +66,7 @@ pub(super) struct FlightDraft {
 /// `put:error-response:201`, `policy:TooOld`), never an address, a key or remote text.
 pub(super) fn trace_token(error: &RuntimeError) -> String {
     match error {
+        error if is_clock_error(error) => "clock".to_owned(),
         RuntimeError::Resource(error) => format!("resource:{error:?}"),
         RuntimeError::PutAdmission(error) => format!("admission:{:?}", error.error),
         RuntimeError::Put(OwnedPutError::Put(error)) => put_token(error),
@@ -209,9 +212,9 @@ pub(super) fn replace_queued(
     }
 }
 
-pub(super) fn fail_queued(queued: &mut Option<Queued>) {
+pub(super) fn fail_queued(queued: &mut Option<Queued>, fault: &ClockLatch) {
     if let Some((_, _, reply)) = queued.take() {
-        let _ = reply.send(Err(RuntimeError::Closed));
+        let _ = reply.send(Err(fault.terminal_error()));
     }
 }
 
@@ -240,6 +243,7 @@ pub(super) fn make_replacement(
         timer,
         terminal,
         clock,
+        fault,
         publication,
     } = services;
     let (snapshot, deadline, reply) = request;
@@ -252,7 +256,7 @@ pub(super) fn make_replacement(
     if *terminal {
         let generation = state.generation();
         publication.send_replace(PublicationStatus::unavailable(generation));
-        let _ = reply.send(Err(RuntimeError::Closed));
+        let _ = reply.send(Err(fault.terminal_error()));
         return None;
     }
     if expired(deadline) {
@@ -273,6 +277,7 @@ pub(super) fn make_replacement(
     let sample = match clock.sample() {
         Ok(sample) => sample,
         Err(error) => {
+            fault.raise();
             *terminal = true;
             revoke(state, terminal);
             let generation = state.generation();
@@ -284,6 +289,9 @@ pub(super) fn make_replacement(
     let (generation, packet) = match state.replace(identity, &snapshot, sample) {
         Ok(value) => value,
         Err(error) => {
+            if error == PublishError::ClockFault {
+                fault.raise();
+            }
             let generation = state.generation();
             if matches!(
                 error,
@@ -334,11 +342,13 @@ pub(super) fn make_refresh(
         timer,
         terminal,
         clock,
+        fault,
         publication,
     } = services;
     let sample = match clock.sample() {
         Ok(sample) => sample,
         Err(_) => {
+            fault.raise();
             *terminal = true;
             revoke(state, terminal);
             publication.send_replace(PublicationStatus::unavailable(state.generation()));
@@ -348,6 +358,9 @@ pub(super) fn make_refresh(
     let (generation, packet) = match state.refresh(identity, sample) {
         Ok(value) => value,
         Err(error) => {
+            if error == PublishError::ClockFault {
+                fault.raise();
+            }
             if matches!(
                 error,
                 PublishError::ClockFault | PublishError::GenerationOverflow

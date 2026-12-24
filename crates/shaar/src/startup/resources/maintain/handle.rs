@@ -12,18 +12,56 @@ use crate::native_discovery::runtime::owner::{ResolvedAddresses, RuntimeError, R
 use crate::native_discovery::runtime::publisher::PublicationStatus;
 use crate::network::observe::SinkContext;
 
-use super::{
-    COMMANDS, Event, Maintenance, MaintenanceCommand, MaintenanceExit, MaintenanceJoin,
-    MaintenanceJoinFailure, maintain,
-};
+use super::replacement::Restart;
+use super::{COMMANDS, Event, Maintenance, MaintenanceCommand, maintain};
+
+pub(crate) struct MaintenanceExit {
+    pub(crate) owner: RuntimeOwner,
+    pub(crate) faulted: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MaintenanceJoinFailure {
+    Cancelled,
+    Panicked,
+}
+
+pub(crate) enum MaintenanceJoin {
+    /// Boxed: the exit payload carries the whole retained RuntimeOwner, and
+    /// a join is a one-shot lifecycle event — one bounded allocation instead
+    /// of moving a ~300-byte enum through every close-path observation.
+    Exit(Box<MaintenanceExit>),
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "Detailed join failure is retained for lifecycle contract tests"
+        )
+    )]
+    Failed(MaintenanceJoinFailure),
+}
 
 impl Maintenance {
+    /// A maintenance that keeps its first owner, also after a clock fault.
+    #[cfg(test)]
     pub(crate) fn spawn(
         owner: RuntimeOwner,
         watcher: impl Watcher<Value = EndpointAddr> + Send + 'static,
         publish: PublishAddress,
         withheld: bool,
     ) -> Self {
+        Self::spawn_replacing(owner, watcher, publish, withheld, None)
+    }
+
+    /// With `restart`, an owner that faulted on the clock is replaced after a pause.
+    pub(crate) fn spawn_replacing(
+        owner: RuntimeOwner,
+        watcher: impl Watcher<Value = EndpointAddr> + Send + 'static,
+        publish: PublishAddress,
+        withheld: bool,
+        restart: Option<Restart>,
+    ) -> Self {
+        let (renewed_tx, renewed) = watch::channel(None);
         let (commands, rx) = mpsc::channel(COMMANDS);
         let (stop, stopped) = oneshot::channel();
         let (watcher_stopped_tx, watcher_stopped) = oneshot::channel();
@@ -48,7 +86,8 @@ impl Maintenance {
                     stopped,
                     (install, chain_install),
                     votes,
-                    withheld
+                    withheld,
+                    (restart, renewed_tx)
                 ));
                 std::future::poll_fn(|cx| {
                     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -74,6 +113,7 @@ impl Maintenance {
             commands,
             votes,
             hint,
+            renewed,
             stop: Some(stop),
             task: Some(task),
             watcher_stopped: Some(watcher_stopped),

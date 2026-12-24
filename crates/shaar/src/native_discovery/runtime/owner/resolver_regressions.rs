@@ -477,7 +477,7 @@ mod window_line_tests {
         assert_eq!(RuntimeError::ResolveBusy.trace_token(), "busy");
         assert_eq!(RuntimeError::DeadlineExceeded.trace_token(), "deadline");
         assert_eq!(RuntimeError::PutFailed.trace_token(), "put");
-        assert_eq!(RuntimeError::Clock.trace_token(), "other");
+        assert_eq!(RuntimeError::Clock.trace_token(), "clock");
         let bound = RuntimeError::Resource(ResourceError::CandidateLimit);
         assert_eq!(bound.trace_token(), "resource:CandidateLimit");
     }
