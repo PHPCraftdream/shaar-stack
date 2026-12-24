@@ -31,6 +31,9 @@ pub(crate) const HARD_PER_TICK: usize = 50;
 /// Probes the easy side writes per tick: 100 a second, under the rate at which the phone's
 /// carrier started to lose the datagrams of a sweep (leaf NAT-9).
 pub(crate) const EASY_PER_TICK: usize = 10;
+/// After a refused open the hard side closes one socket in this many: it keeps three quarters of
+/// its chance of a hit and leaves descriptors and ports for the rest of the program.
+const RELEASE_SHARE: usize = 4;
 /// Length of one tick.
 pub(crate) const TICK: Duration = Duration::from_millis(100);
 
@@ -208,7 +211,8 @@ async fn drive<P: Datagrams>(
 
 /// The hard side: opens up to `plan.sockets` sockets, paced by the schedule, each writing once to
 /// `easy`, and returns the first socket on which the token arrived from `easy`. A socket that
-/// cannot be opened ends the opening (the sockets already open keep listening). `None` when the
+/// cannot be opened ends the opening: the newest [`RELEASE_SHARE`]th of the open ones is closed
+/// and the others keep listening. `None` when the
 /// endpoint is one the probe policy denies, at the deadline, or on a cancellation.
 pub(crate) async fn run_hard<O: Opener>(
     opener: &mut O,
@@ -225,6 +229,8 @@ pub(crate) async fn run_hard<O: Opener>(
     let mut wanted = plan.sockets.min(MAX_SOCKETS);
     let mut opened = 0_usize;
     let mut tasks = JoinSet::new();
+    // One per opened socket, in the order of opening.
+    let mut handles = Vec::new();
     loop {
         if *trial.cancel.borrow() || Instant::now() >= trial.deadline {
             return None;
@@ -235,7 +241,7 @@ pub(crate) async fn run_hard<O: Opener>(
                 Ok(port) => {
                     trial.counters.note_socket();
                     opened += 1;
-                    tasks.spawn(context.clone().wrap_gated(
+                    handles.push(tasks.spawn(context.clone().wrap_gated(
                         drive(
                             port,
                             easy,
@@ -244,9 +250,12 @@ pub(crate) async fn run_hard<O: Opener>(
                             trial.deadline,
                         ),
                         WorkLane::Worker,
-                    ));
+                    )));
                 }
                 Err(_) => {
+                    // The newest have had the least time to be reached.
+                    let kept = handles.len() - handles.len() / RELEASE_SHARE;
+                    handles.drain(kept..).for_each(|task| task.abort());
                     wanted = opened;
                     break;
                 }

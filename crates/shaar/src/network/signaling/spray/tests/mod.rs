@@ -9,6 +9,7 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 mod agreed_cases;
+mod gate_cases;
 mod model;
 mod negotiate_cases;
 

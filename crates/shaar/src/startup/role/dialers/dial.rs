@@ -477,6 +477,7 @@ impl<P: NativePort> Dialer for NativeDialer<P> {
         self.resume = None;
         if let Some(spray) = &mut self.spray {
             spray.discard_early();
+            spray.end_trial().await;
         }
         if self.lease.take().is_some()
             && let Some((relay_addr, ops)) = self.relay.as_ref()

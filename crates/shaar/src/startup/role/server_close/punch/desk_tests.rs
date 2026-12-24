@@ -10,7 +10,7 @@ use tokio::time::{sleep, timeout};
 use super::*;
 use crate::identity::Identity;
 use crate::network::KeyAccess;
-use crate::network::signaling::spray::{Agreement, Role, SprayMessage};
+use crate::network::signaling::spray::{Agreement, HardGate, HardRight, Role, SprayMessage};
 
 #[path = "desk_table_tests.rs"]
 mod table;
@@ -41,6 +41,10 @@ impl Ground for NoTrial {
 
     fn public_ip(&self) -> Option<Ipv4Addr> {
         None
+    }
+
+    fn answer_right(&self, peer: [u8; 32]) -> Option<HardRight> {
+        HardGate::default().answer([0; 32], peer)
     }
 
     fn run_hard(

@@ -9,13 +9,15 @@
 //! 1 - exp(-N * M / 64512).
 //!
 //! The datagrams are tiny (21 bytes of payload) and go on dedicated sockets, never through a QUIC
-//! handshake. Every number here is a hard cap of the product, not a setting. The probes go only to
-//! the peer's own public endpoint that the signaling named, never to a third party.
+//! handshake. Every number here is a hard cap of the product, not a setting. The probes go to the
+//! endpoint that the peer itself named over the signaling. Its range is checked, its ownership
+//! cannot be: an honest contact names its own, a dishonest one can name a third party's.
 
 use std::collections::HashSet;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 mod discover;
@@ -93,6 +95,93 @@ impl Role {
 /// The word of a device's role for the operator lines: `unknown` while no role is classified.
 pub(crate) fn role_word(role: Option<Role>) -> &'static str {
     role.map_or("unknown", Role::word)
+}
+
+/// The one right to run a hard side, the side that opens the large socket set: own and answered
+/// trials together. A program has one for all its compositions. Nobody waits for it. Clones
+/// share it; the lock covers a few words and is never held across an await.
+#[derive(Clone, Default)]
+pub(crate) struct HardGate(Arc<Mutex<Holder>>);
+
+#[derive(Default)]
+struct Holder {
+    /// Rises with every right given, so that an overtaken one frees nothing.
+    turn: u64,
+    held: Held,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum Held {
+    #[default]
+    Free,
+    /// An own Offer of the identity `own` to `peer` is out.
+    Offered {
+        own: [u8; 32],
+        peer: [u8; 32],
+    },
+    Running,
+}
+
+impl HardGate {
+    fn holder(&self) -> MutexGuard<'_, Holder> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn give(&self, holder: &mut Holder, held: Held) -> HardRight {
+        holder.turn += 1;
+        holder.held = held;
+        HardRight {
+            gate: self.clone(),
+            turn: holder.turn,
+        }
+    }
+
+    /// The right for an own Offer of the identity `own` to `peer`.
+    pub(crate) fn offer(&self, own: [u8; 32], peer: [u8; 32]) -> Option<HardRight> {
+        let mut holder = self.holder();
+        (holder.held == Held::Free).then(|| self.give(&mut holder, Held::Offered { own, peer }))
+    }
+
+    /// The right for an Offer of `peer` that the identity `own` answers. It also takes over the
+    /// right of the Offer that `own` has out to the same peer: with both offering at once, the
+    /// side that the trial book lets answer has yielded its own. Ask the book first.
+    pub(crate) fn answer(&self, own: [u8; 32], peer: [u8; 32]) -> Option<HardRight> {
+        let mut holder = self.holder();
+        (holder.held == Held::Free || holder.held == Held::Offered { own, peer })
+            .then(|| self.give(&mut holder, Held::Running))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_free(&self) -> bool {
+        self.holder().held == Held::Free
+    }
+}
+
+/// Freed on drop, so with the trial task that holds it, however that ends.
+pub(crate) struct HardRight {
+    gate: HardGate,
+    turn: u64,
+}
+
+impl HardRight {
+    /// Marks the trial of an own Offer as running; `false` when the right was taken over.
+    pub(crate) fn start(&self) -> bool {
+        let mut holder = self.gate.holder();
+        let held = holder.turn == self.turn;
+        if held {
+            holder.held = Held::Running;
+        }
+        held
+    }
+}
+
+impl Drop for HardRight {
+    fn drop(&mut self) {
+        let mut holder = self.gate.holder();
+        if holder.turn == self.turn {
+            holder.held = Held::Free;
+        }
+    }
 }
 
 /// What a datagram of the trial says.

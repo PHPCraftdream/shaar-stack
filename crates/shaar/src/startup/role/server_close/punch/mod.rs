@@ -27,7 +27,7 @@ use crate::network::observe::SinkContext;
 use crate::network::signaling::punch::{
     self, Kind, OfferBatch, PunchLink, PunchMessage, SendError,
 };
-use crate::network::signaling::spray::{Agreement, KnownNodes, Role};
+use crate::network::signaling::spray::{Agreement, HardRight, KnownNodes, Role};
 use crate::network::{Allowlist, Handover, HitSink, Limits};
 use crate::startup::facade::WorkLane;
 use crate::startup::role::client::route_link::TrialKit;
@@ -287,6 +287,10 @@ impl<G: Ground> Ground for Gated<G> {
 
     fn public_ip(&self) -> Option<std::net::Ipv4Addr> {
         self.inner.public_ip()
+    }
+
+    fn answer_right(&self, peer: [u8; 32]) -> Option<HardRight> {
+        self.inner.answer_right(peer)
     }
 
     fn run_hard(
