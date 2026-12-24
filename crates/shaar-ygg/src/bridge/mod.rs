@@ -33,7 +33,8 @@ pub use carrier_pump::YggPump;
 
 use codec::Channel;
 pub use datagrams::{
-    DATAGRAM_QUEUE_CAPACITY, DatagramError, DatagramSender, MAX_DATAGRAM_PEERS, PeerDatagrams,
+    DATAGRAM_QUEUE_BYTES, DATAGRAM_QUEUE_CAPACITY, DatagramError, DatagramSender,
+    MAX_DATAGRAM_PEERS, PeerDatagrams,
 };
 use datagrams::{Register, Registry};
 
@@ -123,7 +124,12 @@ impl Shared {
         }
         if let Some((channel, inner)) = codec::decode(bytes) {
             let counter = match (registry.deliver_on(channel, &from, inner), channel) {
-                (false, _) => &self.dropped_datagrams,
+                (false, _) => {
+                    if let Some(line) = datagrams::count_drop(&self.dropped_datagrams) {
+                        eprintln!("{line}");
+                    }
+                    return;
+                }
                 (true, Channel::Payload) => &self.queued_datagrams,
                 (true, Channel::Control) => &self.control_datagrams,
             };

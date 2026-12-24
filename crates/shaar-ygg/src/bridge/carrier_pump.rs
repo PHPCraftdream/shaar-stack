@@ -122,7 +122,7 @@ where
 
 /// Whether the drop that brought the total to `total` is printed: the 1st, 2nd, 4th, 8th and so
 /// on, so a carrier that drops all the time prints at most 64 lines in the life of a process.
-fn reports(total: u64) -> bool {
+pub(super) fn reports(total: u64) -> bool {
     total.is_power_of_two()
 }
 

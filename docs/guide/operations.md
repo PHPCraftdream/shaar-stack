@@ -283,7 +283,14 @@ shaar-server: pkarr relay=<I> result=<TOKEN> stored=<N|?> elapsed_ms=<MS>
 shaar-server: pkarr relay mirror off reason=client
 shaar: ygg phase=<core-ready|first-send|first-recv> t_ms=<MS> unix_ms=<MS>
 shaar: ygg phase=<peer-up|peer-down> peer=<I> up=<N> t_ms=<MS> unix_ms=<MS>
+shaar: ygg receive dropped total=<N>
 ```
+
+`shaar: ygg receive dropped` counts the Yggdrasil datagrams this process received and did not
+keep: a full receive queue (256 datagrams or 256 KiB per peer), a peer or channel without a
+registration, or a datagram longer than the receive buffer. It is printed at the 1st, 2nd, 4th,
+8th drop and so on. A dropped datagram is repaired by QUIC; a total that keeps growing during a
+transfer means that the receiver does not keep up.
 
 `shaar: signaling carrier stopped` means the libp2p signaling carrier ended on an error while the role
 was running; direct QUIC is not affected, signaling through libp2p stays off until a restart, and the

@@ -1852,9 +1852,19 @@ This layer is a supported lower-layer choice for embedding without the facade. I
 - `NetworkError`: `InvalidLimits`, `AllowlistTooLarge`, `InvalidAddress`, `Capacity`, `Closed`, `Deadline`, `AccessDenied`, `PeerMismatch`, `Protocol`, `Bind`, `Connect`, `Handshake`, `Signaling`, `SignalingOperation`, `NativePath`. `ForwardError`: `InvalidTarget`, `Capacity`, `AccessDenied`, `PathUnavailable`, `TargetUnavailable`, `Protocol`, `Deadline`, `StreamReset`, `TaskFailure`, `PeerClosed`, `LimitReached`, `Io(std::io::ErrorKind)`. The `Bind`, `Connect`, `Handshake`, `Signaling`, `SignalingOperation` and `NativePath` `NetworkError` variants carry `{ kind: FailureKind }`, a non-exhaustive owned classification; match it instead of parsing display text. Peer text is never parsed into a type.
 - `SignaledEndpoint`, `bind_signaling`, `bind_signaling_with_discovery`, `DiscoveryConfig`, `DiscoveredRelay` are crate-private building blocks of the signaling layer (not external API); the composed roles below remain the supported way to use the signaling layer.
 
-Wire protocol `shaar/tcp/2`: the client writes request byte 1, the server answers one status byte (0 target connected, 1 target unavailable, 2 invalid request, 3 limit reached — status 3 carries no body: the server sends the status byte and then finishes its send direction with FIN, and the client maps it to `ForwardError::LimitReached`), unknown values fail closed, setup is bounded by 10 s. Status 0 means admitted: with a handler service the server opens no TCP connection at all, so "target connected" describes the TCP-target shape only. Application and worker stream limits are 16; the QUIC transport advertises 18 bidirectional-stream credits (16 plus margin), so a freed stream can trail its credit briefly. No unidirectional streams, no datagrams, 256 KiB per-stream and 1 MiB per-connection receive windows. TCP half-close is propagated per direction.
+Wire protocol `shaar/tcp/2`: the client writes request byte 1, the server answers one status byte (0 target connected, 1 target unavailable, 2 invalid request, 3 limit reached — status 3 carries no body: the server sends the status byte and then finishes its send direction with FIN, and the client maps it to `ForwardError::LimitReached`), unknown values fail closed, setup is bounded by 10 s. Status 0 means admitted: with a handler service the server opens no TCP connection at all, so "target connected" describes the TCP-target shape only. Application and worker stream limits are 16; the QUIC transport advertises 18 bidirectional-stream credits (16 plus margin), so a freed stream can trail its credit briefly. No unidirectional streams, no datagrams, 768 KiB per-stream and 1 MiB per-connection receive windows. TCP half-close is propagated per direction.
 
 Server-side stream gating: a configured process budget installs a `StreamGate` (the Server identity's weighted budget account plus the local service-slot semaphore). Under a gate every admitted stream takes one of 16 local service slots, held by its worker for as long as the worker runs, and one budget charge, held by the stream (a `ServiceStream` handle kept outside its callback keeps the charge until it is dropped, also after the connection has ended: drop handles whose reads or writes fail); a finite budget affects only newly admitted streams, never streams already admitted. While all 16 slots are busy, the accept loop admits at most one additional bounded setup-only OPEN: it reads the request, is refused with status 3 at once if the budget has no room (a read-only probe, never a provisional charge), and otherwise waits inside its setup deadline for a free slot and charges at the actual admission, so a full local slot set never produces a false quota response (status 3). That extra worker never becomes a seventeenth concurrent service worker. On the Client side such a refusal propagates through the facade as `SdkError::Forward(ForwardError::LimitReached)`.
+
+## Stream and connection windows
+
+One stream may have 768 KiB in flight, so one forwarded connection moves at most about
+126 Mbit/s at 50 ms round trip, 63 at 100 ms and 31 at 200 ms. All 16 streams of a session
+share a connection window of 1 MiB. A stream whose local reader stops keeps what it has
+received, up to 768 KiB, and that much of the shared window. One such stream leaves 256 KiB
+to all the others together. Two leave nothing: every stream of the session waits, and a new
+open ends at its setup deadline, until one reader goes on or its stream is closed. A stream
+slowed by the policy below reads slowly and holds window in the same way.
 
 ## Optional stream slowdown
 
@@ -1894,7 +1904,7 @@ The bounds an embedding program can meet, in this one table. "Setting" names wha
 | Live data sessions of one client key | 8 (`MAX_SESSIONS_PER_KEY`), [details](#per-key-session-limit) | — | closed after the handshake, without the denial code |
 | Live sessions of one Client endpoint | 1 | — | a composed Client's native and standby sessions are on two endpoints |
 | Streams per session, and handler calls of a session at once | 16 | — | refused, no queue |
-| QUIC windows | receive 256 KiB per stream and 1 MiB per connection; send 1 MiB | — | backpressure |
+| QUIC windows | receive 768 KiB per stream and 1 MiB per connection; send 1 MiB | — | backpressure; [stopped readers](#stream-and-connection-windows) |
 | Native idle timeout; keepalive; handshake; stream setup | 5 s; 1.5 s; 10 s; 10 s | — | the session or the open fails |
 | Control connections | 4 per Server, 1 per contact | — | closed for capacity; a Client asks up to 4 times |
 | Queued opens of one `Peer` lane | 8 | — | the open waits |

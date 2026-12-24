@@ -40,7 +40,7 @@ by this layer. Forwarding and target errors belong to the next P06 layer.
   state. Closed Session handles continue holding their SDK slot until dropped;
   dropping one releases that slot, not the separate Noq metadata quota.
 - Transport flow control is 16 concurrent bidirectional streams, no unidirectional
-  streams, 256 KiB per-stream receive credit, 1 MiB aggregate receive credit and
+  streams, 768 KiB per-stream receive credit, 1 MiB aggregate receive credit and
   1 MiB unacknowledged send bytes. Application DATAGRAM receiving is disabled and
   its send budget is zero. These are protocol windows, not a total heap/RSS proof.
   The shared raw-ingress layer additionally bounds retained UDP input independently.
@@ -146,7 +146,7 @@ failure count. The intentionally reset/cancelled worker cannot count as complete
 A separate backpressure test calls the same private copy loop as production,
 with real QUIC but a 32-byte local duplex instead of OS-dependent TCP buffer sizes.
 After observing an actual data byte, the peer stops reading. A 2 MiB write must
-remain pending beyond the 1 MiB send window plus 256 KiB receive window and copy
+remain pending beyond the 1 MiB send window plus 768 KiB receive window and copy
 buffers. The pinned write future is retained, reading is released, all remaining
 bytes are checked and both FIN/ACK directions complete. Production continues using
 borrowed TCP halves without an extra shared split allocation. The duplex's internal
