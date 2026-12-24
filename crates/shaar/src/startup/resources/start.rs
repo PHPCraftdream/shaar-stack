@@ -424,6 +424,13 @@ async fn run_startup(
         ygg: None,
     });
 
+    let restart = super::maintain::replacement::restart(
+        identity,
+        mainline_bind,
+        &mainline_bootstrap,
+        address_key.as_ref(),
+        &mainline_relays,
+    );
     let owner = match RuntimeOwner::start_mirrored(
         identity.clone(),
         mainline_bind,
@@ -464,7 +471,8 @@ async fn run_startup(
             .map(SignaledEndpoint::native_addr_watcher)
             .expect("native endpoint stage installed")
     };
-    let maintenance = Maintenance::spawn(owner, watcher, publish, withheld);
+    let maintenance =
+        Maintenance::spawn_replacing(owner, watcher, publish, withheld, Some(restart));
     slot_lock(&shared.slot)
         .resources
         .as_mut()

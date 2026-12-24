@@ -11,6 +11,7 @@ use super::super::clock::Clock;
 use super::super::owner::{Command, RuntimeError};
 #[cfg(test)]
 use super::super::publisher::CleanupReceipt;
+use super::super::publisher::fault::ClockLatch;
 use super::super::publisher::{PublicationStatus, PublisherState};
 use super::flight::{
     Flight, PublicationServices, Queued, Work, addresses_are_ready, expired, fail_queued,
@@ -38,6 +39,7 @@ pub(super) async fn publisher_loop(
     mut commands: mpsc::Receiver<Command>,
     mut stop: oneshot::Receiver<()>,
     clock: Clock,
+    fault: ClockLatch,
     publication: watch::Sender<PublicationStatus>,
 ) {
     let publication_view = publication.subscribe();
@@ -67,13 +69,13 @@ pub(super) async fn publisher_loop(
                     timer.reset();
                 }
                 if let Some(reply) = current.reply.take() {
-                    let _ = reply.send(Err(RuntimeError::Closed));
+                    let _ = reply.send(Err(fault.terminal_error()));
                 }
                 if let Some(reply) = withdrawal.take() {
                     let result = if cleanup.is_ok() && !terminal {
                         Ok(())
                     } else {
-                        Err(RuntimeError::Closed)
+                        Err(fault.terminal_error())
                     };
                     let _ = reply.send(result);
                 }
@@ -81,7 +83,7 @@ pub(super) async fn publisher_loop(
                     return;
                 }
                 if terminal {
-                    fail_queued(&mut queued);
+                    fail_queued(&mut queued, &fault);
                     continue;
                 }
                 if let Some((snapshot, deadline, reply)) = queued.take() {
@@ -98,6 +100,7 @@ pub(super) async fn publisher_loop(
                             timer: &mut timer,
                             terminal: &mut terminal,
                             clock: &clock,
+                            fault: &fault,
                             publication: &publication,
                         },
                     );
@@ -137,8 +140,14 @@ pub(super) async fn publisher_loop(
                     let _ = reply.send(status);
                 }
                 Event::Command(Some(Command::Sample(deadline, reply))) => {
-                    let result =
-                        sample_clock(&mut state, &clock, &mut terminal, deadline, &publication);
+                    let result = sample_clock(
+                        &mut state,
+                        &clock,
+                        &fault,
+                        &mut terminal,
+                        deadline,
+                        &publication,
+                    );
                     if terminal {
                         current.revoked = true;
                         publication
@@ -153,7 +162,7 @@ pub(super) async fn publisher_loop(
                     if let Some(old) = withdrawal.replace(reply) {
                         let _ = old.send(Err(RuntimeError::Closed));
                     }
-                    fail_queued(&mut queued);
+                    fail_queued(&mut queued, &fault);
                 }
                 #[cfg(test)]
                 Event::Command(Some(Command::Barrier(reply))) => {
@@ -175,7 +184,7 @@ pub(super) async fn publisher_loop(
                     publication.send_replace(PublicationStatus::unavailable(state.generation()));
                     current.revoked = true;
                     stopping = true;
-                    fail_queued(&mut queued);
+                    fail_queued(&mut queued, &fault);
                 }
                 Event::Deadline => {
                     if current.initial {
@@ -187,14 +196,14 @@ pub(super) async fn publisher_loop(
                     if let Some(reply) = current.reply.take() {
                         let _ = reply.send(Err(RuntimeError::DeadlineExceeded));
                     }
-                    fail_queued(&mut queued);
+                    fail_queued(&mut queued, &fault);
                 }
                 Event::ReplyCancelled => {
                     revoke(&mut state, &mut terminal);
                     let generation = state.generation();
                     publication.send_replace(PublicationStatus::unavailable(generation));
                     current.revoked = true;
-                    fail_queued(&mut queued);
+                    fail_queued(&mut queued, &fault);
                 }
                 Event::Admitted(Ok(())) => match current.work {
                     Work::Admission(mut admission) => match admission.take_operation() {
@@ -212,7 +221,7 @@ pub(super) async fn publisher_loop(
                             if let Some(reply) = withdrawal.take() {
                                 let _ = reply.send(Err(RuntimeError::Closed));
                             }
-                            fail_queued(&mut queued);
+                            fail_queued(&mut queued, &fault);
                             continue;
                         }
                     },
@@ -251,7 +260,7 @@ pub(super) async fn publisher_loop(
                         let _ = reply.send(result);
                     }
                     if terminal {
-                        fail_queued(&mut queued);
+                        fail_queued(&mut queued, &fault);
                     }
                     timer.reset();
                     continue;
@@ -290,7 +299,7 @@ pub(super) async fn publisher_loop(
                         return;
                     }
                     if terminal {
-                        fail_queued(&mut queued);
+                        fail_queued(&mut queued, &fault);
                     } else if let Some((snapshot, deadline, reply)) = queued.take() {
                         if expired(deadline) {
                             send_deadline(reply);
@@ -304,6 +313,7 @@ pub(super) async fn publisher_loop(
                                     timer: &mut timer,
                                     terminal: &mut terminal,
                                     clock: &clock,
+                                    fault: &fault,
                                     publication: &publication,
                                 },
                             );
@@ -318,10 +328,10 @@ pub(super) async fn publisher_loop(
 
         if stopping || commands_closed {
             revoke(&mut state, &mut terminal);
-            fail_queued(&mut queued);
+            fail_queued(&mut queued, &fault);
             if let Some(reply) = withdrawal.take() {
                 let _ = reply.send(if terminal {
-                    Err(RuntimeError::Closed)
+                    Err(fault.terminal_error())
                 } else {
                     Ok(())
                 });
@@ -331,7 +341,7 @@ pub(super) async fn publisher_loop(
         if terminal {
             let generation = state.generation();
             publication.send_replace(PublicationStatus::unavailable(generation));
-            fail_queued(&mut queued);
+            fail_queued(&mut queued, &fault);
         } else if let Some((snapshot, deadline, reply)) = queued.take() {
             if expired(deadline) {
                 send_deadline(reply);
@@ -346,6 +356,7 @@ pub(super) async fn publisher_loop(
                     timer: &mut timer,
                     terminal: &mut terminal,
                     clock: &clock,
+                    fault: &fault,
                     publication: &publication,
                 },
             );
@@ -381,7 +392,14 @@ pub(super) async fn publisher_loop(
                     let _ = reply.send(status);
                 }
                 Some(Command::Sample(deadline, reply)) => {
-                    let result = sample_clock(&mut state, &clock, &mut terminal, deadline, &publication);
+                    let result = sample_clock(
+                        &mut state,
+                        &clock,
+                        &fault,
+                        &mut terminal,
+                        deadline,
+                        &publication,
+                    );
                     if terminal {
                         let generation = state.generation();
                         publication.send_replace(PublicationStatus::unavailable(generation));
@@ -392,7 +410,11 @@ pub(super) async fn publisher_loop(
                     revoke(&mut state, &mut terminal);
                     let generation = state.generation();
                     publication.send_replace(PublicationStatus::unavailable(generation));
-                    let _ = reply.send(if terminal { Err(RuntimeError::Closed) } else { Ok(()) });
+                    let _ = reply.send(if terminal {
+                        Err(fault.terminal_error())
+                    } else {
+                        Ok(())
+                    });
                 }
                 #[cfg(test)]
                 Some(Command::Barrier(reply)) => {
@@ -419,6 +441,7 @@ pub(super) async fn publisher_loop(
                         timer: &mut timer,
                         terminal: &mut terminal,
                         clock: &clock,
+                        fault: &fault,
                         publication: &publication,
                     },
                 );
@@ -434,6 +457,7 @@ pub(super) async fn publisher_loop(
 fn sample_clock(
     state: &mut PublisherState,
     clock: &Clock,
+    fault: &ClockLatch,
     terminal: &mut bool,
     deadline: tokio::time::Instant,
     publication: &watch::Sender<PublicationStatus>,
@@ -442,13 +466,14 @@ fn sample_clock(
         return Err(RuntimeError::DeadlineExceeded);
     }
     if *terminal {
-        return Err(RuntimeError::Closed);
+        return Err(fault.terminal_error());
     }
     let result = clock.sample().and_then(|sample| {
         state.check_clock(sample).map_err(RuntimeError::Publish)?;
         Ok(sample)
     });
     if result.is_err() {
+        fault.raise();
         revoke(state, terminal);
         *terminal = true;
         let generation = state.generation();

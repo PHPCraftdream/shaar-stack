@@ -3,8 +3,6 @@
 #![forbid(unsafe_code)]
 
 use std::net::{IpAddr, SocketAddrV4};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 #[cfg(test)]
@@ -19,8 +17,9 @@ use self::resolver::ResolverState;
 pub(crate) use self::resolver::{ReflexiveTally, ResolvedAddresses};
 use super::super::address::SnapshotError;
 #[cfg(test)]
-use super::clock::TestClock;
+pub(crate) use super::clock::TestClock;
 use super::clock::{Clock, ClockSample};
+use super::publisher::fault::{ClockLatch, is_clock_error};
 use super::publisher::relay::{MirrorSpec, MirrorTiming, RelayMirror, RelayReader, RelayUrl};
 use super::publisher::warm_cache;
 use super::publisher::{PublicationStatus, PublishError, PublisherState, SignedSnapshot};
@@ -102,7 +101,7 @@ pub(crate) struct RuntimeOwner {
     warm: warm_cache::WarmRole,
     close_error: Option<RuntimeError>,
     clock: Clock,
-    clock_fault: Arc<AtomicBool>,
+    clock_fault: ClockLatch,
     resolver: ResolverState,
     /// The public pkarr relays that a lookup also reads from (leaf PKARR-4); `None` without any.
     reader: Option<RelayReader>,
@@ -164,7 +163,7 @@ impl RuntimeOwner {
     }
 
     #[cfg(test)]
-    pub(super) async fn start_controlled(
+    pub(crate) async fn start_controlled(
         identity: Identity,
         bind: SocketAddrV4,
         bootstrap: &[SocketAddrV4],
@@ -274,6 +273,7 @@ impl RuntimeOwner {
         let (stop, stop_receiver) = oneshot::channel();
         let (reflexive_stop, reflexive_stop_receiver) = oneshot::channel();
         let owner_clock = clock.clone();
+        let clock_fault = ClockLatch::new();
         let (publication_tx, publication) =
             watch::channel(PublicationStatus::Pending { generation: 0 });
         let (reflexive_tx, public_address) = watch::channel(None);
@@ -310,6 +310,7 @@ impl RuntimeOwner {
                     receiver,
                     stop_receiver,
                     clock,
+                    clock_fault.clone(),
                     publication_tx,
                 )
                 .with_subscriber(dht_trace.clone()),
@@ -326,7 +327,7 @@ impl RuntimeOwner {
             warm,
             close_error: None,
             clock: owner_clock.clone(),
-            clock_fault: Arc::new(AtomicBool::new(false)),
+            clock_fault,
             resolver: ResolverState::new(owner_clock, extras.address_key),
             reader: RelayReader::start(extras.mirror),
             publication,
@@ -340,26 +341,11 @@ impl RuntimeOwner {
         snapshot: Vec<TransportAddr>,
         deadline: tokio::time::Instant,
     ) -> Result<(), RuntimeError> {
-        if let Some(error) = self.clock_fault_error() {
+        if let Some(error) = self.clock_fault.error() {
             return Err(error);
         }
-        let result = self.replace_inner(snapshot, deadline).await;
-        self.note_clock_fault(&result);
-        result
-    }
-
-    async fn replace_inner(
-        &self,
-        snapshot: Vec<TransportAddr>,
-        deadline: tokio::time::Instant,
-    ) -> Result<(), RuntimeError> {
         let result = self.send_replacement(snapshot, deadline, None).await;
-        if matches!(
-            result,
-            Err(RuntimeError::Clock | RuntimeError::Publish(PublishError::ClockFault))
-        ) {
-            self.clock_fault.store(true, Ordering::Release);
-        }
+        self.clock_fault.note(&result);
         result
     }
 
@@ -420,10 +406,27 @@ impl RuntimeOwner {
         deadline: tokio::time::Instant,
         fresh: bool,
     ) -> Result<ResolvedAddresses, RuntimeError> {
-        if let Some(error) = self.clock_fault_error() {
+        if let Some(error) = self.clock_fault.error() {
             return Err(error);
         }
         let deadline = deadline.min(tokio::time::Instant::now() + LOOKUP_BOUND);
+        let result = self.resolve_sampled(key, deadline, fresh).await;
+        // The resolver's own clock finding ends the whole owner, as a sampled one does.
+        if let Err(error @ RuntimeError::Resolve(_)) = &result
+            && is_clock_error(error)
+        {
+            self.clock_fault.raise();
+            let _ = tokio::time::timeout_at(deadline, self.withdraw()).await;
+        }
+        result
+    }
+
+    async fn resolve_sampled(
+        &mut self,
+        key: EndpointId,
+        deadline: tokio::time::Instant,
+        fresh: bool,
+    ) -> Result<ResolvedAddresses, RuntimeError> {
         let sample = self.sample_until(deadline).await?;
         let begun = if fresh {
             self.resolver.begin_fresh(key, sample)
@@ -463,7 +466,7 @@ impl RuntimeOwner {
             Err(RuntimeError::Clock | RuntimeError::Publish(PublishError::ClockFault))
         ) {
             self.resolver.note_terminal_clock_fault();
-            self.clock_fault.store(true, Ordering::Release);
+            self.clock_fault.raise();
             let _ = tokio::time::timeout_at(deadline, self.withdraw())
                 .await
                 .map_err(|_| RuntimeError::DeadlineExceeded)?;
@@ -471,19 +474,9 @@ impl RuntimeOwner {
         result
     }
 
-    fn clock_fault_error(&self) -> Option<RuntimeError> {
-        self.clock_fault
-            .load(Ordering::Acquire)
-            .then_some(RuntimeError::Publish(PublishError::ClockFault))
-    }
-
-    fn note_clock_fault<T>(&self, result: &Result<T, RuntimeError>) {
-        if matches!(
-            result,
-            Err(RuntimeError::Clock | RuntimeError::Publish(PublishError::ClockFault))
-        ) {
-            self.clock_fault.store(true, Ordering::Release);
-        }
+    /// Turns `true` once, when this owner becomes terminal by a clock fault.
+    pub(crate) fn clock_fault_watch(&self) -> watch::Receiver<bool> {
+        self.clock_fault.watch()
     }
 
     #[cfg(test)]
@@ -494,7 +487,7 @@ impl RuntimeOwner {
     pub(crate) fn publication_handle(&self) -> PublicationHandle {
         PublicationHandle {
             commands: self.commands.clone(),
-            clock_fault: Arc::clone(&self.clock_fault),
+            clock_fault: self.clock_fault.clone(),
         }
     }
 

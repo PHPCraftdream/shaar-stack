@@ -13,25 +13,30 @@ use crate::config::PublishAddress;
 use crate::native_discovery::runtime::owner::{
     PublicationHandle, ResolvedAddresses, RuntimeError, RuntimeOwner,
 };
-use crate::native_discovery::runtime::publisher::PublicationStatus;
+use crate::native_discovery::runtime::publisher::fault::is_clock_error;
+use crate::native_discovery::runtime::publisher::{PublicationStatus, PublishError};
 use crate::network::observe::{emit, server_publication, server_publication_queued};
 use crate::network::signaling::ports::chain::ChainState;
 use crate::network::signaling::ports::mapping::State;
 
-use super::MAX_SNAPSHOT_ADDRESSES;
-
 mod handle;
-pub(crate) use handle::{PublicationControl, PublicationControlError};
+pub(crate) use handle::{
+    MaintenanceExit, MaintenanceJoin, MaintenanceJoinFailure, PublicationControl,
+    PublicationControlError,
+};
 use handle::{Withheld, abandoned, received};
 pub(super) mod held_lookup;
 mod publication;
+pub(super) mod replacement;
 use held_lookup::{resolve_owned, resolve_result};
 #[cfg(test)]
 use publication::RETRIES;
 use publication::{
-    Publication, SnapshotAction, chain_update, keeper_snapshot, mapping_update, publish_result,
-    recompose, retry, status_future, status_query_result,
+    Publication, SnapshotAction, chain_update, keeper_snapshot, mapping_update,
+    publication_control_error, publish_result, recompose, retry, snapshot, status_future,
+    status_query_result, withdraw_result,
 };
+use replacement::{Reflexive, ReplaceFuture, Replacement, Restart, Step};
 
 pub(super) const COMMANDS: usize = 8;
 const WITHDRAW_BOUND: Duration = Duration::from_secs(5);
@@ -83,17 +88,14 @@ pub(crate) enum MaintenanceCommand {
     ResolveIdle(oneshot::Sender<bool>),
 }
 
-pub(crate) struct MaintenanceExit {
-    pub(crate) owner: RuntimeOwner,
-    pub(crate) faulted: bool,
-}
-
 pub(crate) struct Maintenance {
     pub(crate) commands: mpsc::Sender<MaintenanceCommand>,
     /// DHT-voted public IP; the owner itself lives in the task below.
     pub(crate) votes: watch::Receiver<Option<std::net::IpAddr>>,
     /// Single-source reflexive hint for punch candidates only; never published.
     pub(crate) hint: watch::Receiver<Option<std::net::IpAddr>>,
+    /// Replaces `votes` and `hint` once the first owner has been replaced.
+    pub(super) renewed: watch::Receiver<Option<Reflexive>>,
     /// Nested keeper-state watch; only the Server installs a receiver (PORT-1-3D).
     pub(super) mapping_watch: watch::Sender<Option<watch::Receiver<State>>>,
     /// Nested chain-keeper state watch (PORT-CHAIN C3b); installed by the chain starter.
@@ -102,27 +104,6 @@ pub(crate) struct Maintenance {
     pub(super) task: Option<JoinHandle<MaintenanceExit>>,
     pub(super) watcher_stopped: Option<oneshot::Receiver<()>>,
     pub(super) terminal_failure: Option<MaintenanceJoinFailure>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum MaintenanceJoinFailure {
-    Cancelled,
-    Panicked,
-}
-
-pub(crate) enum MaintenanceJoin {
-    /// Boxed: the exit payload carries the whole retained RuntimeOwner, and
-    /// a join is a one-shot lifecycle event — one bounded allocation instead
-    /// of moving a ~300-byte enum through every close-path observation.
-    Exit(Box<MaintenanceExit>),
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Detailed join failure is retained for lifecycle contract tests"
-        )
-    )]
-    Failed(MaintenanceJoinFailure),
 }
 
 /// Automatically publishes the initial snapshot; retains one current publish,
@@ -141,8 +122,10 @@ pub(crate) async fn maintain(
     (mut install, mut chain_install): Installs,
     mut votes: Option<watch::Receiver<Option<std::net::IpAddr>>>,
     mut withheld: bool,
+    (restart, renewed): (Option<Restart>, watch::Sender<Option<Reflexive>>),
 ) {
-    let publisher: PublicationHandle = owner.publication_handle();
+    let mut publisher: PublicationHandle = owner.publication_handle();
+    let mut replacement = Replacement::new(restart, renewed, owner);
     // Opt-in `plain` and `encrypted` modes: the DHT-voted public IP joins the endpoint
     // snapshot in the published list (`compose_published`); `off` never reads the vote.
     // The exclusive owner access is a MOVED `&mut` lease: while a resolver
@@ -185,6 +168,10 @@ pub(crate) async fn maintain(
     let mut idle_reply: Option<oneshot::Sender<bool>> = None;
     let mut resolve_output: Option<(&mut RuntimeOwner, Result<ResolvedAddresses, RuntimeError>)> =
         None;
+
+    // Replacement slot: like the resolver slot, it holds the lease while occupied.
+    let mut replacing: Option<ReplaceFuture<'_>> = None;
+    let mut replaced_output = None;
 
     loop {
         if publish.is_none()
@@ -275,6 +262,14 @@ pub(crate) async fn maintain(
             _ = abandoned(&mut resume_waiters), if resume_waiters.len() >= CONTROL_WAITERS => {
                 Event::Abandoned
             }
+            step = replacement.step(),
+                if replacing.is_none() && (!replacement.waiting() || owner_lease.is_some()) => {
+                    Event::Replacement(step)
+                }
+            done = replacement::finished(&mut replacing), if replacing.is_some() => {
+                replaced_output = Some(done);
+                Event::Replaced
+            }
             command = commands.recv(),
                 if pause_waiters.len() < CONTROL_WAITERS
                     && resume_waiters.len() < CONTROL_WAITERS => received(command),
@@ -301,7 +296,9 @@ pub(crate) async fn maintain(
                 // The lease move is the only way to obtain the exclusive
                 // reference: while a resolver future is active the slot is
                 // empty, so a concurrent resolve answers ResolveBusy.
-                if resolve.is_some() || owner_lease.is_none() {
+                if replacing.is_some() {
+                    let _ = reply.send(Err(RuntimeError::Publish(PublishError::ClockFault)));
+                } else if resolve.is_some() || owner_lease.is_none() {
                     let _ = reply.send(Err(RuntimeError::ResolveBusy));
                 } else {
                     // The caller's cutoff (already capped by the owner below), so a walk
@@ -323,7 +320,9 @@ pub(crate) async fn maintain(
                 publication.withhold();
                 if withdraw.is_some() {
                     pause_waiters.push(reply);
-                } else if withdrawn {
+                } else if withdrawn || replacement.faulted() {
+                    // A faulted owner has revoked its publication already.
+                    withdrawn = true;
                     let _ = reply.send(Ok(()));
                 } else {
                     withdrawn = false;
@@ -469,7 +468,10 @@ pub(crate) async fn maintain(
                         Ok(()) => "ok".to_owned(),
                         Err(error) => format!("failed:{}", error.trace_token()),
                     };
-                    emit(server_publication(&outcome, publication.retry_step()));
+                    // The owner printed the line of a clock fault, once.
+                    if !matches!(&result, Err(error) if is_clock_error(error)) {
+                        emit(server_publication(&outcome, publication.retry_step()));
+                    }
                     // An empty list publishes no record: a resume is not done by it, and
                     // waits when a newer list is already waiting.
                     let empty = publication.current().is_some_and(Vec::is_empty);
@@ -503,6 +505,42 @@ pub(crate) async fn maintain(
                         }
                     }
                 }
+            }
+            Event::Replacement(Step::Faulted) => replacement.pause_after_fault(),
+            Event::Replacement(Step::Due) => {
+                if let Some(leased) = owner_lease.take() {
+                    replacing = Some(replacement.begin(leased));
+                }
+            }
+            Event::Replaced => {
+                replacing = None;
+                let (leased, replaced) = replaced_output.take().expect("replacement recorded");
+                if replaced {
+                    replacement.adopt(leased);
+                    publisher = leased.publication_handle();
+                    if publish_mode != PublishAddress::Off {
+                        votes = Some(leased.public_address_watch());
+                    }
+                    publish = None;
+                    publish_admission = None;
+                    status_query = None;
+                    status_reply = None;
+                    publication.cancelled();
+                    if !withheld {
+                        let next = recompose(
+                            &base,
+                            &votes,
+                            mapping.as_ref(),
+                            chain.as_ref(),
+                            publish_mode,
+                        );
+                        publication.record_composition(&next);
+                        publication.force(next);
+                    }
+                } else {
+                    replacement.pause_after_failure();
+                }
+                owner_lease = Some(leased);
             }
             Event::StatusQueried(status) => {
                 status_query = None;
@@ -644,36 +682,8 @@ enum Event {
     StatusQueried(Option<PublicationStatus>),
     ResolveCanceled,
     Resolved,
-}
-
-/// Consumes at most five IP candidates; over-cap and empty inputs produce an empty replacement.
-fn snapshot(address: EndpointAddr) -> Vec<TransportAddr> {
-    let mut candidates: Vec<_> = address
-        .ip_addrs()
-        .take(MAX_SNAPSHOT_ADDRESSES + 1)
-        .map(|address| TransportAddr::Ip(*address))
-        .collect();
-    if candidates.len() > MAX_SNAPSHOT_ADDRESSES {
-        candidates.clear();
-    }
-    candidates
-}
-
-async fn withdraw_result(
-    withdraw: &mut Option<WithdrawFuture>,
-) -> Result<(), PublicationControlError> {
-    match withdraw.as_mut() {
-        Some(future) => future.as_mut().await,
-        None => std::future::pending().await,
-    }
-}
-
-fn publication_control_error(error: &RuntimeError) -> PublicationControlError {
-    match error {
-        RuntimeError::Closed => PublicationControlError::Closed,
-        RuntimeError::DeadlineExceeded => PublicationControlError::Timeout,
-        _ => PublicationControlError::Failed,
-    }
+    Replacement(Step),
+    Replaced,
 }
 
 #[cfg(test)]

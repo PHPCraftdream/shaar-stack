@@ -335,6 +335,7 @@ impl Maintenance {
             commands,
             votes: watch::channel(None).1,
             hint: watch::channel(None).1,
+            renewed: watch::channel(None).1,
             mapping_watch: watch::channel(None).0,
             chain_watch: watch::channel(None).0,
             stop: Some(stop),
@@ -380,6 +381,7 @@ impl Maintenance {
                 (install, chain_install),
                 Some(loop_votes),
                 withheld,
+                (None, watch::channel(None).0),
             )
             .await;
             let _ = watcher_stopped_tx.send(());
@@ -392,6 +394,7 @@ impl Maintenance {
             commands,
             votes,
             hint: watch::channel(None).1,
+            renewed: watch::channel(None).1,
             mapping_watch,
             chain_watch,
             stop: Some(stop),

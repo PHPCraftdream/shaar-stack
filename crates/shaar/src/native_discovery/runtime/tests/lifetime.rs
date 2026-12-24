@@ -410,6 +410,50 @@ async fn wall_clock_rollback_remains_terminal_after_wall_time_catches_up() {
         .expect("publisher and DHT joins observed");
 }
 
+/// The periodic refresh finds the fault with no caller waiting; later calls still learn it.
+#[tokio::test]
+async fn a_fault_found_by_the_refresh_answers_the_clock_error_and_not_closed() {
+    let mut peer = LoopbackPeer::bind().await;
+    let std::net::SocketAddr::V4(bootstrap) = peer.address else {
+        panic!("peer must bind IPv4 loopback");
+    };
+    let clock = super::super::TestClock::new(1_700_000_000_000_000);
+    let mut owner = super::super::RuntimeOwner::start_controlled(
+        Identity::from_seed([0x97; 32]),
+        "127.0.0.1:0".parse().expect("loopback bind"),
+        &[bootstrap],
+        clock.clone(),
+    )
+    .await
+    .expect("owned DHT");
+    let list = || {
+        vec![TransportAddr::Ip(
+            "127.0.0.1:9017".parse().expect("address"),
+        )]
+    };
+    let (result, _) = tokio::join!(owner.replace(list()), peer.serve_until_put());
+    result.expect("initial publication acknowledged");
+    clock.set(1_699_999_999_999_999);
+    let mut fault = owner.clock_fault_watch();
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(61)).await;
+    tokio::time::resume();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        fault.wait_for(|raised| *raised),
+    )
+    .await
+    .expect("the refresh finds the fault")
+    .expect("the owner lives");
+    assert!(matches!(
+        owner.replace(list()).await,
+        Err(super::super::RuntimeError::Publish(
+            crate::native_discovery::runtime::publisher::PublishError::ClockFault
+        ))
+    ));
+    owner.close().await.expect("publisher and DHT joined");
+}
+
 #[tokio::test]
 async fn invalid_replacement_revokes_held_generation_before_validation() {
     use crate::native_discovery::address::SnapshotError;
