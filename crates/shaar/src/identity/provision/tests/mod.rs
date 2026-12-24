@@ -579,3 +579,24 @@ async fn provision_with_bad_base_path_creates_nothing() {
         "fixture parent dir unexpectedly non-empty"
     );
 }
+
+#[tokio::test]
+async fn a_failed_config_write_leaves_no_file_and_spares_an_existing_one() {
+    let dir = FixtureDir::new();
+    let path = dir.0.join("server.ktav");
+    let half = |mut file: tokio::fs::File| async move {
+        file.write_all(b"half").await.unwrap();
+        file.flush().await.unwrap();
+        Err::<(), _>(ProvisionError::Io {
+            context: "write config file",
+            source: std::io::Error::other("no space"),
+        })
+    };
+    create_filled(path.clone(), half).await.unwrap_err();
+    assert!(!path.exists(), "the half-written file is removed");
+
+    let written = write_if_missing(path.clone(), "whole\n").await;
+    assert!(matches!(written, Ok(FileState::Created)));
+    create_filled(path.clone(), half).await.unwrap_err();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "whole\n");
+}

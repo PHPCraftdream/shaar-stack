@@ -1563,7 +1563,9 @@ arrives — the caller's own timeout is the only other deadline.
 timer or background retry: one attempt per `connect`). It goes away when its first dial fails with
 a timeout, connection, handshake or native-path failure, or when its established session or Client
 role has ended (the peer closed it or the path was lost). An allowlist denial is never `PeerDown`:
-it stays the typed `SdkError::Network(NetworkError::AccessDenied)` or `PeerMismatch`. A session
+it stays the typed `SdkError::Network(NetworkError::AccessDenied)` or `PeerMismatch`. The one
+exception is a lost close frame: a denied session can then show as `PeerDown`, and the next dial
+gets the typed denial. A session
 that was closed as denied ends the lane too, so the open that meets it and the ones queued behind
 it answer the denial and the next `connect` dials again. Nor are
 `LimitReached`, `NotComposed`, `NotFound`, `LookupFailed`, a stopped Peer or a closed Server

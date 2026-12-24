@@ -7,6 +7,7 @@
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::Role;
 use super::network::{NetworkChoice, public_network_text};
@@ -413,9 +414,12 @@ fn edit(
     Ok(out)
 }
 
-/// Writes `text` to `path` through a temporary file in the same directory and a rename, so
-/// a reader never sees a half-written file; the previous content is kept as `<path>.bak`
-/// when `backup` is set.
+/// Writes `text` to `path` through a temporary file of its own in the same directory and a
+/// rename, so a reader never sees a half-written file; the previous content is kept as
+/// `<path>.bak` when `backup` is set. Two read-edit-write commands on one file are not
+/// serialized: the later rename wins. On Unix an existing file keeps its permission bits, and
+/// neither the temporary file nor the backup is more open than it. Windows access lists are
+/// not copied.
 pub async fn write_replacing(path: &Path, text: String, backup: bool) -> io::Result<()> {
     let path = path.to_path_buf();
     tokio::task::spawn_blocking(move || {
@@ -425,15 +429,60 @@ pub async fn write_replacing(path: &Path, text: String, backup: bool) -> io::Res
             path.with_file_name(name)
         };
         if backup && path.exists() {
-            std::fs::copy(&path, sibling(".bak"))?;
+            let previous = sibling(".bak");
+            // A copy into an existing backup would fill it while it still has its old mode.
+            #[cfg(unix)]
+            let _ = std::fs::remove_file(&previous);
+            std::fs::copy(&path, previous)?;
         }
-        let temporary = sibling(".tmp");
-        let _ = std::fs::remove_file(&temporary);
-        std::fs::write(&temporary, text)?;
-        std::fs::rename(&temporary, &path)
+        // One name per writer, so that writers never touch each other's temporary file.
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let temporary = sibling(&format!(
+            ".{}.{}.tmp",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        install(&temporary, &path, text.as_bytes())?;
+        crate::identity::store::sync_parent(&path);
+        Ok::<(), io::Error>(())
     })
     .await
     .map_err(io::Error::other)?
+}
+
+/// Creates `temporary`, fills and flushes it, and renames it over `path`; on a failure the
+/// temporary file is removed and `path` is left as it was.
+fn install(temporary: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    let kept = {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        match std::fs::metadata(path) {
+            Ok(metadata) => {
+                let mode = metadata.permissions().mode() & 0o777;
+                options.mode(mode & 0o600);
+                Some(std::fs::Permissions::from_mode(mode))
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        }
+    };
+    let mut file = options.open(temporary)?;
+    let written = file.write_all(bytes).and_then(|()| {
+        #[cfg(unix)]
+        if let Some(permissions) = kept {
+            file.set_permissions(permissions)?;
+        }
+        file.sync_all()
+    });
+    drop(file);
+    let installed = written.and_then(|()| std::fs::rename(temporary, path));
+    if installed.is_err() {
+        let _ = std::fs::remove_file(temporary);
+    }
+    installed
 }
 
 /// One `config` subcommand of the binaries.

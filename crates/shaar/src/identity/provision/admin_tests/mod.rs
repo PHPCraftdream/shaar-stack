@@ -4,6 +4,7 @@ use super::*;
 use crate::config::{ConfigError, ValidationKind};
 
 mod edge;
+mod replace;
 
 const SERVER: &str = "## Sha'ar Server configuration\n## keep me\ntarget: 127.0.0.1:8080\nkey_file:: server.key\nallowlist_path:: allowed.txt\n";
 const CLIENT: &str = "## client file\nserver:: d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a\nserver_address:: 198.51.100.8:49152\nkey_file:: shaar.key\n";
