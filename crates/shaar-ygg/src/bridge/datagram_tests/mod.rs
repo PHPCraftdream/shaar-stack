@@ -9,9 +9,12 @@ use tokio::time::{Instant, sleep, timeout};
 
 use super::{DatagramError, DatagramSender, PeerDatagrams, YggBridge, codec};
 use crate::frame::{Frame, Kind};
-use crate::test_support::{BUDGET, close_within, config, poll_until, start_dialer, start_listener};
+use crate::test_support::{
+    BUDGET, close_within, config, flood_until, poll_until, start_dialer, start_listener,
+};
 use crate::{DATAGRAM_QUEUE_CAPACITY, YggError, YggTransport};
 mod carrier_oversize;
+mod queue_bounds;
 
 async fn close(bridge: &YggBridge) {
     timeout(BUDGET, bridge.close())
@@ -373,17 +376,10 @@ async fn malformed_envelopes_never_deliver_and_a_full_sink_cannot_block_probes()
             .await
             .expect("send budget does not block probes");
         drop(permits);
-        for goal in 1..=DATAGRAM_QUEUE_CAPACITY {
-            send_until(&sender, b"queued", || {
-                server.queued_datagrams() >= u64::try_from(goal).expect("small goal")
-            })
-            .await;
-        }
+        let full = u64::try_from(DATAGRAM_QUEUE_CAPACITY).expect("small capacity");
+        flood_until(&sender, b"queued", || server.queued_datagrams() >= full).await;
         // No receiver reads occur here; retransmits beyond capacity must be drops.
-        assert_eq!(
-            server.queued_datagrams(),
-            u64::try_from(DATAGRAM_QUEUE_CAPACITY).expect("small capacity")
-        );
+        assert_eq!(server.queued_datagrams(), full);
         let before = server.dropped_datagrams();
         send_until(&sender, b"overflow", || server.dropped_datagrams() > before).await;
         client
@@ -600,18 +596,18 @@ mod control_table {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use tokio::sync::{mpsc, oneshot};
+    use tokio::sync::oneshot;
 
-    use super::super::datagrams::{Register, Registry};
+    use super::super::datagrams::{QueueReceiver, Register, Registry, queue};
     use super::super::{DATAGRAM_QUEUE_CAPACITY, DatagramError, MAX_DATAGRAM_PEERS};
 
     type Reply = oneshot::Receiver<Result<(), DatagramError>>;
-    type Parts = (Register, Arc<AtomicBool>, mpsc::Receiver<Vec<u8>>, Reply);
-    type LiveRx = (Arc<AtomicBool>, mpsc::Receiver<Vec<u8>>);
+    type Parts = (Register, Arc<AtomicBool>, QueueReceiver, Reply);
+    type LiveRx = (Arc<AtomicBool>, QueueReceiver);
 
     fn request(peer: u8, control: bool) -> Parts {
         let live = Arc::new(AtomicBool::new(true));
-        let (sender, receiver) = mpsc::channel(DATAGRAM_QUEUE_CAPACITY);
+        let (sender, receiver) = queue();
         let (reply, response) = oneshot::channel();
         let register = Register {
             peer: [peer; 32],

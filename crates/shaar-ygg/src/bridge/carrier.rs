@@ -246,48 +246,59 @@ impl CustomEndpoint for Bound {
         }
         let receivers = &mut inbound.receivers;
         let mut count = 0;
-        let mut pending = 0;
+        // One bit per peer that returned `Pending` in this call; there are at most 16 peers.
+        let mut idle = 0_u32;
         let start = self.cursor;
-        for step in 0..receivers.len() {
-            let index = (start + step) % receivers.len();
-            match receivers[index].poll_recv(cx) {
-                Poll::Pending => pending += 1,
-                Poll::Ready(Ok(bytes)) => {
-                    // Lost, not an error: repeated errors stop the whole endpoint.
-                    if bytes.len() > bufs[count].len() {
-                        receivers[index].note_dropped();
-                        continue;
-                    }
-                    let source = receivers[index].peer_key();
-                    let address = match self.shared.peer_address(&source) {
-                        Ok(address) => address,
-                        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {
-                            return Poll::Ready(Err(error));
-                        }
-                        Err(_) => continue,
-                    };
-                    if self.shared.authenticated_peer(&address).ok() != Some(source) {
-                        continue;
-                    }
-                    bufs[count][..bytes.len()].copy_from_slice(&bytes);
-                    metas[count] = noq_udp::RecvMeta::default();
-                    metas[count].len = bytes.len();
-                    metas[count].stride = bytes.len().max(1);
-                    infos[count] = RecvInfo::new(address, Some(self.local.clone()));
-                    count += 1;
-                    self.cursor = (index + 1) % receivers.len();
-                    if count == bufs.len() {
-                        return Poll::Ready(Ok(count));
-                    }
+        // A round takes at most one datagram of each peer, and there are no more rounds than
+        // there are buffers, which bounds the work of one poll.
+        for _ in 0..bufs.len() {
+            if idle.count_ones() as usize == receivers.len() {
+                break;
+            }
+            for step in 0..receivers.len() {
+                let index = (start + step) % receivers.len();
+                if idle & (1 << index) != 0 {
+                    continue;
                 }
-                Poll::Ready(Err(error)) => {
-                    return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, error)));
+                match receivers[index].poll_recv(cx) {
+                    Poll::Pending => idle |= 1 << index,
+                    Poll::Ready(Ok(bytes)) => {
+                        // Lost, not an error: repeated errors stop the whole endpoint.
+                        if bytes.len() > bufs[count].len() {
+                            receivers[index].note_dropped();
+                            continue;
+                        }
+                        let source = receivers[index].peer_key();
+                        let address = match self.shared.peer_address(&source) {
+                            Ok(address) => address,
+                            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {
+                                return Poll::Ready(Err(error));
+                            }
+                            Err(_) => continue,
+                        };
+                        if self.shared.authenticated_peer(&address).ok() != Some(source) {
+                            continue;
+                        }
+                        bufs[count][..bytes.len()].copy_from_slice(&bytes);
+                        metas[count] = noq_udp::RecvMeta::default();
+                        metas[count].len = bytes.len();
+                        metas[count].stride = bytes.len().max(1);
+                        infos[count] = RecvInfo::new(address, Some(self.local.clone()));
+                        count += 1;
+                        self.cursor = (index + 1) % receivers.len();
+                        if count == bufs.len() {
+                            return Poll::Ready(Ok(count));
+                        }
+                    }
+                    Poll::Ready(Err(error)) => {
+                        return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, error)));
+                    }
                 }
             }
         }
         if count > 0 {
             Poll::Ready(Ok(count))
-        } else if pending == receivers.len() {
+        } else if idle.count_ones() as usize == receivers.len() {
             Poll::Pending
         } else {
             cx.waker().wake_by_ref();

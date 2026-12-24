@@ -204,6 +204,26 @@ async fn stop_closes_active_tcp_workers_and_joins_their_results() {
     .expect("joined forwarding shutdown deadline");
 }
 
+/// The peer reads nothing, so only its stream window decides how much a write takes.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unread_stream_takes_more_than_256_kib_and_stops_before_the_connection_window() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let (server, client, _accepted, connected) = sessions().await;
+        let (mut send, _recv) = connected.connection.open_bi().await.unwrap();
+        let half = vec![0x42; 512 * 1024];
+        send.write_all(&half).await.unwrap();
+        // 1 MiB in total is above the 768 KiB stream window.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), send.write_all(&half))
+                .await
+                .is_err()
+        );
+        tokio::join!(server.close(), client.close());
+    })
+    .await
+    .expect("stream window deadline");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_same_copy_loop_propagates_quic_backpressure_and_resumes_exactly_once() {
     tokio::time::timeout(Duration::from_secs(30), async {
