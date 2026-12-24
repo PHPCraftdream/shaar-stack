@@ -255,7 +255,7 @@ async fn no_usable_system_entry_fails_with_a_redacted_error() {
 
 #[tokio::test(start_paused = true)]
 async fn a_system_lookup_that_never_answers_ends_at_the_shared_deadline() {
-    let settings = network_with_mode(Some("system"), &["slow.example:6881", "two.example:6881"]);
+    let settings = network_with_mode(Some("system"), &["slow.example:6881", "192.0.2.10:6881"]);
     let started = Instant::now();
     let deadline = started + RESOLVE_DEADLINE;
     let wrong = Cell::new(0);
@@ -264,11 +264,8 @@ async fn a_system_lookup_that_never_answers_ends_at_the_shared_deadline() {
         deadline,
         wrong_handler(&wrong),
         |network, deadline| async move {
-            resolve_with(&network, deadline, |name, port| async move {
-                if name == "slow.example" {
-                    std::future::pending::<()>().await;
-                }
-                table(name, port).await
+            resolve_with(&network, deadline, |_name, _port| {
+                std::future::pending::<io::Result<Vec<SocketAddr>>>()
             })
             .await
         },
@@ -280,7 +277,7 @@ async fn a_system_lookup_that_never_answers_ends_at_the_shared_deadline() {
     assert_eq!(started.elapsed(), RESOLVE_DEADLINE);
     assert_eq!(
         resolved.mainline().unwrap().bootstrap(),
-        [v4(203, 0, 113, 9, 6881)]
+        [v4(192, 0, 2, 10, 6881)]
     );
 }
 

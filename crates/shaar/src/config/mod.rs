@@ -29,6 +29,7 @@ pub use network::{
     BootstrapDns, BootstrapDnsDowngrade, BootstrapDnsDowngradeReason, MainlineNetwork,
     NetworkSettings, RelayPeerId, RelayPeerIdError, SignalingNetwork, YggNetwork,
 };
+pub(crate) use network::{BootstrapHost, BootstrapStartNote};
 pub use raw::{Fallback, PublishAddress};
 pub(crate) use server::DEFAULT_KEY_FILE;
 pub use server::{ServerConfig, ServerEndpointOverrides, ServerOverrides};

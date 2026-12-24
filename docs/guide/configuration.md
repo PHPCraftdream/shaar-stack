@@ -96,7 +96,7 @@ Bootstrap name resolution (`network.bootstrap_dns`): `auto`, the default, resolv
 through the compiler-emitted catalog of encrypted resolvers (DoT/DoH), requiring two independent
 witnesses to agree on one IPv4 address, with the selector's own bounds retained (1.5 s per attempt,
 3.5 s per batch) under its shared 5 s encrypted-stage deadline; every name WITHOUT a verified
-agreement is then retried alone through the system resolver under its own separate 5 s budget, so
+agreement is retried alone through the system resolver, at once and under its own separate 5 s budget, so
 the total lookup windows stay at most 10 s (the cold 1 s cache load and the awaited cache flush are
 outside this bound). An agreed answer is never replaced and never retried, and a system fallback
 answer never enters the resolver's cache. Only a system-fallback lookup that ANSWERED emits
@@ -104,6 +104,24 @@ telemetry:
 exactly one redacted line per downgraded name, when the mode is `auto` (the only mode with a
 fallback); an unanswered system lookup emits no line. The line goes to the installed `LogSink`,
 reaching stderr only when no sink is installed.
+
+The start does not wait for the slowest name. 500 ms after the first usable address the role goes on
+with what it has: enough for the usual spread of parallel lookups, small against the 3 s first-byte
+criterion. In `auto` a system answer alone never cuts off a name whose encrypted lookup is still
+running: the 500 ms start at the first agreed answer, or once no encrypted lookup is pending. A name
+still pending then is dropped: its late answer is neither used nor cached, and a name dropped in the
+encrypted stage is not sent to the system resolver. Each dropped name emits one line (a name dropped
+in the system stage keeps its downgrade marker, unanswered):
+
+`shaar: bootstrap-dns-given-up stage=<encrypted|system> role=<role>`
+
+The DHT may therefore begin with a single bootstrap node. Direct socket, Yggdrasil and the other
+parts of the role still start after the resolution.
+
+When no name resolves and there is no numeric entry, `auto` and `system` start the DHT from up to
+four nodes of the warm cache (`dht-warm-v1.ktav` in the data directory: public addresses verified
+within the last 7 days) and emit `shaar: bootstrap-warm-start nodes=<N> role=<role>`. With no such
+node, and always in `verified`, the start fails with the typed error below.
 
 `shaar: bootstrap-dns-downgrade method=system
 reason=<no-agreement|deadline|no-resolver> role=<role>`
@@ -132,11 +150,11 @@ that failure is raised before any endpoint is checked), rendering only the
 encrypted-stage class (`verified bootstrap DNS: <class>`). In the default `auto` mode every unagreed
 name is retried once alone through the system resolver under a separate 5 s budget, so the lookup
 windows total at most 10 s; the cold 1 s catalog load and the awaited cache flush run outside that
-bound. When BOTH stages leave no usable endpoint, startup fails with
+bound. When BOTH stages leave no usable endpoint (and there is no warm node), startup fails with
 `StartupError::BootstrapDnsLastResort { verified, system }`, naming each stage's redacted class
 (`verified bootstrap DNS: <class>`; `system bootstrap DNS: <class>`). In the explicit `system`
 mode startup fails with ``no bootstrap host of `network.mainline.bootstrap` could be resolved``
-when no usable endpoint remains.
+when no usable endpoint remains and there is no warm node.
 
 The configuration parser provides no default relay, bootstrap node or Yggdrasil peer and
 contacts nothing. Files written by `init` (SDK: `identity::provision_with` with
