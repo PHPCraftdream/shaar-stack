@@ -124,8 +124,8 @@ and `full_data_pool_refuses_data_before_the_client_has_a_session`.
 
 ## Published protocol memory limits
 
-`limits/proto_memory.py` back-ports two limits that noq-proto 1.4.0 added and 1.3.0 lacks
-(the fork counterparts of RUSTSEC-2026-0339 and RUSTSEC-2026-0185/0341).
+`limits/proto_memory.py` back-ports three limits that 1.3.0 lacks: two of noq-proto 1.4.0
+(the fork counterparts of RUSTSEC-2026-0339 and RUSTSEC-2026-0185/0341) and one of 1.6.0.
 
 A NEW_CONNECTION_ID that was already retired now passes the same pending-retirement
 bound (50) as the sibling branch and fails with CONNECTION_ID_LIMIT_ERROR.
@@ -138,6 +138,11 @@ alternate loss of 1,150-byte frames makes about 342 spans in a 768 KiB window an
 needs more than 1,023 open holes to reach it, one per 768 bytes of a 768 KiB window.
 Unordered streams keep unread data below the read count during compaction, which 1.3.0
 could discard. The CRYPTO stream uses the same cap.
+
+A peer may retire only connection IDs that were sent to it (upstream 1.6.0, noq issue 7).
+Each retirement queues a replacement ID, and 1.3.0 accepted the retirement of an ID still in
+that queue, so a peer that never acknowledges could grow the queue without a bound. Such a
+frame now closes the connection with PROTOCOL_VIOLATION.
 
 The Rust cases (`memory_limits`) run in the main CI backend step against the prepared
 protocol archive and its unchanged lock. No connection-level case injects a repeated
