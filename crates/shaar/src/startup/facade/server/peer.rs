@@ -59,7 +59,7 @@ use super::attached::{AttachedClient, Search};
 pub use super::lane::PeerError;
 use super::lane::{
     Claim, LANE_QUEUE, Lane, LaneClient, LaneHandle, Lanes, peer_down, record_addresses, run_lane,
-    start_client, unavailable_lane,
+    start_client,
 };
 use crate::identity::Identity;
 use crate::network::ForwardError;
@@ -299,7 +299,7 @@ impl Peer {
                     continue;
                 }
                 let cut = self.stop_asked() || claim.lane().is_retired();
-                return Err(unavailable_lane(cut, target.address().is_some()));
+                return Err(handle.unanswered(cut, target.address().is_some()));
             };
             if unfound {
                 let _starting = claim.lane().starting.lock().await;
@@ -384,13 +384,14 @@ impl Peer {
         let (stop, stopped) = watch::channel(false);
         let server_stop = self.server_stop.clone();
         let weak = Arc::downgrade(lane);
-        let lane_task = run_lane(client, search, commands, stopped, server_stop, weak);
+        let handle = LaneHandle::new(opens, stop, paths);
+        let denial = handle.denial();
+        let lane_task = run_lane(client, search, commands, stopped, server_stop, weak, denial);
         let join = tokio::spawn(lane_task);
         lane.join
             .lock()
             .expect("the peer lane join lock")
             .replace(join);
-        let handle = LaneHandle { opens, stop, paths };
         lane.install(handle.clone());
         #[cfg(test)]
         lane.builds.fetch_add(1, Ordering::SeqCst);

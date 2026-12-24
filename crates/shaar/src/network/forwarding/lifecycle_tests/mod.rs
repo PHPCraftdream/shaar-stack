@@ -4,7 +4,6 @@ use iroh::endpoint::{ConnectionError, ReadError, VarInt, WriteError};
 use std::error::Error;
 use std::io;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -138,7 +137,7 @@ async fn server_greeting_deadline_opens_no_target_and_resets_the_stream() {
             (send, recv),
             None,
             false,
-            Arc::new(AtomicBool::new(false)),
+            Arc::default(),
             super::target_setup(address),
             super::pump_run(),
         );
@@ -409,7 +408,7 @@ async fn truncated_request_or_status_is_protocol_failure_not_generic_io() {
                             pair,
                             None,
                             false,
-                            Arc::new(AtomicBool::new(false)),
+                            Arc::default(),
                             super::target_setup(address),
                             super::pump_run(),
                         )
@@ -586,6 +585,7 @@ async fn a_non_application_close_stays_a_path_error() {
     .expect("local endpoint teardown classification deadline");
 }
 
+mod extra_place;
 mod gate;
 mod gate_release;
 mod rate_policy;

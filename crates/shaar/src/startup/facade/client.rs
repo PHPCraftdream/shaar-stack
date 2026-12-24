@@ -488,9 +488,19 @@ async fn direct(
     };
     workers.abort_all();
     while workers.join_next().await.is_some() {}
+    let outcome = keep_denial(outcome, session.is_denied());
     drop(session);
     endpoint.close().await;
     outcome
+}
+
+/// A denial the session already heard stays the outcome: a stop that won the
+/// race against the close does not turn it into a clean end.
+pub(super) fn keep_denial(outcome: Result<(), SdkError>, denied: bool) -> Result<(), SdkError> {
+    match outcome {
+        Ok(()) if denied => Err(SdkError::Network(NetworkError::AccessDenied)),
+        outcome => outcome,
+    }
 }
 
 /// A Client running through the shared generation; the handle is `Send`.

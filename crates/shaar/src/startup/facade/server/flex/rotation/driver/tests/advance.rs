@@ -161,7 +161,7 @@ async fn a_failed_publication_fails_the_gate_and_a_repeat_passes_it() {
         .install_publication(PublicationControl::from_commands(commands));
     tokio::spawn(async move {
         let mut answers = [Err(PublicationControlError::Failed)].into_iter();
-        while let Some(MaintenanceCommand::Resume(reply)) = received.recv().await {
+        while let Some(MaintenanceCommand::Resume(reply, _)) = received.recv().await {
             let _ = reply.send(answers.next().unwrap_or(Ok(())));
         }
     });
@@ -323,18 +323,18 @@ async fn a_pause_during_the_gates_publication_withdraws_the_record_again() {
     let id = rotator.begin(fresh(&[A]), WINDOW).await.expect("begun");
 
     let (done, ()) = tokio::join!(rotator.advance(id), async {
-        let Some(MaintenanceCommand::Resume(published)) = received.recv().await else {
+        let Some(MaintenanceCommand::Resume(published, _)) = received.recv().await else {
             panic!("the gate publishes");
         };
         let ((), paused) = tokio::join!(
             async {
-                let Some(MaintenanceCommand::Pause(withdrawn)) = received.recv().await else {
+                let Some(MaintenanceCommand::Pause(withdrawn, _)) = received.recv().await else {
                     panic!("the pause withdraws");
                 };
                 let _ = withdrawn.send(Ok(()));
                 // The publication still reports success: the gate does not rely on it.
                 let _ = published.send(Ok(()));
-                let Some(MaintenanceCommand::Pause(again)) = received.recv().await else {
+                let Some(MaintenanceCommand::Pause(again, _)) = received.recv().await else {
                     panic!("the gate withdraws again");
                 };
                 let _ = again.send(Ok(()));
