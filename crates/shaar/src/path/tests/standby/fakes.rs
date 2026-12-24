@@ -306,6 +306,8 @@ pub(super) fn config() -> PolicyConfig {
         attempt_timeout: 30,
         backoff_base: 5,
         backoff_cap: 20,
+        // A constant maintenance pause, as the cases here time it.
+        maintenance_cap: 20,
         max_attempts: 3,
         stable_hold: 50,
     }

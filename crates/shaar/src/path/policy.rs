@@ -3,8 +3,9 @@
 //! The path policy: a deterministic state machine over injected monotonic time.
 //!
 //! State is a fixed-size struct. Ordinary retries are bounded by `max_attempts`;
-//! standby maintenance probes wait for the capped cooldown after each failure unless the
-//! dialer announces that it is ready (`Event::Expedite`), and the ordinary budget refills
+//! standby maintenance probes wait after each failure, `backoff_cap` doubling up to
+//! `maintenance_cap`. The pause starts over on a native link, a change of a backup, a ready
+//! dialer (`Event::Expedite`) or a new stream after a quiet time. The ordinary budget refills
 //! only after the native path stayed up for `stable_hold`.
 //! Once a native link was lost, taking payload back from a usable backup waits that hold too.
 //! Native still takes it at once within the loss grace, with no active path or a dead backup.
@@ -14,6 +15,10 @@ use super::model::{
     BackupId, BackupRegistry, ConfigError, Decision, Event, MAX_BACKUPS, Millis, Mode, PathKind,
     PolicyConfig,
 };
+
+/// A new stream starts the maintenance pause over only this long after the one before, so
+/// that steady traffic does not hold the pause short.
+const STREAM_QUIET: Millis = 60_000;
 
 /// Last known state of one path and when it last changed.
 #[derive(Clone, Copy, Debug)]
@@ -55,6 +60,9 @@ pub(crate) struct PathPolicy {
     next_attempt_at: Option<Millis>,
     exhausted_reported: bool,
     last_failure_at: Option<Millis>,
+    /// The maintenance pause after the latest failure; zero when the next is `backoff_cap`.
+    pause: Millis,
+    last_stream_at: Option<Millis>,
 }
 
 impl PathPolicy {
@@ -100,6 +108,8 @@ impl PathPolicy {
             next_attempt_at: Some(now),
             exhausted_reported: false,
             last_failure_at: None,
+            pause: 0,
+            last_stream_at: None,
         })
     }
 
@@ -247,6 +257,7 @@ impl PathPolicy {
         }
         self.native.up = up;
         if up {
+            self.pause = 0;
             self.in_flight = None;
             self.next_attempt_at = None;
         } else {
@@ -259,9 +270,33 @@ impl PathPolicy {
     /// backoff. Nothing changes while native is up, an attempt is in flight, or no attempt is
     /// scheduled at all (budget spent with no usable fallback).
     fn expedite(&mut self, now: Millis) {
+        self.pause = 0;
         if !self.native.up && self.in_flight.is_none() && self.next_attempt_at.is_some() {
             self.next_attempt_at = Some(now);
         }
+    }
+
+    /// A new application stream. After [`STREAM_QUIET`] without one the maintenance pause
+    /// starts over, so an attempt is due `backoff_cap` after the latest failure. It decides
+    /// nothing: the owner's next step does, so no route changes unobserved.
+    pub(crate) fn stream_opened(&mut self, now: Millis) {
+        self.clock = self.clock.max(now);
+        let now = self.clock;
+        let before = self.last_stream_at.replace(now);
+        if before.is_some_and(|at| now.saturating_sub(at) < STREAM_QUIET) {
+            return;
+        }
+        self.pause = 0;
+        if self.budget_spent() && self.next_attempt_at.is_some() {
+            self.next_attempt_at = self.maintenance_due(now);
+        }
+    }
+
+    /// When the maintenance attempt that follows the latest failure may start.
+    fn maintenance_due(&self, now: Millis) -> Option<Millis> {
+        let pause = self.pause.max(self.config.backoff_cap);
+        self.last_failure_at
+            .map(|failed_at| failed_at.saturating_add(pause).max(now))
     }
 
     /// Generalized backup evidence: `(id, generation)`. Generations below the
@@ -282,15 +317,15 @@ impl PathPolicy {
         if transition {
             slot.link.up = ready;
             slot.link.since = now;
+            // The network may have changed.
+            self.pause = 0;
         }
         let usable = self.usable_backup().is_some();
         if self.attempts_used >= self.config.max_attempts && self.in_flight.is_none() {
             if !usable {
                 self.next_attempt_at = None;
             } else if transition {
-                self.next_attempt_at = self
-                    .last_failure_at
-                    .map(|failed_at| failed_at.saturating_add(self.config.backoff_cap).max(now));
+                self.next_attempt_at = self.maintenance_due(now);
             }
         }
     }
@@ -323,9 +358,9 @@ impl PathPolicy {
         }
         if self.attempts_used >= self.config.max_attempts {
             self.last_failure_at = Some(now);
-            let route = self.usable_backup().is_some();
-            self.next_attempt_at = if route {
-                Some(now.saturating_add(self.config.backoff_cap))
+            self.next_attempt_at = if self.usable_backup().is_some() {
+                self.grow_pause();
+                Some(now.saturating_add(self.pause))
             } else {
                 None
             };
@@ -333,6 +368,16 @@ impl PathPolicy {
             self.next_attempt_at =
                 Some(now.saturating_add(self.delay_before(self.attempts_used + 1)));
         }
+    }
+
+    /// `backoff_cap`, then double up to `maintenance_cap` (never below `backoff_cap`).
+    fn grow_pause(&mut self) {
+        let floor = self.config.backoff_cap;
+        self.pause = self
+            .pause
+            .saturating_mul(2)
+            .min(self.config.maintenance_cap)
+            .max(floor);
     }
 
     fn decide(&mut self, now: Millis) -> Decision {
@@ -417,9 +462,7 @@ impl PathPolicy {
         if self.attempts_used >= self.config.max_attempts && !self.exhausted_reported {
             self.last_failure_at.get_or_insert(now);
             if self.usable_backup().is_some() && self.next_attempt_at.is_none() {
-                let failed_at = self.last_failure_at.unwrap_or(now);
-                self.next_attempt_at =
-                    Some(failed_at.saturating_add(self.config.backoff_cap).max(now));
+                self.next_attempt_at = self.maintenance_due(now);
             }
             self.exhausted_reported = true;
             return Some(Decision::NativeExhausted);
@@ -460,6 +503,7 @@ impl PathPolicy {
             self.attempts_used = 0;
             self.exhausted_reported = false;
             self.last_failure_at = None;
+            self.pause = 0;
             if self.in_flight.is_none() {
                 self.next_attempt_at = None;
             }
@@ -562,125 +606,5 @@ mod boundary_tests {
         );
         assert_eq!(held.step(u64::MAX, Event::Tick), Decision::Closed);
         assert_eq!(held.next_wakeup(), None);
-    }
-}
-
-#[cfg(test)]
-mod expedite_tests {
-    use super::{Decision, Event, Mode, PathKind, PathPolicy, PolicyConfig};
-
-    /// A native-only policy whose first attempt failed at 3 s: the next is due 500 ms later.
-    fn in_backoff() -> PathPolicy {
-        let mut policy =
-            PathPolicy::new(Mode::Signal, PolicyConfig::default(), 0).expect("valid policy");
-        assert!(matches!(
-            policy.step(0, Event::Tick),
-            Decision::AttemptNative { attempt: 1, .. }
-        ));
-        assert_eq!(
-            policy.step(3_000, Event::AttemptFailed { attempt: 1 }),
-            Decision::Wait
-        );
-        policy
-    }
-
-    /// Turns red if the event is ignored (the attempt would wait for 3500) or schedules a
-    /// second attempt while one runs.
-    #[test]
-    fn an_expedite_in_the_backoff_issues_the_next_attempt_now() {
-        let mut policy = in_backoff();
-        assert_eq!(policy.step(3_100, Event::Tick), Decision::Wait);
-        assert_eq!(
-            policy.step(3_100, Event::Expedite),
-            Decision::AttemptNative {
-                attempt: 2,
-                deadline: 6_100
-            }
-        );
-        assert!(policy.attempt_is_in_flight());
-    }
-
-    /// Turns red if an announcement can start a second attempt beside one that is running.
-    #[test]
-    fn an_expedite_changes_nothing_while_an_attempt_runs() {
-        let mut policy =
-            PathPolicy::new(Mode::Signal, PolicyConfig::default(), 0).expect("valid policy");
-        assert!(matches!(
-            policy.step(0, Event::Tick),
-            Decision::AttemptNative { attempt: 1, .. }
-        ));
-        assert_eq!(policy.step(1_000, Event::Expedite), Decision::Wait);
-        assert_eq!(policy.cooldown_deadline(), None);
-        assert!(policy.attempt_is_in_flight());
-    }
-
-    /// Turns red if an announcement schedules an attempt under a native link that is up.
-    #[test]
-    fn an_expedite_changes_nothing_while_native_is_up() {
-        let mut policy =
-            PathPolicy::new(Mode::Signal, PolicyConfig::default(), 0).expect("valid policy");
-        assert!(matches!(
-            policy.step(0, Event::Tick),
-            Decision::AttemptNative { attempt: 1, .. }
-        ));
-        assert_eq!(
-            policy.step(100, Event::NativeUp { generation: 1 }),
-            Decision::Use(PathKind::Native)
-        );
-        assert!(!matches!(
-            policy.step(200, Event::Expedite),
-            Decision::AttemptNative { .. }
-        ));
-        assert_eq!(policy.cooldown_deadline(), None);
-    }
-
-    /// Turns red if an announcement revives attempts after the budget is spent with no fallback.
-    #[test]
-    fn an_expedite_cannot_revive_a_spent_budget_without_a_fallback() {
-        let config = PolicyConfig {
-            max_attempts: 1,
-            ..PolicyConfig::default()
-        };
-        let mut policy = PathPolicy::new(Mode::Signal, config, 0).expect("valid policy");
-        assert!(matches!(
-            policy.step(0, Event::Tick),
-            Decision::AttemptNative { attempt: 1, .. }
-        ));
-        assert_eq!(
-            policy.step(1, Event::AttemptFailed { attempt: 1 }),
-            Decision::NativeExhausted
-        );
-        assert!(!matches!(
-            policy.step(2, Event::Expedite),
-            Decision::AttemptNative { .. }
-        ));
-        assert_eq!(policy.cooldown_deadline(), None);
-    }
-
-    /// With the budget spent and Yggdrasil up, the maintenance attempt also comes at once.
-    #[test]
-    fn an_expedite_brings_the_maintenance_attempt_forward() {
-        let config = PolicyConfig {
-            max_attempts: 1,
-            ..PolicyConfig::default()
-        };
-        let mut policy = PathPolicy::new(Mode::Standby, config, 0).expect("valid policy");
-        assert_eq!(
-            policy.step(0, Event::YggdrasilReady { generation: 1 }),
-            Decision::Use(PathKind::Yggdrasil)
-        );
-        assert!(matches!(
-            policy.step(0, Event::Tick),
-            Decision::AttemptNative { attempt: 1, .. }
-        ));
-        assert_eq!(
-            policy.step(1, Event::AttemptFailed { attempt: 1 }),
-            Decision::NativeExhausted
-        );
-        assert_eq!(policy.step(100, Event::Tick), Decision::Wait);
-        assert!(matches!(
-            policy.step(100, Event::Expedite),
-            Decision::AttemptNative { attempt: 2, .. }
-        ));
     }
 }

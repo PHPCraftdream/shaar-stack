@@ -234,8 +234,11 @@ pub struct PolicyConfig {
     pub attempt_timeout: Millis,
     /// Delay before the second attempt; doubles per attempt up to the cap.
     pub backoff_base: Millis,
-    /// Upper bound of the delay between attempts.
+    /// Upper bound of the delay between ordinary attempts, and the first maintenance pause.
     pub backoff_cap: Millis,
+    /// Upper bound of the maintenance pause, which doubles from `backoff_cap`; a smaller
+    /// value keeps the pause at `backoff_cap`.
+    pub maintenance_cap: Millis,
     /// Ordinary attempts before the finite burst budget is spent.
     pub max_attempts: u32,
     /// How long the native path must stay up before the attempt budget is refilled,
@@ -251,6 +254,7 @@ impl Default for PolicyConfig {
             attempt_timeout: 3_000,
             backoff_base: 500,
             backoff_cap: 4_000,
+            maintenance_cap: 60_000,
             max_attempts: 6,
             stable_hold: 5_000,
         }
@@ -265,6 +269,7 @@ impl PolicyConfig {
             ("attempt_timeout", self.attempt_timeout),
             ("backoff_base", self.backoff_base),
             ("backoff_cap", self.backoff_cap),
+            ("maintenance_cap", self.maintenance_cap),
             ("max_attempts", u64::from(self.max_attempts)),
             ("stable_hold", self.stable_hold),
         ];

@@ -106,6 +106,7 @@ fn owner(
         attempt_timeout: 40,
         backoff_base: 10,
         backoff_cap: 20,
+        maintenance_cap: 20,
         max_attempts: 3,
         stable_hold: 100,
     };
