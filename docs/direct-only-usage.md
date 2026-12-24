@@ -50,6 +50,6 @@ This acceptance is scoped: it runs on loopback inside CI runners. It does not es
 - `crates/shaar/src/config/server/mod.rs` and `crates/shaar/src/config/client.rs` — ktav fields, defaults, and validation.
 - `crates/shaar/src/config/raw.rs` — fallback modes, address rules and excluded IPv6 prefix.
 - `crates/shaar/src/identity/store/mod.rs` — key format, platform-specific permission checks and exclusive creation.
-- `crates/shaar-server/src/main.rs` and `crates/shaar-server/src/test_support.rs` — invocation, binding, admission, allowlist parsing and shutdown.
+- `crates/shaar-server/src/main.rs` and `crates/shaar-server/src/cli/lib.rs` — invocation, binding, admission, allowlist parsing and shutdown.
 - `crates/shaar-client/src/main.rs` — CLI, direct dialing, stream/reconnect lifecycle and shutdown.
 - `docs/verification/iroh-paths.md` — limitations of experimental acceptance evidence.

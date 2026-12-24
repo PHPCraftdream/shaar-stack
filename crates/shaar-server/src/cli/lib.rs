@@ -8,6 +8,7 @@ use std::{
 
 use shaar::identity::PeerKey;
 use shaar::{
+    AllowList,
     config::{ConfigError, Fallback, ServerOverrides, ValidationKind, load_server},
     identity::{
         Identity,
@@ -34,9 +35,6 @@ mod first_run_tests;
 #[path = "../startup_tests.rs"]
 mod startup_tests;
 
-#[path = "../test_support.rs"]
-mod test_support;
-
 #[cfg(test)]
 #[path = "../tests.rs"]
 mod tests;
@@ -53,6 +51,13 @@ async fn start_until_shutdown<T>(
         () = shutdown => None,
         result = startup => Some(result),
     }
+}
+
+/// The allowlist through the SDK's one parser, with its operator text.
+async fn load_allowlist(path: &Path) -> Result<AllowList, String> {
+    AllowList::read(path)
+        .await
+        .map_err(|error| error.to_string())
 }
 
 #[derive(Debug)]
@@ -143,7 +148,7 @@ async fn run_from_config(
     let identity = shaar::identity::load_unlocked_default(config.key_file(), "Key password: ")
         .await
         .map_err(|error| shaar::identity::key_load_message(&error))?;
-    let keys = test_support::read_allowlist(config.allowlist_path()).await?;
+    let keys = load_allowlist(config.allowlist_path()).await?;
     run_configured(config, identity, keys, None, program).await
 }
 
@@ -151,7 +156,7 @@ enum FirstRunState {
     Ready {
         config: Box<shaar::config::ServerConfig>,
         identity: Box<Identity>,
-        keys: Vec<PeerKey>,
+        keys: AllowList,
         block: Vec<String>,
     },
     MissingTarget {
@@ -197,7 +202,7 @@ async fn first_run_state(
         Err(other) => return Err(format!("configuration: {other}")),
         Ok(config) => config,
     };
-    let keys = test_support::read_allowlist(config.allowlist_path()).await?;
+    let keys = load_allowlist(config.allowlist_path()).await?;
     let mut block = first_run_summary_lines(Role::Server, report, &identity);
     block.push(
         "clients connect direct: give each client this public key and this machine's address with the bound port"
@@ -278,7 +283,7 @@ fn serving_total(config: &shaar::config::ServerConfig) -> Option<u32> {
 async fn run_configured(
     config: shaar::config::ServerConfig,
     identity: Identity,
-    keys: Vec<PeerKey>,
+    keys: AllowList,
     announce: Option<Vec<String>>,
     program: &'static str,
 ) -> Result<(), String> {
@@ -292,12 +297,12 @@ async fn run_configured(
 async fn run_configured_inner(
     config: shaar::config::ServerConfig,
     identity: Identity,
-    keys: Vec<PeerKey>,
+    keys: AllowList,
     announce: Option<&[String]>,
     program: &'static str,
 ) -> Result<(), String> {
     let allowlist =
-        Allowlist::new(&keys).map_err(|_| "allowlist exceeds 256 entries".to_owned())?;
+        Allowlist::new(keys.keys()).map_err(|_| "allowlist exceeds 256 entries".to_owned())?;
     // Composed startup: the shared role layer owns listeners, fallback and
     // relay negotiation; the configured fallback is genuinely honored here.
     // The role constructor attaches the program budget itself (same shared
