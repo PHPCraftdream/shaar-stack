@@ -209,16 +209,16 @@ Paths below are relative to `crates/`. "Messenger" means `shaar/examples/messeng
   lead to the same public IP address, and an unsealed record lists the same addresses.
   Contacts can compare them.
 
-### 3.9. A Client publishes its own addresses
+### 3.9. What a Client discloses in the DHT
 
 - **Assets:** A4.
 - **Threats:** anyone who knows a Client's public key, such as a Server operator or a reader
   of an allowlist, looks up where the Client is.
-- **Controls:** a composed Client publishes under its own key
-  (`shaar/src/startup/preflight/`). With `address_key_file` set the record is sealed.
-  A direct-only Client publishes nothing.
-- **Remaining risk:** without an address key the Client's record is readable and can list
-  local addresses. There is no setting that keeps a composed Client from publishing.
+- **Controls:** a plain Client publishes no record, composed or direct-only, so there is
+  nothing to look up (`shaar/src/startup/preflight/`).
+- **Remaining risk:** a `Peer`, or any program that also serves, publishes its record, sealed
+  only with an address key. A composed Client still queries the DHT: the nodes it asks see
+  its IP address, the key it looks up and, from its address vote, its own key's target.
 
 ### 3.10. Bounds before authentication
 

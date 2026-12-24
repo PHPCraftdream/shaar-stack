@@ -318,7 +318,7 @@ async fn known_and_cold_startup_measure_first_target_bytes_without_ready_route_b
                     assert_eq!(mainline.hosts()[0].name(), &setup.bootstrap_name);
                     assert_eq!(mainline.hosts()[0].port(), setup.bootstrap_port);
                 }
-                // Includes retained startup, initial PUT, listener, resolve and handshake.
+                // Includes retained startup, listener, resolve and handshake.
                 let started_at = Instant::now();
                 let (stop, mut client, log, listener) = tokio::select! {
                     armed = arm_client_on_peer(

@@ -685,6 +685,7 @@ fn a_failed_flight_keeps_a_newer_waiting_list_and_waits_to_retry() {
     assert_eq!(publication.begin(), Some(list(2)));
 }
 
+mod dial_only_tests;
 mod held_lookup_retry_deadline_tests;
 mod held_lookup_retry_tests;
 mod publication_gate_tests;
