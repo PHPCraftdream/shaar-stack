@@ -3,7 +3,7 @@
 // password, a newline between them.
 import { getState } from '../state.js';
 import { t } from '../strings/index.js';
-import { clear, el, loadingPanel, warningPanel } from '../dom.js';
+import { clear, el, loadingPanel, showModal, warningPanel } from '../dom.js';
 import { action, onEnter, passwordBox } from './fields.js';
 
 const PROBLEM_KEYS = {
@@ -194,7 +194,7 @@ export function createKeysBackup(host) {
     });
     host.appendChild(dialog);
     draw();
-    dialog.showModal();
+    showModal(dialog);
   }
 
   function receive(reply) {

@@ -483,16 +483,20 @@ async fn a_block_while_the_acceptance_is_under_way_does_not_switch() {
 /// Leaves a runtime that is down with accepted contact "1", known by `old`, and a saved
 /// offer of `target`: what a lost answer or a crash leaves.
 async fn left_waiting(home: &Home, old: PeerKey, target: PeerKey) {
-    let mut app = home.boot();
-    app.send(Action::PageReady);
-    add(&mut app, 1, code(old)).await;
-    within(app.handle.shutdown()).await;
     let first = contacts::ContactId::new(1);
     let offered = Offered {
         target,
         asker: state::AddressId::new(1),
     };
+    // Saved by hand: an add from the page would dial `old` at once.
     home.edit([
+        state::Command::AddContact {
+            id: first,
+            address: state::AddressId::new(1),
+            conversation: ConversationId::new(1),
+            name: DisplayName::new("Peer").expect("the name is valid"),
+            key: old,
+        },
         state::Command::SetTrust {
             contact: first,
             trust: TrustState::Accepted,

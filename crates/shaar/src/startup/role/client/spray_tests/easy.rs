@@ -33,6 +33,7 @@ fn easy_dial(
         role: Some(Role::Easy),
         ip: None,
         endpoint,
+        hint: None,
         slow: Duration::ZERO,
         opened: Arc::clone(&opened),
         started,
@@ -106,12 +107,17 @@ async fn a_second_epoch_inside_the_cooldown_opens_no_socket() {
 async fn an_easy_client_that_cannot_learn_its_endpoint_offers_nothing_and_books_nothing() {
     let (mut dial, mut started, opened) = easy_dial(None);
     let mut link = Link::new(Peer::Hard);
-    for _ in 0..2 {
+    // A second round of the same dial pings nothing; the next dial does.
+    for opens in [1, 1, 2] {
+        if opens == 2 {
+            dial.new_dial();
+        }
         assert!(
             !dial
                 .attempt(&mut link, PEER, 1, later(), EndReason::Probe)
                 .await
         );
+        assert_eq!(opened.load(Ordering::SeqCst), opens);
     }
     assert!(link.offers().is_empty());
     assert_eq!(
@@ -133,6 +139,7 @@ async fn the_offer_fits_an_attempt_only_without_a_wait_for_the_record() {
             role: Some(Role::Easy),
             ip: None,
             endpoint: Some(EASY),
+            hint: None,
             slow: Duration::from_millis(400),
             opened: Arc::new(AtomicUsize::new(0)),
             started,
@@ -158,6 +165,7 @@ fn slow_ground(
         role,
         ip: Some(PUBLIC_IP),
         endpoint,
+        hint: None,
         slow: Duration::from_millis(450),
         opened: Arc::clone(&opened),
         started,
@@ -179,13 +187,10 @@ async fn the_socket_opens_beside_the_punch_round_and_the_offer_follows_the_round
         let mut dial = SprayDial::new(ground);
         let mut link = Link::new(Peer::Hard);
         let began = Instant::now();
-        let ((_, reason), early) = dial
+        let (_, reason) = dial
             .beside(PEER, 1, later(), punched(round, None, EndReason::Probe))
             .await;
-        assert!(
-            dial.attempt_with(&mut link, PEER, 1, later(), reason, early)
-                .await
-        );
+        assert!(dial.attempt(&mut link, PEER, 1, later(), reason).await);
         let elapsed = began.elapsed();
         let expected = Duration::from_millis(sent_at);
         assert!(elapsed >= expected && elapsed < expected + Duration::from_millis(10));
@@ -194,21 +199,131 @@ async fn the_socket_opens_beside_the_punch_round_and_the_offer_follows_the_round
     }
 }
 
+/// With no votes the discovery starts anyway, and its two nodes give the role in time for the
+/// first round that got an Answer; a second round starts nothing.
 #[tokio::test(start_paused = true)]
-async fn nothing_is_opened_beside_the_round_unless_the_role_is_easy_and_time_is_left() {
+async fn an_unknown_role_is_learned_beside_the_round_and_the_offer_goes_at_its_end() {
+    let (mut ground, _started, opened) = slow_ground(None, Some(EASY));
+    ground.hint = Some(Role::Easy);
+    ground.slow = Duration::from_millis(1500);
+    let mut dial = SprayDial::new(ground);
+    let mut link = Link::new(Peer::Hard);
+    let began = Instant::now();
+    let deadline = began + Duration::from_secs(5);
+    let (_, reason) = dial
+        .beside(PEER, 1, deadline, punched(2500, None, EndReason::Probe))
+        .await;
+    assert!(dial.attempt(&mut link, PEER, 1, deadline, reason).await);
+    assert_eq!(began.elapsed(), Duration::from_millis(2500));
+    assert_eq!(link.offers()[0].role, Role::Easy);
+    let (_, reason) = dial
+        .beside(PEER, 2, later(), punched(600, None, EndReason::Probe))
+        .await;
+    assert!(!dial.attempt(&mut link, PEER, 2, later(), reason).await);
+    assert_eq!(opened.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unknown_role_holds_the_round_no_longer_than_one_lost_ping() {
+    let (mut ground, _started, opened) = slow_ground(None, Some(EASY));
+    ground.slow = Duration::from_secs(3);
+    let mut dial = SprayDial::new(ground);
+    let began = Instant::now();
+    dial.beside(PEER, 1, later(), punched(100, None, EndReason::Probe))
+        .await;
+    assert_eq!(began.elapsed(), Duration::from_millis(800));
+    settle().await;
+    assert_eq!(Arc::strong_count(&opened), 3, "the discovery goes on");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unknown_role_that_the_discovery_does_not_show_offers_nothing() {
+    let (ground, _started, opened) = slow_ground(None, Some(EASY));
+    let mut dial = SprayDial::new(ground);
+    let mut link = Link::new(Peer::Hard);
+    let (_, reason) = dial
+        .beside(PEER, 1, later(), punched(600, None, EndReason::Probe))
+        .await;
+    assert!(!dial.attempt(&mut link, PEER, 1, later(), reason).await);
+    assert!(link.offers().is_empty());
+    // The socket is kept: once the votes say easy, it carries the Offer.
+    dial.ground_mut().role = Some(Role::Easy);
+    assert!(dial.attempt(&mut link, PEER, 2, later(), reason).await);
+    assert_eq!(opened.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_votes_win_over_the_role_that_the_discovery_showed() {
+    let (mut ground, _started, _) = slow_ground(None, Some(EASY));
+    ground.hint = Some(Role::Easy);
+    let mut dial = SprayDial::new(ground);
+    let mut link = Link::new(Peer::Easy);
+    let (_, reason) = dial
+        .beside(PEER, 1, later(), punched(600, None, EndReason::Probe))
+        .await;
+    dial.ground_mut().role = Some(Role::Hard);
+    assert!(dial.attempt(&mut link, PEER, 1, later(), reason).await);
+    let offer = &link.offers()[0];
+    assert_eq!(offer.role, Role::Hard);
+    assert_eq!(offer.address, SocketAddrV4::new(PUBLIC_IP, 0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_discovery_that_outlasts_the_dial_is_left_running_for_the_next_one() {
+    let (mut ground, _started, opened) = slow_ground(Some(Role::Easy), Some(EASY));
+    ground.slow = Duration::from_secs(2);
+    let mut dial = SprayDial::new(ground);
+    let mut link = Link::new(Peer::Hard);
+    let began = Instant::now();
+    let deadline = began + Duration::from_millis(2500);
+    let (_, reason) = dial
+        .beside(PEER, 1, deadline, punched(100, None, EndReason::Probe))
+        .await;
+    assert!(!dial.attempt(&mut link, PEER, 1, deadline, reason).await);
+    assert_eq!(
+        began.elapsed(),
+        Duration::from_millis(2500) - MIN_EXCHANGE,
+        "not waited for past the last instant an Offer can go"
+    );
+    assert!(link.offers().is_empty());
+    let (_, reason) = dial
+        .beside(PEER, 2, later(), punched(600, None, EndReason::Probe))
+        .await;
+    assert!(dial.attempt(&mut link, PEER, 2, later(), reason).await);
+    assert_eq!(began.elapsed(), Duration::from_millis(2100));
+    assert_eq!(opened.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_kept_socket_serves_a_later_dial_only_while_it_outlasts_a_round() {
+    // Twenty seconds of life, five of them kept in reserve for the round.
+    for (age, opens) in [(14, 1), (16, 2)] {
+        let (ground, _started, opened) = slow_ground(Some(Role::Easy), Some(EASY));
+        let mut dial = SprayDial::new(ground);
+        dial.beside(PEER, 1, later(), punched(600, None, EndReason::NoAnswer))
+            .await;
+        // The discovery ended at 450 ms of the round's 600.
+        tokio::time::advance(Duration::from_secs(age)).await;
+        dial.new_dial();
+        dial.beside(PEER, 2, later(), punched(600, None, EndReason::NoAnswer))
+            .await;
+        assert_eq!(opened.load(Ordering::SeqCst), opens, "{age} s");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn nothing_is_opened_beside_the_round_for_a_hard_role_or_without_time() {
     let short = MIN_EXCHANGE - Duration::from_millis(1);
     for (role, left) in [
-        (None, Duration::from_secs(20)),
         (Some(Role::Hard), Duration::from_secs(20)),
+        (None, short),
         (Some(Role::Easy), short),
     ] {
         let (ground, _started, opened) = slow_ground(role, Some(EASY));
         let mut dial = SprayDial::new(ground);
         let deadline = Instant::now() + left;
-        let (_, early) = dial
-            .beside(PEER, 1, deadline, punched(600, None, EndReason::Probe))
+        dial.beside(PEER, 1, deadline, punched(600, None, EndReason::Probe))
             .await;
-        assert!(early.is_none());
         assert_eq!(opened.load(Ordering::SeqCst), 0);
     }
 }
@@ -222,63 +337,82 @@ async fn a_peer_inside_the_cooldown_or_refused_by_the_lane_costs_no_early_socket
         dial.attempt(&mut link, PEER, 1, later(), EndReason::Probe)
             .await
     );
-    let (_, early) = dial
-        .beside(PEER, 2, later(), punched(1, None, EndReason::Probe))
+    dial.beside(PEER, 2, later(), punched(1, None, EndReason::Probe))
         .await;
-    assert!(early.is_none());
     assert_eq!(opened.load(Ordering::SeqCst), 1);
 
     let other = PeerKey::of(&Identity::from_seed([9; 32]));
-    let offers = LaneOffers::new(
-        TrialBook::default(),
-        Allowlist::new(&[other]).expect("the allowlist builds"),
-        AdmissionGate::new(),
-        LaneTrials::new(),
-    );
+    let lane = |book: &TrialBook| {
+        LaneOffers::new(
+            book.clone(),
+            Allowlist::new(&[other]).expect("the allowlist builds"),
+            AdmissionGate::new(),
+            LaneTrials::new(),
+        )
+    };
+    let book = TrialBook::default();
     let (ground, _started, opened) = slow_ground(Some(Role::Easy), Some(EASY));
-    let mut dial = SprayDial::for_lane(ground, offers);
-    let (_, early) = dial
-        .beside(PEER, 1, later(), punched(1, None, EndReason::Probe))
+    let mut dial = SprayDial::for_lane(ground, lane(&book));
+    dial.beside(PEER, 1, later(), punched(1, None, EndReason::Probe))
         .await;
-    assert!(early.is_none());
     assert_eq!(opened.load(Ordering::SeqCst), 0);
 
-    // A lane that serves the key opens beside the round, as an own dialer does.
-    let offers = LaneOffers::new(
-        TrialBook::default(),
-        Allowlist::new(&[other]).expect("the allowlist builds"),
-        AdmissionGate::new(),
-        LaneTrials::new(),
-    );
-    let (ground, _started, opened) = slow_ground(Some(Role::Easy), Some(EASY));
-    let mut dial = SprayDial::for_lane(ground, offers);
-    let round = punched(1, None, EndReason::Probe);
-    let (_, early) = dial.beside(*other.as_bytes(), 1, later(), round).await;
-    assert!(early.is_some());
-    assert_eq!(opened.load(Ordering::SeqCst), 1);
+    // A lane that serves the key opens beside the round, as an own dialer does. While that
+    // discovery runs another lane of the composition opens none; after it, one may.
+    let (ground, _started, first) = slow_ground(Some(Role::Easy), Some(EASY));
+    let mut running = SprayDial::for_lane(ground, lane(&book));
+    let (ground, _started, second) = slow_ground(Some(Role::Easy), Some(EASY));
+    let mut waiting = SprayDial::for_lane(ground, lane(&book));
+    let key = *other.as_bytes();
+    running
+        .beside(key, 1, later(), punched(1, None, EndReason::NoAnswer))
+        .await;
+    waiting
+        .beside(key, 1, later(), punched(1, None, EndReason::NoAnswer))
+        .await;
+    assert_eq!(first.load(Ordering::SeqCst), 1);
+    assert_eq!(second.load(Ordering::SeqCst), 0);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    waiting
+        .beside(key, 2, later(), punched(1, None, EndReason::NoAnswer))
+        .await;
+    assert_eq!(second.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_round_that_ends_without_a_trial_or_is_cancelled_drops_the_running_open() {
-    for (session, reason) in [
-        (Some(()), EndReason::Probe),
-        (None, EndReason::NoAnswer),
-        (None, EndReason::Deadline),
-    ] {
+async fn a_round_that_made_a_session_drops_the_running_open() {
+    let (ground, _started, opened) = slow_ground(Some(Role::Easy), Some(EASY));
+    let mut dial = SprayDial::new(ground);
+    let began = Instant::now();
+    dial.beside(PEER, 1, later(), punched(100, Some(()), EndReason::Probe))
+        .await;
+    assert_eq!(
+        began.elapsed(),
+        Duration::from_millis(100),
+        "not waited for"
+    );
+    settle().await;
+    assert_eq!(opened.load(Ordering::SeqCst), 1);
+    // The case and the ground: the open holds nothing any more.
+    assert_eq!(Arc::strong_count(&opened), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_round_without_an_answer_or_a_cancelled_one_keeps_the_open_for_the_next() {
+    for reason in [EndReason::NoAnswer, EndReason::Deadline] {
         let (ground, _started, opened) = slow_ground(Some(Role::Easy), Some(EASY));
         let mut dial = SprayDial::new(ground);
         let began = Instant::now();
-        let (_, early) = dial
-            .beside(PEER, 1, later(), punched(100, session, reason))
+        dial.beside(PEER, 1, later(), punched(100, None, reason))
             .await;
-        assert!(early.is_none());
-        assert!(
-            began.elapsed() < Duration::from_millis(450),
+        assert_eq!(
+            began.elapsed(),
+            Duration::from_millis(100),
             "not waited for"
         );
+        dial.beside(PEER, 1, later(), punched(600, None, EndReason::Probe))
+            .await;
         assert_eq!(opened.load(Ordering::SeqCst), 1);
-        // The case and the ground: the open holds nothing any more.
-        assert_eq!(Arc::strong_count(&opened), 2);
     }
     let (ground, _started, opened) = slow_ground(Some(Role::Easy), Some(EASY));
     let mut dial = SprayDial::new(ground);
@@ -288,7 +422,23 @@ async fn a_round_that_ends_without_a_trial_or_is_cancelled_drops_the_running_ope
     )
     .await;
     assert!(cut.is_err());
+    settle().await;
+    assert_eq!(Arc::strong_count(&opened), 3, "still running");
+    // The dial that goes takes its task with it.
+    drop(dial);
+    settle().await;
     assert_eq!(opened.load(Ordering::SeqCst), 1);
+    assert_eq!(Arc::strong_count(&opened), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_discarded_discovery_is_aborted() {
+    let (ground, _started, opened) = slow_ground(Some(Role::Easy), Some(EASY));
+    let mut dial = SprayDial::new(ground);
+    dial.beside(PEER, 1, later(), punched(100, None, EndReason::NoAnswer))
+        .await;
+    dial.discard_early();
+    settle().await;
     assert_eq!(Arc::strong_count(&opened), 2);
 }
 
@@ -297,14 +447,10 @@ async fn an_early_open_that_learned_no_endpoint_is_not_repeated_after_the_round(
     let (ground, _started, opened) = slow_ground(Some(Role::Easy), None);
     let mut dial = SprayDial::new(ground);
     let mut link = Link::new(Peer::Hard);
-    let ((_, reason), early) = dial
+    let (_, reason) = dial
         .beside(PEER, 1, later(), punched(600, None, EndReason::Probe))
         .await;
-    assert!(
-        !dial
-            .attempt_with(&mut link, PEER, 1, later(), reason, early)
-            .await
-    );
+    assert!(!dial.attempt(&mut link, PEER, 1, later(), reason).await);
     assert!(link.offers().is_empty());
     assert_eq!(opened.load(Ordering::SeqCst), 1);
 }

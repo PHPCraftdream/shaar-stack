@@ -199,7 +199,8 @@ impl<E: Env> Owner<E> {
         }
     }
 
-    /// A new contact is pending: nothing is admitted or dialed.
+    /// Typing a contact's code is the user's consent: it is accepted with the add. It stays
+    /// pending when the host has no room for one more key.
     fn added(
         &mut self,
         address: &bridge::AddressId,
@@ -227,9 +228,18 @@ impl<E: Env> Owner<E> {
         self.model
             .apply(command)
             .map_err(|error| ErrorCode::from(&error))?;
+        let contact = ContactId::new(self.contacts.next_contact);
         self.contacts.next_contact = self.contacts.next_contact.saturating_add(1);
         self.contacts.next_conversation = self.contacts.next_conversation.saturating_add(1);
-        self.commit();
+        if self.admitted(address).len() < self.contacts.key_capacity {
+            let trust = TrustState::Accepted;
+            self.model
+                .apply(Command::SetTrust { contact, trust })
+                .map_err(|error| ErrorCode::from(&error))?;
+            self.admit_once_saved(contact);
+        } else {
+            self.commit();
+        }
         Ok(address)
     }
 
@@ -275,19 +285,24 @@ impl<E: Env> Owner<E> {
             // Nothing to wait for: an accept that still waits admits by itself.
             self.admit_contact(contact);
         } else {
-            let revision = self.commit();
-            self.contacts.unsaved.insert(contact, revision);
-            self.after_durable(revision, move |owner: &mut Self, saved| {
-                // A block, a removal or a later accept may have taken its place.
-                if saved && owner.contacts.unsaved.get(&contact) == Some(&revision) {
-                    owner.contacts.unsaved.remove(&contact);
-                    owner.admit_contact(contact);
-                }
-            });
-            // A move that waited for the contact to be accepted is made now.
-            self.rotations_changed();
+            self.admit_once_saved(contact);
         }
         Ok(address)
+    }
+
+    /// Saves the accept of `contact` and admits it once it is saved.
+    fn admit_once_saved(&mut self, contact: ContactId) {
+        let revision = self.commit();
+        self.contacts.unsaved.insert(contact, revision);
+        self.after_durable(revision, move |owner: &mut Self, saved| {
+            // A block, a removal or a later accept may have taken its place.
+            if saved && owner.contacts.unsaved.get(&contact) == Some(&revision) {
+                owner.contacts.unsaved.remove(&contact);
+                owner.admit_contact(contact);
+            }
+        });
+        // A move that waited for the contact to be accepted is made now.
+        self.rotations_changed();
     }
 
     /// Admits a contact whose accept is saved, and has it dialed. It is taken where it is

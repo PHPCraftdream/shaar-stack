@@ -18,12 +18,14 @@ use super::DeskHandle;
 use super::book::{PAIRS, TrialBook};
 use crate::identity::{Identity, PeerKey};
 use crate::network::signaling::punch::{EndReason, PunchLink, PunchMessage, SendError};
-use crate::network::signaling::spray::{self, Agreement, Kind, MIN_INTERVAL, Role, SprayMessage};
+use crate::network::signaling::spray::{
+    self, Agreement, Found, Kind, MIN_INTERVAL, Role, SprayMessage,
+};
 use crate::network::{
     AdmissionGate, AdmissionSlots, Allowlist, Handover, HitDirection, HitSink, KeyAccess, Limits,
 };
 use crate::startup::role::client::route_link::{LaneOffers, LaneTrials};
-use crate::startup::role::client::spray::{Ground, SprayDial};
+use crate::startup::role::client::spray::{Ground, Opening, SprayDial};
 
 mod glare;
 
@@ -82,8 +84,12 @@ impl Ground for Scripted {
         self.start()
     }
 
-    async fn open(&mut self) -> Option<((), SocketAddrV4)> {
-        Some(((), ENDPOINT))
+    fn open(&mut self) -> Opening<()> {
+        let found = Found {
+            endpoint: ENDPOINT,
+            role: None,
+        };
+        Box::pin(async move { Some(((), found)) })
     }
 
     fn run_easy(&self, _: Agreement, _: ()) -> Run {

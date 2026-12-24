@@ -8,7 +8,7 @@
 
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
-use std::pin::{Pin, pin};
+use std::pin::Pin;
 use std::time::Duration;
 
 use iroh_base::PublicKey;
@@ -21,12 +21,22 @@ use crate::startup::facade::WorkLane;
 
 use crate::network::signaling::punch::{EndReason, PunchLink};
 use crate::network::signaling::spray::{
-    self, Admit, Agreement, Cooldown, DEFAULT_PROBES, DEFAULT_SOCKETS, MIN_EXCHANGE, OverPunch,
-    Rng, Role, Side, UdpOpener,
+    self, Admit, Agreement, Cooldown, DEFAULT_PROBES, DEFAULT_SOCKETS, Found, MIN_EXCHANGE,
+    OverPunch, Rng, Role, Side, UdpOpener,
 };
 use crate::network::{Handover, HitDenial, HitDirection, HitSink, Session};
 use crate::startup::resources::SharedResources;
 use crate::startup::role::client::route_link::LaneOffers;
+
+mod early;
+
+/// How long a round that ended with a probe waits for a discovery whose role is unknown.
+const UNKNOWN_ROLE_WAIT: std::time::Duration = std::time::Duration::from_millis(700);
+use early::Early;
+
+/// The opening of a spray socket, as a future that runs on its own.
+pub(in crate::startup::role) type Opening<P> =
+    Pin<Box<dyn Future<Output = Option<(P, Found)>> + Send + 'static>>;
 
 /// What the dial needs from the world, so the cases can stand in for it.
 pub(in crate::startup::role) trait Ground: Send + 'static {
@@ -42,8 +52,9 @@ pub(in crate::startup::role) trait Ground: Send + 'static {
     /// A spray socket, for the easy side (leaf BDAY-1b-4b, slice 4b-2).
     type Port: Send + 'static;
 
-    /// A fresh spray socket and the external endpoint it has; `None` when that cannot be learned.
-    fn open(&mut self) -> impl Future<Output = Option<(Self::Port, SocketAddrV4)>> + Send;
+    /// A fresh spray socket and what its discovery learned; `None` when no endpoint can be
+    /// learned.
+    fn open(&mut self) -> Opening<Self::Port>;
 
     /// The easy side of an agreement, to its end, on the socket `open` gave.
     fn run_easy(
@@ -69,8 +80,11 @@ impl Ground for Real {
         self.resources.nat_role()
     }
 
-    async fn open(&mut self) -> Option<(UdpSocket, SocketAddrV4)> {
-        spray::open_socket(&self.nodes).await
+    fn open(&mut self) -> Opening<UdpSocket> {
+        let nodes = self.nodes.clone();
+        // The votes say the role where there are some; only without them do the pings have to.
+        let classify = self.resources.nat_role().is_none();
+        Box::pin(async move { spray::open_classified(&nodes, classify).await })
     }
 
     fn run_easy(
@@ -144,10 +158,6 @@ pub(in crate::startup::role) const MAX_SILENT: u8 = 4;
 /// lane has ended, or the Server paused or stopped admitting the key during the exchange.
 const NOT_STARTED: &str = "shaar: spray offer outcome=not-started";
 
-/// The spray socket opened beside a punch round: `None` when no open finished there,
-/// `Some(None)` when its endpoint could not be learned.
-pub(in crate::startup::role) type Early<P> = Option<Option<(P, SocketAddrV4)>>;
-
 /// What holds an Offer back.
 enum Bounds {
     /// The Client's one dialer: the cooldown per peer, and the Offers in a row that nobody
@@ -173,6 +183,8 @@ pub(in crate::startup::role) struct SprayDial<G: Ground> {
     /// Where the Client's own trial says that the peer denied it; a lane's is with its bounds.
     denial: HitDenial,
     noted: Option<&'static str>,
+    /// The discovery ahead of an Offer and the socket it gave.
+    early: Early<G::Port>,
 }
 
 /// The operator line of one Offer round (leaf BDAY-5a): how it ended, the time the dial had left
@@ -235,7 +247,23 @@ impl<G: Ground> SprayDial<G> {
             held: None,
             denial: HitDenial::default(),
             noted: None,
+            early: Early::new(),
         }
+    }
+
+    /// The role of this device: the host's observation, else what the kept discovery showed.
+    fn role(&self) -> Option<Role> {
+        self.ground.role().or_else(|| self.early.hint())
+    }
+
+    /// A dial begins: it gets at most one discovery, and what is kept counts as it.
+    pub(in crate::startup::role) fn new_dial(&mut self) {
+        self.early.new_dial();
+    }
+
+    /// Drops the discovery and its socket, for a link in hand, a lost one or the close.
+    pub(in crate::startup::role) fn discard_early(&mut self) {
+        self.early.discard();
     }
 
     /// The line for an Offer that was not sent for `reason`, once until an Offer goes out: a round
@@ -253,7 +281,7 @@ impl<G: Ground> SprayDial<G> {
             &format!("skipped:{reason}"),
             left,
             Duration::ZERO,
-            self.ground.role(),
+            self.role(),
         ))
     }
 
@@ -261,6 +289,12 @@ impl<G: Ground> SprayDial<G> {
     #[cfg(test)]
     pub(in crate::startup::role) fn admits(&self, peer: [u8; 32]) -> bool {
         matches!(&self.bounds, Bounds::Lane(lane) if lane.begin(peer).is_ok())
+    }
+
+    /// The world of the dial, for the cases that change it between rounds.
+    #[cfg(test)]
+    pub(in crate::startup::role) fn ground_mut(&mut self) -> &mut G {
+        &mut self.ground
     }
 
     /// The mailbox of the dial, for the cases that put a session into it.
@@ -340,45 +374,48 @@ impl<G: Ground> SprayDial<G> {
         }
     }
 
-    /// Runs the punch `round` and, when this device already knows it is the easy side, opens
-    /// the spray socket beside it, so that the Offer does not wait for the discovery after the
-    /// round. A round that made a session or ended without an Answer drops the socket, open or
-    /// opening, as does a cancellation; the discovery pings are then spent for nothing.
-    /// Nothing is booked here.
-    /// cancel-safe: NO — as `round`; the socket itself is released with this future.
+    /// Runs the punch `round` with the discovery of this side's spray socket beside it, unless
+    /// this device is known to be hard or no Offer could follow. A round that made a session
+    /// drops what was kept; after a round that got an Answer back the discovery is waited for
+    /// while an Offer can still follow it, else it goes on for a later round. One discovery per
+    /// dial at most. Nothing is booked here.
+    /// cancel-safe: NO — as `round`; the discovery stays in the dial.
     pub(in crate::startup::role) async fn beside<T>(
         &mut self,
         peer: [u8; 32],
         epoch: u32,
         deadline: Instant,
         round: impl Future<Output = (Option<T>, EndReason)>,
-    ) -> ((Option<T>, EndReason), Early<G::Port>) {
-        // Held until this returns, while the discovery runs.
-        let Some(_right) = self.early_right(peer, epoch, deadline) else {
-            return (round.await, None);
-        };
-        let mut round = pin!(round);
-        let mut open = pin!(self.ground.open());
-        let mut early = None;
-        let ended = loop {
-            tokio::select! {
-                biased;
-                opened = &mut open, if early.is_none() => early = Some(opened),
-                ended = &mut round => break ended,
-            }
-        };
-        if ended.0.is_some() || ended.1 != EndReason::Probe {
-            return (ended, None);
+    ) -> (Option<T>, EndReason) {
+        self.early.settle();
+        if !self.early.holds()
+            && !self.early.spent()
+            && let Some(right) = self.early_right(peer, epoch, deadline)
+        {
+            let opening = self.ground.open();
+            self.early.start(opening, right);
+            self.early.spend();
         }
-        // An open still running is waited for only while an Offer can still follow it.
-        if early.is_none() && deadline.saturating_duration_since(Instant::now()) >= MIN_EXCHANGE {
-            early = Some(open.await);
+        let ended = round.await;
+        if ended.0.is_some() {
+            self.early.discard();
+        } else if ended.1 == EndReason::Probe
+            && self.ground.role() != Some(Role::Hard)
+            && let Some(until) = deadline.checked_sub(MIN_EXCHANGE)
+            && until > Instant::now()
+        {
+            // An unknown role holds the round only as long as one lost ping costs.
+            let until = match self.ground.role() {
+                Some(_) => until,
+                None => until.min(Instant::now() + UNKNOWN_ROLE_WAIT),
+            };
+            self.early.wait(until).await;
         }
-        (ended, early)
+        ended
     }
 
     /// `Some` when an easy side's Offer to `peer` could go out as things stand now; a lane's
-    /// holds the one early open of its composition.
+    /// holds the one early discovery of its composition.
     fn early_right(
         &self,
         peer: [u8; 32],
@@ -386,8 +423,7 @@ impl<G: Ground> SprayDial<G> {
         deadline: Instant,
     ) -> Option<Option<OwnedSemaphorePermit>> {
         let now = Instant::now();
-        if self.ground.role() != Some(Role::Easy)
-            || deadline.saturating_duration_since(now) < MIN_EXCHANGE
+        if self.role() == Some(Role::Hard) || deadline.saturating_duration_since(now) < MIN_EXCHANGE
         {
             return None;
         }
@@ -403,22 +439,9 @@ impl<G: Ground> SprayDial<G> {
         }
     }
 
-    /// [`Self::attempt_with`] with no socket opened beforehand, for the cases.
-    #[cfg(test)]
-    pub(in crate::startup::role) async fn attempt<L: PunchLink + Send>(
-        &mut self,
-        link: &mut L,
-        peer: [u8; 32],
-        epoch: u32,
-        deadline: Instant,
-        reason: EndReason,
-    ) -> bool {
-        self.attempt_with(link, peer, epoch, deadline, reason, None)
-            .await
-    }
-
-    /// Offers the trial over `link` and starts this side when it is answered. `early` is what
-    /// [`Self::beside`] opened for this round; an easy side without it opens its socket here.
+    /// Offers the trial over `link` and starts this side when it is answered. An easy side takes
+    /// the socket that [`Self::beside`] prepared, or prepares one here if this dial has had no
+    /// discovery yet; it waits for it only while an Offer can still follow.
     /// `reason` is why the honest punch round that just failed ended: the Offer goes out only
     /// after `Probe`, the round in which an Answer came back, so the control link carries both
     /// ways (leaf BDAY-1c); after any other reason nothing is sent, nothing is waited for and
@@ -435,20 +458,20 @@ impl<G: Ground> SprayDial<G> {
     /// the [`MAX_SILENT`]th silent Offer in a row keeps it for ten minutes, so a silent peer costs
     /// the dial its window four times and then once in ten minutes, not at every dial (leaf
     /// BDAY-5c). One operator line says how a round that could have offered ended.
-    pub(in crate::startup::role) async fn attempt_with<L: PunchLink + Send>(
+    pub(in crate::startup::role) async fn attempt<L: PunchLink + Send>(
         &mut self,
         link: &mut L,
         peer: [u8; 32],
         epoch: u32,
         deadline: Instant,
         reason: EndReason,
-        early: Early<G::Port>,
     ) -> bool {
         if reason != EndReason::Probe {
             return false;
         }
+        self.early.settle();
         let left = deadline.saturating_duration_since(Instant::now());
-        let Some(role) = self.ground.role() else {
+        let Some(role) = self.role() else {
             self.skip("role", left);
             return false;
         };
@@ -489,19 +512,29 @@ impl<G: Ground> SprayDial<G> {
             {
                 return false;
             }
-            let opened = match early {
-                Some(opened) => opened,
-                None => self.ground.open().await,
-            };
-            let Some((socket, endpoint)) = opened else {
-                self.skip("endpoint", left);
-                return false;
-            };
+            if !self.early.holds() && !self.early.spent() {
+                let opening = self.ground.open();
+                self.early.start(opening, None);
+                self.early.spend();
+            }
+            if let Some(until) = deadline.checked_sub(MIN_EXCHANGE) {
+                self.early.wait(until).await;
+            }
             if deadline.saturating_duration_since(Instant::now()) < MIN_EXCHANGE {
                 self.skip("time", left);
                 return false;
             }
-            port = Some((socket, endpoint));
+            let Some(opened) = self.early.take() else {
+                // A discovery still running goes on for a later round.
+                let reason = if self.early.running() {
+                    "time"
+                } else {
+                    "endpoint"
+                };
+                self.skip(reason, left);
+                return false;
+            };
+            port = Some(opened);
         }
         if let Bounds::Own { cooldown, .. } = &mut self.bounds
             && cooldown.admit(peer, epoch, Instant::now()) != Admit::Fresh

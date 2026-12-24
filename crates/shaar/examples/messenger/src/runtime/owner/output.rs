@@ -162,15 +162,13 @@ impl Output {
         }
     }
 
-    /// The path of the stream that the session of a contact of `address` runs on; `None`
-    /// without a session, or when its open named no path.
+    /// How the live session of a contact of `address` runs; `None` without a session.
     pub(super) fn set_path(
         &mut self,
         address: AddressId,
         contact: ContactId,
-        path: Option<StreamPath>,
+        path: Option<ContactPath>,
     ) {
-        let path = path.and_then(shown_path);
         let before = match path {
             Some(path) => self.paths.insert(contact, path),
             None => self.paths.remove(&contact),
@@ -337,12 +335,13 @@ impl Output {
     }
 }
 
-/// The mark of a path; nothing for one that this version does not know.
-fn shown_path(path: StreamPath) -> Option<ContactPath> {
+/// The mark of a live session: the path its open named, `Open` when it named none that
+/// this version knows, as for an admitted stream.
+pub(super) fn session_mark(path: Option<StreamPath>) -> ContactPath {
     match path {
-        StreamPath::Native => Some(ContactPath::Direct),
-        StreamPath::YggdrasilStandby | StreamPath::GenericBackup => Some(ContactPath::Standby),
-        _ => None,
+        Some(StreamPath::Native) => ContactPath::Direct,
+        Some(StreamPath::YggdrasilStandby | StreamPath::GenericBackup) => ContactPath::Standby,
+        _ => ContactPath::Open,
     }
 }
 
@@ -397,7 +396,7 @@ fn contacts_body(
                 id: contact.id().into(),
                 name: contact.name().clone(),
                 fingerprint: fingerprint(contact.keys().current())?,
-                state: contact_state(contact),
+                state: contact_state(model, contact),
                 unread: history.unread(contact.conversation()) as u64,
                 path: paths.get(&contact.id()).copied(),
             })
@@ -409,10 +408,14 @@ fn contacts_body(
     })
 }
 
-fn contact_state(contact: &Contact) -> ContactState {
+/// An accepted contact with a key cut from its address is retired: nothing connects.
+fn contact_state(model: &Model, contact: &Contact) -> ContactState {
+    let mut keys = contact.keys().keys().iter();
+    let cut = keys.any(|&key| model.is_cut(contact.address(), key));
     match (contact.trust(), contact.phase()) {
         (TrustState::Pending, _) => ContactState::Pending,
         (TrustState::Blocked, _) => ContactState::Blocked,
+        (TrustState::Accepted, _) if cut => ContactState::Retired,
         (TrustState::Accepted, ContactPhase::Active) => ContactState::Active,
         (TrustState::Accepted, ContactPhase::Redirecting) => ContactState::Redirecting,
     }

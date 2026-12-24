@@ -226,7 +226,7 @@ pub(super) async fn served(home: &Home) -> (App, ShareCodeText) {
     (app, code.expect("the code was waited for"))
 }
 
-/// Adds the contact number `id` of address "1", pending.
+/// Adds the contact number `id` of address "1", accepted with it.
 pub(super) async fn add(app: &mut App, id: u64, code: ShareCodeText) {
     app.send(Action::ContactAdd {
         address_id: address(1),

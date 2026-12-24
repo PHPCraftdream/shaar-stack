@@ -182,6 +182,19 @@ export function announce(text) {
   region.textContent = text;
 }
 
+const modalWatchers = new Set();
+
+/* `watch` runs when a modal dialog covers the page; the returned call ends the watch. */
+export function onModal(watch) {
+  modalWatchers.add(watch);
+  return () => modalWatchers.delete(watch);
+}
+
+export function showModal(dialog) {
+  dialog.showModal();
+  for (const watch of Array.from(modalWatchers)) watch();
+}
+
 export function askDialog(options) {
   return new Promise((resolve) => {
     const dialog = document.getElementById('dialog');
@@ -257,7 +270,7 @@ export function askDialog(options) {
         }
       });
     }
-    dialog.showModal();
+    showModal(dialog);
     if (input) input.focus();
     else if (options.danger) cancelButton.focus();
     else confirmButton.focus();

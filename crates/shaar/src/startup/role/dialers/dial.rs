@@ -117,29 +117,10 @@ impl<P: NativePort> NativeDialer<P> {
         }
         Ok(connected?.map(|session| (observation, session)))
     }
-}
 
-impl<P: NativePort> Dialer for NativeDialer<P> {
-    type Link = Session;
-
-    /// One attempt: direct candidates first — public/reflexive-scope
-    /// candidates ahead of private/local-scope ones, every private/local
-    /// connect bounded by a fixed slice and a timed-out candidate dropped
-    /// from the list (R1) — then relay negotiation only when a relay is
-    /// configured, all direct candidates failed and time remains. A relay-less
-    /// composition with a punch channel punches between the candidate phase
-    /// and the end of the attempt; a pinned relay punches over the carrier link
-    /// (L4b) between the link and the negotiation. A failed cold Mainline lookup does
-    /// NOT end the attempt: the pinned relay is addressed by key alone, so
-    /// the dial still reaches relay negotiation. Native priority is
-    /// unchanged (direct candidates first, relay negotiation second).
-    /// `AccessDenied`/`PeerMismatch` end the attempt immediately — a denied
-    /// key is not retried through other infrastructure. The total attempt
-    /// budget, the retry schedule and the typed `Exhausted` exit are
-    /// unchanged by the slice and drop rules.
-    /// cancel-safe: NO — handshakes may complete after cancellation; the
-    /// abandoned link closes on drop and the candidate list stays consistent.
-    async fn dial(&mut self, deadline: Instant) -> Result<Self::Link, DialError> {
+    /// The attempt of [`Dialer::dial`].
+    /// cancel-safe: NO — as that.
+    async fn search(&mut self, deadline: Instant) -> Result<Session, DialError> {
         if Instant::now() >= deadline || self.denied() {
             return Err(DialError);
         }
@@ -283,14 +264,14 @@ impl<P: NativePort> Dialer for NativeDialer<P> {
                 refusals.as_ref(),
                 &self.denial,
             );
-            // An easy side opens its trial socket while the round runs.
-            let ((punched, reason), early) = match self.spray.as_mut() {
+            // The trial socket is discovered while the round runs.
+            let (punched, reason) = match self.spray.as_mut() {
                 Some(spray) => {
                     spray
                         .beside(*peer.as_bytes(), epoch, deadline, exchange)
                         .await
                 }
-                None => (exchange.await, None),
+                None => exchange.await,
             };
             if let Some(session) = punched {
                 #[cfg(test)]
@@ -314,7 +295,7 @@ impl<P: NativePort> Dialer for NativeDialer<P> {
             // deadline of the dial; the trial is its own task.
             if let Some(spray) = self.spray.as_mut() {
                 offered = spray
-                    .attempt_with(link, *peer.as_bytes(), epoch, deadline, reason, early)
+                    .attempt(link, *peer.as_bytes(), epoch, deadline, reason)
                     .await;
             }
         }
@@ -378,6 +359,39 @@ impl<P: NativePort> Dialer for NativeDialer<P> {
         ));
         Ok(session)
     }
+}
+
+impl<P: NativePort> Dialer for NativeDialer<P> {
+    type Link = Session;
+
+    /// One attempt: direct candidates first — public/reflexive-scope
+    /// candidates ahead of private/local-scope ones, every private/local
+    /// connect bounded by a fixed slice and a timed-out candidate dropped
+    /// from the list (R1) — then relay negotiation only when a relay is
+    /// configured, all direct candidates failed and time remains. A relay-less
+    /// composition with a punch channel punches between the candidate phase
+    /// and the end of the attempt; a pinned relay punches over the carrier link
+    /// (L4b) between the link and the negotiation. A failed cold Mainline lookup does
+    /// NOT end the attempt: the pinned relay is addressed by key alone, so
+    /// the dial still reaches relay negotiation. Native priority is
+    /// unchanged (direct candidates first, relay negotiation second).
+    /// `AccessDenied`/`PeerMismatch` end the attempt immediately — a denied
+    /// key is not retried through other infrastructure. The total attempt
+    /// budget, the retry schedule and the typed `Exhausted` exit are
+    /// unchanged by the slice and drop rules.
+    /// cancel-safe: NO — handshakes may complete after cancellation; the
+    /// abandoned link closes on drop and the candidate list stays consistent.
+    async fn dial(&mut self, deadline: Instant) -> Result<Self::Link, DialError> {
+        if let Some(spray) = &mut self.spray {
+            spray.new_dial();
+        }
+        let session = self.search(deadline).await?;
+        // With a link in hand the trial socket is not needed.
+        if let Some(spray) = &mut self.spray {
+            spray.discard_early();
+        }
+        Ok(session)
+    }
 
     fn denied(&self) -> bool {
         self.denial.settled(self.spray.as_ref(), self.lane.as_ref())
@@ -413,6 +427,7 @@ impl<P: NativePort> Dialer for NativeDialer<P> {
         link.native_lost().await;
         if let Some(spray) = &mut self.spray {
             spray.forget_denials();
+            spray.discard_early();
         }
         if link.is_denied() {
             self.denial.note(NetworkError::AccessDenied);
@@ -460,6 +475,9 @@ impl<P: NativePort> Dialer for NativeDialer<P> {
         self.pending_resolve = None;
         // The kept socket goes with the dialer, not at some later dial (leaf RESUME-2).
         self.resume = None;
+        if let Some(spray) = &mut self.spray {
+            spray.discard_early();
+        }
         if self.lease.take().is_some()
             && let Some((relay_addr, ops)) = self.relay.as_ref()
         {

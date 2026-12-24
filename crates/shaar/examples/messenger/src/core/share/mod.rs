@@ -59,9 +59,18 @@ pub fn to_picture(key: PeerKey) -> Result<Vec<u8>, PictureError> {
 /// Reads the one address a PNG picture shows. Blocking: it may take a noticeable part of a
 /// second for the largest picture, so an interface calls it off its own thread.
 pub fn from_picture(file: &[u8]) -> Result<PeerKey, PictureError> {
+    one_address(picture::read(file)?)
+}
+
+/// Reads the one address that 8-bit gray pixels show, such as a camera frame. Blocking.
+pub fn from_gray(width: usize, height: usize, gray: &[u8]) -> Result<PeerKey, PictureError> {
+    one_address(picture::read_gray(width, height, gray)?)
+}
+
+fn one_address(payloads: Vec<Vec<u8>>) -> Result<PeerKey, PictureError> {
     let mut found: Option<PeerKey> = None;
     let mut refused = None;
-    for payload in picture::read(file)? {
+    for payload in payloads {
         let code = std::str::from_utf8(&payload).map_err(|_| ShareCodeError::MissingPrefix);
         match code.and_then(PeerKey::from_share_code) {
             Ok(key) if found.is_some_and(|known| known != key) => {

@@ -12,14 +12,13 @@ use tokio::time::{Instant, sleep, sleep_until};
 use super::super::scripted::{Call, Dial, ScriptNet};
 use super::super::{identity, key, start, within};
 use super::{
-    App, Side, accept, add, address, block, boot, friends, named, open, pushed, send, shown,
-    started, view,
+    App, Side, add, address, block, boot, friends, named, open, pushed, send, shown, started, view,
 };
 use crate::bridge::{
     Action, ContactId, EventBody, FollowResult, MessageDirection, MessageState, MessageText,
     ShareCodeText,
 };
-use crate::core::contacts::{self, Offered, TrustState};
+use crate::core::contacts::{self, ConversationId, Offered, TrustState};
 use crate::core::proto::{self, Conversation, Frame, MAX_FRAME_BYTES, RETRY_FIRST, RETRY_MAX};
 use crate::core::state::{self, Model};
 use crate::runtime::data::{Journal, Record};
@@ -36,13 +35,6 @@ fn code_of(key: PeerKey) -> ShareCodeText {
 
 fn numbered(contact: usize) -> ContactId {
     ContactId::new(&contact.to_string()).expect("the id is valid")
-}
-
-fn accept_of(contact: usize) -> Action {
-    Action::ContactAccept {
-        address_id: address(),
-        contact_id: numbered(contact),
-    }
 }
 
 fn block_of(contact: usize) -> Action {
@@ -97,9 +89,8 @@ async fn dials_at(net: &ScriptNet, host: PeerKey, at: Instant) {
 /// that is returned.
 async fn with_nobody(net: &ScriptNet, case: u8) -> (Side, Instant) {
     let mut a = started(net).await;
-    a.app.ask(add(&code_of(key(case, 1)))).await;
     let first = Instant::now();
-    a.app.ask(accept()).await;
+    a.app.ask(add(&code_of(key(case, 1)))).await;
     assert_eq!(dialed(net, a.key).len(), 1);
     (a, first)
 }
@@ -117,9 +108,6 @@ async fn four_walks_run_at_once_and_the_rest_wait_their_turn() {
     hang(6);
     for &key in &keys {
         a.app.ask(add(&code_of(key))).await;
-    }
-    for contact in 1..=6 {
-        a.app.ask(accept_of(contact)).await;
     }
     assert_eq!(dialed(&net, a.key), keys[..4]);
 
@@ -159,9 +147,6 @@ async fn a_seventeenth_contact_waits_for_a_lane() {
         let peer = start(&net, 71, index, &[a.key]).await;
         a.app.ask(add(&code_of(peer.key))).await;
         peers.push(peer);
-    }
-    for contact in 1..=17 {
-        a.app.ask(accept_of(contact)).await;
     }
     let keys: Vec<PeerKey> = peers.iter().map(|peer| peer.key).collect();
     assert_eq!(dialed(&net, a.key), keys[..16]);
@@ -216,10 +201,8 @@ async fn a_refusal_is_asked_again_only_after_the_longest_delay() {
     let net = ScriptNet::default();
     let mut a = started(&net).await;
     let mut b = started(&net).await;
-    a.app.ask(add(&b.code)).await;
-    b.app.ask(add(&a.code)).await;
     let first = Instant::now();
-    a.app.ask(accept()).await;
+    a.app.ask(add(&b.code)).await;
     for number in 1..=3 {
         a.app.ask(send(number)).await;
     }
@@ -228,8 +211,8 @@ async fn a_refusal_is_asked_again_only_after_the_longest_delay() {
     dials_at(&net, a.key, first + RETRY_FIRST).await;
     dials_at(&net, a.key, first + RETRY_FIRST + RETRY_MAX).await;
 
-    // The peer dials in once it accepts.
-    b.app.ask(accept()).await;
+    // The peer dials in once it adds us.
+    b.app.ask(add(&a.code)).await;
     assert_eq!(
         shown(&mut a.app).await,
         [1, 2, 3].map(|number| view(number, Outgoing, Delivered))
@@ -243,9 +226,8 @@ async fn what_the_user_asks_during_a_failing_walk_dials_after_the_first_delay() 
     net.script_dial(nobody, Dial::Fail(|| SdkError::Peer(PeerError::NotFound)));
     net.script_dial(nobody, Dial::Hang);
     let mut a = started(&net).await;
-    a.app.ask(add(&code_of(nobody))).await;
     let first = Instant::now();
-    a.app.ask(accept()).await;
+    a.app.ask(add(&code_of(nobody))).await;
     a.app.ask(send(1)).await;
     let after = |seconds| first + Duration::from_secs(seconds);
     dials_at(&net, a.key, after(30)).await;
@@ -282,10 +264,9 @@ async fn a_stream_reset_at_an_older_key_leads_to_the_offered_key() {
 /// its current key when given.
 async fn reset_leads_to_the_offered_key(current: Option<PeerKey>) {
     let net = ScriptNet::default();
-    let mut side = started(&net).await;
+    let side = started(&net).await;
     let mut new = start(&net, 82, 2, &[side.key]).await;
     let old = key(82, 1);
-    side.app.ask(add(&code_of(old))).await;
     let App {
         handle,
         keys,
@@ -294,7 +275,8 @@ async fn reset_leads_to_the_offered_key(current: Option<PeerKey>) {
     } = side.app;
     within(handle.shutdown()).await;
 
-    // A saved offer, asked for by an address that is gone.
+    // A saved offer, asked for by an address that is gone. The contact is saved by hand:
+    // an add from the page would dial it at once.
     let saved = journal.saved().await.model.expect("a model is saved");
     let mut model = Model::from_snapshot(saved).expect("the model is valid");
     let contact = contacts::ContactId::new(1);
@@ -309,7 +291,14 @@ async fn reset_leads_to_the_offered_key(current: Option<PeerKey>) {
             state::Command::SetCurrentKey { contact, key },
         ]
     });
-    for command in moved.chain([
+    let added = state::Command::AddContact {
+        id: contact,
+        address: state::AddressId::new(1),
+        conversation: ConversationId::new(1),
+        name: named("Peer"),
+        key: old,
+    };
+    for command in [added].into_iter().chain(moved).chain([
         state::Command::SetTrust { contact, trust },
         state::Command::SetOffered { contact, offered },
     ]) {
@@ -342,7 +331,6 @@ async fn a_peer_that_breaks_the_protocol_is_dialed_ever_more_slowly() {
     let mut a = started(&net).await;
     let mut raw = start(&net, 80, 1, &[a.key]).await;
     a.app.ask(add(&code_of(raw.key))).await;
-    a.app.ask(accept()).await;
     a.app.ask(send(1)).await;
     let mut writers = Vec::new();
     // Each session says Hello, which forgets failures, and then breaks the protocol.
@@ -365,7 +353,6 @@ async fn a_goodbye_is_not_taken_for_a_loss() {
     let mut a = started(&net).await;
     let mut raw = start(&net, 81, 1, &[a.key]).await;
     a.app.ask(add(&code_of(raw.key))).await;
-    a.app.ask(accept()).await;
     let inbound = raw.admitted().await;
     let mut writer = say_hello(identity(81, 1), a.key, inbound.stream).await;
     let bye = Frame::Bye.encode().expect("the goodbye encodes");
@@ -380,10 +367,9 @@ async fn a_pause_calls_off_the_walks_with_nothing_to_send() {
     let net = ScriptNet::default();
     let mut a = started(&net).await;
     let keys = [key(77, 1), key(77, 2)];
-    for (index, &nobody) in keys.iter().enumerate() {
+    for &nobody in &keys {
         net.script_dial(nobody, Dial::Hang);
         a.app.ask(add(&code_of(nobody))).await;
-        a.app.ask(accept_of(index + 1)).await;
     }
     a.app.ask(send_to(2, 1)).await;
     a.app
@@ -408,9 +394,6 @@ async fn a_contact_the_user_asks_for_goes_to_the_head_of_the_line() {
     hang();
     for &nobody in &keys {
         a.app.ask(add(&code_of(nobody))).await;
-    }
-    for contact in 1..=6 {
-        a.app.ask(accept_of(contact)).await;
     }
     // An address that comes up lines its contacts up in their order: the fifth is next.
     a.app
@@ -446,15 +429,10 @@ async fn a_retry_of_a_waiting_text_does_not_pass_one_the_user_asked_for() {
         a.app.ask(add(&code_of(peer.key))).await;
         peers.push(peer);
     }
-    for contact in 1..=16 {
-        a.app.ask(accept_of(contact)).await;
-    }
     let (waiting, asked) = (key(84, 101), key(84, 102));
     a.app.ask(add(&code_of(waiting))).await;
-    a.app.ask(accept_of(17)).await;
     a.app.ask(send_to(17, 1)).await;
     a.app.ask(add(&code_of(asked))).await;
-    a.app.ask(accept_of(18)).await;
 
     sleep(RETRY_FIRST).await;
     assert_eq!(dialed(&net, a.key)[16..18], [asked, waiting]);
@@ -467,9 +445,6 @@ async fn an_address_that_comes_up_dials_the_waiting_texts_and_sixteen_others() {
     let keys: Vec<PeerKey> = (1..=18).map(|index| key(79, index)).collect();
     for &nobody in &keys {
         a.app.ask(add(&code_of(nobody))).await;
-    }
-    for contact in 1..=18 {
-        a.app.ask(accept_of(contact)).await;
     }
     a.app
         .ask(Action::AddressStop {
@@ -502,7 +477,6 @@ async fn a_walk_that_halts_frees_its_lane() {
         Dial::Fail(|| SdkError::Forward(ForwardError::Capacity)),
     );
     a.app.ask(add(&code_of(nobody))).await;
-    a.app.ask(accept()).await;
     assert!(released(&net, a.key, nobody));
 
     // All sixteen lanes are there for others.
@@ -511,9 +485,6 @@ async fn a_walk_that_halts_frees_its_lane() {
         let peer = start(&net, 82, index, &[a.key]).await;
         a.app.ask(add(&code_of(peer.key))).await;
         peers.push(peer);
-    }
-    for contact in 2..=17 {
-        a.app.ask(accept_of(contact)).await;
     }
     let keys: Vec<PeerKey> = peers.iter().map(|peer| peer.key).collect();
     assert_eq!(dialed(&net, a.key)[1..], keys);
@@ -529,9 +500,6 @@ async fn a_text_takes_the_lane_of_the_session_idle_longest() {
         let peer = start(&net, 83, index, &[a.key]).await;
         a.app.ask(add(&code_of(peer.key))).await;
         peers.push(peer);
-    }
-    for contact in 1..=17 {
-        a.app.ask(accept_of(contact)).await;
     }
     let keys: Vec<PeerKey> = peers.iter().map(|peer| peer.key).collect();
     a.app.ask(send_to(17, 1)).await;
@@ -637,11 +605,9 @@ async fn ordered(net: &ScriptNet, first_is_smaller: bool) -> (Side, Side) {
 async fn dialed_into_while_walking(a_is_smaller: bool) {
     let net = ScriptNet::default();
     let (mut a, mut b) = ordered(&net, a_is_smaller).await;
+    net.script_dial(b.key, Dial::Hang);
     a.app.ask(add(&b.code)).await;
     b.app.ask(add(&a.code)).await;
-    net.script_dial(b.key, Dial::Hang);
-    a.app.ask(accept()).await;
-    b.app.ask(accept()).await;
     assert_eq!(released(&net, a.key, b.key), !a_is_smaller);
     a.app.ask(open()).await;
     let (_, events) = a.app.ask(send(1)).await;
