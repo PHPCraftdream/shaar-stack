@@ -11,12 +11,12 @@ use std::pin::Pin;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::super::super::VerifiedResolver;
 use super::super::super::engine::{AttemptClient, Selector, SystemClock};
 use super::super::super::{catalog_fingerprint, unix_now_ms};
-use super::writer::{DRAIN_BOUND, save_seam, save_wanted};
+use super::writer::{DRAIN_BOUND, Writer, save_seam, save_wanted};
 use crate::startup::preflight::resolve::persist;
 use crate::startup::preflight::secure::select::descriptor::{
     EndpointDesc, EndpointKind, OperatorId, ProviderId,
@@ -76,9 +76,9 @@ async fn bounded<F: Future>(future: F) -> F::Output {
         .expect("writer test timed out")
 }
 
-/// A persisted resolver with its writer attached AND launched, over its
+/// A persisted resolver with its writer attached, NOT launched, over its
 /// own temporary directory and an installed save record.
-async fn writer_resolver(tag: &str) -> (VerifiedResolver, PathBuf, Arc<save_seam::SaveRecord>) {
+async fn unlaunched_resolver(tag: &str) -> (VerifiedResolver, PathBuf, Arc<save_seam::SaveRecord>) {
     let dir = temp_dir(tag);
     let path = dir.join(persist::FILE_NAME);
     let endpoints = vec![endpoint(1, 1), endpoint(2, 2), endpoint(3, 3)];
@@ -91,8 +91,41 @@ async fn writer_resolver(tag: &str) -> (VerifiedResolver, PathBuf, Arc<save_seam
     let (resolver, _status) =
         VerifiedResolver::for_test_with_persistence(selector, dir.clone()).await;
     let record = save_seam::install(&path);
-    resolver.writer.as_ref().expect("attached writer").launch();
     (resolver, dir, record)
+}
+
+/// [`unlaunched_resolver`] with its writer task launched.
+async fn writer_resolver(tag: &str) -> (VerifiedResolver, PathBuf, Arc<save_seam::SaveRecord>) {
+    let parts = unlaunched_resolver(tag).await;
+    writer(&parts.0).launch();
+    parts
+}
+
+fn writer(resolver: &VerifiedResolver) -> &Writer {
+    resolver.writer.as_ref().expect("attached writer")
+}
+
+/// One role generation's stand-in: a runtime that ends when dropped.
+fn generation_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime")
+}
+
+fn saved_names(path: &Path) -> Vec<String> {
+    let entries = persist::load(
+        path,
+        catalog_fingerprint().expect("fingerprint"),
+        unix_now_ms(),
+    )
+    .expect("valid document");
+    let mut names: Vec<_> = entries
+        .iter()
+        .map(|row| row.0.as_str().to_owned())
+        .collect();
+    names.sort_unstable();
+    names
 }
 
 async fn agree(resolver: &VerifiedResolver, name: &str) {
@@ -253,6 +286,90 @@ async fn a_clean_drain_writes_nothing_and_a_dirty_drain_joins_one_write() {
         resolver.writer.as_ref().expect("writer").drain(DRAIN_BOUND);
         assert_eq!(record.counts(), (1, 1));
         assert!(path.is_file(), "the drained revision reached the disk");
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    })
+    .await;
+}
+
+/// A writer that ended with its runtime is launched again by the next entry, and saves.
+#[test]
+fn the_writer_of_a_second_runtime_saves() {
+    let first = generation_runtime();
+    let (resolver, dir, record) = first.block_on(writer_resolver("second"));
+    let path = dir.join(persist::FILE_NAME);
+    first.block_on(bounded(async {
+        agree(&resolver, "alpha.test").await;
+        save_seam::until_completed(&path, 1).await;
+    }));
+    drop(first);
+    generation_runtime().block_on(bounded(async {
+        writer(&resolver).launch();
+        agree(&resolver, "beta.test").await;
+        save_seam::until_completed(&path, 2).await;
+    }));
+    assert_eq!(record.counts(), (2, 2));
+    assert_eq!(saved_names(&path), ["alpha.test", "beta.test"]);
+    std::fs::remove_dir_all(dir).expect("cleanup");
+}
+
+/// What a dead writer could not save is saved by the next one, with no new agreement.
+#[test]
+fn a_new_writer_saves_the_revision_left_by_a_dead_one() {
+    let first = generation_runtime();
+    let (resolver, dir, record) = first.block_on(writer_resolver("left"));
+    let path = dir.join(persist::FILE_NAME);
+    std::fs::remove_dir_all(&dir).expect("removed directory");
+    std::fs::write(&dir, b"blocker").expect("a file in place of the directory");
+    first.block_on(bounded(async {
+        agree(&resolver, "alpha.test").await;
+        save_seam::until_completed(&path, 1).await;
+    }));
+    drop(first);
+    std::fs::remove_file(&dir).expect("removed blocker file");
+    generation_runtime().block_on(bounded(async {
+        writer(&resolver).launch();
+        save_seam::until_completed(&path, 2).await;
+    }));
+    assert_eq!(record.counts(), (2, 2));
+    assert_eq!(saved_names(&path), ["alpha.test"]);
+    std::fs::remove_dir_all(dir).expect("cleanup");
+}
+
+/// A drain without a writer task, never launched or ended with its runtime, returns at once.
+#[test]
+fn a_drain_without_a_writer_returns_at_once() {
+    const LONG: Duration = Duration::from_secs(60);
+    let runtime = generation_runtime();
+    let (resolver, dir, record) = runtime.block_on(unlaunched_resolver("absent"));
+    let started = Instant::now();
+    writer(&resolver).drain(LONG);
+    runtime.block_on(async { writer(&resolver).launch() });
+    drop(runtime);
+    writer(&resolver).drain(LONG);
+    writer(&resolver).drain(LONG);
+    assert!(started.elapsed() < LONG, "a drain waited for no writer");
+    assert_eq!(record.counts(), (0, 0));
+    std::fs::remove_dir_all(dir).expect("cleanup");
+}
+
+/// A drain that timed out unregisters itself, and the next one still joins the save.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_timed_out_drain_leaves_later_drains_working() {
+    bounded(async {
+        let (resolver, dir, record) = writer_resolver("timeout").await;
+        let path = dir.join(persist::FILE_NAME);
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        record.set_hold(held);
+        agree(&resolver, "alpha.test").await;
+        save_seam::until_started(&path, 1).await;
+        writer(&resolver).drain(Duration::from_millis(20));
+        assert_eq!(record.counts(), (1, 0), "the drain gave up on a held save");
+        assert!(!writer(&resolver).drain_registered());
+        release.send(()).expect("release the held save");
+        agree(&resolver, "beta.test").await;
+        writer(&resolver).drain(DRAIN_BOUND);
+        assert_eq!(record.counts(), (2, 2));
+        assert_eq!(saved_names(&path), ["alpha.test", "beta.test"]);
         std::fs::remove_dir_all(dir).expect("cleanup");
     })
     .await;

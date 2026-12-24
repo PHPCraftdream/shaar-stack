@@ -216,6 +216,22 @@ fn interrupted_write_invokes_the_real_replacement_flow_at_its_seam() {
     fs::remove_dir_all(dir).expect("cleanup");
 }
 
+/// A replacement that fails at the rename removes its temporary file. A directory at the
+/// target refuses the rename on every platform.
+#[test]
+fn a_failed_replacement_leaves_no_temporary_file() {
+    let dir = temp_dir("leftover");
+    let path = dir.join(FILE_NAME);
+    fs::create_dir_all(&path).expect("a directory at the target");
+    assert_eq!(
+        file::save(&path, &Document::new(7, &sample())),
+        Err(Status::Io)
+    );
+    assert!(temp_siblings(&dir).is_empty());
+    assert!(path.is_dir(), "the target is untouched");
+    fs::remove_dir_all(dir).expect("cleanup");
+}
+
 #[test]
 fn failure_statuses_are_fixed_and_redacted_and_distinguishable() {
     // CacheIoStatus acceptance (leaf DNS-CACHE-B2): every persistence

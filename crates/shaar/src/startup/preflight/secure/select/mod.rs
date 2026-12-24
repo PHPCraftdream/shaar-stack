@@ -245,9 +245,9 @@ impl VerifiedResolver {
         }
     }
 
-    /// Launch the coalescing writer task exactly once (leaf DNS-CACHE-B3b):
+    /// Launch the coalescing writer task unless one runs (leaf DNS-CACHE-B3b):
     /// idempotent, and a no-op without an attached writer (no persistence
-    /// target). Called on the first async resolver entry of every runtime.
+    /// target). Called on every async resolver entry.
     pub(in crate::startup::preflight) fn launch_writer(&self) {
         if let Some(writer) = self.writer.as_ref() {
             writer.launch();

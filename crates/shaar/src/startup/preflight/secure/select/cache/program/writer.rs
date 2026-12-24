@@ -11,13 +11,16 @@
 //! ORIGINAL agreement time — `AnswerCache::export` preserves it
 //! verbatim). A failed save retains its revision for the next agreement
 //! or the final drain; there is NO retry loop, NO timer, and NO hit-only
-//! write. The last retained role's finish requests the outstanding dirty
-//! write ONCE and waits for it bounded; callers that never run the
-//! generation runtime get saves at agreement and no final drain.
+//! write. The task ends with the runtime it was launched on; the next
+//! resolver entry launches a new one, which saves what was left unsaved.
+//! The last role of a generation requests the outstanding dirty write ONCE
+//! and waits for it bounded; callers that never run the generation runtime
+//! get saves at agreement and no final drain.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::RecvTimeoutError;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use tokio::sync::Notify;
@@ -44,21 +47,44 @@ struct Inner {
     /// `None` (no embedded catalog): the target is unbound and nothing is
     /// ever written, exactly like the cold-load contract.
     fingerprint: Option<u64>,
-    /// Guards the one-time `launch` of the single writer task.
-    launched: AtomicBool,
     /// The wake signal: agreements notify AFTER the selector lock is
     /// released; the drain notifies once.
     notify: Arc<Notify>,
-    /// A save that FAILED retains its revision here (outside the selector
-    /// lock) so the next agreement wake or the drain retries it ONCE.
-    failed_dirty: AtomicBool,
-    /// The registered last-role drain waiter, released once when the
-    /// writer reaches a quiescent state.
-    state: Mutex<DrainState>,
+    /// A revision taken from the engine and not yet on disk (a failed save,
+    /// or a writer that ended first): the next save or drain covers it.
+    unsaved: AtomicBool,
+    /// Orders saves: one of an ended writer may still be on its blocking
+    /// thread when the next writer saves, and the newer export must win.
+    /// Taken on blocking threads only.
+    saving: Mutex<()>,
+    state: Mutex<WriterState>,
 }
 
-struct DrainState {
+struct WriterState {
+    /// A writer task exists.
+    running: bool,
+    /// The registered last-role drain waiter, released once when the
+    /// writer reaches a quiescent state.
     drainer: Option<std::sync::mpsc::Sender<()>>,
+}
+
+impl Inner {
+    fn state(&self) -> MutexGuard<'_, WriterState> {
+        // Also used from a destructor, so poisoning must not panic.
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Owned by the single writer task and dropped with its future, even one
+/// never polled: allows the next launch and releases a waiting drain.
+struct WriterRun(Arc<Inner>);
+
+impl Drop for WriterRun {
+    fn drop(&mut self) {
+        let mut state = self.0.state();
+        state.running = false;
+        state.drainer = None;
+    }
 }
 
 impl Writer {
@@ -71,10 +97,13 @@ impl Writer {
                 selector,
                 path: persisted.path.clone(),
                 fingerprint: persisted.fingerprint,
-                launched: AtomicBool::new(false),
                 notify: Arc::new(Notify::new()),
-                failed_dirty: AtomicBool::new(false),
-                state: Mutex::new(DrainState { drainer: None }),
+                unsaved: AtomicBool::new(false),
+                saving: Mutex::new(()),
+                state: Mutex::new(WriterState {
+                    running: false,
+                    drainer: None,
+                }),
             }),
         };
         if writer.inner.fingerprint.is_some() {
@@ -86,35 +115,48 @@ impl Writer {
         writer
     }
 
-    /// Spawn the single writer task exactly once; called from an async
-    /// context (the production cold entry and opting-in tests).
+    /// Spawn the writer task unless one exists; called from an async context
+    /// (the production resolver entry and opting-in tests).
     pub(in crate::startup::preflight) fn launch(&self) {
-        if self.inner.launched.swap(true, Ordering::AcqRel) {
+        // The lock ends here: a refused spawn drops the task at once, and
+        // that drop takes the lock again.
+        if std::mem::replace(&mut self.inner.state().running, true) {
             return;
         }
-        tokio::spawn(run(Arc::clone(&self.inner)));
+        tokio::spawn(run(WriterRun(Arc::clone(&self.inner))));
     }
 
     /// The last-role drain: register the waiter, request the outstanding
-    /// dirty write ONCE, and wait bounded — never an unbounded join.
+    /// dirty write ONCE, and wait bounded — never an unbounded join. Returns
+    /// at once without a writer task. The caller's thread is blocked, so it
+    /// must not be one the writer's runtime needs to make progress.
     pub(in crate::startup::preflight) fn drain(&self, bound: Duration) {
         let (sender, receiver) = std::sync::mpsc::channel();
         {
-            let mut state = self.inner.state.lock().expect("writer drain state lock");
-            if state.drainer.is_some() {
-                // Requested once: a concurrent second drain returns.
+            let mut state = self.inner.state();
+            // Requested once: a concurrent second drain returns.
+            if !state.running || state.drainer.is_some() {
                 return;
             }
             state.drainer = Some(sender);
         }
         // An idle writer must also complete the (empty) drain.
         self.inner.notify.notify_one();
-        let _ = receiver.recv_timeout(bound);
+        if receiver.recv_timeout(bound) == Err(RecvTimeoutError::Timeout) {
+            self.inner.state().drainer = None;
+        }
+    }
+
+    /// Test-only: whether a drain waiter is still registered.
+    #[cfg(test)]
+    pub(super) fn drain_registered(&self) -> bool {
+        self.inner.state().drainer.is_some()
     }
 }
 
 /// The crate-level last-role entry, called from the generation runtime's
-/// `RoleLease` drop: a no-op without a published persisted resolver.
+/// `RoleLease` drop: a no-op without a published persisted resolver. The
+/// writer runs on runtime workers, never on the calling host thread.
 pub(crate) fn drain_last_role_finish() {
     let Some(resolver) = published_resolver() else {
         return;
@@ -125,48 +167,48 @@ pub(crate) fn drain_last_role_finish() {
     writer.drain(DRAIN_BOUND);
 }
 
-async fn run(inner: Arc<Inner>) {
+async fn run(writer: WriterRun) {
+    let inner = &writer.0;
+    // A revision left by an ended writer is due at once.
+    let mut first = true;
     loop {
         let notified = inner.notify.notified();
         tokio::pin!(notified);
         // Lost-wake discipline: register BEFORE reading the dirty state.
         notified.as_mut().enable();
+        // Read BEFORE the dirty state: a drain registered later is answered
+        // by the next turn, whose wake is already pending.
+        let drain = inner.state().drainer.is_some();
         let fresh = inner.selector.take_persist_dirty();
-        let retained = inner.failed_dirty.load(Ordering::Relaxed);
-        if save_wanted(fresh, retained, drain_requested(&inner)) && save_complete(&inner).await {
+        let retained = inner.unsaved.load(Ordering::Acquire);
+        if save_wanted(fresh, retained, drain || first) && save_complete(inner).await {
             // A revision that became dirty WHILE this save ran
             // triggers exactly ONE follow-up save of the complete
             // newer export; more agreements merely re-dirty.
             while inner.selector.take_persist_dirty() {
-                if !save_complete(&inner).await {
+                if !save_complete(inner).await {
                     break;
                 }
             }
         }
-        release_drain(&inner);
+        first = false;
+        if drain {
+            release_drain(inner);
+        }
         notified.await;
     }
 }
 
 /// Whether this wake saves: a fresh dirty revision always; a revision retained from a failed save
-/// only when the drain asks for it. The wake that woke the loop after the failed save was already
-/// delivered before it (a permit stored ahead of the loop, or one that arrived during the save), so
-/// it must never retry the retained revision.
-pub(super) const fn save_wanted(fresh: bool, retained: bool, drain: bool) -> bool {
-    fresh || (retained && drain)
-}
-
-fn drain_requested(inner: &Inner) -> bool {
-    inner
-        .state
-        .lock()
-        .expect("writer drain state lock")
-        .drainer
-        .is_some()
+/// only when the drain asks for it (or a new writer starts). The wake that woke the loop after the
+/// failed save was already delivered before it (a permit stored ahead of the loop, or one that
+/// arrived during the save), so it must never retry the retained revision.
+pub(super) const fn save_wanted(fresh: bool, retained: bool, due: bool) -> bool {
+    fresh || (retained && due)
 }
 
 /// ONE physical save of a complete export; `true` only on a classified
-/// success. A failure retains the revision in `failed_dirty` for the next
+/// success. A failure retains the revision in `unsaved` for the next
 /// wake (agreement or drain) — the caller never loops on a failure.
 async fn save_complete(inner: &Arc<Inner>) -> bool {
     let Some(fingerprint) = inner.fingerprint else {
@@ -174,6 +216,19 @@ async fn save_complete(inner: &Arc<Inner>) -> bool {
         // counts as handled (the cold-load contract).
         return true;
     };
+    // Set before the await: the task may end while the save is queued.
+    inner.unsaved.store(true, Ordering::Release);
+    let inner = Arc::clone(inner);
+    // The write runs on tokio's blocking pool, and no lock is held across
+    // this await.
+    tokio::task::spawn_blocking(move || export_and_save(&inner, fingerprint))
+        .await
+        .unwrap_or(false)
+}
+
+/// The blocking half of [`save_complete`].
+fn export_and_save(inner: &Inner, fingerprint: u64) -> bool {
+    let _ordered = inner.saving.lock().unwrap_or_else(PoisonError::into_inner);
     // One explicit wall+engine pair, sampled together; the export holds
     // the selector mutex only for the bounded copy and preserves each
     // entry's ORIGINAL agreement time.
@@ -182,30 +237,15 @@ async fn save_complete(inner: &Arc<Inner>) -> bool {
         let engine_now = inner.selector.engine_now_ms();
         inner.selector.export_persisted(unix_now, engine_now)
     };
-    let path = inner.path.clone();
-    // The single writer task never overlaps its own saves; the write runs
-    // on tokio's blocking pool, and no lock is held across this await.
-    match tokio::task::spawn_blocking(move || perform_save(&path, fingerprint, &entries)).await {
-        Ok(Ok(())) => {
-            inner.failed_dirty.store(false, Ordering::Relaxed);
-            true
-        }
-        _ => {
-            // Best-effort: a classified failure is dropped, the revision
-            // stays pending for the next agreement or the final drain.
-            inner.failed_dirty.store(true, Ordering::Relaxed);
-            false
-        }
-    }
+    // Best-effort: a classified failure is dropped, the revision stays
+    // pending.
+    let saved = perform_save(&inner.path, fingerprint, &entries).is_ok();
+    inner.unsaved.store(!saved, Ordering::Release);
+    saved
 }
 
 fn release_drain(inner: &Inner) {
-    let sender = inner
-        .state
-        .lock()
-        .expect("writer drain state lock")
-        .drainer
-        .take();
+    let sender = inner.state().drainer.take();
     if let Some(sender) = sender {
         let _ = sender.send(());
     }

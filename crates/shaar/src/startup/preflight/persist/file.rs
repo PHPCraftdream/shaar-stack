@@ -191,7 +191,8 @@ fn commit(
         Err(_) => return Err(Status::Io),
     };
     if file.write_all(text.as_bytes()).is_err() || file.sync_all().is_err() {
-        return Err(Status::Io);
+        drop(file);
+        return Err(discard(&temp));
     }
     // Close BEFORE the rename: an open handle must never outlive the
     // replacement it participates in.
@@ -204,7 +205,7 @@ fn commit(
     // The rename is atomic within one filesystem volume; no unlink-first
     // step exists (see the module header for the Windows semantics).
     if fs::rename(&temp, path).is_err() {
-        return Err(Status::Io);
+        return Err(discard(&temp));
     }
     // Unix only: make the directory entry itself durable (best-effort;
     // Windows has no portable directory-handle equivalent for this).
@@ -213,6 +214,13 @@ fn commit(
         let _ = dir.sync_all();
     }
     Ok(())
+}
+
+/// Removes the temporary file of a failed replacement (best-effort). The
+/// crash seam of [`commit`] does not use it: a crash leaves the file.
+fn discard(temp: &Path) -> Status {
+    let _ = fs::remove_file(temp);
+    Status::Io
 }
 
 /// A UNIQUE `.tmp` sibling path per writer: pinned file name, process id,
