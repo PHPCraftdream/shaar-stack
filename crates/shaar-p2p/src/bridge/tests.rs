@@ -341,8 +341,12 @@ async fn oversize_datagrams_are_lost_and_never_end_the_signaling_endpoint() {
         .await
         .unwrap();
         assert_eq!((count, metas[0].len, bufs[0][0]), (1, 1, 2));
+        // Where a batch holds one datagram, the oversize one still waits and is lost here.
         inject(&[3]).await;
-        assert_eq!(read(b.as_mut()).await, [3]);
+        let count = poll_fn(|cx| b.poll_recv(cx, &mut bufs[..1], &mut metas[..1], &mut infos[..1]))
+            .await
+            .unwrap();
+        assert_eq!((count, metas[0].len, bufs[0][0]), (1, 1, 3));
         // A real close is still an error.
         pair.close().await;
         let closed =
