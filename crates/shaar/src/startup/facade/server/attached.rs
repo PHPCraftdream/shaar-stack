@@ -112,7 +112,7 @@ pub(super) fn unanswered(error: &SdkError) -> bool {
 pub(super) fn no_route(error: &SdkError) -> bool {
     let refused = matches!(
         error,
-        SdkError::Forward(ForwardError::AccessDenied | ForwardError::Capacity)
+        SdkError::AccessDenied | SdkError::Forward(ForwardError::Capacity)
     );
     refused || unanswered(error)
 }
@@ -121,9 +121,8 @@ pub(super) fn no_route(error: &SdkError) -> bool {
 /// but a typed refusal stays what it is.
 pub(super) fn unfound_answer(error: &SdkError, missed: PeerError) -> SdkError {
     match error {
-        SdkError::Forward(refusal @ (ForwardError::AccessDenied | ForwardError::Capacity)) => {
-            SdkError::Forward(*refusal)
-        }
+        SdkError::AccessDenied => SdkError::AccessDenied,
+        SdkError::Forward(ForwardError::Capacity) => SdkError::Forward(ForwardError::Capacity),
         _ => SdkError::Peer(missed),
     }
 }
@@ -185,7 +184,7 @@ impl AttachedClient {
 
     /// Opens one handler stream to the attached destination and reports the
     /// payload path that carries it; failures are typed as the Client facade's
-    /// `SdkError::Forward` or `SdkError::Closed`.
+    /// `SdkError::Forward`, `SdkError::AccessDenied` or `SdkError::Closed`.
     pub(crate) async fn open(&self) -> Result<OpenedStream, SdkError> {
         let (stream, path) = tracked_open(&self.opener).await?;
         Ok(OpenedStream { stream, path })
@@ -272,10 +271,10 @@ mod tests {
             assert!(matches!(answer, SdkError::Peer(kept) if kept == missed));
         }
         for refusal in [ForwardError::AccessDenied, ForwardError::Capacity] {
-            let error = SdkError::Forward(refusal);
+            let error = SdkError::from(refusal);
             assert!(no_route(&error) && !unanswered(&error), "answered at once");
             let answer = unfound_answer(&error, missed);
-            assert!(matches!(answer, SdkError::Forward(kept) if kept == refusal));
+            assert_eq!(answer.to_string(), error.to_string());
         }
         assert!(!no_route(&SdkError::Forward(ForwardError::LimitReached)));
         assert!(!no_route(&SdkError::Closed));

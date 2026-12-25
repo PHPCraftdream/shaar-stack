@@ -200,28 +200,24 @@ async fn retained_roles_cancel_and_resume_borrowed_waiters() {
                 .after_bridge
                 .expect("the client post-bridge gate is armed");
             let (client_stop, client_stop_rx) = oneshot::channel();
-            let captured_put = {
+            {
                 let mut client_start = std::pin::pin!(client_role.start());
-                let mut capture = std::pin::pin!(client_peer.capture_put_record());
-                let mut gate_seen = false;
-                let mut captured = None;
+                // A plain Client publishes nothing; its peer only answers until the gate.
+                let mut published = std::pin::pin!(client_peer.capture_put_record());
                 tokio::time::timeout(CANCEL_BUDGET, async {
-                    while !gate_seen || captured.is_none() {
-                        tokio::select! {
-                            result = &mut server_run => panic!(
-                                "server ended while the client reaches its startup gate: {result:?}"),
-                            result = &mut client_start => panic!(
-                                "client start escaped its closed post-bridge gate: {result:?}"),
-                            entered = &mut client_gate_entered, if !gate_seen => {
-                                entered.expect("client entered its post-bridge gate");
-                                gate_seen = true;
-                            }
-                            put = &mut capture, if captured.is_none() => captured = Some(put),
+                    tokio::select! {
+                        result = &mut server_run => panic!(
+                            "server ended while the client reaches its startup gate: {result:?}"),
+                        result = &mut client_start => panic!(
+                            "client start escaped its closed post-bridge gate: {result:?}"),
+                        entered = &mut client_gate_entered => {
+                            entered.expect("client entered its post-bridge gate");
                         }
+                        _ = &mut published => panic!("a plain Client published a record"),
                     }
                 })
                 .await
-                .expect("client gate entry and its own initial PUT are observed");
+                .expect("client gate entry is observed");
                 let one_poll = std::future::poll_fn(|cx| match client_start.as_mut().poll(cx) {
                     Poll::Pending => Poll::Ready(()),
                     Poll::Ready(result) => panic!(
@@ -237,18 +233,7 @@ async fn retained_roles_cancel_and_resume_borrowed_waiters() {
                 })
                 .await
                 .expect("one actual client-start poll is Pending before waiter storage ends");
-                captured.expect("client initial PUT captured")
-            };
-            let (source, transaction, _signed, _item) = captured_put;
-            tokio::time::timeout(CANCEL_BUDGET, async {
-                tokio::select! {
-                    result = &mut server_run => panic!(
-                        "server ended while the gated client PUT was acknowledged: {result:?}"),
-                    () = client_peer.acknowledge(source, &transaction) => {}
-                }
-            })
-            .await
-            .expect("client's own PUT is acknowledged while its startup gate stays closed");
+            }
             let _ = client_gate_release.send(());
             tokio::time::timeout(CANCEL_BUDGET, async {
                 tokio::select! {

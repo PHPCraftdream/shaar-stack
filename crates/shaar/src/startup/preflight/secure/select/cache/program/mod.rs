@@ -531,15 +531,14 @@ impl Cold {
 #[cfg(test)]
 struct TestWaiter<'a> {
     count: &'a AtomicUsize,
-    signal: &'a tokio::sync::Notify,
 }
 
 #[cfg(test)]
 impl<'a> TestWaiter<'a> {
-    fn new(count: &'a AtomicUsize, signal: &'a tokio::sync::Notify) -> Self {
+    fn new(count: &'a AtomicUsize, signal: &tokio::sync::Notify) -> Self {
         count.fetch_add(1, Ordering::Relaxed);
         signal.notify_one();
-        Self { count, signal }
+        Self { count }
     }
 }
 
@@ -577,7 +576,6 @@ fn build_resolver(with_read: bool) -> Result<VerifiedResolver, BootstrapDnsFailu
         )),
         None => Ok(VerifiedResolver {
             selector,
-            persisted: None,
             writer: None,
             receipt: Some(report::CacheReceipt::disabled()),
         }),
@@ -598,7 +596,6 @@ fn with_writer(
     let writer = writer::Writer::new(selector.clone(), &persisted);
     VerifiedResolver {
         selector,
-        persisted: Some(persisted),
         writer: Some(writer),
         receipt,
     }

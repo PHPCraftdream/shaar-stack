@@ -28,17 +28,19 @@ use super::{
 };
 use crate::config::{PublishAddress, ServerConfig};
 use crate::identity::{AddressKey, Identity};
-use crate::network::observe::{LogSink, SinkContext, SinkHandle};
+use crate::network::observe::{self, LogSink, SinkContext, SinkHandle};
 use crate::network::ports::mapping::RouterMapping;
 use crate::network::{
     Accepted, Allowlist, ControlContext, ControlSlots, Endpoint, ForwardError, Limits,
     NetworkError, RefusalLines, RotationAnswers, ServeReport, ServiceStream, spawn_control,
 };
+use crate::path::PathKind;
 use crate::startup::resources::SharedResources;
 use crate::startup::role::server::dispatch::attached::AttachedStack;
 use crate::startup::role::server::dispatch::{
     AdmissionGate, AdmittedSession, Dispatcher, ServicePlan, admit_bounded,
 };
+use crate::startup::role::server_close::reap_session;
 use crate::startup::{RoleOptions, ServerRole, StartupError, StreamHandler};
 use std::num::NonZeroU32;
 
@@ -168,7 +170,7 @@ impl Server {
         let live = self
             .allow
             .to_network(super::peers::MAX_ENTRIES, own, reserved)
-            .map_err(SdkError::Network)?;
+            .map_err(SdkError::from)?;
         live.prioritize(&self.priority);
         self.rotation.restore_into(&live)?;
         Ok(live)
@@ -402,7 +404,7 @@ async fn composed(
     shutdown: &mut Pin<&mut impl Future<Output = ()>>,
     ready: impl FnOnce(Option<SocketAddr>, Option<SharedResources>, Option<AttachedStack>),
 ) -> Result<(), SdkError> {
-    let limits = Limits::new(MAX_SESSIONS).map_err(SdkError::Network)?;
+    let limits = Limits::new(MAX_SESSIONS).map_err(SdkError::from)?;
     // The budget was attached once in `from_config` (or by the builder); hand it to the
     // crate-private constructor so the identity is never registered twice.
     let mut role = ServerRole::new_with_attached_budget(
@@ -416,7 +418,7 @@ async fn composed(
         },
         budget,
     )
-    .map_err(SdkError::Startup)?;
+    .map_err(SdkError::from)?;
     if let Some(key) = address_key {
         role = role.with_address_key(key.duplicate());
     }
@@ -445,7 +447,7 @@ async fn composed(
     };
     let secondary = role.shutdown().await.err();
     match (primary.take(), secondary) {
-        (Some(error), _) | (None, Some(error)) => Err(SdkError::Startup(error)),
+        (Some(error), _) | (None, Some(error)) => Err(SdkError::from(error)),
         (None, None) => Ok(()),
     }
 }
@@ -473,10 +475,10 @@ async fn direct(
     shutdown: &mut Pin<&mut impl Future<Output = ()>>,
     ready: impl FnOnce(Option<SocketAddr>, Option<SharedResources>, Option<AttachedStack>),
 ) -> Result<(), SdkError> {
-    let limits = Limits::new(MAX_SESSIONS).map_err(SdkError::Network)?;
+    let limits = Limits::new(MAX_SESSIONS).map_err(SdkError::from)?;
     let mut endpoint = Endpoint::bind(identity, config.bind(), live.clone(), limits)
         .await
-        .map_err(SdkError::Network)?;
+        .map_err(SdkError::from)?;
     // The control connections share the SAME gate clone as the ControlCell:
     // pause/resume closes and opens control admission with session admission.
     let control = ControlContext::new(ControlSlots::of(), admission.clone());
@@ -528,7 +530,7 @@ async fn accept_loop(
             biased;
             () = shutdown.as_mut() => break Ok(()),
             () = RefusalLines::wait(due) => refusals.flush(),
-            joined = sessions.join_next(), if sessions.len() >= MAX_SESSIONS => {
+            joined = sessions.join_next(), if !sessions.is_empty() => {
                 if let Some(Err(error)) = joined.map(reaped) {
                     break Err(error);
                 }
@@ -541,6 +543,7 @@ async fn accept_loop(
                     if let Some(admitted) =
                         admit_bounded(dispatcher, session, &mut refusals)
                     {
+                        observe::emit(observe::server_route(observe::RoutePath::Native));
                         spawn_admitted(&mut sessions, admitted, dispatcher, &stop_rx)
                     }
                 }
@@ -548,9 +551,7 @@ async fn accept_loop(
                     spawn_control(&mut controls, control, stop_rx.clone())
                 }
                 Err(NetworkError::Closed) => break Err(SdkError::Network(NetworkError::Closed)),
-                // A rejected or failed admission never ends the Server. This direct shape names
-                // every reason; the composed one (`role/server/serve.rs`) does not for a native
-                // AccessDenied or Capacity, a Yggdrasil Capacity or any overlay failure.
+                // A rejected or failed admission never ends the Server.
                 Err(error) => refusals.refused(&error.rejected_line()),
             },
             _ = controls.join_next(), if !controls.is_empty() => {},
@@ -568,13 +569,16 @@ async fn accept_loop(
     outcome.and(drained)
 }
 
-/// A finished session task: only a broken worker ends the Server.
+/// A finished session task: its session line; only a broken worker ends the Server.
 fn reaped(joined: Result<SessionResult, tokio::task::JoinError>) -> Result<(), SdkError> {
-    let failure = SdkError::Forward(ForwardError::TaskFailure);
-    match joined {
-        Ok(Err(ForwardError::TaskFailure)) | Err(_) => Err(failure),
-        Ok(_) => Ok(()),
+    let failed = match joined {
+        Ok(result) => reap_session(&(PathKind::Native, result)),
+        Err(_) => true,
+    };
+    if failed {
+        return Err(SdkError::Forward(ForwardError::TaskFailure));
     }
+    Ok(())
 }
 
 fn spawn_admitted(

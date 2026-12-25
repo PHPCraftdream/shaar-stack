@@ -26,14 +26,21 @@ use super::{GENERATION, GENERATION_SEQ, GenInner, Phase};
 /// on. `seq` is the monotonic publication sequence number assigned under
 /// the generation lock; it orders the deferred publications (see
 /// [`GenGuard`]).
-// `generation_id` and `phase` are read by the lifecycle tests only; receivers re-check the
-// state under the lock after a wake and use the publication as a wake source.
-#[allow(dead_code)]
+/// Receivers re-check the state under the lock after a wake and use the publication as a
+/// wake source.
 #[derive(Clone, Copy)]
 pub(in crate::startup::facade::runtime) struct Published {
     /// The generation the phase belongs to.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "read by the lifecycle tests only")
+    )]
     pub(in crate::startup::facade::runtime) generation_id: u64,
     /// The computed lifecycle phase.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "read by the lifecycle tests only")
+    )]
     pub(in crate::startup::facade::runtime) phase: Phase,
     /// Monotonic publication sequence, assigned by [`note_phase`] while
     /// the caller holds the generation lock, so sequence order equals

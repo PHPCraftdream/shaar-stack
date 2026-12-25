@@ -1,10 +1,10 @@
 # Sha'ar Stack v1 Security Verification Plan
 
-Status (2026-12-24, source `49712b02`): each control below has its own **Status** line.
+Status (2026-12-24, reference tree `b3fdd58d`): each control below has its own **Status** line.
 **Shown** means that a named test or CI step checks the stated oracle. **Partly shown** means
 that some of the steps or oracle are checked, and the line says what is missing. **Not
-shown** means that no such test or step was found. The reference full run is CI 51462656064
-(Linux and Windows) on the tree of `49712b02`. Statuses were assigned by reading test names
+shown** means that no such test or step was found. The reference full run is CI 51632257884
+(Linux and Windows) on the tree of `b3fdd58d`. Statuses were assigned by reading test names
 and sources, not by reading every test body or the run's logs. This is not a claim of
 complete acceptance.
 
@@ -74,13 +74,13 @@ Stages: **CI-unit**, **CI-integration**, **P03** (blocking custom transport expe
   and a maximum-length frame are delivered whole, byte-for-byte.
 - Oracle: memory peak metric; failure log; byte-for-byte match of delivered data at the
   boundary and of the fragmented frame. Stage: CI-unit.
-- **Status:** partly shown. Record bounds and encodings (`src/native_discovery/tests/codec/`), Yggdrasil codec length and MTU bounds (`crates/shaar-ygg/`). Missing: an oversize inbound datagram that leaves the endpoint open; a memory peak metric.
+- **Status:** partly shown. Record bounds and encodings (`src/native_discovery/tests/codec/`), Yggdrasil codec length and MTU bounds (`crates/shaar-ygg/`). An oversize inbound datagram leaves the endpoint open: `oversize_datagrams_of_one_peer_do_not_end_the_endpoint_for_another`, `oversize_datagrams_are_lost_and_never_end_the_signaling_endpoint`. Missing: a memory peak metric.
 
 **SEC-DHT-03 — replay of a stale record** (I6)
 - Steps: replay of a valid but stale signed record (old timestamp/seq).
 - Expected: rejected as not fresh; a fresh record of the same key is accepted.
 - Oracle: accepted/rejected counters. Stage: CI-unit.
-- **Status:** partly shown. `stale_replicas_next_to_a_fresh_record_are_dropped_and_the_fresh_one_wins`, `a_batch_of_only_stale_replicas_is_too_old_and_keeps_the_winner`, `replayed_records_never_renew_a_cached_entry`. Missing: an old replica that does not decode next to a fresh one; behaviour after a step of the system clock.
+- **Status:** shown. `stale_replicas_next_to_a_fresh_record_are_dropped_and_the_fresh_one_wins`, `a_batch_of_only_stale_replicas_is_too_old_and_keeps_the_winner`, `replayed_records_never_renew_a_cached_entry`. An old replica that does not decode next to a fresh one: `an_old_sealed_replica_does_not_fail_the_lookup_of_a_fresh_record`. After a backward step of the system clock: `each_clock_fault_gets_a_new_owner_that_publishes_the_same_list`.
 
 **SEC-DHT-04 — DHT failure** (I7)
 - Steps: the DHT is unavailable/returns garbage at startup and during operation.
@@ -140,7 +140,7 @@ control)
   threat-model, out of scope).
 - Oracle: stat/ACL immediately after creation; the result of a negative read attempt by another
   principal in a test build. Stage: CI-unit (per-OS job).
-- **Status:** shown on Ubuntu (CI step "SEC-KEY-02 unprivileged reader probe"). Partly shown on Windows: `private_dacl_is_installed_before_first_byte`, no read attempt by a second principal. Not covered: configuration files rewritten by `config` commands must keep their access mode.
+- **Status:** shown on Ubuntu (CI step "SEC-KEY-02 unprivileged reader probe"). Partly shown on Windows: `private_dacl_is_installed_before_first_byte`, no read attempt by a second principal. Configuration files rewritten by `config` commands keep their mode on Unix: `an_owner_only_file_stays_owner_only`, `a_group_readable_file_stays_group_readable`.
 
 **SEC-KEY-03 — no secret in Debug** (I4)
 - Steps: `format!("{:?}", …)`/Display of all key types in a test.
@@ -185,7 +185,7 @@ control)
 - Steps: exceeding the connections/streams limit.
 - Expected: rejection above the limit; existing sessions unaffected.
 - Oracle: admission counters, limit errors in the log. Stage: CI-integration.
-- **Status:** partly shown. `pending_handshake_cap_bounds_silent_initials`, `one_key_holds_at_most_its_session_cap_and_every_release_frees_one_place`, the stream budget gate cases. Missing: allowed clients get in while silent handshakes hold every pending place (address validation under load).
+- **Status:** partly shown. `pending_handshake_cap_bounds_silent_initials`, `one_key_holds_at_most_its_session_cap_and_every_release_frees_one_place`, the stream budget gate cases. Allowed clients get in while silent handshakes press: `silent_initials_hold_half_of_the_places_and_an_allowed_client_connects`. Missing: descriptor and memory counters under load.
 
 **SEC-RES-03 — slowloris against absolute deadlines** (I8)
 - Steps: the client sends one byte before each idle timeout, keeping the
@@ -274,7 +274,7 @@ prove absence of STREAM on the wire. With an insufficient oracle, P03 under I5 r
 - Oracle: failure codes at the boundary; a stress loop under debug-assertions with stable
   resource counters (counters/debug asserts do not prove absence of UB — see I9, verification
   levels). Stage: adapter rig.
-- **Status:** partly shown. `custom_sender_rejects_invalid_source_segmentation_and_oversize_payload` covers sending. Missing: oversize inbound datagrams; a concurrent send/receive stress.
+- **Status:** partly shown. `custom_sender_rejects_invalid_source_segmentation_and_oversize_payload` covers sending, and `oversize_datagrams_of_one_peer_do_not_end_the_endpoint_for_another` receiving. Missing: a concurrent send/receive stress.
 
 **SEC-FFI-04 — panic containment with limitations** (I9)
 - Steps: an induced panic in the Rust adapter and wrapper — only where

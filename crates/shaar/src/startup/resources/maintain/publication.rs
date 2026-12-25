@@ -34,6 +34,8 @@ pub(super) struct Publication {
     active: bool,
     retry_at: Option<Instant>,
     retry_step: usize,
+    /// A composition without a record of its own: no list ever waits, so no flight starts.
+    disabled: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,6 +54,15 @@ impl Publication {
             active: false,
             retry_at: None,
             retry_step: 0,
+            disabled: false,
+        }
+    }
+
+    /// Unless `publishes`, drops the initial list and refuses every later one, for good.
+    pub(super) fn disable_unless(&mut self, publishes: bool) {
+        self.disabled = !publishes;
+        if self.disabled {
+            self.latest = None;
         }
     }
 
@@ -89,6 +100,9 @@ impl Publication {
     /// An active flight keeps running; only its newest distinct successor waits.
     /// With no active flight, preserve the loop's replacement/reset behavior.
     pub(super) fn snapshot(&mut self, next: Vec<TransportAddr>) -> SnapshotAction {
+        if self.disabled {
+            return SnapshotAction::Ignored;
+        }
         if self.active {
             if self.current.as_ref() == Some(&next) {
                 // The newest list is the one in flight: a list that waited is out of date.
@@ -163,7 +177,7 @@ impl Publication {
     /// if it equals the last composition, and no retry pause delays it.
     pub(super) fn force(&mut self, next: Vec<TransportAddr>) {
         self.current = None;
-        self.latest = Some(next);
+        self.latest = (!self.disabled).then_some(next);
         self.active = false;
         self.retry_at = None;
         self.retry_step = 0;

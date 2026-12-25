@@ -146,11 +146,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             })
-            .network(Network::Custom(NetworkSpec {
-                bootstrap: vec![server_responder],
-                ygg_peers: vec![server_transit],
-                relay: None,
-            }))
+            .network(Network::Custom(NetworkSpec::new(
+                vec![server_responder],
+                vec![server_transit],
+            )))
             .fallback(Fallback::Signal)
             .publish_address(PublishAddress::Off)
             .build()?
@@ -510,11 +509,10 @@ fn build_client(
     // lines under contention. The guard spans only the capacity check and push.
     let sink_lines = lines;
     let client = Client::builder(identity, server_key)
-        .network(Network::Custom(NetworkSpec {
-            bootstrap: vec![responder.clone()],
-            ygg_peers: vec![transit.clone()],
-            relay: None,
-        }))
+        .network(Network::Custom(NetworkSpec::new(
+            vec![responder.clone()],
+            vec![transit.clone()],
+        )))
         .fallback(Fallback::Signal)
         .log_sink(move |line: &str| {
             sink_used.store(true, Ordering::SeqCst);

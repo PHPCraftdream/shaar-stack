@@ -6,11 +6,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use shaar::identity::Identity;
-use shaar::startup::facade::{Peer, PeerError, PeerTarget};
 use shaar::{
-    AccessError, AllowList, ControlError, JournalSeal, Network, PeerKey, RotationFailure,
-    RotationNotice, RotatorError, SdkError, Server, ServerControl, ServiceStream, ServingState,
-    SessionClose, StreamPath, VerifiedRotation,
+    AccessError, AllowList, ControlError, JournalSeal, Network, Peer, PeerError, PeerKey,
+    PeerTarget, RotationFailure, RotationNotice, RotatorError, SdkError, Server, ServerControl,
+    ServiceStream, ServingState, SessionClose, StreamPath, VerifiedRotation,
 };
 use tokio::sync::watch;
 

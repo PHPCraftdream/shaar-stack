@@ -10,7 +10,6 @@ use std::sync::{Arc, Mutex, mpsc as std_mpsc};
 use std::time::Duration;
 
 use shaar::identity::KeyCost;
-use shaar::network::{ForwardError, NetworkError};
 use shaar::{
     AllowList, Contact, ContactState, Grouping, JournalSeal, Peer, PeerKey, PeerTarget,
     RotationBounds, RotationNotice, RotationPlan, RotationRequest, RotationTarget, RotatorError,
@@ -207,11 +206,7 @@ async fn a_contact_moves_through_the_seam_and_a_reopen_shows_the_same() {
     // The start restored the move: the old key gives the contact no session.
     let peer = raw_peer(95, 3, source.key).await;
     let refused = within(peer.connect(dialed(&directory, source.key))).await;
-    assert!(matches!(
-        refused,
-        Err(SdkError::Network(NetworkError::AccessDenied)
-            | SdkError::Forward(ForwardError::AccessDenied))
-    ));
+    assert!(matches!(refused, Err(SdkError::AccessDenied)));
     let session = within(peer.connect(dialed(&directory, target.key)))
         .await
         .expect("the new key admits the contact");

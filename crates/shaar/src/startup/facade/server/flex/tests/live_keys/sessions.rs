@@ -53,11 +53,8 @@ async fn close_live_closes_the_removed_keys_sessions_and_leaves_another_key_serv
         "only the kept key was served"
     );
     let refused = refusal_error(removed_identity, &server).await;
-    assert!(
-        matches!(refused, SdkError::Network(NetworkError::AccessDenied)),
-        "{refused}"
-    );
-    assert_eq!(refused.to_string(), "network: peer is not allowed");
+    assert!(matches!(refused, SdkError::AccessDenied), "{refused}");
+    assert_eq!(refused.to_string(), "the peer denied this key");
     assert_eq!(
         calls.load(Ordering::SeqCst),
         3,

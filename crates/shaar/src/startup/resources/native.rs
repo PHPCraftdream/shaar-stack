@@ -64,7 +64,7 @@ pub(crate) async fn load_address_key(source: AddressKeySource) -> Result<Option<
 /// cancel-safe: NO — the retained startup owner must join construction cleanup.
 pub(super) async fn bind(
     identity: &Identity,
-    signaling: SocketAddr,
+    signaling: Option<SocketAddr>,
     allowlist: Allowlist,
     limits: Limits,
     slots: Option<AdmissionSlots>,
@@ -91,7 +91,7 @@ pub(super) async fn bind(
 /// cancel-safe: NO — see [`bind`].
 async fn open(
     identity: &Identity,
-    signaling: SocketAddr,
+    signaling: Option<SocketAddr>,
     allowlist: Allowlist,
     limits: Limits,
     slots: Option<AdmissionSlots>,
@@ -156,7 +156,7 @@ mod tests {
 
         let endpoint = bind(
             &Identity::from_seed([0x9D; 32]),
-            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            None,
             Allowlist::new(&[]).expect("the empty allowlist is valid"),
             Limits::default(),
             None,

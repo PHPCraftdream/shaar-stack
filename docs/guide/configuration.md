@@ -86,8 +86,8 @@ If `network` is present, **all three sections are required** and are checked in 
 | `network.mainline.bind` | no | `0.0.0.0:0` | IPv4 socket address for the Mainline DHT UDP socket. |
 | `network.bootstrap_dns` | no | `auto` | Resolution mode for bootstrap names; see prose below. |
 | `network.mainline.bootstrap` | yes | none | 1 to 4 numeric or DNS entries; see prose below. |
-| `network.mainline.pkarr_relays` | no | none | 0 to 4 raw entries (duplicates count toward the limit, though a repeated entry is used once), each a public pkarr relay base URL, `https://` with a domain name and nothing after it (no user, path, query or fragment), or `http://` to a loopback IPv4 address for a local test relay. The Server additionally mirrors the latest packet to each of them over HTTPS, subject to per-relay pacing: a relay that answers `429` pauses its traffic; requests coalesce during a send-gap wait, so only the newest packet is sent, while offers skipped during a rate-limit pause are not automatically replayed and need a later offer or refresh. This is on top of its own DHT publication and never delays it; a relay does the DHT put from a well-connected host and reports how many nodes stored it, or `?` when that count is unknown, which matters for a Server on a mobile link. The Client reads from them: a record lookup races the eligible relays' reads against the DHT lookup (each reader keeps per-relay fixed windows, so a relay can be skipped or temporarily silenced); the first record that verifies (signature, key, freshness, address key) is used at once, and anything else from a relay (no record, an error, a bad or old packet) is ignored, so a relay can withhold a record but never forge one; it sees the Client's IP address and the key being asked for. Nothing is contacted unless entries are listed: examples are `https://pkarr.pubky.app`, `https://pkarr.pubky.org` and `https://relay.pkarr.org` (third-party services; the relays of n0 are not used). The relay sees the signed record, which is encrypted when `publish_address: encrypted` is set. Separately, the composed Client also publishes an endpoint snapshot for its own identity and mirrors it to configured pkarr relays; a Client's own voted extra address is omitted by the internal default (the Client has no `publish_address` field), while its `address_key_file`, when set, seals its own endpoint snapshot. |
-| `network.signaling.bind` | no | `0.0.0.0:0` | Socket address of the libp2p signaling listener. |
+| `network.mainline.pkarr_relays` | no | none | 0 to 4 raw entries (duplicates count toward the limit, though a repeated entry is used once), each a public pkarr relay base URL, `https://` with a domain name and nothing after it (no user, path, query or fragment), or `http://` to a loopback IPv4 address for a local test relay. The Server additionally mirrors the latest packet to each of them over HTTPS, subject to per-relay pacing: a relay that answers `429` pauses its traffic; requests coalesce during a send-gap wait, so only the newest packet is sent, while offers skipped during a rate-limit pause are not automatically replayed and need a later offer or refresh. This is on top of its own DHT publication and never delays it; a relay does the DHT put from a well-connected host and reports how many nodes stored it, or `?` when that count is unknown, which matters for a Server on a mobile link. The Client reads from them: a record lookup races the eligible relays' reads against the DHT lookup (each reader keeps per-relay fixed windows, so a relay can be skipped or temporarily silenced); the first record that verifies (signature, key, freshness, address key) is used at once, and anything else from a relay (no record, an error, a bad or old packet) is ignored, so a relay can withhold a record but never forge one; it sees the Client's IP address and the key being asked for. Nothing is contacted unless entries are listed: examples are `https://pkarr.pubky.app`, `https://pkarr.pubky.org` and `https://relay.pkarr.org` (third-party services; the relays of n0 are not used). The relay sees the signed record, which is encrypted when `publish_address: encrypted` is set. A plain composed Client publishes no record of its own, so it sends nothing to a relay but these reads; its `address_key_file`, when set, only opens the Server's sealed record. A `Peer` or a Server that also dials keeps its publication and mirrors it. |
+| `network.signaling.bind` | no | `0.0.0.0:0` | Socket address of the libp2p signaling TCP listener, opened only with a relay. Without the relay pair the field is still accepted and validated but has no effect: no libp2p carrier runs and nothing listens. |
 | `network.signaling.relay` | no (together with `relay_address`) | none | libp2p PeerId (base58, usually starting `12D3KooW`) of the pinned relay node. The pair is optional: **both fields together or neither**; exactly one present fails validation naming the missing field. |
 | `network.signaling.relay_address` | no (together with `relay`) | none | Numeric socket address of that relay (same rules as `server_address`). |
 | `network.ygg.peers` | yes | none | 1 to 4 Yggdrasil peer URIs, scheme `tcp` or `tls`, non-empty host and an explicit nonzero port. Query options such as `key`, `priority`, `password`, `maxbackoff`, `sni` are checked structurally. Never echoed in diagnostics; they may carry secrets. |
@@ -96,7 +96,7 @@ Bootstrap name resolution (`network.bootstrap_dns`): `auto`, the default, resolv
 through the compiler-emitted catalog of encrypted resolvers (DoT/DoH), requiring two independent
 witnesses to agree on one IPv4 address, with the selector's own bounds retained (1.5 s per attempt,
 3.5 s per batch) under its shared 5 s encrypted-stage deadline; every name WITHOUT a verified
-agreement is then retried alone through the system resolver under its own separate 5 s budget, so
+agreement is retried alone through the system resolver, at once and under its own separate 5 s budget, so
 the total lookup windows stay at most 10 s (the cold 1 s cache load and the awaited cache flush are
 outside this bound). An agreed answer is never replaced and never retried, and a system fallback
 answer never enters the resolver's cache. Only a system-fallback lookup that ANSWERED emits
@@ -104,6 +104,24 @@ telemetry:
 exactly one redacted line per downgraded name, when the mode is `auto` (the only mode with a
 fallback); an unanswered system lookup emits no line. The line goes to the installed `LogSink`,
 reaching stderr only when no sink is installed.
+
+The start does not wait for the slowest name. 500 ms after the first usable address the role goes on
+with what it has: enough for the usual spread of parallel lookups, small against the 3 s first-byte
+criterion. In `auto` a system answer alone never cuts off a name whose encrypted lookup is still
+running: the 500 ms start at the first agreed answer, or once no encrypted lookup is pending. A name
+still pending then is dropped: its late answer is neither used nor cached, and a name dropped in the
+encrypted stage is not sent to the system resolver. Each dropped name emits one line (a name dropped
+in the system stage keeps its downgrade marker, unanswered):
+
+`shaar: bootstrap-dns-given-up stage=<encrypted|system> role=<role>`
+
+The DHT may therefore begin with a single bootstrap node. Direct socket, Yggdrasil and the other
+parts of the role still start after the resolution.
+
+When no name resolves and there is no numeric entry, `auto` and `system` start the DHT from up to
+four nodes of the warm cache (`dht-warm-v1.ktav` in the data directory: public addresses verified
+within the last 7 days) and emit `shaar: bootstrap-warm-start nodes=<N> role=<role>`. With no such
+node, and always in `verified`, the start fails with the typed error below.
 
 `shaar: bootstrap-dns-downgrade method=system
 reason=<no-agreement|deadline|no-resolver> role=<role>`
@@ -132,11 +150,11 @@ that failure is raised before any endpoint is checked), rendering only the
 encrypted-stage class (`verified bootstrap DNS: <class>`). In the default `auto` mode every unagreed
 name is retried once alone through the system resolver under a separate 5 s budget, so the lookup
 windows total at most 10 s; the cold 1 s catalog load and the awaited cache flush run outside that
-bound. When BOTH stages leave no usable endpoint, startup fails with
+bound. When BOTH stages leave no usable endpoint (and there is no warm node), startup fails with
 `StartupError::BootstrapDnsLastResort { verified, system }`, naming each stage's redacted class
 (`verified bootstrap DNS: <class>`; `system bootstrap DNS: <class>`). In the explicit `system`
 mode startup fails with ``no bootstrap host of `network.mainline.bootstrap` could be resolved``
-when no usable endpoint remains.
+when no usable endpoint remains and there is no warm node.
 
 The configuration parser provides no default relay, bootstrap node or Yggdrasil peer and
 contacts nothing. Files written by `init` (SDK: `identity::provision_with` with
@@ -148,7 +166,7 @@ encrypted catalog in the default `auto` mode (`network.bootstrap_dns` above), wh
 without a verified agreement is retried once through the system resolver as the last resort; the
 explicit `verified` mode is the strict encrypted-only mode with no fallback, and only the explicit
 `system` mode calls the system resolver exclusively. Without the relay pair the composed startup
-runs without any libp2p relay connection (separately configured pkarr HTTPS traffic can still
+runs no libp2p carrier and opens no signaling listener (separately configured pkarr HTTPS traffic can still
 occur): the Server publishes its record and serves through the DHT and Yggdrasil paths. Native is
 preferred when usable; in standby, Yggdrasil may dial concurrently and become usable first. A
 Client's one live-session slot is per endpoint, so Native and standby sessions can coexist; it is

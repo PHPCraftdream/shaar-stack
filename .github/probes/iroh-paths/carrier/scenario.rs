@@ -257,20 +257,25 @@ async fn scenario(phase: &std::cell::Cell<&'static str>) -> VerificationInput {
     assert_eq!(lease.relay(), relay.address);
     phase.set("connect via relay and wait link");
     let connection = a
-        .signaling
+        .signaling_owner()
+        .unwrap()
         .handle
         .connect_via(bp, relay.address)
         .await
         .unwrap();
-    let mut incoming_links = b.signaling.handle.links();
+    let mut incoming_links = b.signaling_owner().unwrap().handle.links();
     incoming_links
         .wait_for(|links| links.iter().any(|link| link.peer == ap))
         .await
         .unwrap();
-    let aa = a.signaling.factory.peer_address(bp).unwrap();
-    let ba = b.signaling.factory.peer_address(ap).unwrap();
-    let al = a.signaling.factory.authenticated_link(&aa).unwrap();
-    let bl = b.signaling.factory.authenticated_link(&ba).unwrap();
+    let (af, bf) = (
+        a.signaling_owner().unwrap().factory.clone(),
+        b.signaling_owner().unwrap().factory.clone(),
+    );
+    let aa = af.peer_address(bp).unwrap();
+    let ba = bf.peer_address(ap).unwrap();
+    let al = af.authenticated_link(&aa).unwrap();
+    let bl = bf.authenticated_link(&ba).unwrap();
     assert_eq!(al.connection, connection);
     assert!(
         matches!(al.route, Route::Relayed { relay: Some(peer), generation } if peer == relay.address.peer_id() && generation != 0)
@@ -366,7 +371,10 @@ async fn scenario(phase: &std::cell::Cell<&'static str>) -> VerificationInput {
     assert_eq!([outgoing.stable_id(), incoming.stable_id()], original);
     outgoing.close(0u32.into(), b"frame proof complete");
     drop((sa, sb, ra, rb));
-    let retained = [a.signaling.factory.clone(), b.signaling.factory.clone()];
+    let retained = [
+        a.signaling_owner().unwrap().factory.clone(),
+        b.signaling_owner().unwrap().factory.clone(),
+    ];
     let retained_addresses = [aa.clone(), ba.clone()];
     phase.set("joined endpoint close");
     let (closed_a, closed_b) = tokio::join!(a.close(), b.close());

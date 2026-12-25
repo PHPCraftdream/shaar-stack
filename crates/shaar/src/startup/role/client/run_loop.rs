@@ -76,17 +76,23 @@ enum Ingress {
 /// default (fair) select chooses between ready sources; a closed tracked
 /// receiver disables only that source. Both primitives are cancel-safe.
 async fn next_ingress(
-    listener: &mut TcpListener,
+    listener: Option<&mut TcpListener>,
     openings: &mut Option<tokio::sync::mpsc::Receiver<OpenReply>>,
 ) -> Ingress {
+    let accept = async {
+        match listener {
+            Some(listener) => listener.accept().await,
+            None => std::future::pending().await,
+        }
+    };
     match openings.as_mut() {
         Some(openings) => {
             tokio::select! {
-                accepted = listener.accept() => Ingress::Tcp(accepted),
+                accepted = accept => Ingress::Tcp(accepted),
                 request = openings.recv() => Ingress::Tracked(request),
             }
         }
-        None => Ingress::Tcp(listener.accept().await),
+        None => Ingress::Tcp(accept.await),
     }
 }
 
@@ -148,12 +154,40 @@ fn spawn_tracked_forward(
     }
 }
 
-/// Answers every queued open with the denial and takes no more.
-fn refuse_openings(openings: &mut Option<tokio::sync::mpsc::Receiver<OpenReply>>) {
+/// Answers every queued open with why the role ends and takes no more.
+fn refuse_openings(
+    openings: &mut Option<tokio::sync::mpsc::Receiver<OpenReply>>,
+    why: ForwardError,
+) {
     if let Some(openings) = openings.as_mut() {
         openings.close();
         while let Ok(reply) = openings.try_recv() {
-            let _ = reply.send(Err(ForwardError::AccessDenied));
+            let _ = reply.send(Err(why));
+        }
+    }
+}
+
+impl ClientRole {
+    /// Installs the facade builder's in-memory address key for sealed address records.
+    pub(crate) fn with_address_key(mut self, key: AddressKey) -> Self {
+        self.address_key = Some(key);
+        self
+    }
+
+    /// Binds no local listener: tracked opens are the only ingress.
+    pub(crate) fn without_listener(mut self) -> Self {
+        self.listener = false;
+        self
+    }
+
+    /// Resolves with the bound local listener address once the run loop has
+    /// bound it; `None` if the role is dropped first. Owns its state, so it
+    /// can be polled alongside `run`.
+    pub fn listening(&self) -> impl std::future::Future<Output = Option<SocketAddr>> + use<> {
+        let mut ready = self.listening.subscribe();
+        async move {
+            let bound = ready.wait_for(Option::is_some).await.ok()?;
+            *bound
         }
     }
 }
@@ -163,7 +197,7 @@ fn refuse_openings(openings: &mut Option<tokio::sync::mpsc::Receiver<OpenReply>>
 /// cancel-safe: YES — parts retain all owners; cancelling drops borrowed waiters only.
 pub(super) async fn run_parts(
     parts: &mut ClientParts,
-    listen: SocketAddr,
+    listen: Option<SocketAddr>,
     listening: &tokio::sync::watch::Sender<Option<SocketAddr>>,
     shutdown: &mut std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
 ) -> Result<(), StartupError> {
@@ -202,7 +236,9 @@ pub(super) async fn run_parts(
             return Err(error);
         }
         // Bind failure is terminal.
-        if parts.listener.is_none() {
+        if parts.listener.is_none()
+            && let Some(listen) = listen
+        {
             let listener = match TcpListener::bind(listen).await {
                 Ok(listener) => listener,
                 Err(_) => {
@@ -249,20 +285,21 @@ pub(super) async fn run_parts(
                 Err(StandbyError::Closed) => break,
                 // The denial is the answer of every open that waits.
                 Err(StandbyError::Denied) => {
-                    refuse_openings(&mut parts.openings);
+                    refuse_openings(&mut parts.openings, ForwardError::AccessDenied);
                     let error = StartupError::AccessDenied;
                     parts.outcome = Some(error.clone());
                     return Err(error);
                 }
                 // Truthful exhaustion of the attempt budget.
                 Err(_) => {
+                    refuse_openings(&mut parts.openings, ForwardError::PathUnavailable);
                     let error = StartupError::Exhausted;
                     parts.outcome = Some(error.clone());
                     return Err(error);
                 }
             },
             ingress = next_ingress(
-                parts.listener.as_mut().expect("listener is bound"),
+                parts.listener.as_mut(),
                 &mut parts.openings,
             ),
                 if parts.lease.is_some() && parts.workers.len() < MAX_FORWARDS => {
@@ -353,7 +390,7 @@ mod refuse_openings_tests {
     use super::{ForwardError, OpenReply, refuse_openings};
 
     #[test]
-    fn queued_opens_are_answered_with_the_denial_and_no_more_are_taken() {
+    fn queued_opens_are_answered_with_the_reason_and_no_more_are_taken() {
         let (opener, receiver) = tokio::sync::mpsc::channel::<OpenReply>(2);
         let mut openings = Some(receiver);
         let mut answers = Vec::new();
@@ -362,7 +399,7 @@ mod refuse_openings_tests {
             opener.try_send(reply).expect("the queue has room");
             answers.push(answer);
         }
-        refuse_openings(&mut openings);
+        refuse_openings(&mut openings, ForwardError::AccessDenied);
         for mut answer in answers {
             let answered = answer.try_recv().expect("answered at once");
             assert!(matches!(answered, Err(ForwardError::AccessDenied)));

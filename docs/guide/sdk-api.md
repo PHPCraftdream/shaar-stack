@@ -2,7 +2,7 @@
 
 Start with [step 0, the build setup](#step-0-set-up-the-build): nothing compiles from a fresh checkout without it. Then read [a program with its own key and contacts](#a-program-with-its-own-key-and-contacts), or, for a Client that knows only the Server's key, [the two-program walkthrough](#a-client-that-knows-only-the-servers-key). The other sections are the reference, and every bound is in one [table](#bounds).
 
-The crate is `publish = false` and lives in this workspace. Add it as a path dependency of a crate in the same workspace; a detached consumer workspace additionally needs the product root's patch entries and the prepared source trees (see the [recipe](#appendix-detached-direct-consumer-checkout)). The supported embedding surface is the facade described in "The facade (crate root)" plus the lower layers documented in the sections below (`shaar::identity` with `provision`, `shaar::config`, `shaar::network` and `shaar::startup`); signatures are taken from the source. The `pub` names listed in the deliberate [allowlist](#appendix-root-declarations) are exactly the public root declarations of `crates/shaar/src/lib.rs` (four public modules and 85 root re-exports); the structural checker compares the two on every CI run. `AllowAction` and `allowlist_command` are public only for the workspace products and are `#[doc(hidden)]`. The CLI commands, diagnostic formatters and NAT/port-measurement helpers remain public for the workspace products; they are not part of the supported embedding surface. Exceptions from the facade, still supported: `LogSink` is a supported facade alias, and signature companions such as `StreamHandler` and `YggStartFailure` are supported because they occur in the public signatures of the composed roles. The two binaries are the reference callers: `crates/shaar-server/src/main.rs`, `crates/shaar-client/src/main.rs`, and the public-API integration tests `crates/shaar/tests/sdk_network.rs`.
+The crate is `publish = false` and lives in this workspace. Add it as a path dependency of a crate in the same workspace; a detached consumer workspace additionally needs the product root's patch entries and the prepared source trees (see the [recipe](#appendix-detached-direct-consumer-checkout)). The supported embedding surface is the facade described in "The facade (crate root)" plus the lower layers documented in the sections below (`shaar::identity` with `provision`, `shaar::config`, `shaar::network` and `shaar::startup`); signatures are taken from the source. The `pub` names listed in the deliberate [allowlist](#appendix-root-declarations) are exactly the public root declarations of `crates/shaar/src/lib.rs` (four public modules and 86 root re-exports); the structural checker compares the two on every CI run. `AllowAction` and `allowlist_command` are public only for the workspace products and are `#[doc(hidden)]`. The CLI commands, diagnostic formatters and NAT/port-measurement helpers remain public for the workspace products; they are not part of the supported embedding surface. Exceptions from the facade, still supported: `LogSink` is a supported facade alias, and signature companions such as `StreamHandler` and `YggStartFailure` are supported because they occur in the public signatures of the composed roles. The two binaries are the reference callers: `crates/shaar-server/src/main.rs`, `crates/shaar-client/src/main.rs`, and the public-API integration tests `crates/shaar/tests/sdk_network.rs`.
 
 ## Step 0: set up the build
 
@@ -239,17 +239,14 @@ A contact that is refused gets the typed denial, also when the close of its sess
 /// A moved contact gets no data session on the old key.
 async fn refused(from: &Peer, to: PeerTarget) -> Result<(), Failure> {
     match from.connect(to).await {
-        Err(
-            SdkError::Network(NetworkError::AccessDenied)
-            | SdkError::Forward(ForwardError::AccessDenied),
-        ) => Ok(()),
+        Err(SdkError::AccessDenied) => Ok(()),
         Err(other) => Err(other.into()),
         Ok(_) => Err("the old key still serves a moved contact".into()),
     }
 }
 ```
 
-A Direct destination of a `Peer` answers `SdkError::Network(NetworkError::AccessDenied)`; a key-only one answers `SdkError::Forward(ForwardError::AccessDenied)`.
+A refusal has one form, `SdkError::AccessDenied`, for every destination of a `Peer`, a `Client` and a `Server`.
 
 ### 5. Rotate chosen contacts
 
@@ -470,7 +467,7 @@ Two programs: the Server publishes its address record under its key, and the Cli
 
 Three things differ from the Direct shape:
 
-- **`start()` and plain `connect()` succeed although the Server is unreachable or refuses the key.** `start()` returns once the Client's loopback listener is bound, and `connect()` opens only that local connection. `connect_with_path()` waits for the Server's acknowledgement: a refusal is `SdkError::Forward(ForwardError::AccessDenied)`. While there is no route it waits, but not for ever: once the attempt budget is spent and no path is left, the Client ends and the pending call answers `SdkError::Closed` (`shutdown` names `Exhausted`). Give it a timeout too.
+- **`start()` succeeds although the Server is unreachable or refuses the key.** `start()` returns before the first path is up. `connect()` (and `connect_with_path()`, which also reports the path) waits for the Server's acknowledgement: a refusal is `SdkError::AccessDenied`. While there is no route it waits, but not for ever: once the attempt budget is spent and no path is left, the Client ends and the pending call answers `SdkError::Forward(ForwardError::PathUnavailable)`; a later call answers `SdkError::Closed` (`shutdown` names `Exhausted`). Give it a timeout too.
 - **`publish_address` is `Off` by default.** The record then lacks the NAT-observed public address, so a Client on another network has no public address to dial directly. `Plain` adds it, readable by anyone who knows the Server's key; `Encrypted` seals the record with an [address key](#encrypted-address-publication-with-an-in-memory-key).
 - **The record is not published yet when `start()` returns.** On a serving Server `control().resume()` returns `Ok` once it is. The first publication may still lack the public address if the DHT has not voted it yet; it is added by the next one.
 
@@ -480,8 +477,7 @@ CI does not compile these two programs, and no CI run executes them on the publi
 use std::error::Error;
 
 use shaar::config::PublishAddress;
-use shaar::identity::Identity;
-use shaar::{AllowList, Network, PeerKey, Server, ServiceStream};
+use shaar::{AllowList, Identity, Network, PeerKey, Server, ServiceStream};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[tokio::main]
@@ -517,8 +513,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 use std::error::Error;
 use std::time::Duration;
 
-use shaar::identity::Identity;
-use shaar::{Client, Network, PeerKey};
+use shaar::{Client, Identity, Network, PeerKey};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[tokio::main]
@@ -533,7 +528,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .network(Network::Public)
         .build()?
         .start()
-        .await?; // says nothing about the Server yet
+        .await?; // no local port, and nothing known about the Server yet
 
     let exchange = async {
         let limit = Duration::from_secs(60);
@@ -602,13 +597,13 @@ let mut stream = running_client.connect().await?;      // AsyncRead + AsyncWrite
 | `PeerError` | The one typed carrier for Peer outcomes: `PeerError::LimitReached { limit }`, `PeerError::NotComposed` (a Direct Peer has no Mainline lookup), `PeerError::NotFound` (the key has no published address record), `PeerError::LookupFailed` (the lookup ended without an answer) and `PeerError::PeerDown` (a Direct destination could not be reached; Display `the destination peer could not be reached`; when: [Messenger](#messenger-peer)). The destination limit is produced before a destination Client is built or started. |
 | `SdkError::Peer(PeerError)` | The facade variant that carries a `PeerError`, so a Peer precondition refusal or a Direct destination that went away is told apart from a failed open. Its Display is `peer: ...`, and the typed error is available as `source()`. |
 | `MAX_PEERS` / `HARD_PEER_LIMIT` | The destination limit of a `Peer`: `MAX_PEERS = 16` is what `Peer::start` uses, and `Peer::start_with_limit(server, destinations)` takes `1..=HARD_PEER_LIMIT` (32). A value outside that range is `SdkError::Setup` before anything is bound or leased. The chosen value is the `limit` reported by `PeerError::LimitReached { limit }`. Key-only destinations take session slots of the Peer's Server, a pool of 32 shared with inbound sessions, so a high limit can leave no slot for inbound clients. |
-| `Client::builder(identity, server)` | `server_address` (required for `Network::Direct`), `network`, `fallback`, `listen`, `address_key_file`, `address_key` (in-memory; see below), and `log_sink(impl LogSink)`; `build()` validates like a config file (a Direct builder rejects a missing server address at build, whereas parsed config text can retain no address until start; an in-memory `address_key` is not subject to the file-path Direct-mode rejection). `Client::from_config_file(path)`, `from_config_file_with_password(path, password)`, `from_config(config, identity)` and `with_log_sink(impl LogSink)` are also available. |
-| `Client::start()` / `RunningClient` | `start()` returns a running handle; `connect().await -> Result<ServiceStream, SdkError>` and `connect_with_path().await -> Result<OpenedStream, SdkError>` are methods on `RunningClient` (the latter additionally reports which payload path opened that stream (`StreamPath`), resolving only after the Server acknowledges setup); `local_addr()` (the loopback listener, when there is one: always in the composed shape and in the config-file/`from_config` shapes, in the direct builder shape only when `listen` was set); `request_stop`, `shutdown`, `wait`. `wait()` is cancel-safe to resume: the outcome is returned exactly once (`Closed` afterwards), after the role is joined through the shared generation. `shutdown().await` consumes the handle, so a cancelled `shutdown` cannot resume; prefer `request_stop()` followed by `wait()`. After such a joined stop, a further `connect()` on the retained handle returns `Closed` without dialing the stale loopback address. The direct shape opens a QUIC stream on the session; the composed shape connects to the role's loopback listener, which forwards over the active path. A successful direct `connect()` returns after the Server acknowledged the stream; a successful composed `connect()` only establishes the local hop (a local `TcpStream` to the role's loopback listener) and does not prove remote admission by the Server; `connect_with_path()` on the composed shape asks the role to open the stream itself and resolves after the acknowledgement. |
-| `Network` | `Direct` (one QUIC socket, no discovery), `Public` (the defaults `init` writes) or `Custom(NetworkSpec { bootstrap, ygg_peers, relay })`. |
+| `Client::builder(identity, server)` | `server_address` (required for `Network::Direct`), `network`, `fallback`, `listen` (the only way a built Client opens a local port; any local process that reaches it uses the Client's identity), `address_key_file`, `address_key` (in-memory; see below), and `log_sink(impl LogSink)`; `build()` validates like a config file (a Direct builder rejects a missing server address at build, whereas parsed config text can retain no address until start; an in-memory `address_key` is not subject to the file-path Direct-mode rejection). `Client::from_config_file(path)`, `from_config_file_with_password(path, password)`, `from_config(config, identity)` and `with_log_sink(impl LogSink)` are also available. |
+| `Client::start()` / `RunningClient` | `start()` returns a running handle; `connect().await -> Result<ServiceStream, SdkError>` and `connect_with_path().await -> Result<OpenedStream, SdkError>` are methods on `RunningClient` (the latter additionally reports which payload path opened that stream (`StreamPath`), resolving only after the Server acknowledges setup); `local_addr()` (the loopback listener: `Some` only when `listen` was set on the builder or the Client came from `from_config*`, which takes the configured `listen` address; `None` otherwise, in both shapes, and then no local port is open); `request_stop`, `shutdown`, `wait`. `wait()` is cancel-safe to resume: the outcome is returned exactly once (`Closed` afterwards), after the role is joined through the shared generation. `shutdown().await` consumes the handle, so a cancelled `shutdown` cannot resume; prefer `request_stop()` followed by `wait()`. After such a joined stop, a further `connect()` on the retained handle returns `Closed`, or `AccessDenied` when the Server refused this key. `connect()` and `connect_with_path()` never use the listener: in both shapes the role opens the stream itself and they resolve after the Server acknowledged it. A composed `start()` does not wait for a path, so an open waits for one; give it a timeout. |
+| `Network` | `Direct` (one QUIC socket, no discovery), `Public` (the defaults `init` writes) or `Custom(NetworkSpec)`, built with `NetworkSpec::new(bootstrap, ygg_peers)` and `.with_relay(peer_id, address)`, or `NetworkSpec::default()` with its public fields set. Both types are `#[non_exhaustive]`. |
 | `ServiceStream` | One bidirectional byte stream. `shutdown()` finishes the sending side and keeps written bytes deliverable; dropping an unfinished stream resets it (QUIC-backed streams reset on drop — this includes what the Server's handlers receive, in both shapes; a composed Client's `connect()` returns the ordinary TCP wrapper with normal socket-drop semantics). |
-| `SdkError` | Wraps the config, identity, allowlist, startup, network, stream and local I/O errors (`From` for each); forwarding failures wrap as `SdkError::Forward(ForwardError)`, including `LimitReached` for the peer's stream-budget refusal (see the `shaar::network` wire protocol below). `SdkError::Rotation(RotationFailure)` is a rotation that was not offered or accepted (see [Rotating the contacts of an address](#rotating-the-contacts-of-an-address)). `SdkError::Peer(PeerError)` carries the messenger preconditions, lookup outcomes and Direct peer-down (the destination limit reached, a Direct Peer asked to resolve or given a key-only target, a key with no record, a lookup without an answer, `PeerDown` for a Direct destination that went away). `SdkError::Address(AddressError)` refuses a second live Server with one key (below), and `SdkError::Budget(BudgetError)` a [program budget](#program-wide-stream-budget) that could not be installed, registered or activated. Plus `Setup(&'static str)` for builder misuse and `Closed`; `RolePanicked` is returned by `wait()` when the role panicked; the Server or Client has then been closed, and its remaining handles answer closed. Display names fields and stages only; exceptions: identity I/O errors forward the OS error's text, which may include a path, and `SdkError::Io` retains its `std::io::Error` as `source()`. |
+| `SdkError` | `#[non_exhaustive]`. A refusal of this key is `SdkError::AccessDenied`, from the Server, Client, `Peer` and lanes alike. Otherwise it wraps the config, identity, allowlist, startup, network, stream and local I/O errors (`From` for each); forwarding failures wrap as `SdkError::Forward(ForwardError)`, including `LimitReached` for the peer's stream-budget refusal (see the `shaar::network` wire protocol below). `SdkError::Rotation(RotationFailure)` is a rotation that was not offered or accepted (see [Rotating the contacts of an address](#rotating-the-contacts-of-an-address)). `SdkError::Peer(PeerError)` carries the messenger preconditions, lookup outcomes and Direct peer-down (the destination limit reached, a Direct Peer asked to resolve or given a key-only target, a key with no record, a lookup without an answer, `PeerDown` for a Direct destination that went away). `SdkError::Address(AddressError)` refuses a second live Server with one key (below), and `SdkError::Budget(BudgetError)` a [program budget](#program-wide-stream-budget) that could not be installed, registered or activated. Plus `Setup(&'static str)` for builder misuse and `Closed`; `RolePanicked` is returned by `wait()` when the role panicked; the Server or Client has then been closed, and its remaining handles answer closed. Display names fields and stages only; exceptions: identity I/O errors forward the OS error's text, which may include a path, and `SdkError::Io` retains its `std::io::Error` as `source()`. |
 
-**A denied composed Client is final.** A composed Client that the Server denies (its key removed, refused or moved, or the Server paused) ends with `SdkError::Network(NetworkError::AccessDenied)`, and open requests that wait for a route answer `SdkError::Forward(ForwardError::AccessDenied)`. It does not dial again, even after the key is allowed again or the Server resumes: start a new Client. A denial of another dial does not end a live session: the Client ends once no session is left to it.
+**A denied composed Client is final.** A composed Client that the Server denies (its key removed, refused or moved, or the Server paused) ends with `SdkError::AccessDenied`, and open requests that wait for a route or come later answer the same. It does not dial again, even after the key is allowed again or the Server resumes: start a new Client. A denial of another dial does not end a live session: the Client ends once no session is left to it.
 
 **One live Server per key (process-wide lease).** `Server::start`, `Server::run` and `Peer::start` (both Direct and composed shapes) take a process-wide lease on the Server's `PeerKey` before any bind, generation claim or budget activation; a second live Server with the same key in the same process is refused with `SdkError::Address(AddressError::KeyInUse)` (the message carries no key text). The lease is released when the Server's resources are gone: after its joined close and before `wait()`/`shutdown()` returns, so a same-key restart starts directly without a retry loop (the `Stopped` status comes a moment earlier and is not that barrier); a failed start, a dropped start future or handle, and a panicked role release it too. A dropped `run` future without a log sink releases it at once, while its resources may still be closing. Two Clients, or a Client and a Server, may still share one key. The lease does not cover other processes, other devices holding the same seed, or crate-internal roles that bypass the facade.
 
@@ -905,8 +900,10 @@ Server, and `UnknownKey` from `set_access` on an absent key. `KeyAccess` and
 A removed or refused contact sees exactly what an unknown key sees on every
 path: the same access-denied close code (`1`) with an empty reason and no new
 wire message, ALPN or close code. Its Client gets a typed access-denied error:
-`NetworkError::AccessDenied` for a refused dial, `ForwardError::AccessDenied`
-for a session that a removal closed. `CloseLive` ends the transport: a handler
+`SdkError::AccessDenied` at the facade, both for a refused dial and for a session
+that a removal closed (the lower layers answer `NetworkError::AccessDenied` or
+`ForwardError::AccessDenied`). `CloseLive` ends
+the transport: a handler
 that is still running sees its streams fail, but application code that touches
 no stream is not interrupted. The
 session registry sits under the same lock as the live table: a session
@@ -1548,8 +1545,9 @@ taken by the lane's next attempt, so an open reports `StreamPath::Native`.
 These cases are written and not yet run.
 
 That leg has no relay negotiation; its dial and open
-failures stay `SdkError::Forward(..)`: a denial is `ForwardError::AccessDenied` and a full pool
-`Capacity`, both at once; a peer that does not answer is `PathUnavailable` when the attempts are
+failures stay `SdkError::Forward(..)`, except a denial, which is `SdkError::AccessDenied`; it and
+a full pool (`Capacity`) both answer at once;
+a peer that does not answer is `PathUnavailable` when the attempts are
 spent, or `Deadline` when the 20 s end first (a key mismatch at the dialed address is one of
 these). A stopped Peer, a Server that has ended, a
 missing attach stack, or an attached lane whose role ended answers `SdkError::Closed`. The
@@ -1567,14 +1565,15 @@ arrives — the caller's own timeout is the only other deadline.
 timer or background retry: one attempt per `connect`). It goes away when its first dial fails with
 a timeout, connection, handshake or native-path failure, or when its established session or Client
 role has ended (the peer closed it or the path was lost). An allowlist denial is never `PeerDown`:
-it stays the typed `SdkError::Network(NetworkError::AccessDenied)` or `PeerMismatch`. The one
+it stays `SdkError::AccessDenied`, or `SdkError::Network(NetworkError::PeerMismatch)`. The one
 exception is a lost close frame: a denied session can then show as `PeerDown`, and the next dial
 gets the typed denial. A session
 that was closed as denied ends the lane too, so the open that meets it and the ones queued behind
 it answer the denial and the next `connect` dials again. Nor are
 `LimitReached`, `NotComposed`, `NotFound`, `LookupFailed`, a stopped Peer or a closed Server
 (`SdkError::Closed`) `PeerDown`. A key-only destination keeps its lane: the attached role dials a
-lost path again, at the latest at the next open, and its failures stay `SdkError::Forward(..)`.
+lost path again, at the latest at the next open, and its failures stay `SdkError::Forward(..)`
+or `SdkError::AccessDenied`.
 
 **Forgetting a destination.** `peer.forget(key).await` stops and joins the lane of `key` and frees
 its slot: `Ok(true)` when a lane was registered, `Ok(false)` when there was none,
@@ -1726,11 +1725,11 @@ the installed budget at default weight 1 unless `budget(handle, weight)` supplie
 
 The SDK config-file source reaches the SDK account through `Server::from_config*`. The CLI is separate: when `program_threads` is present, legacy `shaar-server` and unified `shaar server` serve both the direct and the composed shape on a dedicated multi-thread runtime, sized by the SDK generation's configured-total layout function; the current-thread bootstrap performs async config/key/allowlist operations, then remains alive but idle while joining the serving thread. Without it they serve on one thread. For composed configuration (`network` present), the CLI constructs `ServerRole` with `RoleOptions::products()`, preserving product router mapping, and uses the SDK budget transaction; it does not start the SDK shared generation, so the weighted work gate does not apply. The SDK public hook `shaar::startup::attach_server_budget(&ServerConfig, &Identity) -> Result<Option<ServerBudget>, SdkError>` attaches direct SDK config-file serving that does not use `ServerRole::new`; it reconciles the SDK budget totals, including an accepted `program_threads` total. The optional slowdown (the file's `soft_streams`/`slow_bytes_per_second` pair, or the builder's `slow(soft_streams, slow_bytes_per_second)` option — both produce the same gate policy) rides on the registration: a configured slowdown without an account (no installed budget, or an explicit uncapped `streams: None`) fails before anything runs with ``slow_bytes_per_second needs an installed nonzero program_streams budget``; without the pair, every admitted stream stays unpaced. CI acceptance for these CLI paths is intended, not verified here; see [limits-and-evidence.md](limits-and-evidence.md).
 
-When a new stream cannot be admitted because the account's stream quota is exhausted, the server returns wire status 3 and the direct `connect()` or acknowledged `connect_with_path()` reports `SdkError::Forward(ForwardError::LimitReached)`. A composed Client's plain `connect()` only opens its local TCP hop; it does not await remote admission and cannot return that typed refusal. Remote refusal is observed as local connection EOF/error during I/O. Use composed `connect_with_path()` when the caller needs acknowledged remote admission and the typed error.
+When a new stream cannot be admitted because the account's stream quota is exhausted, the server returns wire status 3 and `connect()` or `connect_with_path()` reports `SdkError::Forward(ForwardError::LimitReached)`, on a direct and on a composed Client. A local application that uses the listener of a Client sees no typed error: the refusal closes its TCP connection.
 
 Use `client.connect_with_path().await?` when you need to know which payload path opened **this stream**. It returns an `OpenedStream` only after the Server acknowledges stream setup. `opened.path()` is `StreamPath::Native` (`native`) or `StreamPath::YggdrasilStandby` (`ygg-standby`); Direct always reports Native. Use `opened.stream_mut()` for I/O, or `opened.into_stream()` to take the `ServiceStream`. A later route switch can affect a new open without changing the path reported for an earlier stream. Discovery and signaling are not payload paths. Allow a wildcard when matching `StreamPath`, since future versions may add paths.
 
-`connect()` is unchanged: on a composed Client it can succeed as soon as the local TCP connection opens, before remote setup — on a composed Client plain `connect()` only opens a local connection to the role's loopback listener, so it cannot return the remote refusal reason, while on a direct Client it waits for the QUIC open and returns the typed refusal unchanged. `connect_with_path()` waits for a route, capacity and stream setup: because the Server acknowledges the open, an acknowledged open can also return the typed refusal — the peer's stream-budget limit reached surfaces as `SdkError::Forward(ForwardError::LimitReached)`; an error returns neither a stream nor a path. Successful setup is not proof that application bytes have arrived or that the stream will stay open. A composed stream behaves like a TCP hop: dropping it without `shutdown` ends it like a closed connection, and a Server reset after partial data reads as end-of-file, so frame your messages when truncation matters. Cancelling a pending `connect_with_path()` abandons the result; the Server may still see the open.
+`connect()` is the same acknowledged open without the path: both wait for a route, capacity and stream setup, both return the same typed errors (a refused key is `SdkError::AccessDenied`, a spent stream budget `SdkError::Forward(ForwardError::LimitReached)`), and an error returns neither a stream nor a path. Successful setup is not proof that application bytes have arrived or that the stream will stay open. A composed stream behaves like a TCP hop: dropping it without `shutdown` ends it like a closed connection, and a Server reset after partial data reads as end-of-file, so frame your messages when truncation matters. Cancelling a pending `connect()` or `connect_with_path()` abandons the result; the Server may still see the open.
 
 ## Per-instance telemetry sink
 
@@ -1853,9 +1852,19 @@ This layer is a supported lower-layer choice for embedding without the facade. I
 - `NetworkError`: `InvalidLimits`, `AllowlistTooLarge`, `InvalidAddress`, `Capacity`, `Closed`, `Deadline`, `AccessDenied`, `PeerMismatch`, `Protocol`, `Bind`, `Connect`, `Handshake`, `Signaling`, `SignalingOperation`, `NativePath`. `ForwardError`: `InvalidTarget`, `Capacity`, `AccessDenied`, `PathUnavailable`, `TargetUnavailable`, `Protocol`, `Deadline`, `StreamReset`, `TaskFailure`, `PeerClosed`, `LimitReached`, `Io(std::io::ErrorKind)`. The `Bind`, `Connect`, `Handshake`, `Signaling`, `SignalingOperation` and `NativePath` `NetworkError` variants carry `{ kind: FailureKind }`, a non-exhaustive owned classification; match it instead of parsing display text. Peer text is never parsed into a type.
 - `SignaledEndpoint`, `bind_signaling`, `bind_signaling_with_discovery`, `DiscoveryConfig`, `DiscoveredRelay` are crate-private building blocks of the signaling layer (not external API); the composed roles below remain the supported way to use the signaling layer.
 
-Wire protocol `shaar/tcp/2`: the client writes request byte 1, the server answers one status byte (0 target connected, 1 target unavailable, 2 invalid request, 3 limit reached — status 3 carries no body: the server sends the status byte and then finishes its send direction with FIN, and the client maps it to `ForwardError::LimitReached`), unknown values fail closed, setup is bounded by 10 s. Status 0 means admitted: with a handler service the server opens no TCP connection at all, so "target connected" describes the TCP-target shape only. Application and worker stream limits are 16; the QUIC transport advertises 18 bidirectional-stream credits (16 plus margin), so a freed stream can trail its credit briefly. No unidirectional streams, no datagrams, 256 KiB per-stream and 1 MiB per-connection receive windows. TCP half-close is propagated per direction.
+Wire protocol `shaar/tcp/2`: the client writes request byte 1, the server answers one status byte (0 target connected, 1 target unavailable, 2 invalid request, 3 limit reached — status 3 carries no body: the server sends the status byte and then finishes its send direction with FIN, and the client maps it to `ForwardError::LimitReached`), unknown values fail closed, setup is bounded by 10 s. Status 0 means admitted: with a handler service the server opens no TCP connection at all, so "target connected" describes the TCP-target shape only. Application and worker stream limits are 16; the QUIC transport advertises 18 bidirectional-stream credits (16 plus margin), so a freed stream can trail its credit briefly. No unidirectional streams, no datagrams, 768 KiB per-stream and 1 MiB per-connection receive windows. TCP half-close is propagated per direction.
 
 Server-side stream gating: a configured process budget installs a `StreamGate` (the Server identity's weighted budget account plus the local service-slot semaphore). Under a gate every admitted stream takes one of 16 local service slots, held by its worker for as long as the worker runs, and one budget charge, held by the stream (a `ServiceStream` handle kept outside its callback keeps the charge until it is dropped, also after the connection has ended: drop handles whose reads or writes fail); a finite budget affects only newly admitted streams, never streams already admitted. While all 16 slots are busy, the accept loop admits at most one additional bounded setup-only OPEN: it reads the request, is refused with status 3 at once if the budget has no room (a read-only probe, never a provisional charge), and otherwise waits inside its setup deadline for a free slot and charges at the actual admission, so a full local slot set never produces a false quota response (status 3). That extra worker never becomes a seventeenth concurrent service worker. On the Client side such a refusal propagates through the facade as `SdkError::Forward(ForwardError::LimitReached)`.
+
+## Stream and connection windows
+
+One stream may have 768 KiB in flight, so one forwarded connection moves at most about
+126 Mbit/s at 50 ms round trip, 63 at 100 ms and 31 at 200 ms. All 16 streams of a session
+share a connection window of 1 MiB. A stream whose local reader stops keeps what it has
+received, up to 768 KiB, and that much of the shared window. One such stream leaves 256 KiB
+to all the others together. Two leave nothing: every stream of the session waits, and a new
+open ends at its setup deadline, until one reader goes on or its stream is closed. A stream
+slowed by the policy below reads slowly and holds window in the same way.
 
 ## Optional stream slowdown
 
@@ -1895,7 +1904,7 @@ The bounds an embedding program can meet, in this one table. "Setting" names wha
 | Live data sessions of one client key | 8 (`MAX_SESSIONS_PER_KEY`), [details](#per-key-session-limit) | — | closed after the handshake, without the denial code |
 | Live sessions of one Client endpoint | 1 | — | a composed Client's native and standby sessions are on two endpoints |
 | Streams per session, and handler calls of a session at once | 16 | — | refused, no queue |
-| QUIC windows | receive 256 KiB per stream and 1 MiB per connection; send 1 MiB | — | backpressure |
+| QUIC windows | receive 768 KiB per stream and 1 MiB per connection; send 1 MiB | — | backpressure; [stopped readers](#stream-and-connection-windows) |
 | Native idle timeout; keepalive; handshake; stream setup | 5 s; 1.5 s; 10 s; 10 s | — | the session or the open fails |
 | Control connections | 4 per Server, 1 per contact | — | closed for capacity; a Client asks up to 4 times |
 | Queued opens of one `Peer` lane | 8 | — | the open waits |
@@ -1945,6 +1954,7 @@ module config
 module identity
 module network
 module startup
+export identity::Identity
 export network::DEFAULT_MAX_FRAME
 export network::FrameError
 export network::FrameReader

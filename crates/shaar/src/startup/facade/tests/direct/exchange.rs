@@ -124,11 +124,7 @@ fn the_handles_can_move_between_threads() {
 /// where the denied session's `closed()` resolves `AccessDenied`, and the
 /// Client role propagates exactly that outcome through `wait`).
 fn is_denial(error: &SdkError) -> bool {
-    matches!(
-        error,
-        SdkError::Network(crate::network::NetworkError::AccessDenied)
-            | SdkError::Forward(crate::network::ForwardError::AccessDenied)
-    )
+    matches!(error, SdkError::AccessDenied)
 }
 
 /// One crossed start, observed at its ACTUAL typed boundary: the allowlist is

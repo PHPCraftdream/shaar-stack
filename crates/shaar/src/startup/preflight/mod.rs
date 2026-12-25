@@ -5,8 +5,8 @@
 //! rejects identity-role conflicts by exact PeerId-bytes equality — no
 //! prefix or address heuristics. For the client role the configured service
 //! key is part of the role boundary, independent of the caller-supplied
-//! peer slice. The plan carries validated borrows only; resource
-//! composition belongs to later leaves.
+//! peer slice. The plan carries validated borrows only; `startup::resources`
+//! composes the resources from it.
 
 use std::path::Path;
 
@@ -20,8 +20,7 @@ use super::StartupError;
 
 pub(crate) mod resolve;
 
-// Secure wire/transport leaf (DNS-WIRE-TLS-2); PREFLIGHT wiring is a later leaf.
-#[allow(dead_code)]
+// Encrypted bootstrap DNS (leaf DNS-WIRE-TLS-2), used by `resolve`.
 mod secure;
 
 // The verified bootstrap failure class is re-exported publicly: it is the
@@ -44,6 +43,8 @@ pub(crate) struct ComposedStartupPlan<'a> {
     mode: Fallback,
     /// Opt-in publication of the NAT-observed public address (Server only).
     publish: PublishAddress,
+    /// Whether the composition publishes its own record at all: a plain Client never does.
+    publishes: bool,
     /// Key file that seals (Server) or opens (Client) an encrypted address record.
     address_key_file: Option<&'a Path>,
     /// In-memory key installed by the facade builder, sealing/opening instead of the file.
@@ -69,6 +70,11 @@ impl<'a> ComposedStartupPlan<'a> {
     /// Whether the published record also carries the observed public address.
     pub(crate) fn publish_address(&self) -> PublishAddress {
         self.publish
+    }
+
+    /// Whether this composition publishes its own record.
+    pub(crate) fn publishes(&self) -> bool {
+        self.publishes
     }
 
     /// The address key file, when configured.
@@ -116,7 +122,7 @@ pub(crate) fn preflight_client<'a>(
     // parse (client.rs FromStr path), so this rebuild cannot fail.
     let service_key = PublicKey::from_bytes(config.server_key_bytes())
         .expect("configured service key is a valid Ed25519 public key");
-    preflight_shared(
+    let mut plan = preflight_shared(
         config.network(),
         &[service_key],
         config.fallback(),
@@ -124,7 +130,10 @@ pub(crate) fn preflight_client<'a>(
         config.address_key_file(),
         identity,
         app_peers,
-    )
+    )?;
+    // Nobody resolves the record of a Client that only dials.
+    plan.publishes = false;
+    Ok(plan)
 }
 
 fn preflight_shared<'a>(
@@ -190,6 +199,7 @@ fn preflight_shared<'a>(
         app_peers,
         mode,
         publish,
+        publishes: true,
         address_key_file,
         in_memory_address_key: None,
     })

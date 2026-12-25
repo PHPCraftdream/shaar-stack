@@ -133,7 +133,7 @@ class OwnershipTests(unittest.TestCase):
         for path, suite, module in (
                 ("preflight/secure/select/mod.rs", "sdk-bootstrap-dns", "startup::preflight::"),
                 ("preflight/persist/file.rs", "sdk-bootstrap-dns", "startup::preflight::"),
-                ("preflight/resolve_tests.rs", "sdk-bootstrap-dns", "startup::preflight::"),
+                ("preflight/resolve/tests.rs", "sdk-bootstrap-dns", "startup::preflight::"),
                 ("facade/server/flex/control.rs", "sdk-flex", "startup::facade::server::flex::"),
                 ("facade/runtime/generation/mod.rs", "sdk-runtime", "startup::facade::runtime::")):
             with self.subTest(path=path):

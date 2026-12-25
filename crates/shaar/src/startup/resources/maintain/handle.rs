@@ -61,6 +61,25 @@ impl Maintenance {
         withheld: bool,
         restart: Option<Restart>,
     ) -> Self {
+        Self::spawn_loop(owner, watcher, publish, (withheld, true), restart)
+    }
+
+    /// The maintenance of a plain Client: lookups and owner replacement, never a record.
+    pub(crate) fn spawn_dial_only(
+        owner: RuntimeOwner,
+        watcher: impl Watcher<Value = EndpointAddr> + Send + 'static,
+        restart: Option<Restart>,
+    ) -> Self {
+        Self::spawn_loop(owner, watcher, PublishAddress::Off, (false, false), restart)
+    }
+
+    fn spawn_loop(
+        owner: RuntimeOwner,
+        watcher: impl Watcher<Value = EndpointAddr> + Send + 'static,
+        publish: PublishAddress,
+        birth: (bool, bool),
+        restart: Option<Restart>,
+    ) -> Self {
         let (renewed_tx, renewed) = watch::channel(None);
         let (commands, rx) = mpsc::channel(COMMANDS);
         let (stop, stopped) = oneshot::channel();
@@ -86,7 +105,7 @@ impl Maintenance {
                     stopped,
                     (install, chain_install),
                     votes,
-                    withheld,
+                    birth,
                     (restart, renewed_tx)
                 ));
                 std::future::poll_fn(|cx| {

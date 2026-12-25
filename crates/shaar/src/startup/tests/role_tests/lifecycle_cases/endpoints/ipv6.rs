@@ -19,7 +19,8 @@ use super::{
     super::fixtures::{
         ROLE_BUDGET, admit_and_capture, bootstrap_v4, client_role_config, dead_relay_address,
         echo_target, forward_and_echo, identity, pin_role, probe_claim_free, pub_key_hex,
-        role_logs, server_role_config, shutdown_roles, start_listener, tuned_policy,
+        role_logs, server_role_config, shutdown_roles, start_listener, start_unpublished,
+        tuned_policy,
     },
     helpers::{assert_client_binds_released, assert_role_binds_released},
 };
@@ -75,14 +76,12 @@ async fn key_only_ipv6_forwards_to_the_fixed_target_in_signal_and_standby() {
                 client_config.clone(), &client_identity, Limits::new(2).unwrap(),
                 tuned_policy(), client_log.clone(),
             ).unwrap();
-            let (started, (source, transaction, _, _)) = tokio::time::timeout(ROLE_BUDGET, async {
+            tokio::time::timeout(ROLE_BUDGET, async {
                 tokio::select! {
-                    captured = async { tokio::join!(role.start(), client_peer.capture_put_record()) } => captured,
+                    started = start_unpublished(&mut client_peer, role.start()) => started,
                     result = &mut server => panic!("server stopped while IPv6 client starts: {result:?}"),
                 }
-            }).await.expect("real client composition and its own signed PUT are observed");
-            started.unwrap();
-            client_peer.acknowledge(source, &transaction).await;
+            }).await.expect("real client composition starts").unwrap();
             let sockets = role.native_sockets_for_tests().expect("live client native owner");
             assert_eq!(sockets.len(), 1);
             assert_eq!(sockets[0].ip(), std::net::IpAddr::V6(Ipv6Addr::LOCALHOST));

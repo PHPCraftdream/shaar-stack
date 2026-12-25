@@ -27,7 +27,7 @@ use super::{
 };
 
 #[cfg(test)]
-#[path = "resolve_a3_checks.rs"]
+#[path = "a3_checks.rs"]
 mod a3_checks;
 
 type ModeResult = Result<Option<NetworkSettings>, StartupError>;

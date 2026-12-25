@@ -525,6 +525,7 @@ class ObservabilityTests(unittest.TestCase):
             "shaar: reflexive window outcome=skipped lookup=failed:DeadlineExceeded info=failed elapsed_ms=6000",
             "shaar: reflexive window outcome=observed lookup=bounded info=some elapsed_ms=11000",
             "shaar: reflexive window outcome=empty lookup=ok info=none elapsed_ms=16000",
+            "shaar: reflexive window outcome=observed lookup=shared info=some elapsed_ms=17000",
             "shaar: reflexive window outcome=skipped lookup=weird info=none elapsed_ms=1",
             "shaar: reflexive window outcome=skipped lookup=ok info=203.0.113.9 elapsed_ms=1",
             "shaar: server punch offer candidates=0 answer=none",
@@ -532,9 +533,10 @@ class ObservabilityTests(unittest.TestCase):
             "shaar: server punch offer candidates=2 answer=refused",
             "shaar: server punch offer candidates=1 answer=maybe"])
         self.assertEqual(CONTRACT.scan_reflexive(text),
-                         {"windows": {"skipped": 3, "empty": 2, "observed": 3}, "exposed_ms": 26001,
-                          "lookups": {"incomplete": 1, "failed:DeadlineExceeded": 1, "bounded": 1, "ok": 1},
-                          "info": {"none": 2, "failed": 1, "some": 1}})
+                         {"windows": {"skipped": 3, "empty": 2, "observed": 4}, "exposed_ms": 26001,
+                          "lookups": {"incomplete": 1, "failed:DeadlineExceeded": 1, "bounded": 1, "ok": 1,
+                                      "shared": 1},
+                          "info": {"none": 2, "failed": 1, "some": 2}})
         self.assertEqual(CONTRACT.scan_reflexive(""), {"windows": {}, "lookups": {}, "info": {}, "exposed_ms": None})
         self.assertEqual(CONTRACT.scan_offers(text),
                          {"received": 3, "with_candidates": 2, "answers": {"none": 1, "sent": 1, "refused": 1}})

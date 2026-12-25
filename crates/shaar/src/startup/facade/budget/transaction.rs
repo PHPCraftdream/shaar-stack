@@ -310,54 +310,28 @@ fn finalize_totals(
     Ok(())
 }
 
-/// The refusing attachment point for the process budget of a
-/// configuration-loaded Server. Reconciles the file's explicit `program_streams`
-/// with the installed program budget, refuses `program_threads`, and registers
-/// the identity under the configured `weight` — all through the ONE transactional
-/// commit, so a refused attachment installs neither totals field nor
-/// registration. Used by [`crate::startup::attach_server_budget`] (and therefore
-/// `ServerRole::new`) — the SDK facade uses [`attach_sdk_config_budget`], which
-/// shares this implementation but accepts `program_threads`.
+/// The attachment point for the process budget of a configuration-loaded
+/// Server: [`crate::startup::attach_server_budget`] (and therefore
+/// `ServerRole::new`) and the SDK behind `Server::from_config*` use it.
+/// Reconciles the file's explicit `program_streams` and `program_threads` with
+/// the installed program budget and registers the identity under the configured
+/// `weight` — all through the ONE transactional commit, so a refused attachment
+/// installs neither totals field nor registration.
 ///
-/// - An explicit `program_streams` installs its total in the same commit as the registration:
-///   an equal total shares the installed handle, a conflicting one fails with
-///   [`BudgetError::ConflictingProgramStreams`] before anything is written.
+/// - An explicit total installs in the same commit as the registration: an equal
+///   total shares the installed one, a conflicting one fails typed (for example
+///   [`BudgetError::ConflictingProgramStreams`]) before anything is written.
+///   The thread total also has the too-small and after-start refusals of the
+///   shared [`attach_builder_budget`] transaction.
 /// - An omitted `program_streams` inherits the currently installed budget;
 ///   with neither an install nor a declaration the Server stays uncapped.
-/// - A configured `program_threads` is refused with
-///   [`BudgetError::ProgramThreadsRefused`] before anything is installed.
 /// - A configured `soft_streams`/`slow_bytes_per_second` pair rides on the registration
 ///   (`ServerBudget::with_slow_policy`); without an account it fails with
 ///   [`BudgetError::SlowPolicyNeedsBudget`] before anything is marked.
+///
+/// The `ProgramTotals` are formed from BOTH configured budget fields whenever
+/// either is present (the transaction reconciles each field independently).
 pub(crate) fn attach_config_budget(
-    config: &ServerConfig,
-    identity: &Identity,
-) -> Result<Option<ServerBudget>, SdkError> {
-    if config.program_threads().is_some() {
-        return Err(SdkError::Budget(BudgetError::ProgramThreadsRefused));
-    }
-    attach_config_totals(config, identity)
-}
-
-/// The SDK attachment point behind [`super::super::Server::from_config`] (and
-/// therefore every `from_config_file*`): the same ONE transactional commit and
-/// the same reconciliation, registration and slowdown rules as
-/// [`attach_config_budget`], but a configured `program_threads` is ACCEPTED and
-/// rides in the same totals as `program_streams` — the runtime total, equal
-/// sharing, conflict, too-small and after-start refusals all come from the
-/// shared [`attach_builder_budget`] transaction, never from a second policy.
-pub(crate) fn attach_sdk_config_budget(
-    config: &ServerConfig,
-    identity: &Identity,
-) -> Result<Option<ServerBudget>, SdkError> {
-    attach_config_totals(config, identity)
-}
-
-/// The shared configuration attachment body: forms the `ProgramTotals` from
-/// BOTH configured budget fields whenever either is present (the transaction
-/// reconciles each field independently), resolves the slowdown pair, and runs
-/// the one builder transaction with the configured weight.
-fn attach_config_totals(
     config: &ServerConfig,
     identity: &Identity,
 ) -> Result<Option<ServerBudget>, SdkError> {

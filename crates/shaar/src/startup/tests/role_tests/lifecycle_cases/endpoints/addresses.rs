@@ -15,7 +15,7 @@ use crate::{
 use super::{
     super::fixtures::{
         bootstrap_v4, client_role_config, echo_target, identity, pub_key_hex, server_role_config,
-        start_listener, tuned_policy,
+        start_listener, start_unpublished, tuned_policy,
     },
     helpers::assert_key_released_once,
 };
@@ -126,10 +126,9 @@ async fn client_listening_reports_the_bound_listener_and_server_reports_its_nati
         )
         .unwrap();
         let listening = client.listening();
-        let (started, (source, transaction, _, _)) =
-            tokio::join!(client.start(), client_peer.capture_put_record());
-        started.expect("client starts");
-        client_peer.acknowledge(source, &transaction).await;
+        start_unpublished(&mut client_peer, client.start())
+            .await
+            .expect("client starts");
         let (stop, stopped) = oneshot::channel::<()>();
         let mut shutdown = std::pin::pin!(async {
             let _ = stopped.await;

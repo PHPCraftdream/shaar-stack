@@ -189,6 +189,7 @@ impl Cooldown {
         self.last.remove(&peer);
     }
 
+    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.last.len()
     }
@@ -272,6 +273,7 @@ pub(crate) fn answer(
 }
 
 /// Both halves at once, for a side that knows its endpoint already.
+#[cfg(test)]
 pub(crate) fn respond(
     raw: &[u8],
     side: Side,
@@ -286,6 +288,7 @@ pub(crate) fn respond(
 /// Takes the hit report of one agreement, once: the first `Hit` message with the agreement's
 /// epoch and token gives the endpoint the peer says it heard from; every later one, and anything
 /// else, gives nothing.
+#[cfg(test)]
 #[derive(Debug)]
 pub(crate) struct Hits {
     epoch: u32,
@@ -293,6 +296,7 @@ pub(crate) struct Hits {
     taken: bool,
 }
 
+#[cfg(test)]
 impl Hits {
     pub(crate) fn new(agreement: &Agreement) -> Self {
         Self {

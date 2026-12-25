@@ -147,6 +147,54 @@ fn entry_and_byte_bounds_are_inclusive() {
     );
 }
 
+/// The forms a file may take, through the one parser of both Server shapes.
+#[test]
+fn the_text_table_of_the_one_allowlist_parser() {
+    use AllowListError::{InvalidLine, TooMany};
+    let (a, b) = (key(1), key(2));
+    let mut both = vec![a, b];
+    both.sort();
+    let one = vec![a];
+    let upper = a.to_string().to_uppercase();
+    let share = a.to_share_code();
+    let short = &RFC_HEX[..63];
+    let no_point = format!("02{}", "00".repeat(31));
+    let full = format!("{a}\n").repeat(MAX_ENTRIES);
+    let cases: Vec<(String, Result<Vec<PeerKey>, AllowListError>)> = vec![
+        // Empty, blank and comment lines.
+        (String::new(), Ok(vec![])),
+        ("\n  \n# c\n  # c\n".into(), Ok(vec![])),
+        // Line ends and the white space around a key, Unicode space included.
+        (format!("{a}\r\n{b}\r\n"), Ok(both.clone())),
+        (format!("{a}\n{b}"), Ok(both.clone())),
+        (format!("\t{a} \n"), Ok(one.clone())),
+        (format!("\u{a0}{a}\u{3000}\n"), Ok(one.clone())),
+        // A lone carriage return ends no line.
+        (format!("{a}\r{b}\n"), Err(InvalidLine(1))),
+        (format!("# c\r{a}\n"), Ok(vec![])),
+        // A byte order mark is not white space.
+        (format!("\u{feff}{a}\n"), Err(InvalidLine(1))),
+        (format!("\u{feff}# c\n{a}\n"), Err(InvalidLine(1))),
+        // Key forms: hex of either case only.
+        (format!("{upper}\n"), Ok(one.clone())),
+        (format!("0x{a}\n"), Err(InvalidLine(1))),
+        (format!("{a} # note\n"), Err(InvalidLine(1))),
+        (format!("{a},{b}\n"), Err(InvalidLine(1))),
+        (format!("{share}\n"), Err(InvalidLine(1))),
+        (format!("{no_point}\n"), Err(InvalidLine(1))),
+        (format!("# c\n\n{short}\n"), Err(InvalidLine(3))),
+        // Duplicates merge but count; the bound is checked before the line is read.
+        (format!("{b}\n{a}\n{upper}\n{b}\n"), Ok(both)),
+        (full.clone(), Ok(one)),
+        (format!("{full}{a}\n"), Err(TooMany)),
+        (format!("{full}not a key\n"), Err(TooMany)),
+    ];
+    for (text, expected) in cases {
+        let parsed = AllowList::parse(&text).map(|list| list.keys().to_vec());
+        assert_eq!(parsed, expected, "{text:?}");
+    }
+}
+
 #[tokio::test]
 async fn reading_a_file_applies_the_same_rules_and_reports_a_missing_file() {
     let dir = FixtureDir::new();
@@ -162,6 +210,10 @@ async fn reading_a_file_applies_the_same_rules_and_reports_a_missing_file() {
         .unwrap_err();
     assert_eq!(error, AllowListError::Read);
     assert_eq!(error.to_string(), "could not read allowlist");
+    // Not UTF-8 (here UTF-16 with its byte order mark): an unreadable file, not a bad line.
+    let utf16 = dir.0.join("utf16.txt");
+    std::fs::write(&utf16, [0xff, 0xfe, b'#', 0]).unwrap();
+    assert_eq!(AllowList::read(&utf16).await, Err(AllowListError::Read));
 }
 
 #[test]

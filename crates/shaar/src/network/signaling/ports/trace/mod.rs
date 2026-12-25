@@ -14,13 +14,9 @@ mod targets;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use gate::{GateRefusal, TraceGate};
-// Entry points of the later wiring leaf; no product caller exists yet.
-#[allow(unused_imports)]
-pub(crate) use gate::process_gate;
+pub(crate) use gate::{GateRefusal, TraceGate, process_gate};
 pub(crate) use hop::{HopClass, classify};
-#[allow(unused_imports)]
-pub(crate) use system::{SystemProber, trace_on_blocking_pool};
+pub(crate) use system::trace_on_blocking_pool;
 pub(crate) use targets::trace_destination;
 
 use std::{
@@ -30,26 +26,16 @@ use std::{
 };
 
 /// The first hop the walk probes: TTL 1 is the own router, already known.
-// Caller wiring is a later leaf; unused until then.
-#[allow(dead_code)]
 pub(crate) const FIRST_TTL: u8 = 2;
 /// The last hop the walk probes, whatever the budget says.
-// Caller wiring is a later leaf; unused until then.
-#[allow(dead_code)]
 pub(crate) const LAST_TTL: u8 = 5;
 /// The wait the walk accounts for one probe.
-// Caller wiring is a later leaf; unused until then.
-#[allow(dead_code)]
 pub(crate) const HOP_WAIT: Duration = Duration::from_millis(250);
 /// The whole budget of the walk: four probes of [`HOP_WAIT`], accounted, not slept.
-// Caller wiring is a later leaf; unused until then.
-#[allow(dead_code)]
 pub(crate) const TRACE_WAIT: Duration = Duration::from_secs(1);
 
 /// The prober the walk asks for one probe. The walk owns the budget; the
 /// prober owns the socket.
-// Caller wiring is a later leaf; unused until then.
-#[allow(dead_code)]
 pub(crate) trait HopProber {
     /// Sends one probe and reports what answered.
     fn probe(&self, destination: SocketAddrV4, ttl: u8, wait: Duration) -> Reply;
@@ -57,8 +43,6 @@ pub(crate) trait HopProber {
 
 /// How one probe of the [`HopProber`] answered. Every variant other than
 /// [`Reply::Expired`] ends the walk; only [`Reply::Expired`] can add a candidate.
-// Caller wiring is a later leaf; unused until then.
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Reply {
     /// A router whose hop budget was spent answered with this source address.
@@ -77,8 +61,6 @@ pub(crate) enum Reply {
 
 /// One candidate hop the walk kept: the TTL it answered at and its classified
 /// source address.
-// Caller wiring is a later leaf; unused until then.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Hop {
     /// The TTL of the probe the router answered.
@@ -90,8 +72,6 @@ pub(crate) struct Hop {
 }
 
 /// Why a finished walk stopped, other than running out of its budget.
-// Caller wiring is a later leaf; unused until then.
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum TraceEnd {
     /// A globally routable router answered; the address is reported, not kept.
@@ -111,8 +91,6 @@ pub(crate) enum TraceEnd {
 }
 
 /// What a finished walk learned.
-// Caller wiring is a later leaf; unused until then.
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ChainTrace {
     /// The candidate hops the walk kept, in the order it probed them.
@@ -128,8 +106,6 @@ pub(crate) struct ChainTrace {
 /// [`TraceEnd::Failed`] with [`io::ErrorKind::InvalidData`] when a reply's
 /// source classifies as other-class or when two consecutive candidate hops
 /// answer from the same address.
-// Caller wiring is a later leaf; unused until then.
-#[allow(dead_code)]
 #[must_use]
 pub(crate) fn trace_chain<P: HopProber>(prober: &P, destination: SocketAddrV4) -> ChainTrace {
     let mut hops = Vec::with_capacity(usize::from(LAST_TTL - FIRST_TTL) + 1);

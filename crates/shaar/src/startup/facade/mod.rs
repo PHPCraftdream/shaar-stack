@@ -46,7 +46,7 @@ pub use crate::network::observe::LogSink;
 pub(crate) use budget::budget_test_hooks;
 pub use budget::{BudgetError, ProgramBudget, ProgramTotals, ServerActivation, ServerBudget};
 pub(crate) use budget::{TaskHandle, WorkLane, WorkRole, WorkRoute, program_hard_gate};
-pub(crate) use budget::{attach_builder_budget, attach_config_budget, attach_sdk_config_budget};
+pub(crate) use budget::{attach_builder_budget, attach_config_budget};
 #[cfg(test)]
 pub(crate) use client::tracked_open;
 pub use client::{Client, ClientBuilder, RunningClient};
@@ -92,6 +92,7 @@ impl std::fmt::Debug for Service {
 
 /// The network shape of a Server or Client.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum Network {
     /// One native QUIC socket and no discovery: the Client needs the Server's
     /// address (`server_address`).
@@ -107,7 +108,8 @@ pub enum Network {
 /// Bootstrap hosts, Yggdrasil peers and an optional relay for [`Network::Custom`].
 /// `Debug` is redacted: only counts and relay presence; peer URIs can carry
 /// secrets (the same rule as the validated network settings).
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub struct NetworkSpec {
     /// One to four `ip:port` or `host:port` Mainline bootstrap entries.
     pub bootstrap: Vec<String>,
@@ -115,6 +117,23 @@ pub struct NetworkSpec {
     pub ygg_peers: Vec<String>,
     /// A pinned libp2p relay: its PeerId text and numeric address; optional.
     pub relay: Option<(String, SocketAddr)>,
+}
+
+impl NetworkSpec {
+    /// Bootstrap entries and Yggdrasil peers, without a relay.
+    pub fn new(bootstrap: Vec<String>, ygg_peers: Vec<String>) -> Self {
+        Self {
+            bootstrap,
+            ygg_peers,
+            relay: None,
+        }
+    }
+
+    /// Pins a libp2p relay: its PeerId text and numeric address.
+    pub fn with_relay(mut self, peer_id: impl Into<String>, address: SocketAddr) -> Self {
+        self.relay = Some((peer_id.into(), address));
+        self
+    }
 }
 
 impl std::fmt::Debug for NetworkSpec {
@@ -270,7 +289,11 @@ impl OpenedStream {
 /// Everything the facade can fail with. Messages name stages and fields and never
 /// carry key material or peer text.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum SdkError {
+    /// The other side refused this key: the one form of a denial. The facade never
+    /// answers it as `Network`, `Forward` or `Startup`.
+    AccessDenied,
     /// A setting or configuration file was rejected.
     Config(ConfigError),
     /// The identity key file could not be used.
@@ -316,16 +339,35 @@ sdk_error_from! {
     AddressError => Address,
     IdentityError => Identity,
     AllowListError => AllowList,
+    RotationFailure => Rotation,
+    std::io::Error => Io,
+}
+
+/// A layer's own error at the border of the facade: its denial becomes
+/// [`SdkError::AccessDenied`].
+macro_rules! sdk_error_from_refusable {
+    ($($source:ident => $variant:ident),+ $(,)?) => {$(
+        impl From<$source> for SdkError {
+            fn from(error: $source) -> Self {
+                match error {
+                    $source::AccessDenied => Self::AccessDenied,
+                    error => Self::$variant(error),
+                }
+            }
+        }
+    )+};
+}
+
+sdk_error_from_refusable! {
     StartupError => Startup,
     NetworkError => Network,
     ForwardError => Forward,
-    RotationFailure => Rotation,
-    std::io::Error => Io,
 }
 
 impl fmt::Display for SdkError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::AccessDenied => f.write_str("the peer denied this key"),
             Self::Config(error) => write!(f, "configuration: {error}"),
             Self::Identity(error) => write!(f, "identity: {error}"),
             Self::AllowList(error) => write!(f, "{error}"),
@@ -358,7 +400,7 @@ impl std::error::Error for SdkError {
             Self::Peer(error) => Some(error),
             Self::Rotation(error) => Some(error),
             Self::Io(error) => Some(error),
-            Self::Setup(_) | Self::Closed | Self::RolePanicked => None,
+            Self::AccessDenied | Self::Setup(_) | Self::Closed | Self::RolePanicked => None,
         }
     }
 }

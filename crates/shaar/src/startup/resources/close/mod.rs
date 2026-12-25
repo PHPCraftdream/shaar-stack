@@ -468,21 +468,21 @@ impl SharedResources {
     /// Live-role transfer: takes the native endpoint WITHOUT stopping address
     /// maintenance or withdrawing publication, so the retained composition
     /// keeps publishing and resolving while the role owns and serves the
-    /// endpoint. Returns the endpoint plus the retained relay-operations
-    /// handle so relay reserve/release stay possible after the take.
+    /// endpoint. Returns the endpoint plus the relay-operations handle of its
+    /// carrier, if any, so relay reserve/release stay possible after the take.
     /// Synchronous (slot lock only, no await), therefore trivially cancel-safe.
-    pub(crate) fn take_native_live(&self) -> Option<(SignaledEndpoint, RelayOperations)> {
+    pub(crate) fn take_native_live(&self) -> Option<(SignaledEndpoint, Option<RelayOperations>)> {
         let mut slot = slot_lock(&self.shared.slot);
         let resources = slot.resources.as_mut()?;
         let operations = resources
             .endpoint
             .as_ref()
-            .map(SignaledEndpoint::relay_operations);
+            .and_then(SignaledEndpoint::relay_operations);
         let endpoint = resources.endpoint.take();
         if endpoint.is_some() {
             resources.native_transferred = true;
         }
-        endpoint.map(|endpoint| (endpoint, operations.expect("operations cloned before take")))
+        endpoint.map(|endpoint| (endpoint, operations))
     }
 
     /// Restores role-transferred owners to the retained slot so the

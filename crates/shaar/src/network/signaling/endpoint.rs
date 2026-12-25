@@ -9,8 +9,8 @@ use tokio::sync::watch;
 use crate::{
     identity::Identity,
     network::{
-        ALPN, AdmissionSlots, Allowlist, Answer, DialSlot, Endpoint, Limits, NetworkError, Request,
-        Session,
+        ALPN, AdmissionSlots, Allowlist, Answer, DialSlot, Endpoint, FailureKind, Limits,
+        NetworkError, Request, Session,
         admission::{admit_slot, dial_address, dial_reserved},
         session::control::exchange,
     },
@@ -34,12 +34,12 @@ mod tests;
 #[cfg(test)]
 pub(crate) use tests::relay_fixture::RelayFixture;
 
-/// Native QUIC endpoint with one retained signaling coordinator and shared identity.
-/// Explicit close joins both backends. Drop/cancel is abort-only.
+/// Native QUIC endpoint, with one retained signaling coordinator of the same identity when a
+/// relay is configured. Explicit close joins both backends. Drop/cancel is abort-only.
 pub(crate) struct SignaledEndpoint {
     endpoint: Endpoint,
-    signaling: Owned,
-    signaling_address: SocketAddr,
+    /// The carrier and its TCP address; `None` without a relay, the only thing that can use it.
+    signaling: Option<(Owned, SocketAddr)>,
 }
 
 impl fmt::Debug for SignaledEndpoint {
@@ -282,7 +282,7 @@ impl SignaledEndpoint {
         Self::bind_configured(
             identity,
             NativeBind::Single(native),
-            signaling,
+            Some(signaling),
             peers,
             None,
             limits,
@@ -305,7 +305,7 @@ impl SignaledEndpoint {
         Self::bind_configured(
             identity,
             NativeBind::Composed,
-            signaling,
+            Some(signaling),
             peers,
             None,
             limits,
@@ -316,12 +316,12 @@ impl SignaledEndpoint {
     }
 
     /// Binds composed native IPv4 plus optional IPv6 using the caller's immutable allowlist
-    /// backing, preserving that exact storage in native authentication; the carrier
-    /// admits only the keys that hold a fallback place.
+    /// backing, preserving that exact storage in native authentication. `signaling` starts the
+    /// carrier, which admits only the keys that hold a fallback place; `None` starts none.
     /// cancel-safe: NO — cancellation does not prove joined backend destruction.
     pub(crate) async fn bind_composed_with_allowlist(
         identity: &Identity,
-        signaling: SocketAddr,
+        signaling: Option<SocketAddr>,
         allowlist: Allowlist,
         limits: Limits,
         slots: Option<AdmissionSlots>,
@@ -353,7 +353,7 @@ impl SignaledEndpoint {
     pub(crate) async fn bind_native_for_tests_with_allowlist(
         identity: &Identity,
         native: SocketAddr,
-        signaling: SocketAddr,
+        signaling: Option<SocketAddr>,
         allowlist: Allowlist,
         limits: Limits,
         slots: Option<AdmissionSlots>,
@@ -390,7 +390,7 @@ impl SignaledEndpoint {
         Self::bind_configured(
             identity,
             NativeBind::Single(native),
-            signaling,
+            Some(signaling),
             peers,
             None,
             limits,
@@ -408,7 +408,7 @@ impl SignaledEndpoint {
     async fn bind_configured(
         identity: &Identity,
         native: NativeBind,
-        signaling: SocketAddr,
+        signaling: Option<SocketAddr>,
         peers: &[PublicKey],
         allowlist: Option<Allowlist>,
         limits: Limits,
@@ -430,21 +430,27 @@ impl SignaledEndpoint {
                 Allowlist::new(&allow_peers)?
             }
         };
-        let owner = Owned::start(identity, signaling, peers, discovery)?;
-        let signaling_address = match owner.ready().await {
-            Ok(address) => address,
-            Err(error) => {
-                owner.close().await?;
-                return Err(error);
+        let signaling = match signaling {
+            Some(address) => {
+                let owner = Owned::start(identity, address, peers, discovery)?;
+                match owner.ready().await {
+                    Ok(address) => Some((owner, address)),
+                    Err(error) => {
+                        owner.close().await?;
+                        return Err(error);
+                    }
+                }
             }
+            None => None,
         };
         let slots = slots.unwrap_or_else(|| AdmissionSlots::of(limits.sessions));
+        // Without a carrier no custom transport is attached: UDP segmentation stays the socket's.
         let endpoint_result = Endpoint::bind_custom_shared(
             identity,
             native,
             allowlist,
             limits,
-            Some(owner.factory.clone()),
+            signaling.as_ref().map(|(owner, _)| owner.factory.clone()),
             slots,
             dual_stack,
         )
@@ -452,20 +458,31 @@ impl SignaledEndpoint {
         let endpoint = match endpoint_result {
             Ok(endpoint) => endpoint,
             Err(error) => {
-                owner.close().await?;
+                if let Some((owner, _)) = signaling {
+                    owner.close().await?;
+                }
                 return Err(error);
             }
         };
         Ok(Self {
             endpoint,
-            signaling: owner,
-            signaling_address,
+            signaling,
         })
+    }
+
+    /// The retained carrier; an endpoint without a relay has none.
+    fn signaling_owner(&self) -> Result<&Owned, NetworkError> {
+        self.signaling
+            .as_ref()
+            .map(|(owner, _)| owner)
+            .ok_or(NetworkError::SignalingOperation {
+                kind: FailureKind::Protocol,
+            })
     }
 
     #[cfg(test)]
     pub(crate) async fn discover_relays(&self) -> Result<Vec<DiscoveredRelay>, NetworkError> {
-        self.signaling
+        self.signaling_owner()?
             .handle
             .discover_relays()
             .await
@@ -492,14 +509,21 @@ impl SignaledEndpoint {
         self.endpoint.native_addr_watcher()
     }
 
-    pub(crate) fn relay_operations(&self) -> RelayOperations {
-        RelayOperations {
-            handle: self.signaling.handle.clone(),
-        }
+    /// `None` without a carrier.
+    pub(crate) fn relay_operations(&self) -> Option<RelayOperations> {
+        self.signaling.as_ref().map(|(owner, _)| RelayOperations {
+            handle: owner.handle.clone(),
+        })
     }
 
-    pub fn signaling_addr(&self) -> SocketAddr {
-        self.signaling_address
+    /// The bound address of the carrier's TCP listener; `None` without a carrier.
+    pub(crate) fn carrier_address(&self) -> Option<SocketAddr> {
+        self.signaling.as_ref().map(|(_, address)| *address)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn signaling_addr(&self) -> SocketAddr {
+        self.carrier_address().expect("the endpoint has a carrier")
     }
 
     pub(crate) async fn connect(
@@ -521,13 +545,13 @@ impl SignaledEndpoint {
         address: SocketAddr,
     ) -> Result<Session, NetworkError> {
         let remote = peer_id(&peer).map_err(NetworkError::signaling_operation)?;
-        self.signaling
+        let signaling = self.signaling_owner()?;
+        signaling
             .handle
             .connect(remote, address)
             .await
             .map_err(NetworkError::signaling_operation)?;
-        let address = self
-            .signaling
+        let address = signaling
             .factory
             .peer_address(remote)
             .map_err(NetworkError::signaling_operation)?;
@@ -555,7 +579,7 @@ impl SignaledEndpoint {
         relay: RelayAddr,
     ) -> Result<(), NetworkError> {
         let remote = peer_id(&peer).map_err(NetworkError::signaling_operation)?;
-        self.signaling
+        self.signaling_owner()?
             .handle
             .connect_via(remote, relay)
             .await
@@ -568,7 +592,7 @@ impl SignaledEndpoint {
     pub(crate) async fn connect_linked(&self, peer: PublicKey) -> Result<Session, NetworkError> {
         let remote = peer_id(&peer).map_err(NetworkError::signaling_operation)?;
         let address = self
-            .signaling
+            .signaling_owner()?
             .factory
             .peer_address(remote)
             .map_err(NetworkError::signaling_operation)?;
@@ -585,7 +609,7 @@ impl SignaledEndpoint {
         address: SocketAddr,
     ) -> Result<(), NetworkError> {
         let remote = peer_id(&peer).map_err(NetworkError::signaling_operation)?;
-        self.signaling
+        self.signaling_owner()?
             .handle
             .connect(remote, address)
             .await
@@ -593,15 +617,15 @@ impl SignaledEndpoint {
         Ok(())
     }
 
-    /// Takes the punch side channel of the carrier link once (leaf L4b).
+    /// Takes the punch side channel of the carrier link once (leaf L4b); `None` without a carrier.
     pub(crate) fn punch_port(&self) -> Option<shaar_p2p::PunchPort> {
-        self.signaling.factory.punch_port()
+        self.signaling.as_ref()?.0.factory.punch_port()
     }
 
     /// cancel-safe: NO — admitted reservation is reconciled by the carrier.
     #[cfg(test)]
     pub(crate) async fn reserve_relay(&self, relay: RelayAddr) -> Result<RelayLease, NetworkError> {
-        self.signaling
+        self.signaling_owner()?
             .handle
             .reserve(relay)
             .await
@@ -610,7 +634,10 @@ impl SignaledEndpoint {
 
     #[cfg(test)]
     pub(crate) fn relay_leases(&self) -> watch::Receiver<Vec<RelayLease>> {
-        self.signaling.handle.relay_leases()
+        self.signaling_owner()
+            .expect("the endpoint has a carrier")
+            .handle
+            .relay_leases()
     }
 
     /// cancel-safe: YES — inherits the native admission contract: in-flight
@@ -650,15 +677,17 @@ impl SignaledEndpoint {
         self.endpoint.dial_handle()
     }
 
-    /// Keeps signaling alive during QUIC drain, then joins carrier and pump.
+    /// Keeps signaling alive during QUIC drain, then joins carrier and pump, if any.
     /// cancel-safe: NO — only successful return proves both shutdown barriers.
     pub async fn close(self) -> Result<(), NetworkError> {
         let Self {
             endpoint,
             signaling,
-            ..
         } = self;
         endpoint.close().await;
-        signaling.close().await
+        match signaling {
+            Some((owner, _)) => owner.close().await,
+            None => Ok(()),
+        }
     }
 }

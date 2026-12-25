@@ -311,10 +311,7 @@ async fn a_punched_dial_that_the_peer_refuses_answers_access_denied() {
                 .await
                 .expect("the denial answers within the bound")
                 .expect_err("B refuses A");
-            assert!(
-                matches!(&refused, SdkError::Forward(ForwardError::AccessDenied)),
-                "{refused:?}"
-            );
+            assert!(matches!(&refused, SdkError::AccessDenied), "{refused:?}");
             stopped(&mut to_b).await;
         };
         driving(run_a.as_mut(), driving(run_b.as_mut(), case)).await;

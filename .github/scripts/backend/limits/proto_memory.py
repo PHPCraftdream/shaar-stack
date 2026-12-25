@@ -1,4 +1,4 @@
-"""Published noq-proto memory limits (fixed upstream in 1.4.0), back-ported to 1.3.0."""
+"""Published noq-proto memory limits (fixed upstream in 1.4.0 and 1.6.0), back-ported to 1.3.0."""
 from pathlib import Path
 
 from runtime import transform_abort
@@ -177,6 +177,40 @@ mod memory_limits {
 
 """
 
+UNSENT_CID_TESTS = """
+#[cfg(test)]
+mod memory_limits {
+    use super::*;
+    use crate::{ConnectionId, PathId, RESET_TOKEN_SIZE, TransportErrorCode};
+
+    #[test]
+    fn an_id_that_was_not_sent_cannot_be_retired() {
+        let now = Instant::now();
+        let mut state = CidState::new(8, None, now, 1);
+        let queued: Vec<_> = (1..4)
+            .map(|sequence| IssuedCid {
+                path_id: PathId::ZERO,
+                sequence,
+                id: ConnectionId::new(&[sequence as u8; 8]),
+                reset_token: [0; RESET_TOKEN_SIZE].into(),
+            })
+            .collect();
+        state.new_cids(&queued, now);
+        assert!(state.on_cid_retirement(0, 5).unwrap());
+        for sequence in 1..5 {
+            let error = state.on_cid_retirement(sequence, 5).unwrap_err();
+            assert_eq!(error.code, TransportErrorCode::PROTOCOL_VIOLATION);
+        }
+        // The highest sequence sent counts: a lost frame of a lower one is sent again.
+        state.on_cid_sent(2);
+        state.on_cid_sent(1);
+        assert!(state.on_cid_retirement(1, 5).unwrap());
+        assert!(state.on_cid_retirement(2, 5).unwrap());
+        assert!(state.on_cid_retirement(3, 5).is_err());
+    }
+}
+"""
+
 PROTO_LIMIT_SWAPS = {
     "src/connection/mod.rs": (
         ("""                            let pending_retired =
@@ -218,7 +252,66 @@ PROTO_LIMIT_SWAPS = {
             return Err(TransportError::INTERNAL_ERROR("too many gaps in crypto stream buffer"));
         }
 """),
+        ("let Some(cid_state) = self.local_cid_state.get(&issued.path_id) else {",
+         "let Some(cid_state) = self.local_cid_state.get_mut(&issued.path_id) else {"),
+        ("""            let retire_prior_to = cid_state.retire_prior_to();
+
+            let cid_path_id = match is_multipath_negotiated {
+""", """            cid_state.on_cid_sent(issued.sequence);
+            let retire_prior_to = cid_state.retire_prior_to();
+
+            let cid_path_id = match is_multipath_negotiated {
+"""),
         ("#[cfg(test)]\nmod tests {\n", CID_LIMIT_HELPER + "#[cfg(test)]\nmod tests {\n"),
+    ),
+    # Each retirement queues a replacement ID, so a peer must not retire a queued one.
+    "src/connection/cid_state.rs": (
+        ("""    /// Number of local connection IDs that have been issued in NEW_CONNECTION_ID frames.
+    ///
+    /// This is thus also the sequence number of the next CID to be issued.
+    issued: u64,
+""", """    /// Local connection IDs below this sequence number have been sent to the peer.
+    sent: u64,
+"""),
+        ("""            issued,
+            active_seq,
+""", """            sent: issued,
+            active_seq,
+"""),
+        ("""        self.issued += ids.len() as u64;
+        // Record the timestamp of CID with the largest seq number
+""", """        // Record the timestamp of CID with the largest seq number
+"""),
+        ("""    /// Update CidState for receipt of a `RETIRE_CONNECTION_ID` frame
+""", """    /// Records that the local connection ID with `sequence` was sent to the peer.
+    pub(crate) fn on_cid_sent(&mut self, sequence: u64) {
+        self.sent = self.sent.max(sequence.saturating_add(1));
+    }
+
+    /// Update CidState for receipt of a `RETIRE_CONNECTION_ID` frame
+"""),
+        ("""        if sequence > self.issued {
+            debug!(
+                sequence,
+                "got RETIRE_CONNECTION_ID for unissued sequence number"
+            );
+            return Err(TransportError::PROTOCOL_VIOLATION(
+                "RETIRE_CONNECTION_ID for unissued sequence number",
+""", """        if sequence >= self.sent {
+            debug!(
+                sequence,
+                "got RETIRE_CONNECTION_ID for unsent sequence number"
+            );
+            return Err(TransportError::PROTOCOL_VIOLATION(
+                "RETIRE_CONNECTION_ID for unsent sequence number",
+"""),
+        ("""    /// Timestamp when cid needs to be retired
+    timestamp: Instant,
+}
+""", """    /// Timestamp when cid needs to be retired
+    timestamp: Instant,
+}
+""" + UNSENT_CID_TESTS),
     ),
     "src/connection/streams/recv.rs": (
         ("""        if !self.stopped {

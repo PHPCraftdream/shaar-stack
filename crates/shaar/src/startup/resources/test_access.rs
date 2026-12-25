@@ -380,7 +380,7 @@ impl Maintenance {
                 stopped,
                 (install, chain_install),
                 Some(loop_votes),
-                withheld,
+                (withheld, true),
                 (None, watch::channel(None).0),
             )
             .await;

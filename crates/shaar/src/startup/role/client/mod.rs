@@ -187,6 +187,8 @@ pub struct ClientRole {
     listening: tokio::sync::watch::Sender<Option<SocketAddr>>,
     /// The facade builder's in-memory address key, if any.
     address_key: Option<AddressKey>,
+    /// Whether the run loop listens for local TCP connections.
+    listener: bool,
     phase: ClientPhase,
 }
 
@@ -244,25 +246,9 @@ impl ClientRole {
             events,
             listening: tokio::sync::watch::channel(None).0,
             address_key: None,
+            listener: true,
             phase: ClientPhase::New,
         })
-    }
-
-    /// Installs the facade builder's in-memory address key for sealed address records.
-    pub(crate) fn with_address_key(mut self, key: AddressKey) -> Self {
-        self.address_key = Some(key);
-        self
-    }
-
-    /// Resolves with the bound local listener address once the run loop has
-    /// bound it; `None` if the role is dropped first. Owns its state, so it
-    /// can be polled alongside `run`.
-    pub fn listening(&self) -> impl std::future::Future<Output = Option<SocketAddr>> + use<> {
-        let mut ready = self.listening.subscribe();
-        async move {
-            let bound = ready.wait_for(Option::is_some).await.ok()?;
-            *bound
-        }
     }
 
     /// Resumable startup.
@@ -360,7 +346,7 @@ impl ClientRole {
         let mut seed: Option<StartupError> = None;
         // Live-role transfer; `None` is a truthful failure, never a fallback; the ops handle keeps relay reserve/release possible.
         let (native, ops) = match resources.take_native_live() {
-            Some((endpoint, ops)) => (Some(endpoint), Some(ops)),
+            Some((endpoint, ops)) => (Some(endpoint), ops),
             None => {
                 seed.get_or_insert(StartupError::Close {
                     stage: "native-transfer",
@@ -521,7 +507,7 @@ impl ClientRole {
                 return result;
             }
         }
-        let listen = self.config.listen();
+        let listen = self.listener.then(|| self.config.listen());
         let ClientPhase::Live(parts) = &mut self.phase else {
             unreachable!("phase restored to Live above")
         };

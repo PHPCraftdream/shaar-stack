@@ -50,6 +50,8 @@ struct StartupSettings {
     allowlist: Option<Allowlist>,
     mode: Fallback,
     publish: PublishAddress,
+    /// Whether there is a record of its own at all (not a pause: a plain Client has none).
+    publishes: bool,
     address_key: super::native::AddressKeySource,
     /// When true, native/signaling and Ygg payload endpoints share ONE
     /// bounded admission pool instead of fresh per-endpoint pools.
@@ -176,6 +178,7 @@ impl SharedResourcesStart {
             allowlist,
             mode,
             publish: plan.publish_address(),
+            publishes: plan.publishes(),
             address_key: super::native::AddressKeySource::from_parts(
                 plan.address_key_file(),
                 plan.in_memory_address_key(),
@@ -342,6 +345,7 @@ async fn run_startup(
         allowlist,
         mode,
         publish,
+        publishes,
         address_key,
         shared_admission,
         withheld,
@@ -400,9 +404,11 @@ async fn run_startup(
             Err(_) => return finish_fatal(shared, StartupError::NativeBind, owner_requests).await,
         },
     };
+    // Every use of the carrier needs a relay: without one none starts and nothing listens.
+    let carrier_bind = shared.configured_relay.map(|_| signaling_bind);
     let endpoint_result = super::native::bind(
         identity,
-        signaling_bind,
+        carrier_bind,
         allowlist.clone(),
         limits,
         shared_slots.clone(),
@@ -471,8 +477,11 @@ async fn run_startup(
             .map(SignaledEndpoint::native_addr_watcher)
             .expect("native endpoint stage installed")
     };
-    let maintenance =
-        Maintenance::spawn_replacing(owner, watcher, publish, withheld, Some(restart));
+    let maintenance = if publishes {
+        Maintenance::spawn_replacing(owner, watcher, publish, withheld, Some(restart))
+    } else {
+        Maintenance::spawn_dial_only(owner, watcher, Some(restart))
+    };
     slot_lock(&shared.slot)
         .resources
         .as_mut()

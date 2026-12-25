@@ -1,3 +1,4 @@
+#[cfg(test)]
 use std::fmt;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -8,9 +9,13 @@ use futures::stream::{FuturesUnordered, StreamExt};
 use iroh::TransportAddr;
 use iroh::endpoint::Connection;
 use iroh_base::{CustomAddr, PublicKey};
-use shaar_ygg::{YggBridge, YggCarrier, YggPump};
+#[cfg(test)]
+use shaar_ygg::YggPump;
+use shaar_ygg::{YggBridge, YggCarrier};
 use tokio::sync::{Notify, watch};
-use tokio::time::{Instant, sleep, sleep_until, timeout_at};
+#[cfg(test)]
+use tokio::time::timeout_at;
+use tokio::time::{Instant, sleep, sleep_until};
 
 use super::{HANDSHAKE_TIMEOUT, YggEndpoint, handshake};
 use crate::identity::PeerKey;
@@ -20,6 +25,7 @@ use crate::network::{
     AdmissionSlots, Allowlist, Answer, FALLBACK_PLACES, NetworkError, Refusal, Request, Session,
     observe,
 };
+#[cfg(test)]
 use crate::path::{DialError, Dialer};
 
 /// The wait before the first timed retry of a binding that was not opened; it doubles.
@@ -437,12 +443,14 @@ fn wanted(
 }
 
 /// Construction refused: the caller gets both owners back to close them in order.
+#[cfg(test)]
 pub(crate) struct Rejected {
     pub(crate) error: NetworkError,
     pub(crate) endpoint: YggEndpoint,
     pub(crate) pump: YggPump,
 }
 
+#[cfg(test)]
 impl fmt::Debug for Rejected {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Rejected")
@@ -457,6 +465,7 @@ impl fmt::Debug for Rejected {
 /// pump's retained writer starts on the first poll of `pump.run()`, which `dial`
 /// and `lost` drive. The caller closes the borrowed `YggBridge` last, after
 /// `close()` has returned `Ok`, because the carrier holds capabilities on it.
+#[cfg(test)]
 pub(crate) struct YggFallback {
     endpoint: YggEndpoint,
     pump: YggPump,
@@ -464,6 +473,7 @@ pub(crate) struct YggFallback {
     closed: bool,
 }
 
+#[cfg(test)]
 impl YggFallback {
     /// Outbound authority needs the allowlist, so a peer outside it is refused here.
     pub(crate) fn new(
@@ -508,6 +518,7 @@ impl YggFallback {
     }
 }
 
+#[cfg(test)]
 impl Dialer for YggFallback {
     type Link = Session;
 

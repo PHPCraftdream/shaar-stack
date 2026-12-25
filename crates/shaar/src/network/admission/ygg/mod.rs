@@ -119,6 +119,7 @@ impl YggEndpoint {
         ))
     }
 
+    #[cfg(test)]
     pub(crate) fn id(&self) -> PublicKey {
         self.inner.id()
     }
@@ -413,7 +414,7 @@ pub(super) fn custom_only_builder(
         .application_data_filter(|path| custom_mapped(path.remote()))
         .max_concurrent_bidi_streams(VarInt::from_u32(u32::from(STREAM_TRANSPORT_LIMIT)))
         .max_concurrent_uni_streams(VarInt::from_u32(0))
-        .stream_receive_window(VarInt::from_u32(256 * 1024))
+        .stream_receive_window(VarInt::from_u32(super::STREAM_RECEIVE_WINDOW))
         .receive_window(VarInt::from_u32(1024 * 1024))
         .send_window(1024 * 1024)
         .datagram_receive_buffer_size(None)

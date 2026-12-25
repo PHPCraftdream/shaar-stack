@@ -9,19 +9,18 @@
 //! operator down across roles through the cloneable shared state, and
 //! certificate or scope violations make an endpoint ineligible for the
 //! process. Agreed positives are cached with the smaller agreeing TTL capped
-//! at five minutes; cache and health reset on a network-generation bump.
+//! at five minutes. Nothing resets the cache or health on a network change:
+//! health cooldowns expire on their own and cached answers age out.
 //! Equal names single-flight, and the outcome is a redacted bounded value
-//! with no names, keys, or upstream text. Catalog composition and preflight
-//! wiring are later leaves; the verified bootstrap adapter at the end of this
-//! file is the only externally visible surface (a crate-private re-export).
+//! with no names, keys, or upstream text. The verified bootstrap adapter at
+//! the end of this file is the only externally visible surface (a
+//! crate-private re-export).
 //! The persisted cache of agreed positives (leaf DNS-CACHE-B2) lives in
 //! the ENGINE's own `AnswerCache` (`engine/`, via
 //! `Selector::{restore_persisted, export_persisted}`): restored snapshots
 //! ARE the selector cache, so fresh hits answer with zero upstream
 //! attempts and the stale fallback flows through the B1 publication gate
 //! with the ORIGINAL agreement age — this adapter adds no second cache.
-//!
-//! The parent module already allows dead code for this not-yet-wired layer.
 
 // All widened to the preflight subtree ONLY so the relocated persistence
 // test modules (declared by `preflight/persist/mod.rs` under `#[cfg(test)]`)
@@ -64,6 +63,7 @@ const SEED: u64 = 0;
 /// `StartupError::BootstrapDns`. `Display` and `Debug` render only the class:
 /// no host name, address, or upstream text.
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum BootstrapDnsFailure {
     /// Every catalog endpoint is ineligible or cooling down.
     NoEligibleOperators,
@@ -121,12 +121,6 @@ fn failure_class(outcome: Outcome) -> BootstrapDnsFailure {
 /// The verified bootstrap resolver over the embedded encrypted catalog.
 pub(crate) struct VerifiedResolver {
     selector: Selector,
-    /// Persistence target of the agreed positives (DNS-CACHE-B2). The
-    /// cache itself is the ENGINE's own `AnswerCache` — the same cache
-    /// every fresh hit and stale fallback of B1 reads — never a second
-    /// adapter-side copy: persisted entries are restored into it at cold
-    /// start and exported from it at flush time. `None` in test builds.
-    persisted: Option<Persisted>,
     /// Coalescing writer of NEW agreements (leaf DNS-CACHE-B3b): the
     /// engine marks the resolver dirty inside the insert critical section
     /// and wakes this writer; `None` without persistence and in plain
@@ -282,7 +276,6 @@ impl VerifiedResolver {
         (
             Self {
                 selector,
-                persisted: Some(persisted),
                 writer: Some(writer),
                 receipt: Some(receipt),
             },
@@ -307,7 +300,6 @@ impl VerifiedResolver {
     fn for_test(selector: Selector) -> Self {
         Self {
             selector,
-            persisted: None,
             writer: None,
             receipt: None,
         }
@@ -457,7 +449,6 @@ mod verified_tests {
         let selector = Selector::with_parts(endpoints, SEED, Arc::new(FrozenClock), client);
         VerifiedResolver {
             selector,
-            persisted: None,
             writer: None,
             receipt: None,
         }

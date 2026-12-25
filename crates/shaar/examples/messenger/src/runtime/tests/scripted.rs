@@ -6,11 +6,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use shaar::identity::Identity;
-use shaar::network::NetworkError;
 use shaar::startup::StartupError;
-use shaar::startup::facade::{MAX_PEERS, PeerError};
 use shaar::{
-    AccessError, AddressError, AllowList, ControlError, PeerKey, SdkError, ServingState, StreamPath,
+    AccessError, AddressError, AllowList, ControlError, MAX_PEERS, PeerError, PeerKey, SdkError,
+    ServingState, StreamPath,
 };
 use tokio::io::{DuplexStream, copy_bidirectional, duplex};
 use tokio::sync::{mpsc, watch};
@@ -138,7 +137,7 @@ impl Script {
             ServingState::Serving if allowed => {}
             ServingState::Paused if allowed && held => {}
             ServingState::Serving | ServingState::Paused => {
-                return Err(SdkError::Network(NetworkError::AccessDenied));
+                return Err(SdkError::AccessDenied);
             }
             _ => return Err(SdkError::Peer(PeerError::PeerDown)),
         }

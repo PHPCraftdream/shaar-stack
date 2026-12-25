@@ -18,7 +18,7 @@ use crate::startup::role::{ClientRole, RoleEvent, ServerRole};
 use super::fixtures::{
     bootstrap_v4, client_role_config, echo_target, forward_and_echo, identity, pin_role,
     probe_claim_free, pub_key_hex, role_logs, server_role_config, server_role_config_without_relay,
-    start_listener, tuned_policy,
+    start_listener, start_unpublished, tuned_policy,
 };
 
 mod hit_budget_cases;
@@ -183,49 +183,17 @@ async fn signal_mode_negotiates_but_ygg_never_carries_application_payload() {
                 }
             }
 
-            // Client start and PUT capture have independent completion guards.
-            // The capture is scoped to this race; if start wins, it is safely
-            // re-armed under client.run. No holder survives to peer ACK.
-            let (client_started, captured_client_put) = {
-                let mut capture = Box::pin(client_peer.capture_put_record());
-                let mut start = Box::pin(client_role.start());
-                tokio::time::timeout(SIGNAL_BUDGET, async {
-                    tokio::select! {
-                        result = &mut start => (Some(result), None),
-                        captured = capture.as_mut() => (None, Some(captured)),
-                        result = &mut server_run => {
-                            panic!("server ended during client startup/capture: {result:?}")
-                        }
-                    }
-                })
-                .await
-                .expect("client start or its PUT capture completes")
-            };
-            let client_put_captured = captured_client_put.is_some();
-            if let Some((source, transaction, _signed, _item)) = captured_client_put {
+            tokio::time::timeout(SIGNAL_BUDGET, async {
                 tokio::select! {
-                    _ = client_peer.acknowledge(source, &transaction) => {}
+                    result = start_unpublished(&mut client_peer, client_role.start()) => result,
                     result = &mut server_run => {
-                        panic!("server ended while client PUT was ACKed: {result:?}")
+                        panic!("server ended during client startup: {result:?}")
                     }
                 }
-            }
-            if let Some(result) = client_started {
-                result.expect("client starts independently of PUT capture");
-            } else {
-                let start = client_role.start();
-                tokio::time::timeout(SIGNAL_BUDGET, async {
-                    tokio::select! {
-                        result = start => result,
-                        result = &mut server_run => {
-                            panic!("server ended while client start resumed: {result:?}")
-                        }
-                    }
-                })
-                .await
-                .expect("client start resumes after its real PUT ACK")
-                .expect("client role starts");
-            }
+            })
+            .await
+            .expect("client start completes")
+            .expect("client role starts");
 
             let client_bridge = client_role
                 .ygg_bridge_for_tests()
@@ -242,42 +210,8 @@ async fn signal_mode_negotiates_but_ygg_never_carries_application_payload() {
             });
             let mut client_run = std::pin::pin!(client_role.run(&mut client_shutdown));
 
-            // If start won the race, re-arm the real PUT capture until
-            // client.run drives any role-run-dependent publication work. Both
-            // roles stay polled; the scoped capture is gone before peer ACK.
-            if !client_put_captured {
-                let (source, transaction, _signed, _item) = {
-                    let mut capture = Box::pin(client_peer.capture_put_record());
-                    tokio::time::timeout(
-                        SIGNAL_BUDGET,
-                        async {
-                            tokio::select! {
-                                captured = capture.as_mut() => captured,
-                                result = &mut server_run => {
-                                    panic!("server ended during client PUT capture: {result:?}")
-                                }
-                                result = &mut client_run => {
-                                    panic!("client ended during its PUT capture: {result:?}")
-                                }
-                            }
-                        },
-                    )
-                    .await
-                    .expect("client's actual publication PUT is captured")
-                };
-                tokio::select! {
-                    _ = client_peer.acknowledge(source, &transaction) => {}
-                    result = &mut server_run => {
-                        panic!("server ended while client PUT was ACKed: {result:?}")
-                    }
-                    result = &mut client_run => {
-                        panic!("client ended while its PUT was ACKed: {result:?}")
-                    }
-                }
-            }
-
             // Actual signed-record responder and both roles are polled for all
-            // dependent operations. The client PUT was ACKed before this GET loop.
+            // dependent operations.
             let item = server_item.as_ref().expect("server signed item retained");
             let mut record_server = Box::pin(client_peer.serve_record(item));
             let listener_ready = |event: &RoleEvent| matches!(event, RoleEvent::ListenerReady(_));

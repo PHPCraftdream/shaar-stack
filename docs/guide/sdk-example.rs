@@ -7,9 +7,9 @@
 //! (`startup::facade::tests::guide`). In an application the identities come from key files
 //! (`Identity::load_or_create`) and the Server address is handed to the Client's operator.
 
-use shaar::identity::Identity;
-use shaar::startup::facade::{Peer, PeerTarget};
-use shaar::{AllowList, Client, PeerKey, SdkError, Server, ServiceStream};
+use shaar::{
+    AllowList, Client, Identity, Peer, PeerKey, PeerTarget, SdkError, Server, ServiceStream,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// Starts a Server and a Client, sends `ping`, and returns the Server's reply.

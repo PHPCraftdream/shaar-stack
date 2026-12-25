@@ -4,8 +4,8 @@
 //!
 //! Each role has an independent Mainline peer. The server PUT is captured and
 //! ACKed; the denied peer directly answers its captured cold service-key GET
-//! with the signed publication, while the allowed peer captures/ACKs its PUT
-//! but never serves the service record. Both clients use a dead relay so native
+//! with the signed publication, while the allowed peer never serves the
+//! service record. Clients publish nothing. Both clients use a dead relay so native
 //! discovery and admission are the only possible path for the denial.
 
 use std::time::Duration;
@@ -22,7 +22,8 @@ use crate::startup::role::{ClientRole, RoleEvent, ServerRole};
 
 use super::fixtures::{
     bootstrap_v4, client_role_config, dead_relay_address, echo_target, forward_and_echo, identity,
-    probe_claim_free, pub_key_hex, role_logs, server_role_config, start_listener, tuned_policy,
+    probe_claim_free, pub_key_hex, role_logs, server_role_config, start_listener,
+    start_unpublished, tuned_policy,
 };
 
 // Unique seeds: server 0x57, allowed client 0x58, denied client 0x59,
@@ -167,44 +168,17 @@ async fn disallowed_key_causes_zero_target_connections_and_allowed_key_succeeds(
             .expect("denied role builds");
             let (denied_stop, denied_stop_rx) = tokio::sync::oneshot::channel::<()>();
 
-            // Capture the denied client's PUT and finish start before constructing
-            // its run loop. Both outcomes are retained independently while the
-            // same server pump is driven; completed futures are never repolled.
-            let (denied_start_result, captured_denied_put) = {
-                let mut capture = Box::pin(denied_peer.capture_put_record());
-                let mut start = Box::pin(denied_role.start());
-                let mut start_result = None;
-                let mut captured_put = None;
-                tokio::time::timeout(DENIAL_BUDGET, async {
-                    while start_result.is_none() || captured_put.is_none() {
-                        tokio::select! {
-                            result = &mut start, if start_result.is_none() => {
-                                start_result = Some(result);
-                            }
-                            captured = capture.as_mut(), if captured_put.is_none() => {
-                                captured_put = Some(captured);
-                            }
-                            result = &mut server_run => panic!("server ended during denied startup: {result:?}"),
-                        }
-                    }
-                })
-                .await
-                .expect("denied start and its actual PUT capture complete");
-                (
-                    start_result.expect("denied start completes"),
-                    captured_put.expect("denied client's actual PUT is captured"),
-                )
-            };
-            denied_start_result.expect("denied role starts");
-            let (source, transaction, _signed, _item) = captured_denied_put;
+            // Finish start before constructing the run loop, with the same
+            // server pump driven.
             tokio::time::timeout(DENIAL_BUDGET, async {
                 tokio::select! {
-                    _ = denied_peer.acknowledge(source, &transaction) => {}
-                    result = &mut server_run => panic!("server ended during denied PUT ACK: {result:?}"),
+                    result = start_unpublished(&mut denied_peer, denied_role.start()) => result,
+                    result = &mut server_run => panic!("server ended during denied startup: {result:?}"),
                 }
             })
             .await
-            .expect("denied client's PUT is ACKed");
+            .expect("denied start completes")
+            .expect("denied role starts");
 
             {
                 let mut denied_shutdown = std::pin::pin!(async move {
@@ -301,36 +275,15 @@ async fn disallowed_key_causes_zero_target_connections_and_allowed_key_succeeds(
                 ygg_log,
             )
             .expect("Yggdrasil-only denied role builds");
-            let (ygg_started, captured_ygg_put) = {
-                let mut capture = Box::pin(ygg_peer.capture_put_record());
-                let mut start = Box::pin(ygg_role.start());
-                let (mut started, mut captured) = (None, None);
-                tokio::time::timeout(DENIAL_BUDGET, async {
-                    while started.is_none() || captured.is_none() {
-                        tokio::select! {
-                            result = &mut start, if started.is_none() => started = Some(result),
-                            put = capture.as_mut(), if captured.is_none() => captured = Some(put),
-                            result = &mut server_run => panic!("server ended during Ygg-only startup: {result:?}"),
-                        }
-                    }
-                })
-                .await
-                .expect("Ygg-only start and its PUT capture complete");
-                (
-                    started.expect("Ygg-only start completes"),
-                    captured.expect("Ygg-only client's PUT is captured"),
-                )
-            };
-            ygg_started.expect("Ygg-only denied role starts");
-            let (source, transaction, _signed, _item) = captured_ygg_put;
             tokio::time::timeout(DENIAL_BUDGET, async {
                 tokio::select! {
-                    _ = ygg_peer.acknowledge(source, &transaction) => {}
-                    result = &mut server_run => panic!("server ended during Ygg-only PUT ACK: {result:?}"),
+                    result = start_unpublished(&mut ygg_peer, ygg_role.start()) => result,
+                    result = &mut server_run => panic!("server ended during Ygg-only startup: {result:?}"),
                 }
             })
             .await
-            .expect("Ygg-only client's PUT is ACKed");
+            .expect("Ygg-only start completes")
+            .expect("Ygg-only denied role starts");
             let ygg_bridge = ygg_role
                 .ygg_bridge_for_tests()
                 .expect("started Ygg-only client retains its bridge");
@@ -378,8 +331,8 @@ async fn disallowed_key_causes_zero_target_connections_and_allowed_key_succeeds(
             );
             assert_eq!(echo.count(), 0, "zero target connections for the Ygg-only key");
 
-            // Allowed positive control has its own live bootstrap for PUT ACK,
-            // but no service record responder; dead relay prevents native rescue.
+            // Allowed positive control has its own live bootstrap but no service
+            // record responder; dead relay prevents native rescue.
             let mut allowed_peer = LoopbackPeer::bind().await;
             let allowed_config: ClientConfig = client_role_config(
                 &server_key_hex,
@@ -401,43 +354,15 @@ async fn disallowed_key_causes_zero_target_connections_and_allowed_key_succeeds(
             )
             .expect("allowed role builds");
             let (allowed_stop, allowed_stop_rx) = tokio::sync::oneshot::channel();
-            let (allowed_started, captured_allowed_put) = {
-                let mut capture = Box::pin(allowed_peer.capture_put_record());
-                let mut start = Box::pin(allowed_role.start());
-                tokio::time::timeout(DENIAL_BUDGET, async {
-                    tokio::select! {
-                        result = &mut start => (Some(result), None),
-                        captured = capture.as_mut() => (None, Some(captured)),
-                        result = &mut server_run => panic!("server ended during allowed startup: {result:?}"),
-                    }
-                })
-                .await
-                .expect("allowed start or its own PUT capture completes")
-            };
-            let mut allowed_put_seen = captured_allowed_put.is_some();
-            if let Some((source, transaction, _signed, _item)) = captured_allowed_put {
-                tokio::time::timeout(DENIAL_BUDGET, async {
-                    tokio::select! {
-                        _ = allowed_peer.acknowledge(source, &transaction) => {}
-                        result = &mut server_run => panic!("server ended during allowed PUT ACK: {result:?}"),
-                    }
-                })
-                .await
-                .expect("allowed client's own PUT is ACKed");
-            }
-            if let Some(result) = allowed_started {
-                result.expect("allowed client starts independently of PUT capture");
-            } else {
-                tokio::time::timeout(DENIAL_BUDGET, async {
-                    tokio::select! {
-                        result = allowed_role.start() => result,
-                        result = &mut server_run => panic!("server ended while allowed start resumed: {result:?}"),
-                    }
-                })
-                .await
-                .expect("allowed start resumes after its actual PUT ACK")
-                .expect("allowed role starts");
-            }
+            tokio::time::timeout(DENIAL_BUDGET, async {
+                tokio::select! {
+                    result = start_unpublished(&mut allowed_peer, allowed_role.start()) => result,
+                    result = &mut server_run => panic!("server ended during allowed startup: {result:?}"),
+                }
+            })
+            .await
+            .expect("allowed start completes")
+            .expect("allowed role starts");
             let allowed_bridge = allowed_role
                 .ygg_bridge_for_tests()
                 .expect("started allowed client retains its bridge");
@@ -447,32 +372,6 @@ async fn disallowed_key_causes_zero_target_connections_and_allowed_key_succeeds(
                     let _ = allowed_stop_rx.await;
                 });
                 let mut allowed_run = Box::pin(allowed_role.run(&mut allowed_shutdown));
-                if !allowed_put_seen {
-                    let (source, transaction, _signed, _item) = {
-                        let mut capture = Box::pin(allowed_peer.capture_put_record());
-                        tokio::time::timeout(DENIAL_BUDGET, async {
-                            tokio::select! {
-                                captured = capture.as_mut() => captured,
-                                result = &mut server_run => panic!("server ended during allowed PUT capture: {result:?}"),
-                                result = &mut allowed_run => panic!("allowed client ended during PUT capture: {result:?}"),
-                            }
-                        })
-                        .await
-                        .expect("allowed client's actual PUT is captured")
-                    };
-                    tokio::time::timeout(DENIAL_BUDGET, async {
-                        tokio::select! {
-                            _ = allowed_peer.acknowledge(source, &transaction) => {}
-                            result = &mut server_run => panic!("server ended during allowed PUT ACK: {result:?}"),
-                            result = &mut allowed_run => panic!("allowed client ended during PUT ACK: {result:?}"),
-                        }
-                    })
-                    .await
-                    .expect("allowed client's PUT is ACKed");
-                    allowed_put_seen = true;
-                }
-                assert!(allowed_put_seen);
-
                 // No service-record responder runs on this peer. Both role
                 // loops remain driven through Ygg route, admitted session, echo.
                 let route_ygg =
@@ -542,7 +441,6 @@ async fn disallowed_key_causes_zero_target_connections_and_allowed_key_succeeds(
                 result.expect("allowed run ends cleanly");
             }
             // Run/shutdown waiters ended; joined client shutdown reborrows role.
-            assert!(allowed_put_seen);
             assert!(allowed_bridge.queued_datagrams() > 0);
             tokio::time::timeout(DENIAL_BUDGET, async {
                 tokio::select! {

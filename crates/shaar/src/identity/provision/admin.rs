@@ -42,6 +42,7 @@ const PLACEHOLDER_TARGET: &str = "127.0.0.1:1";
 
 /// Why a configuration edit was refused; never carries a value of the file.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum ConfigEditError {
     /// The key is not an editable setting of this role.
     UnknownKey,

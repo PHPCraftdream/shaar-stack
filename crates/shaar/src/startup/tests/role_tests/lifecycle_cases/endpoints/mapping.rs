@@ -35,7 +35,7 @@ use crate::{
 use super::{
     super::fixtures::{
         SilentUdp, bootstrap_v4, client_role_config, echo_target, identity, pub_key_hex,
-        server_role_config, silent_udp, start_listener, tuned_policy,
+        server_role_config, silent_udp, start_listener, start_unpublished, tuned_policy,
     },
     helpers::assert_key_released_once,
 };
@@ -380,10 +380,9 @@ async fn a_started_client_maps_its_bound_port_and_its_close_deletes_the_mapping(
         )
         .unwrap();
         let listening = client.listening();
-        let (started, (source, transaction, _, _)) =
-            tokio::join!(client.start(), client_peer.capture_put_record());
-        started.expect("client starts");
-        client_peer.acknowledge(source, &transaction).await;
+        start_unpublished(&mut client_peer, client.start())
+            .await
+            .expect("client starts");
         let (native, mut watch) = client
             .native_mapping_for_tests()
             .expect("native endpoint and mapping keeper after start");

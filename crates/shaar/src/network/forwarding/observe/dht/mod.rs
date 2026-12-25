@@ -1,6 +1,7 @@
 //! DHT library events are rendered as counts-only operator lines; addresses and error details
 //! are never printed, apart from a failed GET's payload-free error variant name. The sole bounded
 //! exception is the test-run-only keyed-tag overlap diagnostic, which is off by default.
+//! The per-request `pace-outcome` line is off unless `SHAAR_DHT_PACE_OUTCOME=1`.
 
 mod overlap;
 
@@ -8,6 +9,7 @@ use std::fmt::{Debug, Write as _};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
+use tokio::sync::watch;
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
 use tracing::{Event, Level, Metadata, Subscriber};
@@ -35,13 +37,21 @@ const MESSAGES: [(&str, &str); 13] = [
     ("Owned put wait", "put-wait"),
 ];
 
+/// Switch of the `pace-outcome` line, one line per DHT request: only the value `1` turns it on.
+const PACE_OUTCOME_ENV: &str = "SHAAR_DHT_PACE_OUTCOME";
+
+fn pace_outcome_setting(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|value| value == "1")
+}
+
 /// The numeric fields printed, in this order, when an event carries them.
-const COUNTERS: [&str; 27] = [
+const COUNTERS: [&str; 28] = [
     "op",
     "stage",
     "total_ms",
     "items",
     "completed",
+    "partial",
     "closest",
     "visited",
     "responders",
@@ -173,6 +183,10 @@ struct DhtTrace<S> {
     start: Instant,
     sink: S,
     votes: &'static Votes,
+    /// Signalled for every finished walk of this actor that collected enough votes.
+    walks: watch::Sender<()>,
+    /// Whether the `pace-outcome` lines are printed.
+    outcomes: bool,
 }
 
 impl<S: Fn(String) + Send + Sync + 'static> Subscriber for DhtTrace<S> {
@@ -203,6 +217,12 @@ impl<S: Fn(String) + Send + Sync + 'static> Subscriber for DhtTrace<S> {
                 (counter(&pick, "voted"), counter(&pick, "voted_ports"))
         {
             self.votes.note(voted, ports);
+            if voted >= MIN_VOTES {
+                self.walks.send_replace(());
+            }
+        }
+        if label == "pace-outcome" && !self.outcomes {
+            return;
         }
         (self.sink)(line_of(label, &pick, super::elapsed_ms(self.start)));
     }
@@ -215,12 +235,14 @@ impl<S: Fn(String) + Send + Sync + 'static> Subscriber for DhtTrace<S> {
 /// Builds the DHT counters trace as a scoped `Dispatch` for the Mainline actor; the SDK passes
 /// it to the library at construction. No global tracing subscriber is installed, so the
 /// embedding host keeps its own subscriber untouched (leaf SDK-TRACING-HOST-1).
-pub(crate) fn dht_trace_dispatch() -> tracing::Dispatch {
+pub(crate) fn dht_trace_dispatch(walks: watch::Sender<()>) -> tracing::Dispatch {
     let context = super::SinkContext::capture();
     tracing::Dispatch::new(DhtTrace {
         start: Instant::now(),
         sink: move |line: String| context.emit(line),
         votes: &VOTES,
+        walks,
+        outcomes: pace_outcome_setting(std::env::var_os(PACE_OUTCOME_ENV).as_deref()),
     })
 }
 
@@ -239,6 +261,8 @@ mod tests {
             start: Instant::now(),
             sink: move |line: String| sink.lock().unwrap().push(line),
             votes: Box::leak(Box::new(Votes::new())),
+            walks: watch::channel(()).0,
+            outcomes: true,
         };
         tracing::subscriber::with_default(trace, emit);
         let guard = lines.lock().unwrap();
@@ -251,6 +275,8 @@ mod tests {
             start: Instant::now(),
             sink: |_: String| {},
             votes,
+            walks: watch::channel(()).0,
+            outcomes: false,
         };
         tracing::subscriber::with_default(trace, emit);
     }
@@ -323,6 +349,73 @@ mod tests {
             "the latest qualifying query wins"
         );
         assert_eq!(MIN_VOTES, 5);
+    }
+
+    #[test]
+    fn only_a_finished_query_with_enough_votes_signals_a_walk() {
+        let (walks, receiver) = watch::channel(());
+        let trace = DhtTrace {
+            start: Instant::now(),
+            sink: |_: String| {},
+            votes: Box::leak(Box::new(Votes::new())),
+            walks,
+            outcomes: false,
+        };
+        tracing::subscriber::with_default(trace, || {
+            tracing::debug!(
+                target: "n0_mainline::core::iterative_query",
+                voted = ?0_u32, voted_ports = ?0_usize, "Done query"
+            );
+            tracing::debug!(
+                target: "n0_mainline::core::iterative_query",
+                voted = ?4_u32, voted_ports = ?1_usize, "Done query"
+            );
+            tracing::debug!(
+                target: "n0_mainline::owner",
+                op = 1_u64, stage = 2_u8, total_ms = 1_u64, "Owned GET failed"
+            );
+            assert!(
+                !receiver.has_changed().expect("sender alive"),
+                "a failed, thin or vote-less walk signals nothing"
+            );
+            tracing::debug!(
+                target: "n0_mainline::core::iterative_query",
+                voted = ?5_u32, voted_ports = ?1_usize, "Done query"
+            );
+            assert!(receiver.has_changed().expect("sender alive"));
+        });
+    }
+
+    #[test]
+    fn the_line_of_each_request_is_off_unless_switched_on() {
+        use std::ffi::OsStr;
+        assert!(!pace_outcome_setting(None));
+        assert!(!pace_outcome_setting(Some(OsStr::new(""))));
+        assert!(!pace_outcome_setting(Some(OsStr::new("0"))));
+        assert!(pace_outcome_setting(Some(OsStr::new("1"))));
+        let votes: &'static Votes = Box::leak(Box::new(Votes::new()));
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&lines);
+        let trace = DhtTrace {
+            start: Instant::now(),
+            sink: move |line: String| sink.lock().unwrap().push(line),
+            votes,
+            walks: watch::channel(()).0,
+            outcomes: false,
+        };
+        tracing::subscriber::with_default(trace, || {
+            tracing::debug!(
+                target: "n0_mainline::actor::socket::socket_resources",
+                kind = ?0_u8, sent = ?1_u64, "Owned pace outcome"
+            );
+            tracing::debug!(
+                target: "n0_mainline::actor::socket::pacer",
+                rate = ?25_u32, share_pct = ?18_u32, "Owned pace"
+            );
+        });
+        let lines = lines.lock().unwrap();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with("shaar: dht pace t="), "{lines:?}");
     }
 
     #[test]

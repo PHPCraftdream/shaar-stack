@@ -63,9 +63,11 @@ pub(super) async fn shared_endpoint(
     SignaledEndpoint::bind_native_for_tests_with_allowlist(
         identity,
         "127.0.0.1:0".parse().expect("the loopback bind address"),
-        "127.0.0.1:0"
-            .parse()
-            .expect("the loopback signaling address"),
+        Some(
+            "127.0.0.1:0"
+                .parse()
+                .expect("the loopback signaling address"),
+        ),
         Allowlist::new(allowed).expect("the allowlist builds"),
         limits,
         Some(slots),

@@ -131,8 +131,8 @@ async fn cross_path_capacity_refuses_while_one_shared_slot_is_held() {
         .await;
         assert_eq!(echo.count(), 1, "only A reached the fixed target");
 
-        // B's PUT is captured and ACKed against its own peer before the record
-        // server is armed. Its real record GET is driven while both roles run.
+        // B starts against its own peer before the record server is armed. Its real
+        // record GET is driven while both roles run.
         let mut arm_b = Box::pin(arm_client_on_peer(
             config_for(bootstrap_v4(&shared_peer), relay_address, "standby"),
             identity_b,
@@ -201,7 +201,7 @@ async fn cross_path_capacity_refuses_while_one_shared_slot_is_held() {
 
         // C uses Signal + a dead relay and no direct hint: only a signed
         // Mainline record can establish its native service-key route. Its own
-        // peer separates its acknowledged PUT from the server record GET.
+        // peer separates its start from the server record GET.
         let client_c_config: &'static ClientConfig = Box::leak(Box::new(client_role_config(
             &server_key_hex,
             bootstrap_v4(&client_c_peer),

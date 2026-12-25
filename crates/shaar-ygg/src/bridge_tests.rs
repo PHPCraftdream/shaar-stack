@@ -10,7 +10,9 @@ use std::time::Duration;
 use tokio::time::{Instant, sleep, timeout};
 
 use crate::frame::{FRAME_LEN, Frame, Kind};
-use crate::test_support::{BUDGET, close_within, poll_until, start_dialer, start_listener};
+use crate::test_support::{
+    BUDGET, close_within, flood_until, poll_until, start_dialer, start_listener,
+};
 use crate::{
     DATAGRAM_QUEUE_CAPACITY, DatagramError, DatagramSender, MAX_PENDING_PROBES, PeerDatagrams,
     ProbeError, YggBridge, YggCarrier, YggTransport,
@@ -335,11 +337,7 @@ async fn payload_and_control_datagrams_reach_only_their_own_capability_and_count
 
     // More payload datagrams than one queue holds: none may reach, or spend a slot of,
     // the control queue.
-    let goal = u64::try_from(DATAGRAM_QUEUE_CAPACITY + 4).expect("small goal");
-    send_datagram_until(&payload_sender, b"data", || {
-        server.queued_datagrams() >= goal || server.dropped_datagrams() > 0
-    })
-    .await;
+    flood_until(&payload_sender, b"data", || server.dropped_datagrams() > 0).await;
     assert_eq!(server.control_datagrams(), 0, "payload is never control");
     // The control side sees nothing until a control datagram is sent: a payload copy in
     // the control queue would show up here.

@@ -16,7 +16,7 @@ use crate::{
 use super::{
     super::fixtures::{
         bootstrap_v4, identity, pub_key_hex, reserve_tcp_port, reserve_udp_port, start_listener,
-        tuned_policy,
+        start_unpublished, tuned_policy,
     },
     helpers::{assert_client_binds_released, assert_key_released_once},
 };
@@ -61,10 +61,9 @@ async fn occupied_composed_listener_retains_error_and_joins_owners_in_both_modes
             )
             .unwrap();
 
-            let (started, (source, transaction, _, _)) =
-                tokio::join!(role.start(), peer.capture_put_record());
-            started.expect("real composition starts before local listener binding");
-            peer.acknowledge(source, &transaction).await;
+            start_unpublished(&mut peer, role.start())
+                .await
+                .expect("real composition starts before local listener binding");
             let mut shutdown = std::pin::pin!(pending::<()>());
             let outcome = role.run(&mut shutdown).await;
             assert_eq!(outcome, Err(StartupError::Listener));

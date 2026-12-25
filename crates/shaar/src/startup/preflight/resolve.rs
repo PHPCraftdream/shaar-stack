@@ -7,7 +7,8 @@
 //! resolver under its own 5 s budget (so the total lookup windows stay at
 //! most 10 s); `verified` resolves through the encrypted catalog only and
 //! never falls back; only explicit `system` uses the system resolver
-//! exclusively.
+//! exclusively. The start does not wait for the slowest name (see `early`);
+//! when no name resolves, `auto` and `system` try the warm DHT nodes (`warm`).
 
 use std::fmt;
 use std::future::Future;
@@ -19,12 +20,19 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 use crate::config::{
-    BootstrapDns, BootstrapDnsDowngrade, BootstrapDnsDowngradeReason, NetworkSettings,
+    BootstrapDns, BootstrapDnsDowngrade, BootstrapDnsDowngradeReason, BootstrapStartNote,
+    NetworkSettings,
 };
+use crate::native_discovery::runtime::publisher::warm_cache;
 use crate::network::observe::SinkContext;
 
 use super::StartupError;
 use super::secure::{BootstrapDnsFailure, verified_resolver};
+
+mod early;
+mod warm;
+use early::{Name, Stage, resolve_names};
+use warm::warm_start;
 
 // Best-effort persistence of agreed positives (leaf DNS-CACHE-B2). The
 // `preflight` parent mod.rs is outside this leaf's file scope, so the
@@ -41,7 +49,7 @@ pub(crate) use crate::startup::preflight::secure::select::cache::program::writer
 // One truthful cold-load receipt line per verified-host preflight (leaf B3c).
 use crate::startup::preflight::secure::select::cache::program::report::emit_receipt_line;
 
-/// Upper bound for resolving every bootstrap host name; one absolute
+/// Upper bound of the first stage of every bootstrap host name; one absolute
 /// deadline shared by the whole concurrent batch.
 pub(crate) const RESOLVE_DEADLINE: Duration = Duration::from_secs(5);
 
@@ -94,7 +102,7 @@ pub(crate) async fn resolve_network(
         }
     }
     let deadline = Instant::now() + RESOLVE_DEADLINE;
-    dispatch_mode(
+    let resolved = dispatch_mode(
         network,
         deadline,
         // The real verified resolver; the catalog is loaded once and a
@@ -159,7 +167,8 @@ pub(crate) async fn resolve_network(
             .await
         },
     )
-    .await
+    .await;
+    warm_start(network, resolved, warm_cache::data_dir()).await
 }
 
 /// The production system lookup shared by the `system` mode and the `auto`
@@ -224,25 +233,19 @@ where
     if mainline.hosts().is_empty() {
         return Ok(None);
     }
-    let lookups = mainline.hosts().iter().map(|host| {
-        let pending = lookup(host.name().to_owned(), host.port());
-        async move {
-            match tokio::time::timeout_at(deadline, pending).await {
-                Ok(Ok(addresses)) => first_usable(&addresses),
-                Ok(Err(_)) | Err(_) => None,
-            }
-        }
-    });
-    let resolved: Vec<SocketAddrV4> = futures::future::join_all(lookups)
-        .await
-        .into_iter()
-        .flatten()
-        .collect();
+    let names = resolve_names(
+        mainline.hosts(),
+        deadline,
+        |_| None::<std::future::Ready<Result<Ipv4Addr, BootstrapDnsFailure>>>,
+        |host| Some(lookup(host.name().to_owned(), host.port())),
+    )
+    .await;
+    let resolved: Vec<SocketAddrV4> = names.iter().filter_map(|name| name.address).collect();
     let mainline = mainline.with_resolved(&resolved);
     if mainline.bootstrap().is_empty() {
         return Err(StartupError::BootstrapUnresolved);
     }
-    Ok(Some(network.with_mainline(mainline)))
+    Ok(Some(with_given_up(network.with_mainline(mainline), &names)))
 }
 
 /// The `verified` mode of [`resolve_network`] with an injected per-name
@@ -263,44 +266,46 @@ where
     if mainline.hosts().is_empty() {
         return Ok(None);
     }
-    // The configuration bounds hosts at four, so at most four selections run
-    // concurrently, all clipped at the same absolute deadline.
-    let selections = mainline.hosts().iter().map(|host| {
-        let pending = resolve(host.name());
-        let port = host.port();
-        async move {
-            match tokio::time::timeout_at(deadline, pending).await {
-                Ok(Ok(address)) => Ok(Some(SocketAddrV4::new(address, port))),
-                Ok(Err(class)) => Err(class),
-                Err(_) => Err(BootstrapDnsFailure::Deadline),
-            }
-        }
-    });
-    let outcomes = futures::future::join_all(selections).await;
-    let resolved: Vec<SocketAddrV4> = outcomes
-        .iter()
-        .filter_map(|entry| entry.as_ref().ok().and_then(Option::as_ref).copied())
-        .collect();
+    let names = resolve_names(
+        mainline.hosts(),
+        deadline,
+        |host| Some(resolve(host.name())),
+        |_| None::<std::future::Ready<io::Result<Vec<SocketAddr>>>>,
+    )
+    .await;
+    let resolved: Vec<SocketAddrV4> = names.iter().filter_map(|name| name.address).collect();
     // Only a typed DNS failure when NEITHER numeric endpoints NOR any name
     // resolution produced a usable endpoint; numeric entries are preserved.
     if resolved.is_empty() && mainline.bootstrap().is_empty() {
         // First failure in configuration order; host names are never echoed.
-        let first = outcomes
+        let first = names
             .iter()
-            .find_map(|entry| entry.as_ref().err().copied())
+            .find_map(|name| name.verified)
             .expect("no host resolved, so at least one failed");
         return Err(StartupError::BootstrapDns(first));
     }
-    Ok(Some(
-        network.with_mainline(mainline.with_resolved(&resolved)),
-    ))
+    let settings = network.with_mainline(mainline.with_resolved(&resolved));
+    Ok(Some(with_given_up(settings, &names)))
 }
 
-/// The redacted failure class of the `Auto` system last-resort stage; the
-/// typed payload of the system half of
-/// `StartupError::BootstrapDnsLastResort`. `Display` and `Debug` render only
-/// the class: no host name, address, or upstream text.
+/// Marks every name the early finish dropped, in configuration order.
+fn with_given_up(settings: NetworkSettings, names: &[Name]) -> NetworkSettings {
+    let notes = names
+        .iter()
+        .filter_map(|name| name.pending)
+        .map(|stage| match stage {
+            Stage::Encrypted => BootstrapStartNote::EncryptedGivenUp,
+            Stage::System => BootstrapStartNote::SystemGivenUp,
+        })
+        .collect();
+    settings.with_start_notes(notes)
+}
+
+/// The redacted failure class of the `Auto` system last-resort stage, the system
+/// half of `StartupError::BootstrapDnsLastResort`. `Display` and `Debug` render
+/// only the class: no host name, address, or upstream text.
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum BootstrapSystemFailure {
     /// The last-resort budget elapsed before an answer.
     Deadline,
@@ -345,8 +350,9 @@ fn downgrade_reason(class: BootstrapDnsFailure) -> BootstrapDnsDowngradeReason {
 /// The `auto` last-resort mode of [`resolve_network`] with an injected
 /// per-name verified resolver and system lookup (tests): the encrypted
 /// stage shares the one absolute batch deadline; every name without a
-/// verified agreement is then retried ALONE through the system stage under
-/// its own fresh budget. Agreed answers are never replaced and never sent
+/// verified agreement is retried ALONE through the system stage, at once and
+/// under its own fresh budget; one still in the encrypted stage at the early
+/// finish is never sent there. Agreed answers are never replaced and never sent
 /// to the system stage, and a system answer never enters the resolver's
 /// agreed cache or its persistence.
 pub(crate) async fn resolve_auto_with<R, S, SF>(
@@ -368,93 +374,46 @@ where
     if mainline.hosts().is_empty() {
         return Ok(None);
     }
-    // The configuration bounds hosts at four, so at most four selections run
-    // concurrently, all clipped at the same absolute verified deadline.
-    let selections = mainline.hosts().iter().map(|host| {
-        let pending = resolve(host.name());
-        let name = host.name().to_owned();
-        let port = host.port();
-        async move {
-            let verified = match tokio::time::timeout_at(deadline, pending).await {
-                Ok(Ok(address)) => Ok(SocketAddrV4::new(address, port)),
-                Ok(Err(class)) => Err(class),
-                Err(_) => Err(BootstrapDnsFailure::Deadline),
-            };
-            (name, port, verified)
-        }
-    });
-    let outcomes = futures::future::join_all(selections).await;
-    // The separate named budget of the system last resort starts only after
-    // the encrypted stage ended, so the two windows never overlap.
-    let system_deadline = Instant::now() + SYSTEM_RESOLVE_DEADLINE;
-    // Each failed verified attempt is retried ALONE under the fresh system
-    // budget; the source index keeps the configured name order intact.
-    let fallbacks = outcomes
+    let names = resolve_names(
+        mainline.hosts(),
+        deadline,
+        |host| Some(resolve(host.name())),
+        |host| Some(lookup(host.name().to_owned(), host.port())),
+    )
+    .await;
+    // One typed marker per name the system stage was tried for, in
+    // configuration order; `answered` says whether it really answered.
+    let markers: Vec<BootstrapDnsDowngrade> = names
         .iter()
-        .enumerate()
-        .filter_map(|(index, (_, port, verified))| verified.err().map(|class| (index, port, class)))
-        .map(|(index, port, class)| {
-            let name = outcomes[index].0.clone();
-            let pending = lookup(name, *port);
-            async move {
-                let outcome = match tokio::time::timeout_at(system_deadline, pending).await {
-                    Ok(Ok(addresses)) => match first_usable(&addresses) {
-                        Some(address) => Ok(address),
-                        None => Err(BootstrapSystemFailure::NoAddress),
-                    },
-                    Ok(Err(_)) => Err(BootstrapSystemFailure::Lookup),
-                    Err(_) => Err(BootstrapSystemFailure::Deadline),
-                };
-                (index, class, outcome)
-            }
-        });
-    let fallbacks = futures::future::join_all(fallbacks).await;
-    // One endpoint slot per configured host, in configuration order: a
-    // verified answer and its name's system-fallback answer occupy the same
-    // source position; numeric entries stay first via `with_resolved`.
-    let mut endpoints: Vec<Option<SocketAddrV4>> = vec![None; outcomes.len()];
-    // One typed marker per downgraded name, in configuration order (at most
-    // the bootstrap bound); `answered` says whether the system stage really
-    // answered — a failed system lookup is never telemetry `method=system`.
-    let mut markers: Vec<BootstrapDnsDowngrade> = Vec::new();
-    let mut first_verified: Option<BootstrapDnsFailure> = None;
-    let mut first_system: Option<BootstrapSystemFailure> = None;
-    for (index, class, outcome) in &fallbacks {
-        endpoints[*index] = outcome.ok();
-        markers.push(BootstrapDnsDowngrade {
-            method: BootstrapDns::System,
-            reason: downgrade_reason(*class),
-            answered: outcome.is_ok(),
-        });
-        if first_verified.is_none() {
-            first_verified = Some(*class);
-        }
-        if let Err(system) = outcome
-            && first_system.is_none()
-        {
-            first_system = Some(*system);
-        }
-    }
-    for (index, (_, _, verified)) in outcomes.iter().enumerate() {
-        if let Ok(address) = verified {
-            endpoints[index] = Some(*address);
-        }
-    }
-    let resolved: Vec<SocketAddrV4> = endpoints.into_iter().flatten().collect();
+        .filter(|name| name.pending != Some(Stage::Encrypted))
+        .filter_map(|name| {
+            name.verified.map(|class| BootstrapDnsDowngrade {
+                method: BootstrapDns::System,
+                reason: downgrade_reason(class),
+                answered: name.address.is_some(),
+            })
+        })
+        .collect();
+    let resolved: Vec<SocketAddrV4> = names.iter().filter_map(|name| name.address).collect();
     // Only a typed DNS failure when NEITHER numeric endpoints NOR any stage
     // produced a usable endpoint: the error names BOTH stages.
     if resolved.is_empty() && mainline.bootstrap().is_empty() {
         return Err(StartupError::BootstrapDnsLastResort {
-            verified: first_verified
+            verified: names
+                .iter()
+                .find_map(|name| name.verified)
                 .expect("no host resolved, so at least one verified attempt failed"),
-            system: first_system.expect("no fallback answered, so at least one failed"),
+            system: names
+                .iter()
+                .find_map(|name| name.system)
+                .expect("no fallback answered, so at least one failed"),
         });
     }
     let mut settings = network.with_mainline(mainline.with_resolved(&resolved));
     if !markers.is_empty() {
         settings = settings.with_downgrades(markers);
     }
-    Ok(Some(settings))
+    Ok(Some(with_given_up(settings, &names)))
 }
 
 /// [`resolve_network`] plus the downgrade telemetry of the calling `role`.
@@ -481,7 +440,25 @@ fn emit_downgrade_lines(role: &'static str, network: NetworkSettings) -> Network
             context.emit(downgrade_line(role, *downgrade));
         }
     }
+    for note in network.bootstrap_start_notes() {
+        context.emit(start_note_line(role, *note));
+    }
     network
+}
+
+/// The redacted line of a given-up name or of a start from warm nodes.
+fn start_note_line(role: &'static str, note: BootstrapStartNote) -> String {
+    match note {
+        BootstrapStartNote::EncryptedGivenUp => {
+            format!("shaar: bootstrap-dns-given-up stage=encrypted role={role}")
+        }
+        BootstrapStartNote::SystemGivenUp => {
+            format!("shaar: bootstrap-dns-given-up stage=system role={role}")
+        }
+        BootstrapStartNote::WarmNodes(nodes) => {
+            format!("shaar: bootstrap-warm-start nodes={nodes} role={role}")
+        }
+    }
 }
 
 /// The exact redacted downgrade line: one per answered system-fallback name.
@@ -507,194 +484,11 @@ fn first_usable(addresses: &[SocketAddr]) -> Option<SocketAddrV4> {
     })
 }
 
-/// Test-only seam (leaf DNS-A3): the ONLY production-path delta permitted
-/// for the cold-start evidence campaign. Under `cfg(test)` it can substitute
-/// an owned witness resolver for the process-wide catalog resolver and remap
-/// exactly the one accepted public-shaped answer to the campaign's loopback
-/// DHT socket. None of this exists in non-test builds; production loopback
-/// and special-use answer rejection is untouched and is proven unchanged by
-/// the seam-absent regression in the secure transport tests.
 #[cfg(test)]
-pub(crate) mod a3_seam {
-    use std::future::Future;
-    use std::net::{Ipv4Addr, SocketAddrV4};
-    use std::pin::Pin;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicU32, Ordering};
-    use std::sync::{Mutex, MutexGuard, OnceLock};
-
-    use super::BootstrapDnsFailure;
-    use crate::startup::preflight::secure::VerifiedResolver;
-
-    /// One shared seam state; only the A3 campaign and its assertions touch
-    /// it, and an empty state behaves exactly like the production path.
-    struct State {
-        resolver: Mutex<Option<Arc<VerifiedResolver>>>,
-        remaps: Mutex<Vec<(Ipv4Addr, Ipv4Addr)>>,
-        applications: AtomicU32,
-        system_lookups: AtomicU32,
-        /// The bootstrap names the installed witness resolver may answer;
-        /// every other name fails closed while a resolver is installed.
-        names: Mutex<Vec<String>>,
-        /// Held for the whole lifetime of a [`ScopeGuard`]: serializes A3
-        /// seam consumers so the reset on drop cannot race an install.
-        serial: Mutex<()>,
-    }
-
-    fn state() -> &'static State {
-        static STATE: OnceLock<State> = OnceLock::new();
-        STATE.get_or_init(|| State {
-            resolver: Mutex::new(None),
-            remaps: Mutex::new(Vec::new()),
-            applications: AtomicU32::new(0),
-            system_lookups: AtomicU32::new(0),
-            names: Mutex::new(Vec::new()),
-            serial: Mutex::new(()),
-        })
-    }
-
-    /// RAII scope over the A3 seam (cfg(test) only): acquiring it takes the
-    /// process-wide serial lock, so two A3 seam consumers can never overlap,
-    /// and dropping it resets the installed resolver, the remap table, the
-    /// remap counter, the system-lookup spy, and every registered bootstrap
-    /// name — no seam state outlives its owning scope and no later test can
-    /// inherit witness roots or remaps. The guard owns only a `'static` lock
-    /// handle, so it survives an awaited async body without any `Send`
-    /// requirement on that body (the campaign futures are `block_on`-driven).
-    pub(crate) struct ScopeGuard {
-        _serial: MutexGuard<'static, ()>,
-    }
-
-    impl ScopeGuard {
-        /// Acquire the exclusive A3 seam scope; blocks while another scope
-        /// is alive. Panic poison is tolerated (the lock is a plain flag).
-        pub(crate) fn acquire() -> ScopeGuard {
-            ScopeGuard {
-                _serial: state()
-                    .serial
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner()),
-            }
-        }
-    }
-
-    impl Drop for ScopeGuard {
-        fn drop(&mut self) {
-            let seam = state();
-            *seam.resolver.lock().expect("seam resolver lock") = None;
-            seam.remaps.lock().expect("seam remap lock").clear();
-            seam.names.lock().expect("seam name lock").clear();
-            seam.applications.store(0, Ordering::SeqCst);
-            seam.system_lookups.store(0, Ordering::SeqCst);
-        }
-    }
-
-    /// Installs the campaign witness resolver, replacing any previous one.
-    pub(crate) fn install_resolver(resolver: VerifiedResolver) {
-        *state().resolver.lock().expect("seam resolver lock") = Some(Arc::new(resolver));
-    }
-
-    /// Registers one bootstrap name the installed witness resolver is
-    /// allowed to answer; registered per cold sample and cleared when the
-    /// owning [`ScopeGuard`] scope ends.
-    pub(crate) fn register_bootstrap_name(name: String) {
-        state().names.lock().expect("seam name lock").push(name);
-    }
-
-    /// The seam-aware verified answer: while a witness resolver is installed
-    /// the seam is exact-name scoped — a registered bootstrap name resolves
-    /// through the witnesses, ANY other name fails closed (`NoQuorum`) and
-    /// never reaches the embedded production resolver or performs a live
-    /// attempt. With no resolver installed the seam is identity and the
-    /// production resolver behavior is unchanged.
-    pub(crate) fn answer<'a>(
-        fallback: &'a VerifiedResolver,
-        name: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<Ipv4Addr, BootstrapDnsFailure>> + 'a>> {
-        let witness = state().resolver.lock().expect("seam resolver lock").clone();
-        let registered = witness.is_some()
-            && state()
-                .names
-                .lock()
-                .expect("seam name lock")
-                .iter()
-                .any(|known| known == name);
-        Box::pin(async move {
-            let answer = match &witness {
-                Some(resolver) if registered => resolver.resolve(name).await,
-                // Fail closed: an unregistered name is never resolved
-                // through the production catalog under the seam.
-                Some(_) => Err(BootstrapDnsFailure::NoQuorum),
-                None => fallback.resolve(name).await,
-            };
-            answer.map(apply)
-        })
-    }
-
-    /// Remaps an accepted address only when the campaign installed an entry
-    /// for exactly that address; identity otherwise. Counts every applied
-    /// remap so the campaign can assert exactly one per cold sample.
-    pub(crate) fn apply(address: Ipv4Addr) -> Ipv4Addr {
-        let remaps = state().remaps.lock().expect("seam remap lock");
-        match remaps.iter().find(|(from, _)| *from == address) {
-            Some((_, to)) => {
-                state().applications.fetch_add(1, Ordering::SeqCst);
-                *to
-            }
-            None => address,
-        }
-    }
-
-    /// Installs (or replaces) one remap entry for the accepted answer
-    /// address; `to` is the loopback DHT socket address of the sample.
-    pub(crate) fn install_remap(from: Ipv4Addr, to: SocketAddrV4) {
-        let mut remaps = state().remaps.lock().expect("seam remap lock");
-        let target = *to.ip();
-        if let Some(entry) = remaps.iter_mut().find(|(key, _)| *key == from) {
-            entry.1 = target;
-        } else {
-            remaps.push((from, target));
-        }
-    }
-
-    /// Forgets one remap entry (used by the identity regression).
-    pub(crate) fn forget_remap(from: Ipv4Addr) {
-        state()
-            .remaps
-            .lock()
-            .expect("seam remap lock")
-            .retain(|(key, _)| *key != from);
-    }
-
-    /// How many remaps were applied so far.
-    pub(crate) fn applications() -> u32 {
-        state().applications.load(Ordering::SeqCst)
-    }
-
-    /// Seam cache oracle (test-only): the installed witness resolver's own
-    /// `cached_entry` view for `name` — `None` with no resolver installed.
-    /// The traffic checks alone cannot distinguish an agreed answer that was
-    /// cached from a fallback answer that leaked into the cache.
-    pub(crate) fn cached_entry(name: &str) -> Option<(Ipv4Addr, i128)> {
-        let witness = state().resolver.lock().expect("seam resolver lock").clone();
-        witness.and_then(|resolver| resolver.cached_entry(name))
-    }
-
-    /// Seam spy: notes one system lookup attempted by the production path.
-    pub(crate) fn note_system_lookup() {
-        state().system_lookups.fetch_add(1, Ordering::SeqCst);
-    }
-
-    /// How many system lookups the production path attempted so far.
-    pub(crate) fn system_lookups() -> u32 {
-        state().system_lookups.load(Ordering::SeqCst)
-    }
-}
-
+pub(crate) mod a3_seam;
 #[cfg(test)]
-#[path = "resolve_tests.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "resolve_downgrade_tests.rs"]
 mod downgrade_tests;
+#[cfg(test)]
+mod early_tests;
+#[cfg(test)]
+mod tests;

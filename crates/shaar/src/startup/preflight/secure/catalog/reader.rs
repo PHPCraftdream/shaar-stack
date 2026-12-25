@@ -19,9 +19,37 @@ pub(in super::super) struct CatalogError;
 #[derive(Clone)]
 pub(in super::super) struct Catalog {
     pub(in super::super) descriptors: Vec<EndpointDesc>,
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "a snapshot count that only the catalog tests read"
+        )
+    )]
     pub(in super::super) profiles: usize,
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "a snapshot count that only the catalog tests read"
+        )
+    )]
     pub(in super::super) distinct_ips: usize,
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "a snapshot count that only the catalog tests read"
+        )
+    )]
     pub(in super::super) provider_ids: Vec<String>,
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "a snapshot count that only the catalog tests read"
+        )
+    )]
     pub(in super::super) operator_ids: Vec<String>,
 }
 

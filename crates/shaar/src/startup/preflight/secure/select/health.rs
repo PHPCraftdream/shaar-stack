@@ -58,7 +58,7 @@ impl Jitter {
     }
 }
 
-/// The lifecycle state of one generation-scoped endpoint record.
+/// The lifecycle state of one endpoint record.
 enum State {
     Healthy,
     Cooldown { until_ms: u64, failures: u32 },
@@ -66,10 +66,7 @@ enum State {
 
 /// Unique ownership of a half-open reservation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct ProbeToken {
-    generation: u64,
-    token: u64,
-}
+pub(super) struct ProbeToken(u64);
 
 /// One endpoint/transport transient health record.
 struct Record {
@@ -105,25 +102,11 @@ impl Health {
         }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HealthState> {
+    /// The state under its one mutex, for a caller that reads and reserves in one critical
+    /// section. Lock order is the selector mutex, then this one; it is never held across an
+    /// await.
+    pub(super) fn lock(&self) -> std::sync::MutexGuard<'_, HealthState> {
         self.inner.lock().expect("health mutex poisoned")
-    }
-
-    pub(super) fn availability(
-        &self,
-        key: EndpointKey,
-        operator: OperatorId,
-        now_ms: u64,
-    ) -> Availability {
-        self.lock().availability(key, operator, now_ms)
-    }
-
-    pub(super) fn last_success_ms(&self, key: EndpointKey) -> Option<u64> {
-        self.lock().last_success_ms(key)
-    }
-
-    pub(super) fn begin_probe(&self, key: EndpointKey) -> Option<ProbeToken> {
-        self.lock().begin_probe(key)
     }
 
     pub(super) fn end_probe(&self, key: EndpointKey, token: ProbeToken) {
@@ -144,64 +127,12 @@ impl Health {
     ) {
         self.lock().record_failure(key, operator, now_ms, error)
     }
-
-    pub(super) fn clear(&self) {
-        self.lock().clear()
-    }
-
-    /// The process-wide health epoch. Flight registration captures it and
-    /// every attempt admission, health record, and flight publication
-    /// revalidates against it, so a reset on ANY selector sharing this
-    /// `Health` invalidates the old attempts of ALL of them.
-    pub(super) fn generation(&self) -> u64 {
-        self.lock().generation
-    }
-
-    /// Whether the epoch is permanently closed (exhausted at `u64::MAX`).
-    /// A closed epoch never matches any captured generation.
-    pub(super) fn epoch_matches(&self, pinned: u64) -> bool {
-        let state = self.lock();
-        !state.generation_exhausted && state.generation == pinned
-    }
-
-    /// Run `f` with the health state locked, but ONLY if `pinned` still
-    /// matches the live epoch (an exhausted epoch never matches). The epoch
-    /// recheck and whatever mutation `f` performs therefore form ONE atomic
-    /// critical section on the health mutex: a peer selector's
-    /// `reset_generation` — which locks ITS selector mutex and then this same
-    /// health mutex — can never run its `clear` between the check and the
-    /// mutation, so stale work cannot mutate fresh-epoch health.
-    ///
-    /// Lock order is caller-`Shared` -> health (callers hold their selector
-    /// mutex first); the health mutex is never acquired before a selector
-    /// mutex anywhere, so no lock cycle exists. The closure is synchronous:
-    /// no lock is held across an `.await`, and no `AttemptClient` impl
-    /// re-enters the health mutex while it is held.
-    ///
-    /// `None` means the epoch moved on (or closed): the caller must treat
-    /// all pre-reset work as invalidated.
-    pub(super) fn if_epoch<R>(
-        &self,
-        pinned: u64,
-        f: impl FnOnce(&mut HealthState) -> R,
-    ) -> Option<R> {
-        let mut state = self.lock();
-        if state.generation_exhausted || state.generation != pinned {
-            return None;
-        }
-        Some(f(&mut state))
-    }
-
-    #[cfg(test)]
-    fn generation_exhausted(&self) -> bool {
-        self.lock().generation_exhausted
-    }
 }
 
 /// Shared transient health and process-lifetime endpoint bans.
 ///
-/// `pub(super)` so the `engine` module can run epoch-guarded closures over
-/// the state through `Health::if_epoch`; the fields stay private to this
+/// `pub(super)` so the `engine` module can hold the state across several
+/// calls through `Health::lock`; the fields stay private to this
 /// file and every mutation still happens under the one health mutex.
 pub(super) struct HealthState {
     records: Vec<(EndpointKey, Record)>,
@@ -211,13 +142,6 @@ pub(super) struct HealthState {
     operator_cooldown: HashMap<OperatorId, u64>,
     overflow_operator_until: Option<u64>,
     jitter: Jitter,
-    /// Process-wide network generation (health epoch). Bumped by `clear`,
-    /// read by every flight registration/admission/publication gate.
-    generation: u64,
-    /// Set permanently once `generation` reaches `u64::MAX`: the epoch is
-    /// closed instead of wrapping (or sticking), so every pre-exhaustion pin
-    /// mismatches forever and can never revalidate.
-    generation_exhausted: bool,
     next_reservation: u64,
 }
 
@@ -231,8 +155,6 @@ impl HealthState {
             operator_cooldown: HashMap::new(),
             overflow_operator_until: None,
             jitter: Jitter::new(seed),
-            generation: 0,
-            generation_exhausted: false,
             next_reservation: 0,
         }
     }
@@ -316,21 +238,14 @@ impl HealthState {
             return None;
         }
         self.next_reservation = token;
-        let reservation = ProbeToken {
-            generation: self.generation,
-            token,
-        };
+        let reservation = ProbeToken(token);
         self.records[index].1.reservation = Some(reservation);
         Some(reservation)
     }
 
-    /// Release only the reservation owned by this generation/token pair.
-    /// An exhausted epoch (u64::MAX saturation) accepts no release at all:
-    /// a pin can never re-match a closed epoch.
+    /// Release only the reservation this token owns.
     pub(super) fn end_probe(&mut self, key: EndpointKey, token: ProbeToken) {
-        if !self.generation_exhausted
-            && token.generation == self.generation
-            && let Some(index) = self.record_index(key)
+        if let Some(index) = self.record_index(key)
             && self.records[index].1.reservation == Some(token)
         {
             self.records[index].1.reservation = None;
@@ -466,29 +381,6 @@ impl HealthState {
                 reservation: None,
             },
         ));
-    }
-
-    /// Drop generation-scoped state but preserve process-lifetime bans, and
-    /// advance the process-wide health epoch. The epoch is the ONLY network
-    /// generation: every selector sharing this `Health` pins it at flight
-    /// registration and revalidates at admission, result recording, and
-    /// publication, so one selector's reset invalidates every other
-    /// selector's pre-reset attempts too.
-    ///
-    /// The advance never wraps: at `u64::MAX` the epoch is instead closed
-    /// permanently (`generation_exhausted`), because a wrapping or stuck
-    /// saturating counter would re-match pre-reset pins that must stay
-    /// invalid forever.
-    pub(super) fn clear(&mut self) {
-        self.records.clear();
-        self.records_saturated = false;
-        self.operator_cooldown.clear();
-        self.overflow_operator_until = None;
-        if self.generation == u64::MAX {
-            self.generation_exhausted = true;
-        } else {
-            self.generation += 1;
-        }
     }
 }
 

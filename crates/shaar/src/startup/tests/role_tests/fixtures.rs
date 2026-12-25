@@ -11,9 +11,9 @@
 //! Every I/O-adjacent helper here (the arming barrier, the forwarded echo,
 //! the held stream) CONTINUOUSLY drives BOTH relevant pinned role futures
 //! while its I/O progresses — parking a role deadlocks the data plane.
-//! Arming against a bootstrap peer requires the client's initial PUT captured
-//! AND acknowledged plus the listener ready before any record server is
-//! armed; the arming policy is an explicit `RoleOptions` parameter.
+//! Arming against a bootstrap peer requires the client started (it publishes
+//! nothing) plus the listener ready before any record server is armed; the
+//! arming policy is an explicit `RoleOptions` parameter.
 //!
 //! Unique seed-byte discipline (process-wide same-key exclusion — every
 //! `#[tokio::test]` in this directory runs in one binary):
@@ -428,14 +428,25 @@ pub(super) async fn forward_and_echo<S, C>(
     }
 }
 
+/// Drives a plain Client's `start` while `peer` answers its DHT queries. A plain Client
+/// publishes no record, so a PUT fails the case.
+pub(super) async fn start_unpublished<T>(
+    peer: &mut LoopbackPeer,
+    start: impl Future<Output = T>,
+) -> T {
+    tokio::select! {
+        biased;
+        started = start => started,
+        _ = peer.capture_put_record() => panic!("a plain Client published a record"),
+    }
+}
+
 /// Arms one client role against `bootstrap_peer` WITHOUT any record server:
-/// retain startup and capture its initial PUT before running the client; only
-/// after acknowledging that PUT does the live role loop start. The arming
-/// barrier also requires `ListenerReady` observed, while the pinned run future
-/// is driven. `options` is the explicit arming policy. Returns the stop sender,
-/// the pinned future, the client's log and the listener address. Callers arm
-/// the Mainline record server only AFTER all clients they intend to arm have
-/// been armed (a PUT landing in the record server's GET loop would panic).
+/// start it (the peer answers its queries), then run it until `ListenerReady`
+/// while the pinned run future is driven. `options` is the explicit arming
+/// policy. Returns the stop sender, the pinned future, the client's log and the
+/// listener address. Callers arm the Mainline record server only AFTER all
+/// clients they intend to arm have been armed.
 pub(super) async fn arm_client_on_peer(
     config: &'static ClientConfig,
     identity: &'static Identity,
@@ -472,29 +483,9 @@ pub(super) async fn arm_client_on_peer_with_openings(
     let (stop, stop_rx) = oneshot::channel();
 
     let (client, listener) = tokio::time::timeout(budget, async {
-        // Do not poll `run` while the bootstrap PUT is outstanding: it may
-        // issue a real service GET, which this peer intentionally does not
-        // answer.
-        let captured = {
-            let mut start = Box::pin(role.start());
-            let mut capture = Box::pin(bootstrap_peer.capture_put_record());
-            let mut started = false;
-            let mut captured = None;
-            while !started || captured.is_none() {
-                tokio::select! {
-                    result = &mut start, if !started => {
-                        result.expect("client startup succeeds before its run loop");
-                        started = true;
-                    }
-                    record = &mut capture, if captured.is_none() => {
-                        captured = Some(record);
-                    }
-                }
-            }
-            captured.expect("initial PUT captured")
-        };
-        let (source, transaction, _signed, _item) = captured;
-        bootstrap_peer.acknowledge(source, &transaction).await;
+        start_unpublished(bootstrap_peer, role.start())
+            .await
+            .expect("client startup succeeds before its run loop");
 
         let mut client = pin_role(async move {
             let mut role = role;
@@ -518,7 +509,7 @@ pub(super) async fn arm_client_on_peer_with_openings(
         (client, listener)
     })
     .await
-    .expect("client arming (startup, initial PUT acknowledgement, and listener ready) within the budget");
+    .expect("client arming (startup and listener ready) within the budget");
 
     (stop, client, log, listener)
 }

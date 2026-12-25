@@ -3,7 +3,7 @@
 use std::net::TcpListener;
 use std::time::Duration;
 
-use crate::{YggConfig, YggError, YggTransport};
+use crate::{DatagramSender, YggConfig, YggError, YggTransport};
 
 pub(crate) const STEP: Duration = Duration::from_millis(20);
 pub(crate) const BUDGET: Duration = Duration::from_secs(10);
@@ -68,4 +68,18 @@ pub(crate) async fn poll_until(observation: &str, mut made: impl FnMut() -> bool
         tokio::time::sleep(STEP).await;
     }
     panic!("observation not reached within {BUDGET:?}: {observation}");
+}
+
+/// Sends without a pause worth the name until `observed`, to fill a queue of hundreds in time.
+pub(crate) async fn flood_until(
+    sender: &DatagramSender,
+    bytes: &[u8],
+    observed: impl Fn() -> bool,
+) {
+    let deadline = tokio::time::Instant::now() + BUDGET;
+    while !observed() {
+        assert!(tokio::time::Instant::now() < deadline, "flood not observed");
+        sender.send(bytes, BUDGET).await.expect("carrier send");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
 }

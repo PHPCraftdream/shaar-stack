@@ -4,10 +4,8 @@ use std::io::{self, IoSliceMut};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll, Wake, Waker};
-use std::time::Duration;
 
 use iroh::endpoint::transports::{CustomTransport, RecvInfo};
-use tokio::time::{sleep, timeout};
 
 use crate::test_support::{BUDGET, poll_until, start_dialer, start_listener};
 use crate::{DatagramSender, YggBridge, YggCarrier};
@@ -21,23 +19,19 @@ impl Wake for Wakes {
     }
 }
 
-/// Sends until the bridge has queued `total` datagrams; extras of a full queue are dropped.
+/// Sends `total` datagrams one by one, each once: a repeat would queue a second copy.
 async fn queue(bridge: &YggBridge, sender: &DatagramSender, bytes: &[u8], total: u64) {
-    timeout(BUDGET, async {
-        while bridge.queued_datagrams() < total {
-            sender.send(bytes, BUDGET).await.expect("carrier send");
-            sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("queued datagrams deadline");
+    for count in 1..=total {
+        sender.send(bytes, BUDGET).await.expect("carrier send");
+        poll_until("datagram queued", || bridge.queued_datagrams() == count).await;
+    }
 }
 
 #[tokio::test]
 async fn oversize_datagrams_of_one_peer_do_not_end_the_endpoint_for_another() {
-    let (listener, port) = start_listener(0xB1).await;
-    let flood = start_dialer(0xB2, port).await;
-    let good = start_dialer(0xB3, port).await;
+    let (listener, port) = start_listener(0x84).await;
+    let flood = start_dialer(0x85, port).await;
+    let good = start_dialer(0x86, port).await;
     let (flood_key, good_key) = (flood.public_key(), good.public_key());
     let bridge = YggBridge::new(listener, [flood_key, good_key]);
     let key = bridge.public_key();

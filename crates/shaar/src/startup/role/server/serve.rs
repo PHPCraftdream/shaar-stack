@@ -11,7 +11,7 @@ use crate::network::{
 };
 use crate::path::{AdapterError, PathKind};
 use crate::startup::StartupError;
-use crate::startup::facade::{SdkError, attach_config_budget, attach_sdk_config_budget};
+use crate::startup::facade::{SdkError, attach_config_budget};
 use crate::startup::role::server::dispatch::{Dispatcher, Rejection, admit_bounded};
 #[cfg(test)]
 use crate::startup::role::{RoleEvent, emit};
@@ -218,21 +218,21 @@ pub(super) async fn drive_loop(
                     });
                     break;
                 }
-                Err(NetworkError::AccessDenied) => {
+                Err(error @ NetworkError::AccessDenied) => {
                     #[cfg(test)]
                     emit(
                         parts.events.as_ref(),
                         RoleEvent::AdmissionDenied(PathKind::Native),
                     );
-                    parts.refusals.refused("shaar: rejected/failed session");
+                    parts.refusals.refused(&error.rejected_line());
                 }
-                Err(NetworkError::Capacity) => {
+                Err(error @ NetworkError::Capacity) => {
                     #[cfg(test)]
                     emit(
                         parts.events.as_ref(),
                         RoleEvent::AdmissionCapacity(PathKind::Native),
                     );
-                    parts.refusals.refused("shaar: rejected/failed session");
+                    parts.refusals.refused(&error.rejected_line());
                 }
                 // Single rejected/failed admission attempt; the loop serves on.
                 Err(error) => parts.refusals.refused(&error.rejected_line()),
@@ -266,13 +266,13 @@ pub(super) async fn drive_loop(
                 }
                 Ok(Accepted::Control(control)) => spawn_control(parts, control),
                 Err(NetworkError::Closed) => parts.ygg_down = true,
-                Err(NetworkError::Capacity) => {
+                Err(error @ NetworkError::Capacity) => {
                     #[cfg(test)]
                     emit(
                         parts.events.as_ref(),
                         RoleEvent::AdmissionCapacity(PathKind::Yggdrasil),
                     );
-                    parts.refusals.refused("shaar: rejected/failed session");
+                    parts.refusals.refused(&error.rejected_line());
                 }
                 Err(error) => parts.refusals.refused(&error.rejected_line()),
             },
@@ -399,18 +399,13 @@ fn spawn_admitted(
 }
 
 /// Shared attachment contract: [`ServerRole::new`] and the public attachment
-/// hook use the same atomic transaction; configured threads are accepted through
-/// the SDK entry; failures are reduced to typed [`StartupError::Budget`].
+/// hook use the same atomic transaction; failures are reduced to typed
+/// [`StartupError::Budget`].
 pub(super) fn attach_budget(
     config: &ServerConfig,
     identity: &Identity,
 ) -> Result<Option<ServerBudget>, StartupError> {
-    let result = if config.program_threads().is_some() {
-        attach_sdk_config_budget(config, identity)
-    } else {
-        attach_config_budget(config, identity)
-    };
-    result.map_err(|error| match error {
+    attach_config_budget(config, identity).map_err(|error| match error {
         SdkError::Budget(budget) => StartupError::Budget(budget),
         // The shared attachment fails only with budget errors.
         _ => StartupError::Close {

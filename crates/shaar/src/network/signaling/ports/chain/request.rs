@@ -11,8 +11,6 @@ use std::net::IpAddr;
 use crate::network::signaling::ports::mapping::{natpmp, pcp};
 
 /// The PCP MAP request of the outer step.
-// Caller wiring is a later leaf; unused until then.
-#[allow(dead_code)]
 #[must_use]
 pub(crate) fn pcp(
     client: IpAddr,
@@ -25,8 +23,6 @@ pub(crate) fn pcp(
 }
 
 /// The NAT-PMP map request of the outer step; it carries no client field.
-// Caller wiring is a later leaf; unused until then.
-#[allow(dead_code)]
 #[must_use]
 pub(crate) fn natpmp(internal: u16, suggested: u16, lifetime: u32) -> [u8; 12] {
     natpmp::map_request(internal, suggested, lifetime)

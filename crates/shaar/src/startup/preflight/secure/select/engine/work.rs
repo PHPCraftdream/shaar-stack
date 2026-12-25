@@ -94,7 +94,7 @@ impl Selector {
     /// cache — the same cache every fresh hit and stale fallback of B1
     /// reads — so persisted state participates only as the selector cache
     /// and never bypasses admission (every lookup still goes through the
-    /// registered flight's epoch-gated cache check).
+    /// registered flight's cache check).
     ///
     /// The persisted Unix-millisecond rows enter the ENGINE cache through
     /// the cache's ONE explicit conversion path: each row's engine
@@ -170,15 +170,10 @@ pub(super) async fn drive(
     name: CanonicalName,
     permits: Arc<super::NamePermit>,
     closed: watch::Receiver<bool>,
-    generation: u64,
 ) -> Outcome {
     let selector_ref = &selector;
     if !selector_ref.endpoints_valid {
         return Outcome::NoEligibleOperators;
-    }
-    enum CacheCheck {
-        Fresh(VerifiedAddress),
-        Miss(Option<(std::net::Ipv4Addr, i128)>),
     }
     let (candidate, batch_deadline) = {
         let shared = selector_ref.shared.lock().expect("selector mutex poisoned");
@@ -190,18 +185,10 @@ pub(super) async fn drive(
         if now >= batch_deadline {
             return Outcome::Deadline;
         }
-        let health = shared.health.clone();
-        let candidate = match health.if_epoch(generation, |_health| {
-            if let Some((address, ttl_secs)) = shared.cache.get(name.as_str(), now) {
-                CacheCheck::Fresh(VerifiedAddress { address, ttl_secs })
-            } else {
-                CacheCheck::Miss(shared.cache.snapshot(name.as_str()))
-            }
-        }) {
-            None => return Outcome::Closed,
-            Some(CacheCheck::Fresh(verified)) => return Outcome::Verified(verified),
-            Some(CacheCheck::Miss(candidate)) => candidate,
-        };
+        if let Some((address, ttl_secs)) = shared.cache.get(name.as_str(), now) {
+            return Outcome::Verified(VerifiedAddress { address, ttl_secs });
+        }
+        let candidate = shared.cache.snapshot(name.as_str());
         (candidate, batch_deadline)
     };
     let outcome = drive_inner(
@@ -209,7 +196,6 @@ pub(super) async fn drive(
         name.clone(),
         permits,
         closed,
-        generation,
         batch_deadline,
     )
     .await;
@@ -228,7 +214,7 @@ pub(super) async fn drive(
     // The stale decision is NOT made here: the pending candidate travels
     // to the flight publication gate, which computes the age while the
     // selector shared lock is held and applies the `MAX_STALE_MS` cutoff
-    // atomically with close and generation gating (see `Flight::gate`).
+    // atomically with close gating (see `Flight::gate`).
     Outcome::PendingStale {
         address,
         agreed_at_ms,
@@ -241,7 +227,6 @@ async fn drive_inner(
     name: CanonicalName,
     permits: Arc<super::NamePermit>,
     closed: watch::Receiver<bool>,
-    generation: u64,
     batch_deadline: u64,
 ) -> Outcome {
     let selector = &selector;
@@ -252,7 +237,7 @@ async fn drive_inner(
     // in the leader's cache-lookup critical section above and passed in here
     // — this flight never measures a second deadline of its own, and it is
     // never clipped to any subscriber's caller deadline.
-    if let Some(outcome) = stop_reason(selector, batch_deadline, generation) {
+    if let Some(outcome) = stop_reason(selector, batch_deadline) {
         return outcome;
     }
     // Snapshot candidates under the shared lock, then RELEASE the lock
@@ -260,7 +245,7 @@ async fn drive_inner(
     let plan = {
         let ranked = {
             let mut shared = selector.shared.lock().expect("selector mutex poisoned");
-            if shared.closed || !shared.health.epoch_matches(generation) {
+            if shared.closed {
                 return Outcome::Closed;
             }
             let now = selector.clock.now_ms();
@@ -270,14 +255,7 @@ async fn drive_inner(
             if let Some((address, ttl_secs)) = shared.cache.get(name.as_str(), now) {
                 return Outcome::Verified(VerifiedAddress { address, ttl_secs });
             }
-            // Snapshot candidates atomically with the epoch check: the
-            // candidate snapshot mutates health state, so it runs inside the
-            // SAME health critical section as the epoch revalidation (`None`
-            // = stale epoch, whole pre-reset drive dead).
-            match snapshot_candidates(&mut shared, &selector.endpoints, now, generation) {
-                Some(ranked) => ranked,
-                None => return Outcome::Closed,
-            }
+            snapshot_candidates(&mut shared, &selector.endpoints, now)
         };
         build_plan(&selector.endpoints, &ranked)
     };
@@ -301,7 +279,6 @@ async fn drive_inner(
         batch_deadline,
         &permits,
         closed.clone(),
-        generation,
     )));
     active.push(Box::pin(run_attempt(
         selector,
@@ -310,11 +287,10 @@ async fn drive_inner(
         batch_deadline,
         &permits,
         closed.clone(),
-        generation,
     )));
 
     loop {
-        if let Some(outcome) = stop_reason(selector, batch_deadline, generation) {
+        if let Some(outcome) = stop_reason(selector, batch_deadline) {
             return outcome;
         }
         // Drain every already-ready step before deciding on a third attempt,
@@ -329,7 +305,6 @@ async fn drive_inner(
                 step,
                 &mut witnesses,
                 batch_deadline,
-                generation,
                 &mut saw_attempt_timeout,
                 &mut saw_admission_timeout,
             ) {
@@ -348,24 +323,18 @@ async fn drive_inner(
             let third = {
                 let ranked = {
                     let mut shared = selector.shared.lock().expect("selector mutex poisoned");
-                    if shared.closed || !shared.health.epoch_matches(generation) {
+                    if shared.closed {
                         return Outcome::Closed;
                     }
                     // Batch expiry suppresses the hedge before any new
                     // attempt is admitted: the third future may not be
                     // polled for a while, so the drive must not launch a
                     // last ask into an expired batch. This check sits after
-                    // closed/generation in the same critical section.
+                    // closed in the same critical section.
                     if fresh >= batch_deadline {
                         return Outcome::Deadline;
                     }
-                    // The hedge snapshot is epoch-gated identically to the
-                    // initial one: candidate health mutations and the epoch
-                    // revalidation are one atomic health critical section.
-                    match snapshot_candidates(&mut shared, &selector.endpoints, fresh, generation) {
-                        Some(ranked) => ranked,
-                        None => return Outcome::Closed,
-                    }
+                    snapshot_candidates(&mut shared, &selector.endpoints, fresh)
                 };
                 // Selection runs outside the shared lock on the owned
                 // snapshot; per-witness independence only.
@@ -392,7 +361,6 @@ async fn drive_inner(
                     batch_deadline,
                     &permits,
                     closed.clone(),
-                    generation,
                 )));
             }
         }
@@ -401,7 +369,7 @@ async fn drive_inner(
         let Some(step) = active.next().await else {
             break;
         };
-        if let Some(outcome) = stop_reason(selector, batch_deadline, generation) {
+        if let Some(outcome) = stop_reason(selector, batch_deadline) {
             return outcome;
         }
         if let Some(outcome) = handle_step(
@@ -410,14 +378,13 @@ async fn drive_inner(
             step,
             &mut witnesses,
             batch_deadline,
-            generation,
             &mut saw_attempt_timeout,
             &mut saw_admission_timeout,
         ) {
             return outcome;
         }
     }
-    if let Some(outcome) = stop_reason(selector, batch_deadline, generation) {
+    if let Some(outcome) = stop_reason(selector, batch_deadline) {
         return outcome;
     }
     // Attempt-window expirations (endpoint or admission) report Deadline:
@@ -439,7 +406,6 @@ fn handle_step(
     step: Step,
     witnesses: &mut Vec<Witness>,
     batch_deadline: u64,
-    generation: u64,
     saw_attempt_timeout: &mut bool,
     saw_admission_timeout: &mut bool,
 ) -> Option<Outcome> {
@@ -451,7 +417,6 @@ fn handle_step(
             witnesses,
             batch_deadline,
             selector.clock.now_ms(),
-            generation,
         )
         .map(Outcome::Verified),
         Step::Failed => None,
@@ -479,7 +444,7 @@ async fn poll_ready(
 }
 
 /// Shutdown and batch expiry have precedence over any attempt result.
-fn stop_reason(selector: &Selector, batch_deadline: u64, generation: u64) -> Option<Outcome> {
+fn stop_reason(selector: &Selector, batch_deadline: u64) -> Option<Outcome> {
     if !selector.endpoints_valid {
         return Some(Outcome::NoEligibleOperators);
     }
@@ -487,7 +452,7 @@ fn stop_reason(selector: &Selector, batch_deadline: u64, generation: u64) -> Opt
         Ok(shared) => shared,
         Err(_) => return Some(Outcome::Closed),
     };
-    if shared.closed || !shared.health.epoch_matches(generation) {
+    if shared.closed {
         Some(Outcome::Closed)
     } else if selector.clock.now_ms() >= batch_deadline {
         Some(Outcome::Deadline)
@@ -512,7 +477,6 @@ fn agree(
     witnesses: &mut Vec<Witness>,
     batch_deadline: u64,
     now_ms: u64,
-    generation: u64,
 ) -> Option<VerifiedAddress> {
     // Strict expiration: expiry equal to the clock is already expired.
     if now_ms >= batch_deadline || witness.expires_at_ms <= now_ms || witness.addresses.is_empty() {
@@ -525,26 +489,13 @@ fn agree(
         }
         if let Some(address) = common(&prior.addresses, &witness.addresses) {
             let expires_at_ms = prior.expires_at_ms.min(witness.expires_at_ms);
-            // Gate agreement atomically with close under the shared lock and
-            // with the network generation under the SAME health critical
-            // section as the cache insert: a peer selector's reset (its own
-            // selector mutex, then this health mutex) can no longer slip a
-            // `clear` between the epoch check and `cache.insert`, so stale
-            // work can never publish into fresh-epoch local cache state.
+            // Gate agreement atomically with close under the shared lock.
             let mut shared = selector.shared.lock().ok()?;
             let accepted_at = selector.clock.now_ms();
             if shared.closed || accepted_at >= batch_deadline {
                 return None;
             }
-            // Clone the `Health` handle out of `shared` before taking the
-            // field borrow: `if_epoch` takes the whole `Health` receiver by
-            // reference, so borrowing `shared.health` directly would pin a
-            // borrow of `*shared` across the call while the closure mutably
-            // borrows `shared.cache` (E0502). The cloned handle owns its own
-            // `Arc`, so the method borrow no longer aliases `*shared`.
-            let health = shared.health.clone();
-            // Field-split borrows (same E0502 reasoning as above): the
-            // wake handle is cloned out, and the dirty flag of the
+            // The wake handle is cloned out, and the dirty flag of the
             // coalescing writer (leaf DNS-CACHE-B3b) is marked INSIDE this
             // same critical section as the cache insert.
             let wake = shared.persist_notify.clone();
@@ -553,37 +504,24 @@ fn agree(
             let state = &mut *shared;
             let dirty = &mut state.persist_dirty;
             let cache = &mut state.cache;
-            let agreed = health.if_epoch(generation, |_health| {
-                // Strict expiry re-check on the ACTUAL acceptance clock,
-                // before any zero-TTL consideration: an answer whose expiry
-                // equals the acceptance time is expired and must not be
-                // accepted at all.
-                if expires_at_ms <= accepted_at {
-                    return None;
-                }
-                // Stale (fewer than one whole remaining second, which
-                // includes every zero-TTL agreement): skip this pair
-                // entirely; do not cache, return, or retain as a witness
-                // for reuse.
-                let remaining_ms = expires_at_ms.saturating_sub(accepted_at);
-                if remaining_ms < 1_000 {
-                    return None;
-                }
-                let ttl_secs = u32::try_from(remaining_ms / 1_000)
+            // Strict expiry re-check on the ACTUAL acceptance clock: an answer
+            // whose expiry equals the acceptance time is expired. A pair with
+            // fewer than one whole remaining second (which includes every
+            // zero-TTL agreement) is stale: it is not cached, returned, or
+            // retained as a witness for reuse.
+            let remaining_ms = expires_at_ms.saturating_sub(accepted_at);
+            let agreed = (remaining_ms >= 1_000).then(|| {
+                u32::try_from(remaining_ms / 1_000)
                     .unwrap_or(u32::MAX)
-                    .min(MAX_TTL_SECS);
-                if ttl_secs == 0 {
-                    return None;
-                }
+                    .min(MAX_TTL_SECS)
+            });
+            let agreed = agreed.filter(|&ttl_secs| ttl_secs > 0).map(|ttl_secs| {
                 cache.insert(name, address, ttl_secs, accepted_at);
                 *dirty = true;
-                Some(VerifiedAddress { address, ttl_secs })
+                VerifiedAddress { address, ttl_secs }
             });
             match agreed {
-                // Epoch stale (a peer reset landed): the whole pre-reset
-                // drive is dead — return without retaining the witness.
-                None => return None,
-                Some(Some(verified)) => {
+                Some(verified) => {
                     // Wake the writer AFTER the critical section: no
                     // notification is ever sent while the selector mutex
                     // is held (parent decision f).
@@ -594,7 +532,7 @@ fn agree(
                     return Some(verified);
                 }
                 // Expired, sub-second, or zero-TTL pair: try the next prior.
-                Some(None) => continue,
+                None => continue,
             }
         }
     }

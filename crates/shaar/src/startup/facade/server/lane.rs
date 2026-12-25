@@ -5,7 +5,7 @@
 //! A Direct lane whose Client role ended on its own (the destination went
 //! away) clears its handle and answers [`PeerError::PeerDown`] to the open
 //! and every queued one (a session closed as denied answers
-//! [`NetworkError::AccessDenied`] instead); the next open rebuilds the lane,
+//! [`SdkError::AccessDenied`] instead); the next open rebuilds the lane,
 //! so a destination that returns under the same key is reachable again. A key-only (attached)
 //! lane needs no rebuild because its role dials a lost path again, at the latest
 //! at the next open; its errors stay forwarding errors. A stop request of the
@@ -58,6 +58,7 @@ pub(super) const LANE_QUEUE: usize = 8;
 
 /// Why a [`Peer`](super::Peer) refused a connect or could not resolve a key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PeerError {
     /// A Direct Peer has no Mainline lookup for [`Peer::resolve`](super::Peer::resolve).
     NotComposed,
@@ -354,9 +355,8 @@ pub(super) fn peer_down(error: &SdkError) -> bool {
 fn session_gone(direct: bool, error: &SdkError) -> bool {
     match error {
         SdkError::Closed => true,
-        SdkError::Forward(
-            ForwardError::PeerClosed | ForwardError::PathUnavailable | ForwardError::AccessDenied,
-        ) => direct,
+        SdkError::AccessDenied
+        | SdkError::Forward(ForwardError::PeerClosed | ForwardError::PathUnavailable) => direct,
         _ => false,
     }
 }
@@ -602,8 +602,14 @@ pub(super) async fn run_lane(
                 client.request_stop();
                 let joined = client.wait().await;
                 // Recorded, then the queue closed: a later open still learns why.
-                if let SdkError::Network(reason) = gone_error(direct, &error, &joined) {
-                    let _ = denial.set(reason);
+                match gone_error(direct, &error, &joined) {
+                    SdkError::AccessDenied => {
+                        let _ = denial.set(NetworkError::AccessDenied);
+                    }
+                    SdkError::Network(reason) => {
+                        let _ = denial.set(reason);
+                    }
+                    _ => {}
                 }
                 commands.close();
                 let _ = reply.send(Err(gone_error(direct, &error, &joined)));

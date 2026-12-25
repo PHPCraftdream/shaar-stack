@@ -5,8 +5,7 @@ use std::time::Duration;
 
 use shaar::identity::Identity;
 use shaar::network::ForwardError;
-use shaar::startup::facade::PeerError;
-use shaar::{FrameWriter, PeerKey, SdkError};
+use shaar::{FrameWriter, PeerError, PeerKey, SdkError};
 use tokio::time::{Instant, sleep, sleep_until};
 
 use super::super::scripted::{Call, Dial, ScriptNet};

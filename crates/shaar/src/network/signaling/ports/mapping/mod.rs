@@ -100,6 +100,7 @@ pub(crate) struct MappingDetails {
 ///
 /// Errors do not contain router addresses or produce a router fact.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum FactError {
     Malformed,
     WrongVersion,
@@ -126,6 +127,7 @@ impl fmt::Display for FactError {
 
 /// Why no mapping was made.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum MapError {
     /// The gateway answered with this result code.
     Refused(u16),

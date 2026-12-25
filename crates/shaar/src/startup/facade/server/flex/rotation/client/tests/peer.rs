@@ -4,9 +4,7 @@ use tokio::sync::{Semaphore, mpsc};
 
 use super::super::persist;
 use super::*;
-use crate::network::{
-    Acceptance, Allowlist, Endpoint, Limits, MAX_SESSIONS_PER_KEY, NetworkError, Request,
-};
+use crate::network::{Acceptance, Allowlist, Endpoint, Limits, MAX_SESSIONS_PER_KEY, Request};
 use crate::startup::facade::PeerError;
 use crate::startup::facade::server::flex::rotation::desk::acceptance_message;
 use crate::{Domain, RotationConfirm, RotationFailure, RotationPhase};
@@ -227,10 +225,7 @@ async fn a_refused_superseded_or_withdrawn_offer_keeps_the_old_key() {
 
     control.pause().await.expect("paused");
     let paused = ask(&me, at(&old)).await;
-    assert!(
-        matches!(paused, Err(SdkError::Network(NetworkError::AccessDenied))),
-        "{paused:?}"
-    );
+    assert!(matches!(paused, Err(SdkError::AccessDenied)), "{paused:?}");
 
     stop_peer(me).await;
     stop_server(old).await;

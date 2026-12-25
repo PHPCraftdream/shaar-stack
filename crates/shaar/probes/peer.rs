@@ -106,7 +106,7 @@ fn read_input(mut input: impl BufRead, send: &mpsc::Sender<Input>) {
 /// The closed error token of a failure; no upstream text.
 fn class(error: &SdkError) -> &'static str {
     match error {
-        SdkError::Forward(ForwardError::AccessDenied) => "stream:access-denied",
+        SdkError::AccessDenied => "stream:access-denied",
         SdkError::Forward(ForwardError::Deadline) => "stream:deadline",
         SdkError::Forward(ForwardError::PathUnavailable) => "stream:path-unavailable",
         SdkError::Forward(_) => "stream:other",
@@ -333,10 +333,7 @@ mod tests {
                 SdkError::Forward(ForwardError::PathUnavailable),
                 "stream:path-unavailable",
             ),
-            (
-                SdkError::Forward(ForwardError::AccessDenied),
-                "stream:access-denied",
-            ),
+            (SdkError::AccessDenied, "stream:access-denied"),
             (SdkError::Forward(ForwardError::Protocol), "stream:other"),
             (SdkError::Peer(PeerError::NotFound), "lookup:not-found"),
             (SdkError::Peer(PeerError::LookupFailed), "lookup:failed"),

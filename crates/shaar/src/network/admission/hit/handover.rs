@@ -125,6 +125,7 @@ impl Handover {
     /// when the handshake does not complete in time or fails. One attempt, no retry: the hit peer
     /// is the only source the endpoint hears.
     /// cancel-safe: NO — cancellation drops a bound endpoint without a drain.
+    #[cfg(test)]
     pub(crate) async fn open(
         &self,
         socket: UdpSocket,
@@ -138,6 +139,7 @@ impl Handover {
     /// [`Self::open`] together with the datagrams that passed through the hit socket until the
     /// handshake ended or was given up (all zero when no endpoint could be made).
     /// cancel-safe: NO — cancellation drops a bound endpoint without a drain.
+    #[cfg(test)]
     pub(crate) async fn open_counted(
         &self,
         socket: UdpSocket,
@@ -154,8 +156,9 @@ impl Handover {
         )
     }
 
-    /// [`Self::open_counted`] returning the accepted connection as-is: a data
-    /// session or a control connection by ALPN.
+    /// Turns a hit into the accepted connection within `window`: a data session or a control
+    /// connection by ALPN, with the datagrams that passed through the hit socket until the
+    /// handshake ended or was given up (all zero when no endpoint could be made).
     /// cancel-safe: NO — cancellation drops a bound endpoint without a drain.
     pub(crate) async fn open_counted_accepted(
         &self,
@@ -178,6 +181,7 @@ impl Handover {
     /// of a lost hit session, whose NAT mapping may still be alive, for a dial
     /// or an accept of the same peer.
     /// cancel-safe: NO — cancellation drops a bound endpoint without a drain.
+    #[cfg(test)]
     pub(crate) async fn open_shared(
         &self,
         socket: Arc<UdpSocket>,
@@ -189,8 +193,10 @@ impl Handover {
             .await
     }
 
-    /// [`Self::open_shared`] that ends with `Closed` when `stop` completes first; the endpoint is
-    /// closed and the socket released on that path too.
+    /// [`Self::open_counted_accepted`] for a data session over a shared socket (leaf RESUME-1):
+    /// the socket of a lost hit session, whose NAT mapping may still be alive. It ends with
+    /// `Closed` when `stop` completes first; the endpoint is closed and the socket released on
+    /// that path too.
     /// cancel-safe: NO — cancellation drops a bound endpoint without a drain.
     pub(crate) async fn open_shared_until(
         &self,

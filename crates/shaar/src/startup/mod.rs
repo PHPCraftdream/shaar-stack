@@ -68,7 +68,7 @@ mod tests;
 
 use crate::config::{Fallback, ServerConfig};
 use crate::identity::Identity;
-use crate::startup::facade::{SdkError, attach_config_budget, attach_sdk_config_budget};
+use crate::startup::facade::{SdkError, attach_config_budget};
 
 /// Explicit direct-only notice: names the configured fallback as inactive
 /// instead of rejecting it — no silent direct-only fallback.
@@ -111,11 +111,7 @@ pub fn attach_server_budget(
     config: &ServerConfig,
     identity: &Identity,
 ) -> Result<Option<ServerBudget>, SdkError> {
-    if config.program_threads().is_some() {
-        attach_sdk_config_budget(config, identity)
-    } else {
-        attach_config_budget(config, identity)
-    }
+    attach_config_budget(config, identity)
 }
 
 // Redacted composed-startup errors. Names roles, fields and stages only;
@@ -128,6 +124,7 @@ use shaar_ygg::YggError;
 /// Failures of composed startup preflight, the retained Yggdrasil start and
 /// the composed role loops.
 #[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum StartupError {
     /// Composed startup was given a legacy config without the shared
     /// network object. No silent direct-only fallback is applied.
@@ -235,6 +232,7 @@ impl fmt::Display for StartupError {
 /// adapter's error value: upstream I/O text is withheld, fields and stages
 /// only. Rendering matches the historical redacted texts exactly.
 #[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum YggStartFailure {
     /// The transport was closed.
     Closed,

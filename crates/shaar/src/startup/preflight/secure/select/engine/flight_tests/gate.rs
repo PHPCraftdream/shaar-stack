@@ -26,15 +26,8 @@ impl super::super::super::Clock for GateClock {
 /// A `syncwake.test` flight whose gate clock reads `now_ms`, plus a shared state whose cache
 /// holds that name's entry (accepted at `agreed_at_ms`, 60-second DNS TTL), seeded through
 /// B1's original LIVE-INSERT path — never the import path.
-fn gated(
-    now_ms: u64,
-    address: Ipv4Addr,
-    agreed_at_ms: u64,
-    closed: bool,
-    epoch: u64,
-) -> (Arc<Flight>, Shared) {
+fn gated(now_ms: u64, address: Ipv4Addr, agreed_at_ms: u64, closed: bool) -> (Arc<Flight>, Shared) {
     let health = Health::new(0);
-    (0..epoch).for_each(|_| health.clear());
     let mut cache = AnswerCache::new();
     cache.insert("syncwake.test", address, 60, agreed_at_ms);
     let shared = Shared {
@@ -52,7 +45,7 @@ fn gated(
     let clock = Arc::new(GateClock {
         now_ms: AtomicU64::new(now_ms),
     });
-    let flight = Flight::new(Weak::new(), "syncwake.test".into(), 0, permits, None, clock);
+    let flight = Flight::new(Weak::new(), "syncwake.test".into(), permits, None, clock);
     (flight, shared)
 }
 
@@ -72,8 +65,7 @@ fn empty_state() -> FlightState {
 /// The publication-time cutoff: within `MAX_STALE_MS` (exactly 30 days
 /// allowed) the candidate publishes as the final `StaleIfError`; one
 /// millisecond past it publishes the ORIGINAL `NoQuorum` while the cache entry is
-/// retained; a replaced snapshot, close, or epoch bump never publishes a stale
-/// address at all.
+/// retained; a replaced snapshot or close never publishes a stale address at all.
 #[test]
 fn gate_applies_the_stale_cutoff_at_publication_time() {
     let address = Ipv4Addr::new(192, 0, 2, 7);
@@ -87,14 +79,13 @@ fn gate_applies_the_stale_cutoff_at_publication_time() {
         agreed_at_ms: i128::from(agreed_at_ms),
         cause: StaleCause::NoQuorum,
     };
-    // (clock, replacing insert, closed, epoch bump, expected outcome).
+    // (clock, replacing insert, closed, expected outcome).
     let scenarios = [
         // Exactly 30 days past the original agreement: allowed, inclusive.
         (
             agreed_at_ms + MAX_STALE_MS,
             None,
             false,
-            0,
             Outcome::stale_if_error(address, MAX_STALE_MS / 1_000, StaleCause::NoQuorum),
         ),
         // One millisecond past: the ORIGINAL failure, never a stale address.
@@ -102,7 +93,6 @@ fn gate_applies_the_stale_cutoff_at_publication_time() {
             agreed_at_ms + MAX_STALE_MS + 1,
             None,
             false,
-            0,
             Outcome::NoQuorum,
         ),
         // A replaced snapshot blocks publication even WITHIN the cutoff.
@@ -110,15 +100,13 @@ fn gate_applies_the_stale_cutoff_at_publication_time() {
             agreed_at_ms + 60_000,
             Some(Ipv4Addr::new(192, 0, 2, 9)),
             false,
-            0,
             Outcome::NoQuorum,
         ),
-        // Close and a generation bump each map the candidate to `Closed`.
-        (agreed_at_ms, None, true, 0, Outcome::Closed),
-        (agreed_at_ms, None, false, 1, Outcome::Closed),
+        // Close maps the candidate to `Closed`.
+        (agreed_at_ms, None, true, Outcome::Closed),
     ];
-    for (now_ms, replacement, closed, epoch, expected) in scenarios {
-        let (flight, mut shared) = gated(now_ms, address, agreed_at_ms, closed, epoch);
+    for (now_ms, replacement, closed, expected) in scenarios {
+        let (flight, mut shared) = gated(now_ms, address, agreed_at_ms, closed);
         if let Some(replacement) = replacement {
             // The replacement agreement is one millisecond after the
             // original, seeded through the same B1 live-insert path.

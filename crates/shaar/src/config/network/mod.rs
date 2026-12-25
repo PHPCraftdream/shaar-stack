@@ -20,6 +20,7 @@ use super::raw::{parse_socket_addr, require_dial_destination};
 use crate::native_discovery::runtime::publisher::relay::{MAX_RELAYS, RelayUrl};
 
 mod bootstrap;
+pub(crate) use bootstrap::BootstrapStartNote;
 pub use bootstrap::{
     BootstrapDns, BootstrapDnsDowngrade, BootstrapDnsDowngradeReason, BootstrapHost,
 };
@@ -147,6 +148,8 @@ pub struct NetworkSettings {
     /// name (at most the bootstrap bound), in configuration order; empty
     /// unless the system stage was attempted for at least one name.
     downgrades: Vec<BootstrapDnsDowngrade>,
+    /// Given-up names and a warm start, at most one per configured name.
+    start_notes: Vec<BootstrapStartNote>,
 }
 
 impl fmt::Debug for NetworkSettings {
@@ -206,6 +209,7 @@ impl NetworkSettings {
             ygg: self.ygg.clone(),
             bootstrap_dns: self.bootstrap_dns,
             downgrades: self.downgrades.clone(),
+            start_notes: self.start_notes.clone(),
         }
     }
 
@@ -213,6 +217,16 @@ impl NetworkSettings {
     /// system last resort: one per downgraded name, in configuration order.
     pub(crate) fn with_downgrades(mut self, downgrades: Vec<BootstrapDnsDowngrade>) -> Self {
         self.downgrades = downgrades;
+        self
+    }
+
+    /// What the composed start gave up or replaced; empty on a full resolution.
+    pub(crate) fn bootstrap_start_notes(&self) -> &[BootstrapStartNote] {
+        &self.start_notes
+    }
+
+    pub(crate) fn with_start_notes(mut self, notes: Vec<BootstrapStartNote>) -> Self {
+        self.start_notes = notes;
         self
     }
 }
@@ -379,6 +393,7 @@ pub(crate) fn parse(raw: Option<NetworkFile>) -> Result<Option<NetworkSettings>,
         ygg,
         bootstrap_dns,
         downgrades: Vec::new(),
+        start_notes: Vec::new(),
     }))
 }
 

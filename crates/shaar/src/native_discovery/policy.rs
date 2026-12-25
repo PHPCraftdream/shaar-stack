@@ -69,7 +69,10 @@ impl From<DecodedRecord> for RecordObservation {
         }
     }
 }
-#[cfg_attr(not(test), expect(dead_code, reason = "pending P09 wiring"))]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "only tests build the non-network sources")
+)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum QuerySource {
     Network,
@@ -169,7 +172,7 @@ impl PolicyOwner {
         self.peers.insert(key, PeerState::new());
         Ok(())
     }
-    #[cfg_attr(not(test), expect(dead_code, reason = "pending P09 wiring"))]
+    #[cfg(test)]
     pub(super) fn complete_query(
         &mut self,
         key: EndpointId,
@@ -417,7 +420,7 @@ impl PolicyOwner {
             peer.cache_deadline = None;
         }
     }
-    #[cfg_attr(not(test), expect(dead_code, reason = "pending P09 wiring"))]
+    #[cfg(test)]
     pub(super) fn complete_query_addresses(
         &mut self,
         key: EndpointId,
@@ -491,7 +494,7 @@ impl PolicyOwner {
             .ok_or(RecordError::CacheMiss)?
             .addresses)
     }
-    #[cfg_attr(not(test), expect(dead_code, reason = "pending P09 wiring"))]
+    #[cfg(test)]
     pub(super) fn metadata(
         &mut self,
         key: EndpointId,
@@ -515,7 +518,7 @@ impl PolicyOwner {
     pub(super) fn signed_timestamp(&self, key: EndpointId) -> Option<i64> {
         Some(self.peers.get(&key)?.winner.as_ref()?.signed_at_us)
     }
-    #[cfg(test)]
+    /// The greatest sequence this owner has accepted or seen in conflict for `key`.
     pub(super) fn winner_sequence(&self, key: EndpointId) -> Option<i64> {
         Some(self.peers.get(&key)?.winner.as_ref()?.sequence)
     }
@@ -582,7 +585,7 @@ pub(super) fn freshness_hint_for_seq(now_wall_us: i64) -> n0_mainline::Freshness
         check_freshness(now_wall_us, item.seq()).is_ok()
     })
 }
-#[cfg_attr(not(test), expect(dead_code, reason = "pending P09 wiring"))]
+#[cfg(test)]
 pub(super) fn sequence_from_unsigned(value: u64) -> Result<i64, RecordError> {
     i64::try_from(value).map_err(|_| RecordError::InvalidSequence)
 }

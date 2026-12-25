@@ -14,8 +14,6 @@ use std::time::Duration;
 
 pub(crate) mod fault;
 pub(crate) mod relay;
-// Wired by leaf B2 of DHT-WARM-1; unused until then.
-#[allow(dead_code)]
 pub(crate) mod warm_cache;
 
 const TTL_SECONDS: u32 = 30;

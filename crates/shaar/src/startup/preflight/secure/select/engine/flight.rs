@@ -9,8 +9,8 @@
 //! `Flight` — and with it the drive future and its in-flight attempts — is
 //! dropped: the work is cancelled, no detached task exists, and no late
 //! result can arrive. Completion publishes once under the shared selector
-//! mutex, atomically with close and the network generation, and wakes every
-//! registered caller waker. Nothing is ever spawned.
+//! mutex, atomically with close, and wakes every registered caller waker.
+//! Nothing is ever spawned.
 //!
 //! Subscribers: callers join a flight through [`Flight::subscribe`], which
 //! is bounded by [`MAX_FLIGHT_SUBSCRIBERS`] and yields a [`FlightSubscriber`]
@@ -81,19 +81,23 @@ struct FlightState {
 pub(super) struct Flight {
     state: Mutex<FlightState>,
     name: String,
-    /// The generation pinned at registration; publication is gated on it.
-    /// Read by `register` so a same-name resolve never joins a pre-reset
-    /// (stale-epoch) flight.
-    pub(super) generation: u64,
     self_weak: Weak<Flight>,
     /// Weak on purpose: the flight must not resurrect the selector state.
     shared: Weak<Mutex<Shared>>,
     /// The name's attempt budget, held strongly so the budget — and with it
     /// the shared per-name semaphore — survives exactly as long as any
-    /// flight of this name does, including across a generation reset.
+    /// flight of this name does.
+    #[expect(
+        dead_code,
+        reason = "held so that the attempt budget outlives the flight"
+    )]
     permits: Arc<NamePermit>,
     /// The process-wide flight permit, owned here: drop releases it. `None`
     /// only for the hand-built test flights, which bypass the selector.
+    #[expect(
+        dead_code,
+        reason = "held only for its drop, which frees the flight slot"
+    )]
     flight_permit: Option<OwnedSemaphorePermit>,
     /// The injected clock, used ONLY by the publication gate to compute the
     /// pending stale candidate's age while the shared lock is held.
@@ -101,11 +105,10 @@ pub(super) struct Flight {
 }
 
 impl Flight {
-    /// A fresh flight for `name`, registered in the caller's generation.
+    /// A fresh flight for `name`.
     pub(super) fn new(
         shared: Weak<Mutex<Shared>>,
         name: String,
-        generation: u64,
         permits: Arc<NamePermit>,
         flight_permit: Option<OwnedSemaphorePermit>,
         clock: Arc<dyn Clock>,
@@ -121,7 +124,6 @@ impl Flight {
                 wake_pending: false,
             }),
             name,
-            generation,
             self_weak: self_weak.clone(),
             shared,
             permits,
@@ -187,8 +189,8 @@ impl Flight {
     ///   fanout waker may therefore lock the flight state synchronously
     ///   during the poll without deadlocking.
     /// - Completion takes the shared mutex FIRST and then the flight-state
-    ///   mutex (never the reverse), so `close`/`reset_generation` — which
-    ///   lock the shared mutex only — cannot linearize between the outcome
+    ///   mutex (never the reverse), so `close` — which locks the shared mutex
+    ///   only — cannot linearize between the outcome
     ///   gate and recording it as done/published. No path acquires
     ///   flight-state before shared (`FlightWake` takes flight-state only;
     ///   `Drop for Flight` takes shared only), so no deadlock is possible.
@@ -276,8 +278,8 @@ impl Flight {
                 // (it was borrowed by the caught closure). The payload is
                 // deliberately discarded — never formatted, logged, or
                 // resumed. Terminalize with a fixed outcome through the same
-                // gated publish path as an ordinary completion: close and
-                // generation are checked atomically, done becomes sticky,
+                // gated publish path as an ordinary completion: close is
+                // checked atomically, done becomes sticky,
                 // the registry entry is retired, and every waiter is woken
                 // outside the locks.
                 drop(fut);
@@ -286,9 +288,9 @@ impl Flight {
         }
     }
 
-    /// Publish one final outcome: gate it atomically against close and the
-    /// network generation, retire the registry entry, record `done` sticky,
-    /// and wake every waiter — outside all locks.
+    /// Publish one final outcome: gate it atomically against close, retire
+    /// the registry entry, record `done` sticky, and wake every waiter —
+    /// outside all locks.
     fn publish(&self, outcome: Outcome) -> Poll<Outcome> {
         match self.shared.upgrade() {
             Some(shared) => {
@@ -302,10 +304,8 @@ impl Flight {
                 if let Some(done) = state.done {
                     return Poll::Ready(done);
                 }
-                // Shared then flight state, BOTH held across the gate; the
-                // epoch check and the `done` transition are additionally
-                // atomic under the health mutex inside `gate`. Both locks
-                // are released before waking.
+                // Shared then flight state, BOTH held across the gate; both
+                // locks are released before waking.
                 let published = Self::gate(&mut shared, self, outcome, &mut state);
                 state.fut = None;
                 state.polling = false;
@@ -384,56 +384,29 @@ impl Flight {
         None
     }
 
-    /// Gate one outcome and publish it atomically with respect to close and
-    /// generation reset, then retire the registry entry and the per-name
-    /// permits under the same critical section. A close or a generation bump
-    /// landing after the attempts returned still yields `Closed`, never a
-    /// late `Verified`. A private pending stale candidate is resolved HERE,
-    /// under the already-held shared selector lock, so its age cutoff is
-    /// atomic with close and generation gating too. Must be called with the
-    /// shared mutex AND the flight-state mutex already held (lock order:
-    /// shared, then flight state), so it cannot linearize inside
-    /// `close`/`reset_generation`.
-    ///
-    /// The epoch gate and the sticky `done` transition share ONE health
-    /// critical section via `Health::if_epoch`: a peer selector's reset —
-    /// which takes its own selector mutex and then the same health mutex —
-    /// can no longer linearize between the epoch check and the publication,
-    /// so a pre-reset outcome can never be recorded as done in the new
-    /// epoch. The health lock is never held across an await here, and the
-    /// health mutex is never acquired before a selector mutex anywhere, so
-    /// no lock cycle exists.
+    /// Gate one outcome and publish it atomically with respect to close,
+    /// then retire the registry entry and the per-name permits under the same
+    /// critical section. A close landing after the attempts returned still
+    /// yields `Closed`, never a late `Verified`. A private pending stale
+    /// candidate is resolved HERE, under the already-held shared selector
+    /// lock, so its age cutoff is atomic with close gating too. Must be called
+    /// with the shared mutex AND the flight-state mutex already held (lock
+    /// order: shared, then flight state), so it cannot linearize inside
+    /// `close`.
     fn gate(
         shared: &mut Shared,
         flight: &Flight,
         outcome: Outcome,
         state: &mut FlightState,
     ) -> Outcome {
-        // Shutdown cancels with no late result: if close or a generation bump
-        // has linearized before publication, EVERY outcome — not just a
-        // `Verified` — is `Closed`. Recording or publishing a stale
-        // `NoQuorum`/`Deadline`/`NoEligibleOperators` from a pre-close attempt
-        // would leak pre-shutdown state into the new generation.
-        // The epoch gate is the PROCESS-WIDE health generation: a reset on
-        // any selector sharing the budget (which advances the epoch through
-        // `HealthState::clear`) closes publication for every other
-        // selector's pre-reset flights too. An exhausted epoch never
-        // re-matches.
-        let published = match shared.health.if_epoch(flight.generation, |_health| {
-            let gated = if shared.closed {
-                Outcome::Closed
-            } else {
-                Self::resolve_pending_stale(shared, flight, outcome)
-            };
-            Self::record_done(state, gated)
-        }) {
-            Some(published) => published,
-            // Stale epoch: record the `Closed` outcome INSIDE the same
-            // health critical section discipline (the lock has been
-            // released by `if_epoch` returning `None`, but the recording
-            // still happens exactly once, before any retirement below).
-            None => Self::record_done(state, Outcome::Closed),
+        // Shutdown cancels with no late result: after a close EVERY outcome —
+        // not just a `Verified` — is `Closed`.
+        let gated = if shared.closed {
+            Outcome::Closed
+        } else {
+            Self::resolve_pending_stale(shared, flight, outcome)
         };
+        let published = Self::record_done(state, gated);
         let ours = shared
             .flights
             .get(&flight.name)

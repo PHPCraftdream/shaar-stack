@@ -33,16 +33,32 @@ pub(crate) use completion::{ResultBudget, ResultLease};
 pub(crate) use store_owner::{HolderLease, StoreBudget, VisitedLease};
 pub(crate) use visited_store::VisitedStore;
 
-/// Optional resolver freshness hint for an owned GET (leaf GET-EARLY-1, G1): it is
-/// carried to the query and recorded there, never read to decide behavior yet.
-pub struct FreshnessHint(std::sync::Arc<dyn Fn(&crate::MutableItem) -> bool + Send + Sync + 'static>);
+/// Optional resolver hint for an owned GET: which items are fresh (leaf GET-EARLY-1) and,
+/// by opt-in, which may end the walk early (leaf LOOKUP-EARLY-RECORD).
+pub struct FreshnessHint(ItemPredicate, Option<ItemPredicate>);
+
+type ItemPredicate = std::sync::Arc<dyn Fn(&crate::MutableItem) -> bool + Send + Sync + 'static>;
 
 impl FreshnessHint {
     /// The predicate runs on the actor's thread once per stored mutable item; it must be
     /// cheap (one comparison) and nonblocking — no I/O, locking, or waiting — since `Fn`
     /// does not enforce this.
     pub fn new(f: impl Fn(&crate::MutableItem) -> bool + Send + Sync + 'static) -> Self {
-        Self(std::sync::Arc::new(f))
+        Self(std::sync::Arc::new(f), None)
+    }
+    /// Opts a record GET into early hand-over: `usable` says that the caller would accept
+    /// `item` now. It runs on the actor's thread at most once per stored item and must be
+    /// bounded and nonblocking.
+    pub fn with_early_handover(
+        mut self,
+        usable: impl Fn(&crate::MutableItem) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.1 = Some(std::sync::Arc::new(usable));
+        self
+    }
+    /// Reports whether `item` may end the walk early; `false` without the opt-in.
+    pub fn delivers_early(&self, item: &crate::MutableItem) -> bool {
+        self.1.as_ref().is_some_and(|usable| usable(item))
     }
     /// Reports whether this hint accepts `item` as fresh. G1 only records the verdict per
     /// stored item; it never changes the walk's rounds, results, or stop decisions.
@@ -56,7 +72,7 @@ impl FreshnessHint {
 
 impl Clone for FreshnessHint {
     fn clone(&self) -> Self {
-        Self(std::sync::Arc::clone(&self.0))
+        Self(std::sync::Arc::clone(&self.0), self.1.clone())
     }
 }
 

@@ -3,20 +3,24 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, timeout_at};
 
+use super::carrier_pump::reports;
 use super::codec::Channel;
 use super::{Shared, codec};
 use crate::YggError;
 
 /// Maximum live peer capabilities and admitted registration requests per bridge.
 pub const MAX_DATAGRAM_PEERS: usize = 16;
-/// Maximum queued carrier datagrams per peer; a full queue drops incoming datagrams.
-pub const DATAGRAM_QUEUE_CAPACITY: usize = 16;
+/// Maximum queued carrier datagrams per peer and table; a full queue drops incoming datagrams.
+pub const DATAGRAM_QUEUE_CAPACITY: usize = 256;
+/// Maximum queued bytes per peer and table. With `MAX_DATAGRAM_PEERS` and the payload and
+/// control tables, one bridge holds at most 8 MiB.
+pub const DATAGRAM_QUEUE_BYTES: usize = 256 * 1024;
 
 /// Carrier capability failure, never an application-data authorization decision.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,7 +127,7 @@ impl DatagramSender {
 /// this queue; a new registration for the same peer receives a different queue.
 pub struct PeerDatagrams {
     sender: DatagramSender,
-    receiver: mpsc::Receiver<Vec<u8>>,
+    receiver: QueueReceiver,
 }
 
 impl PeerDatagrams {
@@ -165,8 +169,9 @@ impl PeerDatagrams {
 
     /// Counts one datagram that did not fit the receive buffer.
     pub(crate) fn note_dropped(&self) {
-        let dropped = &self.sender.shared.dropped_datagrams;
-        dropped.fetch_add(1, Ordering::Relaxed);
+        if let Some(line) = count_drop(&self.sender.shared.dropped_datagrams) {
+            eprintln!("{line}");
+        }
     }
 
     /// Revoke this local registration. Previously returned or transmitted data is not recalled.
@@ -204,7 +209,7 @@ fn end(budget: Duration) -> Result<Instant, DatagramError> {
 pub(super) struct Register {
     pub(super) peer: [u8; 32],
     pub(super) live: Arc<AtomicBool>,
-    pub(super) sender: mpsc::Sender<Vec<u8>>,
+    pub(super) sender: QueueSender,
     pub(super) reply: oneshot::Sender<Result<(), DatagramError>>,
     /// True routes admission and delivery through the independent control table.
     pub(super) control: bool,
@@ -246,7 +251,7 @@ async fn open_with(
             mpsc::error::TrySendError::Closed(_) => DatagramError::Closed,
         })?;
     let live = Arc::new(AtomicBool::new(true));
-    let (sender, receiver) = mpsc::channel(DATAGRAM_QUEUE_CAPACITY);
+    let (sender, receiver) = queue();
     let capability = PeerDatagrams {
         sender: DatagramSender {
             shared: Arc::clone(shared),
@@ -279,9 +284,90 @@ async fn open_with(
     Ok(capability)
 }
 
+/// Counts one dropped datagram; returns the operator line at the 1st, 2nd, 4th, 8th drop and
+/// so on.
+pub(super) fn count_drop(dropped: &AtomicU64) -> Option<String> {
+    let total = dropped.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    reports(total).then(|| format!("shaar: ygg receive dropped total={total}"))
+}
+
+/// A peer queue bounded in datagrams and in bytes. Only the reader task offers, so the byte
+/// check and the addition need no retry.
+pub(super) fn queue() -> (QueueSender, QueueReceiver) {
+    let (sender, receiver) = mpsc::channel(DATAGRAM_QUEUE_CAPACITY);
+    let bytes = Arc::new(AtomicUsize::new(0));
+    let sender = QueueSender {
+        items: sender,
+        bytes: Arc::clone(&bytes),
+    };
+    let receiver = QueueReceiver {
+        items: receiver,
+        bytes,
+    };
+    (sender, receiver)
+}
+
+pub(super) struct QueueSender {
+    items: mpsc::Sender<Vec<u8>>,
+    bytes: Arc<AtomicUsize>,
+}
+
+impl QueueSender {
+    /// Copies `datagram` into the queue unless a bound refuses it; never waits.
+    fn offer(&self, datagram: &[u8]) -> bool {
+        if datagram.len() > DATAGRAM_QUEUE_BYTES - self.bytes.load(Ordering::Relaxed) {
+            return false;
+        }
+        let Ok(permit) = self.items.try_reserve() else {
+            return false;
+        };
+        // Charged before the send, so the receiver never credits what was not charged.
+        self.bytes.fetch_add(datagram.len(), Ordering::Relaxed);
+        // The shared receive scratch buffer cannot be borrowed by an asynchronous consumer.
+        permit.send(datagram.to_vec());
+        true
+    }
+}
+
+pub(super) struct QueueReceiver {
+    items: mpsc::Receiver<Vec<u8>>,
+    bytes: Arc<AtomicUsize>,
+}
+
+impl QueueReceiver {
+    fn credit(&self, datagram: &[u8]) {
+        self.bytes.fetch_sub(datagram.len(), Ordering::Relaxed);
+    }
+
+    /// cancel-safe: yes — nothing is credited before a datagram is taken.
+    async fn recv(&mut self) -> Option<Vec<u8>> {
+        let datagram = self.items.recv().await?;
+        self.credit(&datagram);
+        Some(datagram)
+    }
+
+    fn poll_recv(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<Vec<u8>>> {
+        let polled = self.items.poll_recv(cx);
+        if let std::task::Poll::Ready(Some(datagram)) = &polled {
+            self.credit(datagram);
+        }
+        polled
+    }
+
+    pub(super) fn try_recv(&mut self) -> Result<Vec<u8>, mpsc::error::TryRecvError> {
+        let datagram = self.items.try_recv()?;
+        self.credit(&datagram);
+        Ok(datagram)
+    }
+
+    fn close(&mut self) {
+        self.items.close();
+    }
+}
+
 struct Entry {
     live: Arc<AtomicBool>,
-    sender: mpsc::Sender<Vec<u8>>,
+    sender: QueueSender,
 }
 
 #[derive(Default)]
@@ -371,15 +457,7 @@ fn deliver_to(table: &HashMap<[u8; 32], Entry>, peer: &[u8; 32], bytes: &[u8]) -
     let Some(entry) = table.get(peer) else {
         return false;
     };
-    if !entry.live.load(Ordering::Acquire) {
-        return false;
-    }
-    let Ok(permit) = entry.sender.try_reserve() else {
-        return false;
-    };
-    // The shared receive scratch buffer cannot be borrowed by an asynchronous consumer.
-    permit.send(bytes.to_vec());
-    true
+    entry.live.load(Ordering::Acquire) && entry.sender.offer(bytes)
 }
 
 #[cfg(test)]
@@ -388,7 +466,7 @@ mod tests {
 
     type Reply = oneshot::Receiver<Result<(), DatagramError>>;
 
-    fn request(peer: u8) -> (Register, Arc<AtomicBool>, mpsc::Receiver<Vec<u8>>, Reply) {
+    fn request(peer: u8) -> (Register, Arc<AtomicBool>, QueueReceiver, Reply) {
         request_with(peer, false)
     }
 
@@ -452,12 +530,9 @@ mod tests {
         assert_eq!(payload_rx.try_recv(), Ok(b"data".to_vec()));
     }
 
-    fn request_with(
-        peer: u8,
-        control: bool,
-    ) -> (Register, Arc<AtomicBool>, mpsc::Receiver<Vec<u8>>, Reply) {
+    fn request_with(peer: u8, control: bool) -> (Register, Arc<AtomicBool>, QueueReceiver, Reply) {
         let live = Arc::new(AtomicBool::new(true));
-        let (sender, receiver) = mpsc::channel(DATAGRAM_QUEUE_CAPACITY);
+        let (sender, receiver) = queue();
         let (reply, response) = oneshot::channel();
         (
             Register {

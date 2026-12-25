@@ -148,6 +148,10 @@ fn valid_client_plan_exposes_network() {
     let peers = [app_peer(&peer_identity(PEER_A_SEED))];
     let plan = preflight_client(&config, &identity, &peers).expect("valid preflight");
     assert_eq!(plan.app_peers().len(), 1);
+    assert!(!plan.publishes(), "a plain Client publishes no record");
+    let server = server_config(&relay_identity());
+    let plan = preflight_server(&server, &identity, &peers).expect("valid preflight");
+    assert!(plan.publishes(), "a Server publishes its record");
 }
 
 #[test]

@@ -2,7 +2,7 @@
 //! identity) accepts a configured reservation through the retained resources.
 //! Reservation changes only relay readiness, not native/Ygg ownership.
 
-use std::net::SocketAddrV4;
+use std::net::{SocketAddrV4, TcpListener};
 use std::time::Duration;
 
 use shaar_p2p::RelayAddr;
@@ -131,10 +131,12 @@ fn strip_configured_relay_fields(text: &str) -> String {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn relay_less_composition_admits_without_a_reservation_phase() {
     let (transit, transit_port) = start_listener(NO_RELAY_TRANSIT_SEED).await;
+    // The configured `bind` stays occupied: a start that tried to listen would fail.
+    let occupied = TcpListener::bind("127.0.0.1:0").expect("a signaling port is taken");
     let text = strip_configured_relay_fields(&server_config_text(
         SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 0),
         &[SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 9)],
-        "127.0.0.1:0".parse().expect("signaling bind"),
+        occupied.local_addr().expect("occupied address"),
         &[format!("tcp://127.0.0.1:{transit_port}")],
         None,
     ));
@@ -149,7 +151,14 @@ async fn relay_less_composition_admits_without_a_reservation_phase() {
         "no relay is configured: nothing is reserved"
     );
     assert!(ready.native_bound, "native endpoint bound");
-    assert!(ready.signal_bound.is_some(), "signaling endpoint bound");
+    assert!(ready.signal_bound.is_none(), "no signaling listener");
+    let carrier = resources.endpoint_for_tests(|endpoint| {
+        (
+            endpoint.relay_operations().is_some(),
+            endpoint.punch_port().is_some(),
+        )
+    });
+    assert_eq!(carrier, Some((false, false)), "no carrier at all");
     assert_eq!(ready.ygg, YggPhase::Admitted);
 
     tokio::time::timeout(BUDGET, start.shutdown())
@@ -161,6 +170,7 @@ async fn relay_less_composition_admits_without_a_reservation_phase() {
         closed.is_ok() && closed.expect("checked").is_ok(),
         "transit close"
     );
+    drop(occupied);
     probe_claim_free(NO_RELAY_SEED, "relay-less identity claim released").await;
     probe_claim_free(NO_RELAY_TRANSIT_SEED, "relay-less transit claim released").await;
 }

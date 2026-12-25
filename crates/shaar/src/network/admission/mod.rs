@@ -35,23 +35,9 @@ pub(super) use policy::native_ip;
 use policy::pending::PendingHandshake;
 use policy::pending::{HandshakeOutcome, Pending, park_handshake};
 pub use policy::{Allowlist, KeyAccess, Limits};
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "BDAY-2c wires the hit endpoint into the dial and the responder"
-    )
-)]
-pub(crate) mod hit;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "P10 4c path-owner wiring is pending")
-)]
-pub(crate) mod ygg;
-
-// The next leaf wires these budget items into the product stream admission.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod budget;
+pub(crate) mod hit;
+pub(crate) mod ygg;
 
 /// The ONE shared peer endpoint TLS policy (PQ-S1): every peer-facing endpoint starts from
 /// the ring provider and replaces the key-exchange groups with ONLY the AWS-LC post-quantum
@@ -87,6 +73,9 @@ pub(crate) mod negotiation_frames;
 mod negotiation_tests;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Receive window of one stream on every data endpoint. The connection window stays 1 MiB, so
+/// one stream with a stopped reader leaves 256 KiB to the others and two leave nothing.
+const STREAM_RECEIVE_WINDOW: u32 = 768 * 1024;
 // First post-RX eliciting send can reset idle within the 1.5 s keepalive.
 // 5 s idle + 1.5 s keepalive + default 2 s grace leaves payload headroom.
 // The SDK handshake limit stays 10 s; backend idle timeout can expire first.
@@ -214,7 +203,7 @@ impl Endpoint {
             .default_path_keep_alive_interval(NATIVE_PATH_KEEPALIVE)
             .max_concurrent_bidi_streams(VarInt::from_u32(u32::from(STREAM_TRANSPORT_LIMIT)))
             .max_concurrent_uni_streams(VarInt::from_u32(0))
-            .stream_receive_window(VarInt::from_u32(256 * 1024))
+            .stream_receive_window(VarInt::from_u32(STREAM_RECEIVE_WINDOW))
             .receive_window(VarInt::from_u32(1024 * 1024))
             .send_window(1024 * 1024)
             .datagram_receive_buffer_size(None)

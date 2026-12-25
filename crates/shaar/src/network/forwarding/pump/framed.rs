@@ -123,6 +123,7 @@ mod tests;
 
 /// Failure of a framed message exchange.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum FrameError {
     /// The message length is longer than the configured maximum.
     TooLarge { length: usize, max: usize },

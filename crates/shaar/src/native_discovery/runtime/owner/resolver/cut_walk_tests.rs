@@ -136,3 +136,102 @@ async fn a_walk_cut_by_its_deadline_is_judged_like_a_completed_one() {
     assert!(in_time);
     owner.close().await.expect("actual cut-walk owner joins");
 }
+
+/// The first walk for a new record ends soon after it, with no lease; the same record is
+/// then no longer new, so the next lookup waits for the whole walk.
+#[tokio::test]
+async fn a_new_record_is_delivered_early_and_only_once() {
+    let (mut peer, mut owner, _clock) = setup().await;
+    let address = "127.0.0.1:9001".parse::<SocketAddr>().expect("socket");
+    // One ordinary lookup first, so that the node is past its own start when the clock stops.
+    drop(
+        resolve(&mut owner, &mut peer, &record(0xc6, WALL))
+            .await
+            .expect("complete walk"),
+    );
+    let item = record_at(0xc3, WALL, address);
+    let key = EndpointId::from_bytes(item.key()).expect("record key");
+    let target = MutableItem::target_from_key(item.key(), None);
+    for early in [true, false] {
+        let silent = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("silent node");
+        let next = silent.local_addr().expect("silent node address");
+        let handle = owner.dht_handle().expect("actual actor handle");
+        let clock = hold_clock();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let (in_settle_time, result) = {
+            let mut lookup = std::pin::pin!(owner.resolve_fresh_until(key, deadline));
+            // The clock moves here too: a walk may wait for a timer before its first request.
+            let (source, transaction) = {
+                let mut captured = std::pin::pin!(peer.capture_get(target));
+                let mut waited = 0;
+                loop {
+                    assert!(waited < 800, "early={early}: no GET within 4 s");
+                    waited += 1;
+                    tokio::select! {
+                        biased;
+                        held = &mut captured => break held,
+                        result = &mut lookup => {
+                            panic!("early={early}: ended before its GET: {result:?}")
+                        }
+                        () = async {
+                            handle.info().await.expect("actor alive");
+                            tokio::time::advance(Duration::from_millis(5)).await;
+                        } => {}
+                    }
+                }
+            };
+            peer.reply_get_and_refer(source, &transaction, &item, &next)
+                .await;
+            // Past the settle time of an early hand-over, short of any request timeout.
+            let mut done = None;
+            for _ in 0..300 {
+                tokio::select! {
+                    biased;
+                    result = &mut lookup => {
+                        done = Some(result);
+                        break;
+                    }
+                    () = async {
+                        handle.info().await.expect("actor alive");
+                        tokio::time::advance(Duration::from_millis(1)).await;
+                    } => {}
+                }
+            }
+            clock.abort();
+            tokio::time::resume();
+            match done {
+                Some(result) => (true, result),
+                None => (false, lookup.await),
+            }
+        };
+        assert_eq!(in_settle_time, early);
+        assert_eq!(result.expect("held record").addresses(), &[address]);
+        // Only the whole walk grants a lease.
+        assert_eq!(owner.resolver.cache_deadline(key).is_none(), early);
+    }
+    owner.close().await.expect("actual early owner joins");
+}
+
+#[tokio::test]
+async fn only_a_new_fresh_record_of_the_key_may_end_a_walk_early() {
+    let (mut peer, mut owner, _clock) = setup().await;
+    let address = "127.0.0.1:9001".parse::<SocketAddr>().expect("socket");
+    let item = record_at(0xc4, WALL, address);
+    let key = EndpointId::from_bytes(item.key()).expect("record key");
+    let early = |owner: &RuntimeOwner, item: &MutableItem| {
+        owner.resolver.lookup_hint(key, WALL).delivers_early(item)
+    };
+    assert!(early(&owner, &item));
+    assert!(!early(&owner, &record(0xc4, WALL - 300_000_001)), "stale");
+    assert!(!early(&owner, &record(0xc5, WALL)), "another key");
+    drop(
+        resolve(&mut owner, &mut peer, &item)
+            .await
+            .expect("complete walk"),
+    );
+    assert!(!early(&owner, &item), "known already");
+    assert!(early(&owner, &record_at(0xc4, WALL + 1, address)));
+    owner.close().await.expect("actual hint owner joins");
+}
