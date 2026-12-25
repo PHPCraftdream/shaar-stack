@@ -62,7 +62,8 @@ class FullScopeTests(unittest.TestCase):
         added = "      - name: Added proof\n        run: cargo test\n"
         gate = " && !cancelled() && steps.python.outcome == 'success'"
         condition = re.search(r"(?m)^        if: .+$", step("cargo test")).group()
-        waiting = added.replace("        run:", condition + " && steps.resolver_product.outcome == 'success'\n        run:")
+        named = added.replace("Added proof", "Earlier proof").replace("        run:", "        id: earlier\n" + condition + "\n        run:")
+        waiting = named + added.replace("        run:", condition + " && steps.earlier.outcome == 'success'\n        run:")
         installing = added.replace("cargo test", "rustup toolchain install stable && cargo test")
         check_step_conditions(WORKFLOW + added.replace("        run:", condition + "\n        run:"))
         for changed in (WORKFLOW + added, WORKFLOW + waiting, WORKFLOW + installing,
@@ -70,7 +71,7 @@ class FullScopeTests(unittest.TestCase):
                         WORKFLOW.replace(gate, gate + " && always()", 1),
                         WORKFLOW.replace(" && steps.prepare_sources.outcome != 'failure'", "", 1),
                         WORKFLOW.replace("steps.toolchain.outcome", "steps.toolchian.outcome", 1),
-                        WORKFLOW.replace("        id: resolver_product\n", "", 1)):
+                        WORKFLOW.replace("        id: prepare_sources\n", "", 1)):
             self.assertNotEqual(changed, WORKFLOW)
             with self.assertRaises(AssertionError):
                 check_step_conditions(changed)

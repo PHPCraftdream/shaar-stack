@@ -104,7 +104,7 @@ class WorkspaceRunTests(unittest.TestCase):
         for script in ("print('Ran 0 tests in 0.0s')", "print('test result: ok. 0 passed; 0 failed;')", "pass"):
             with self.subTest(script=script), self.assertRaises(ValueError):
                 run(script)
-        for workflow in (CI, GATE, text(".github/actions/dependency-advisories/action.yml")):
+        for workflow in (CI, GATE, *(text(f".github/actions/{name}/action.yml") for name in ("dependency-advisories", "wire-proofs", "archive-proofs"))):
             for line in workflow.splitlines():
                 if "unittest discover" in line:
                     self.assertIn("workspace.py counted ", line)

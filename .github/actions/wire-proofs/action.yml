@@ -1,0 +1,105 @@
+# Carrier and relay dependency proofs; the caller job checks out first.
+name: Wire proofs
+inputs:
+  selection:
+    description: Validated CI domain flags
+    required: true
+  system:
+    description: Runner label that keeps artifact names unique
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+      id: python
+      with:
+        python-version: "3.11"
+    - name: Install Rust 1.99.1
+      id: toolchain
+      if: fromJSON(inputs.selection).prepare || fromJSON(inputs.selection).ci_policy
+      shell: bash
+      run: rustup toolchain install 1.99.1 --profile minimal --component rustfmt,clippy
+    - uses: ./.github/actions/prepare-sources
+      id: prepare_sources
+      if: fromJSON(inputs.selection).prepare && !cancelled() && steps.python.outcome == 'success' && steps.toolchain.outcome != 'failure'
+      with:
+        selection: ${{ inputs.selection }}
+    - name: Preserve source preparation diagnostics
+      if: always() && steps.prepare_sources.outcome != 'skipped' && steps.prepare_sources.outcome != ''
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: source-preparation-proofs-wire-${{ inputs.system }}
+        path: target/native-graph-preparation-logs/
+        if-no-files-found: error
+    - name: Verify real-carrier observer source contracts
+      if: fromJSON(inputs.selection).carrier_frames && !cancelled() && steps.python.outcome == 'success' && steps.toolchain.outcome != 'failure' && steps.prepare_sources.outcome != 'failure'
+      shell: bash
+      run: |
+        set -euo pipefail
+        python -I .github/ci/workspace.py counted python -I -m unittest discover -s .github/probes/iroh-paths/carrier -p checks.py
+        python -I .github/probes/iroh-paths/carrier/run.py
+    - name: Verify real-carrier strict and allow-all bootstrap frames
+      if: fromJSON(inputs.selection).carrier_frames && !cancelled() && steps.python.outcome == 'success' && steps.toolchain.outcome != 'failure' && steps.prepare_sources.outcome != 'failure'
+      shell: bash
+      run: python -I .github/probes/iroh-paths/carrier/run.py --wire
+    - name: Preserve real-carrier bootstrap frame receipts
+      if: always() && fromJSON(inputs.selection).carrier_frames
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: carrier-frame-wire-${{ inputs.system }}
+        path: |
+          target/carrier-frame-wire-*/receipt.json
+          target/carrier-frame-wire-*/*/target/ci-selected/*
+          target/carrier-frame-wire-*/*/target/frame-traces/*
+        if-no-files-found: warn
+    - name: Preserve carrier observer source receipts
+      if: always() && fromJSON(inputs.selection).carrier_frames
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: carrier-frame-source-${{ inputs.system }}
+        path: |
+          target/carrier-frame-source-*/receipt.json
+          target/carrier-frame-source-*/workspace/target/ci-selected/*
+        if-no-files-found: warn
+    - name: Verify relay operation units, wire cases and isolated counterfactuals
+      if: fromJSON(inputs.selection).relay && !cancelled() && steps.python.outcome == 'success' && steps.toolchain.outcome != 'failure' && steps.prepare_sources.outcome != 'failure'
+      shell: bash
+      run: |
+        set -euo pipefail
+        python -I .github/scripts/p2p/relay/fixtures/wire/run.py --repository . --source target/p2p/relay/libp2p-relay-0.22.0 --destination target/relay-operation-wire
+    - name: Verify Carrier protocol barrier and isolated guard counterfactual
+      if: fromJSON(inputs.selection).carrier && !cancelled() && steps.python.outcome == 'success' && steps.toolchain.outcome != 'failure' && steps.prepare_sources.outcome != 'failure'
+      shell: bash
+      run: |
+        set -euo pipefail
+        python -I .github/scripts/p2p/carrier-wire-proof/checks.py
+        python -I .github/scripts/p2p/carrier-wire-proof/run.py --repository . --destination target/carrier-wire-proof
+    - name: Preserve Carrier protocol proof receipts
+      if: always() && fromJSON(inputs.selection).carrier
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: carrier-protocol-proof-${{ inputs.system }}
+        path: |
+          target/carrier-wire-proof/*.json
+          target/carrier-wire-proof/*/*.json
+          target/carrier-wire-proof/*/*.jsonl
+          target/carrier-wire-proof/*/*.log
+          target/carrier-wire-proof/*/workspace/Cargo.lock
+        if-no-files-found: warn
+    - name: Preserve owned relay revocation proof receipts
+      if: always() && fromJSON(inputs.selection).relay
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: relay-operation-proof-${{ inputs.system }}
+        path: |
+          target/p2p/relay/provenance.json
+          target/relay-operation-wire/product-metadata.json
+          target/relay-operation-wire/run-receipt.json
+          target/relay-operation-wire/*/fixture-provenance.json
+          target/relay-operation-wire/*/graph-receipt.json
+          target/relay-operation-wire/*/metadata.json
+          target/relay-operation-wire/*/Cargo.lock
+          target/relay-operation-wire/*/compile.jsonl
+          target/relay-operation-wire/*/compile-failure.log
+          target/relay-operation-wire/*/run.log
+        if-no-files-found: warn
