@@ -74,6 +74,9 @@ JOBS = {
                        + " || ".join("fromJSON(inputs.selection)." + key
                                      for key in ("sdk", "resolver", "dns", "discovery", "kad", "backend")) + ")"),
 }
+# A step that also needs the fixture of an earlier step.
+FIXTURE = {"Verify no-cache contracts with the unchanged product feature union":
+           " && steps.resolver_product.outputs.fixture == 'true'"}
 READY = " && !cancelled() && steps.python.outcome == 'success' && steps.toolchain.outcome != 'failure'"
 
 
@@ -110,7 +113,7 @@ def check_proof_jobs(workflow, actions):
         steps = actions[action].split("  steps:\n", 1)[1]
         SCOPE.check_step_conditions("\n  checks:\n" + textwrap.indent(steps, "  "))
         expected = {title: selected(owner) + READY
-                    + (" && steps.prepare_sources.outcome != 'failure'" if sources else "")
+                    + (" && steps.prepare_sources.outcome != 'failure'" if sources else "") + FIXTURE.get(title, "")
                     for title, (owner, sources) in proofs.items()}
         for title, owner in receipts.items():
             if isinstance(owner, tuple):
