@@ -1,7 +1,6 @@
-//! The key commands that both binaries share (leaf KEY-1): the text form of a key written to a
-//! new owner-only file or shown on request, and a key file made from such a text. The seed is
-//! printed only when the caller asks for it by name, and a text is never taken from an argument
-//! (an argument stays in process lists and shell histories).
+//! The key commands that both binaries share (leaf KEY-1): an export of a key as an encrypted
+//! key file, or as plain text only when asked for by name, and a key file made from either. A
+//! key is never taken from an argument (an argument stays in process lists and shell histories).
 
 use std::fs::File;
 use std::io::{BufRead, Read};
@@ -9,7 +8,9 @@ use std::path::{Path, PathBuf};
 
 use zeroize::Zeroizing;
 
-use super::password::{PASSWORD_ENV, PasswordSources, load_unlocked, obtain_new_password};
+use super::password::{
+    PASSWORD_ENV, PasswordSources, load_unlocked, obtain_new_password, obtain_password,
+};
 use crate::PeerKey;
 use crate::identity::store::{self, Stored, seal};
 use crate::identity::{DEFAULT_KEY_COST, Identity, IdentityError, KeyCost};
@@ -20,8 +21,10 @@ mod tests;
 
 pub use address::{export_address_key, import_address_key, refuse_key_text_path};
 
-/// The most bytes read for a key text: it takes at most 64 characters.
+/// The most bytes read for an export: a text takes at most 64 characters, a sealed file 94 bytes.
 const MAX_INPUT: u64 = 256;
+/// The refusal of an export that names neither form.
+const NO_EXPORT_FORM: &str = "an export is an encrypted key file: choose --out FILE and give a password, or --plain for the unencrypted text, which is the key itself (printed, or written to --out FILE)";
 
 /// What `key encrypt` cannot undo.
 const PLAIN_COPIES_WARNING: &str = "Earlier plain copies of the key (backups, snapshots, old disk blocks) are not erased; replace a key whose plain file was ever copied.";
@@ -35,43 +38,178 @@ fn describe(error: &IdentityError, what: &str) -> String {
     }
 }
 
-/// Exports the key in `key_file` as text: to a new owner-only file `out`, and/or as the returned
-/// line when `print_secret`. With neither the command refuses, because the text is the key itself.
+/// Exports the key in `key_file`. Without `plain` the export is an encrypted key file written to
+/// the new owner-only file `out`: an encrypted `key_file` is copied as it is, after its password
+/// from `sources` opened it; a plain one is sealed under a new password from `sources`, by the
+/// rules of `key encrypt`. With `plain` the export is the unencrypted text, which is the key
+/// itself: written to `out`, or returned as a line. Without `out` and without `plain` the command
+/// refuses.
 /// cancel-safe: NO — a running file write may finish after the waiter is dropped.
 pub async fn export_key(
     key_file: &Path,
     out: Option<&Path>,
-    print_secret: bool,
+    plain: bool,
     sources: PasswordSources,
 ) -> Result<Vec<String>, String> {
-    if out.is_none() && !print_secret {
-        return Err(
-            "the text is the key itself: choose --out FILE to write it to a new private file, or --print-secret to show it"
-                .to_owned(),
-        );
+    if plain {
+        return export_plain(key_file, out, sources).await;
     }
+    let Some(out) = out else {
+        return Err(NO_EXPORT_FORM.to_owned());
+    };
+    // Early, so no password is asked for nothing; the exclusive creation is the guarantee.
+    if tokio::fs::symlink_metadata(out).await.is_ok() {
+        return Err(format!(
+            "output file: {}",
+            describe(&IdentityError::AlreadyExists, "the output file")
+        ));
+    }
+    let path = key_file.to_path_buf();
+    let stored = tokio::task::spawn_blocking(move || store::load_stored_blocking(&path))
+        .await
+        .map_err(|error| format!("key file: {error}"))?
+        .map_err(|error| key_error(&error))?;
+    let (bytes, under) = match stored {
+        Stored::Sealed(bytes) => {
+            let password = obtain_password(sources, "Key password: ")
+                .await
+                .map_err(|error| locked_export_error(&error))?;
+            let bytes =
+                tokio::task::spawn_blocking(move || seal::open(&bytes, &password).map(|_| bytes))
+                    .await
+                    .map_err(|error| format!("key file: {error}"))?
+                    .map_err(|error| key_error(&error))?;
+            (bytes, "the password of the key file")
+        }
+        Stored::Plain(seed) => {
+            let password = obtain_new_password(sources, PASSWORD_ENV, "New export password: ")
+                .await
+                .map_err(|error| new_export_error(&error))?;
+            let bytes =
+                tokio::task::spawn_blocking(move || seal::seal(&seed, &password, DEFAULT_KEY_COST))
+                    .await
+                    .map_err(|error| format!("key file: {error}"))?
+                    .map_err(|error| format!("password: {error}"))?;
+            (bytes, "the password just given")
+        }
+    };
+    write_export(out, Zeroizing::new(bytes)).await?;
+    Ok(vec![
+        format!("written: {}", out.display()),
+        format!("encrypted under {under}: `key import` asks for it"),
+    ])
+}
+
+async fn export_plain(
+    key_file: &Path,
+    out: Option<&Path>,
+    sources: PasswordSources,
+) -> Result<Vec<String>, String> {
     let identity = load_unlocked(key_file, sources, "Key password: ")
         .await
-        .map_err(|error| format!("key file: {}", describe(&error, "the key file")))?;
+        .map_err(|error| key_error(&error))?;
     let text = identity
         .export_text()
         .map_err(|error| format!("key text: {error}"))?;
-    let mut lines = Vec::with_capacity(2);
-    if let Some(out) = out {
-        let path = out.to_path_buf();
-        let bytes = text.clone();
-        tokio::task::spawn_blocking(move || {
-            store::create_private_new_blocking(&path, bytes.as_bytes())
-        })
+    let Some(out) = out else {
+        return Ok(vec![text.to_string()]);
+    };
+    write_export(out, Zeroizing::new(text.as_bytes().to_vec())).await?;
+    Ok(vec![format!("written: {}", out.display())])
+}
+
+async fn write_export(out: &Path, bytes: Zeroizing<Vec<u8>>) -> Result<(), String> {
+    let path = out.to_path_buf();
+    tokio::task::spawn_blocking(move || store::create_private_new_blocking(&path, &bytes))
         .await
         .map_err(|error| format!("output file: {error}"))?
-        .map_err(|error| format!("output file: {}", describe(&error, "the output file")))?;
-        lines.push(format!("written: {}", out.display()));
+        .map_err(|error| format!("output file: {}", describe(&error, "the output file")))
+}
+
+/// Why an encrypted export of a plain key file got no password.
+fn new_export_error(error: &IdentityError) -> String {
+    match error {
+        IdentityError::PasswordRequired => "password: an export is encrypted: give its password (--password, SHAAR_KEY_PASSWORD, --password-file, the standard input or the terminal), or add --plain for the unencrypted text".to_owned(),
+        other => format!("password: {other}"),
     }
-    if print_secret {
-        lines.push(text.to_string());
+}
+
+/// Why an export of an encrypted key file got no password.
+fn locked_export_error(error: &IdentityError) -> String {
+    match error {
+        IdentityError::PasswordRequired => "password: the key file is encrypted: give its password (--password, SHAAR_KEY_PASSWORD, --password-file, the standard input or the terminal); the export stays encrypted under it, and --plain, which writes the unencrypted text, needs it too".to_owned(),
+        other => format!("password: {other}"),
     }
-    Ok(lines)
+}
+
+/// The form of the key file that an import creates.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ImportForm {
+    /// Encrypted from an encrypted export (under the same password), plain from a plain text.
+    #[default]
+    AsExported,
+    /// Encrypted: a plain text is sealed under a new password.
+    Encrypted,
+    /// Plain, also from an encrypted export.
+    Plain,
+}
+
+/// Creates the key file `key_file` from `export`, which is an encrypted key file or a plain key
+/// text, told apart by its content. An encrypted export takes its password from `sources`; a
+/// wrong password, a damaged export and an existing key file create nothing.
+/// cancel-safe: NO - a running file write or key derivation finishes after the waiter is dropped.
+pub async fn import_key_export(
+    key_file: &Path,
+    export: &[u8],
+    form: ImportForm,
+    sources: PasswordSources,
+) -> Result<Vec<String>, String> {
+    if seal::is_sealed(export) {
+        return import_sealed(key_file, export, form == ImportForm::Plain, sources).await;
+    }
+    let text = std::str::from_utf8(export)
+        .map_err(|_| format!("import: {}", IdentityError::InvalidKeyText))?;
+    match form {
+        ImportForm::Encrypted => import_key_encrypted(key_file, text, sources).await,
+        ImportForm::AsExported | ImportForm::Plain => import_key(key_file, text).await,
+    }
+}
+
+async fn import_sealed(
+    key_file: &Path,
+    export: &[u8],
+    plain: bool,
+    sources: PasswordSources,
+) -> Result<Vec<String>, String> {
+    let refused = |error: IdentityError| format!("import: {}", describe(&error, "the key file"));
+    // The form and an existing key file are refused before a password is asked for.
+    seal::cost_of(export).map_err(|_| "import: the encrypted export is damaged".to_owned())?;
+    if tokio::fs::symlink_metadata(key_file).await.is_ok() {
+        return Err(refused(IdentityError::AlreadyExists));
+    }
+    let password = obtain_password(sources, "Export password: ")
+        .await
+        .map_err(|error| format!("password: {error}"))?;
+    let bytes = export.to_vec();
+    let (seed, bytes) = tokio::task::spawn_blocking(move || {
+        seal::open(&bytes, &password).map(|seed| (seed, bytes))
+    })
+    .await
+    .map_err(|error| format!("import: {error}"))?
+    .map_err(|error| format!("import: {}", describe(&error, "the export")))?;
+    let identity = Identity {
+        secret: iroh_base::SecretKey::from_bytes(&seed),
+    };
+    create_parent(key_file).await?;
+    let path = key_file.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let content: &[u8] = if plain { &seed[..] } else { &bytes };
+        store::create_private_new_blocking(&path, content)
+    })
+    .await
+    .map_err(|error| format!("import: {error}"))?
+    .map_err(refused)?;
+    Ok(imported_lines(key_file, &identity))
 }
 
 /// Creates the key file `key_file` (and its directory, when missing) from the key `text`; an
@@ -173,6 +311,15 @@ fn replace_error(error: &IdentityError, key_file: &Path) -> String {
     }
 }
 
+// Refused before the key file is claimed; sealing enforces the same limit.
+fn check_new_password(password: &str) -> Result<(), String> {
+    if password.len() > seal::MAX_PASSWORD_LEN {
+        Err(format!("password: {}", IdentityError::PasswordTooLong))
+    } else {
+        Ok(())
+    }
+}
+
 fn check_cost(cost: KeyCost) -> Result<(), String> {
     if cost.within_bounds() {
         Ok(())
@@ -194,6 +341,7 @@ pub async fn encrypt_key(
     if password.is_empty() {
         return Err("the password must not be empty".to_owned());
     }
+    check_new_password(password)?;
     check_cost(cost)?;
     let path = key_file.to_path_buf();
     let password = Zeroizing::new(password.to_owned());
@@ -257,6 +405,7 @@ pub async fn change_key_password(
     if new.is_empty() {
         return Err("the new password must not be empty".to_owned());
     }
+    check_new_password(new)?;
     check_cost(cost)?;
     let path = key_file.to_path_buf();
     let (old, new) = (
@@ -289,37 +438,49 @@ pub async fn read_key_text(
     from: Option<PathBuf>,
     line_only: bool,
 ) -> Result<Zeroizing<String>, String> {
+    let bytes = read_key_export(from, line_only).await?;
+    let text = std::str::from_utf8(&bytes).map_err(|_| "input: not a key text".to_owned())?;
+    Ok(Zeroizing::new(text.to_owned()))
+}
+
+/// [`read_key_text`] for an export of either kind: the bytes as they are.
+/// cancel-safe: NO - see [`read_key_text`].
+pub async fn read_key_export(
+    from: Option<PathBuf>,
+    line_only: bool,
+) -> Result<Zeroizing<Vec<u8>>, String> {
     tokio::task::spawn_blocking(move || read_blocking(from.as_deref(), line_only))
         .await
         .map_err(|error| format!("input: {error}"))?
 }
 
-fn read_blocking(from: Option<&Path>, line_only: bool) -> Result<Zeroizing<String>, String> {
-    let mut text = Zeroizing::new(String::new());
+fn read_blocking(from: Option<&Path>, line_only: bool) -> Result<Zeroizing<Vec<u8>>, String> {
+    // Sized up front, so that reading leaves no unwiped copy behind a reallocation.
+    let mut bytes = Zeroizing::new(Vec::with_capacity(2 * MAX_INPUT as usize));
     let read = match from {
         Some(path) => {
-            File::open(path).and_then(|file| file.take(MAX_INPUT + 1).read_to_string(&mut text))
+            File::open(path).and_then(|file| file.take(MAX_INPUT + 1).read_to_end(&mut bytes))
         }
         None => {
             let stdin = std::io::stdin().lock().take(MAX_INPUT + 1);
-            read_from(stdin, line_only, &mut text)
+            read_from(stdin, line_only, &mut bytes)
         }
     };
     read.map_err(|error| format!("input: {error}"))?;
-    if text.len() as u64 > MAX_INPUT {
+    if bytes.len() as u64 > MAX_INPUT {
         return Err("input: too long to be a key".to_owned());
     }
-    Ok(text)
+    Ok(bytes)
 }
 
 fn read_from(
     mut input: impl BufRead,
     line_only: bool,
-    text: &mut String,
+    bytes: &mut Vec<u8>,
 ) -> std::io::Result<usize> {
     if line_only {
-        input.read_line(text)
+        input.read_until(b'\n', bytes)
     } else {
-        input.read_to_string(text)
+        input.read_to_end(bytes)
     }
 }

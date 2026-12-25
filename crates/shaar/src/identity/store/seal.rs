@@ -30,6 +30,8 @@ const MAX_PASSES: u32 = 10;
 const MAX_LANES: u8 = 4;
 /// Argon2 needs at least eight KiB per lane.
 const MIN_KIB_PER_LANE: u32 = 8;
+/// The most bytes of a NEW password; also the most read from a password file or the standard input.
+pub(in crate::identity) const MAX_PASSWORD_LEN: usize = 1024;
 
 /// The cost of a file: memory in KiB, passes, lanes. The bounds are 8 KiB per lane to 256 MiB,
 /// 1 to 10 passes and 1 to 4 lanes.
@@ -91,6 +93,9 @@ pub(in crate::identity) fn seal(
     password: &str,
     cost: Cost,
 ) -> Result<Vec<u8>, IdentityError> {
+    if password.len() > MAX_PASSWORD_LEN {
+        return Err(IdentityError::PasswordTooLong);
+    }
     if !cost.within_bounds() {
         return Err(IdentityError::InvalidFormat);
     }
@@ -118,13 +123,9 @@ pub(in crate::identity) fn seal(
     Ok(header)
 }
 
-/// The seed in the encrypted key file `bytes`. A file that is not of the exact length and
-/// version, or asks for a cost outside the bounds, is `InvalidFormat` and costs no derivation; a
-/// wrong password and a damaged file are the same `WrongPassword`, with no hint which.
-pub(in crate::identity) fn open(
-    bytes: &[u8],
-    password: &str,
-) -> Result<Zeroizing<[u8; 32]>, IdentityError> {
+/// The cost an encrypted key file asks for. A file that is not of the exact length and version,
+/// or asks for a cost outside the bounds, is `InvalidFormat`; nothing is derived.
+pub(in crate::identity) fn cost_of(bytes: &[u8]) -> Result<Cost, IdentityError> {
     if bytes.len() != SEALED_LEN || !is_sealed(bytes) || bytes[8] != VERSION {
         return Err(IdentityError::InvalidFormat);
     }
@@ -136,6 +137,17 @@ pub(in crate::identity) fn open(
     if !cost.within_bounds() {
         return Err(IdentityError::InvalidFormat);
     }
+    Ok(cost)
+}
+
+/// The seed in the encrypted key file `bytes`. A file that [`cost_of`] refuses costs no
+/// derivation; a wrong password and a damaged file are the same `WrongPassword`, with no hint
+/// which.
+pub(in crate::identity) fn open(
+    bytes: &[u8],
+    password: &str,
+) -> Result<Zeroizing<[u8; 32]>, IdentityError> {
+    let cost = cost_of(bytes)?;
     let (header, sealed) = bytes.split_at(HEADER_LEN);
     let salt = &header[SALT_AT..NONCE_AT];
     let nonce = Nonce::clone_from_slice(&header[NONCE_AT..]);
@@ -284,6 +296,17 @@ mod tests {
         let bytes = seal(&SEED, "pw", DEFAULT_COST).unwrap();
         assert_eq!(&bytes[9..13], (64_u32 * 1024).to_be_bytes());
         assert_eq!(*open(&bytes, "pw").unwrap(), SEED);
+    }
+
+    #[test]
+    fn a_new_password_at_the_limit_seals_and_one_byte_more_does_not() {
+        let at = "a".repeat(MAX_PASSWORD_LEN);
+        let bytes = seal(&SEED, &at, FAST).unwrap();
+        assert_eq!(*open(&bytes, &at).unwrap(), SEED);
+        assert!(matches!(
+            seal(&SEED, &format!("{at}a"), FAST),
+            Err(IdentityError::PasswordTooLong)
+        ));
     }
 
     #[test]

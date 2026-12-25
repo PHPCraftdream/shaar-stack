@@ -34,8 +34,9 @@ pub use admin::{
     set_config_network, set_config_value, unset_config_key, write_replacing,
 };
 pub use key::{
-    change_key_password, decrypt_key, encrypt_key, export_address_key, export_key,
-    import_address_key, import_key, import_key_encrypted, read_key_text, refuse_key_text_path,
+    ImportForm, change_key_password, decrypt_key, encrypt_key, export_address_key, export_key,
+    import_address_key, import_key, import_key_encrypted, import_key_export, read_key_export,
+    read_key_text, refuse_key_text_path,
 };
 pub use network::{NetworkChoice, public_network_text};
 pub use password::{

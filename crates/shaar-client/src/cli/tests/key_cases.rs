@@ -13,7 +13,7 @@ fn key_subcommands_parse_and_never_take_the_text_from_an_argument() {
             },
             command: KeyCommand::Export {
                 out: Some("k.txt".into()),
-                print_secret: false,
+                plain: false,
                 passwords: key::PasswordArgs::default()
             }
         }
@@ -24,7 +24,8 @@ fn key_subcommands_parse_and_never_take_the_text_from_an_argument() {
             place: Place::default(),
             command: KeyCommand::Import {
                 from: Some("k.txt".into()),
-                encrypt: None
+                form: shaar::identity::ImportForm::AsExported,
+                passwords: key::PasswordArgs::default()
             }
         }
     );
@@ -121,9 +122,17 @@ async fn a_key_carried_to_another_device_is_kept_by_init() {
     .unwrap();
     let out = first.0.join("key.txt");
     let out = out.to_str().unwrap();
-    run(&["key", "export", "--out", out, "--dir", first.dir()])
-        .await
-        .unwrap();
+    run(&[
+        "key",
+        "export",
+        "--plain",
+        "--out",
+        out,
+        "--dir",
+        first.dir(),
+    ])
+    .await
+    .unwrap();
     run(&["key", "import", "--from", out, "--dir", second.dir()])
         .await
         .unwrap();
@@ -246,7 +255,7 @@ async fn a_key_is_encrypted_opened_changed_and_made_plain_again() {
     .await
     .unwrap();
     let dir = fixture.dir();
-    let plain = run(&["key", "export", "--print-secret", "--dir", dir])
+    let plain = run(&["key", "export", "--plain", "--dir", dir])
         .await
         .unwrap();
     let encrypted = run(&with_cost(dir, &["key", "encrypt", "--password", "one"]))
@@ -257,7 +266,7 @@ async fn a_key_is_encrypted_opened_changed_and_made_plain_again() {
         run(&[
             "key",
             "export",
-            "--print-secret",
+            "--plain",
             "--password",
             password,
             "--dir",
@@ -292,7 +301,7 @@ async fn a_key_is_encrypted_opened_changed_and_made_plain_again() {
         .unwrap();
     assert!(decrypted[0].starts_with("decrypted: "), "{decrypted:?}");
     assert_eq!(
-        run(&["key", "export", "--print-secret", "--dir", dir])
+        run(&["key", "export", "--plain", "--dir", dir])
             .await
             .unwrap(),
         plain
@@ -372,9 +381,17 @@ async fn key_import_encrypt_creates_an_encrypted_key_and_never_overwrites() {
         .unwrap();
     let out = first.0.join("key.txt");
     let out = out.to_str().unwrap();
-    run(&["key", "export", "--out", out, "--dir", first.dir()])
-        .await
-        .unwrap();
+    run(&[
+        "key",
+        "export",
+        "--plain",
+        "--out",
+        out,
+        "--dir",
+        first.dir(),
+    ])
+    .await
+    .unwrap();
     let import = [
         "key",
         "import",
@@ -395,7 +412,7 @@ async fn key_import_encrypt_creates_an_encrypted_key_and_never_overwrites() {
     let export = [
         "key",
         "export",
-        "--print-secret",
+        "--plain",
         "--password-file",
         &password,
         "--dir",
@@ -472,4 +489,62 @@ fn a_password_typed_after_encrypt_is_not_echoed() {
             other => panic!("{parts:?}: {other:?}"),
         }
     }
+}
+
+async fn import_with(
+    from: &str,
+    password: &str,
+    dir: &str,
+    extra: &[&str],
+) -> Result<Vec<String>, String> {
+    let parts = [
+        "key",
+        "import",
+        "--from",
+        from,
+        "--password",
+        password,
+        "--dir",
+        dir,
+    ];
+    run(&[&parts[..], extra].concat()).await
+}
+
+#[tokio::test]
+async fn an_encrypted_export_moves_a_key_and_asks_for_its_password() {
+    let first = Fixture::new();
+    let second = Fixture::new();
+    let third = Fixture::new();
+    run(&[INIT, &["--dir", first.dir()]].concat())
+        .await
+        .unwrap();
+    let out = first.0.join("key.export");
+    let out = out.to_str().unwrap();
+    let export = [
+        "key",
+        "export",
+        "--out",
+        out,
+        "--password",
+        "pw",
+        "--dir",
+        first.dir(),
+    ];
+    run(&export).await.unwrap();
+    assert_sealed(&std::fs::read(out).unwrap());
+    let wrong = import_with(out, "nope", second.dir(), &[])
+        .await
+        .unwrap_err();
+    assert!(wrong.contains("wrong password"), "{wrong}");
+    assert!(!second.client_dir().exists());
+    import_with(out, "pw", second.dir(), &[]).await.unwrap();
+    let kept = std::fs::read(second.client_dir().join("shaar.key")).unwrap();
+    assert_eq!(kept, std::fs::read(out).unwrap());
+    import_with(out, "pw", third.dir(), &["--plain"])
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read(third.client_dir().join("shaar.key")).unwrap(),
+        std::fs::read(first.client_dir().join("shaar.key")).unwrap()
+    );
 }

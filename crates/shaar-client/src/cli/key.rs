@@ -1,7 +1,7 @@
-//! The `key` commands: carry the Client's key to another device as text and keep it encrypted on
-//! disk (leaves KEY-1 and KEY-2). The text of a key is the key itself, so it is shown only with
-//! `--print-secret`, and an import reads it from a file or the standard input, never from an
-//! argument. An encrypted key file asks for its password from `--password`, `SHAAR_KEY_PASSWORD`,
+//! The `key` commands: carry the Client's key to another device and keep it encrypted on disk
+//! (leaves KEY-1 and KEY-2). An export is an encrypted key file; the unencrypted text is the key
+//! itself and is made only with `--plain`. An import reads either from a file or the standard
+//! input, never from an argument. A password comes from `--password`, `SHAAR_KEY_PASSWORD`,
 //! `--password-file`, the standard input or the terminal, in that order.
 
 use std::fmt;
@@ -10,9 +10,9 @@ use std::path::{Path, PathBuf};
 
 use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
 use shaar::identity::{
-    DEFAULT_KEY_COST, KeyCost, NEW_PASSWORD_ENV, PasswordSources, change_key_password, decrypt_key,
-    encrypt_key, export_key, import_address_key, import_key, import_key_encrypted,
-    obtain_new_password, obtain_password, read_key_text, refuse_key_text_path,
+    DEFAULT_KEY_COST, ImportForm, KeyCost, NEW_PASSWORD_ENV, PasswordSources, change_key_password,
+    decrypt_key, encrypt_key, export_key, import_address_key, import_key_export,
+    obtain_new_password, obtain_password, read_key_export, read_key_text, refuse_key_text_path,
 };
 
 /// The cost options of `key encrypt` and `key password`; `None` keeps the default.
@@ -72,12 +72,13 @@ impl fmt::Debug for PasswordArgs {
 pub(crate) enum KeyCommand {
     Export {
         out: Option<PathBuf>,
-        print_secret: bool,
+        plain: bool,
         passwords: PasswordArgs,
     },
     Import {
         from: Option<PathBuf>,
-        encrypt: Option<PasswordArgs>,
+        form: ImportForm,
+        passwords: PasswordArgs,
     },
     Public,
     Encrypt {
@@ -144,32 +145,39 @@ pub(super) fn command() -> Command {
         .subcommand_required(true)
         .subcommand(
             Command::new("export")
-                .about("Write this IDENTITY key as text; not interchangeable with an address-key text: it goes to a new private file, or is printed")
+                .about("Export this IDENTITY key as an encrypted key file (with --plain, as unencrypted text); not interchangeable with an address-key text")
                 .arg(
                     Arg::new("out")
                         .long("out")
                         .value_name("FILE")
                         .value_parser(value_parser!(PathBuf))
-                        .help("Write the text to this new file (never overwritten)"),
+                        .help("Write the export to this new file (never overwritten)"),
                 )
                 .arg(
-                    Arg::new("print-secret")
-                        .long("print-secret")
+                    Arg::new("plain")
+                        .long("plain")
                         .action(ArgAction::SetTrue)
-                        .help("Print the text; it is the key itself"),
+                        .help("Do not encrypt: the text is the key itself, printed without --out"),
                 ),
         )
         .subcommand(
             Command::new("import")
-                .about("Create the key file from an identity-key text made by `key export`; address-key texts are a different kind and are refused")
+                .about("Create the key file from an identity export made by `key export`, encrypted or plain; address-key texts are a different kind and are refused")
                 .arg(
                     Arg::new("from")
                         .long("from")
                         .value_name("FILE")
                         .value_parser(value_parser!(PathBuf))
-                        .help("Read the text from this file (default: the standard input)"),
+                        .help("Read the export from this file (default: the standard input)"),
                 )
-                .arg(encrypt_arg()),
+                .arg(encrypt_arg())
+                .arg(
+                    Arg::new("plain")
+                        .long("plain")
+                        .action(ArgAction::SetTrue)
+                        .conflicts_with("encrypt")
+                        .help("Create an unencrypted key file, also from an encrypted export"),
+                ),
         )
         .subcommand(Command::new("public").about("Print the public key of the key"))
         .subcommand(cost_args(Command::new("encrypt").about(
@@ -209,12 +217,19 @@ pub(super) fn parse(sub: &ArgMatches) -> Result<KeyCommand, String> {
     Ok(match what {
         "export" => KeyCommand::Export {
             out: args.get_one::<PathBuf>("out").cloned(),
-            print_secret: args.get_flag("print-secret"),
+            plain: args.get_flag("plain"),
             passwords,
         },
         "import" => KeyCommand::Import {
             from: args.get_one::<PathBuf>("from").cloned(),
-            encrypt: encrypt_of(args)?,
+            form: if encrypt_of(args)?.is_some() {
+                ImportForm::Encrypted
+            } else if args.get_flag("plain") {
+                ImportForm::Plain
+            } else {
+                ImportForm::AsExported
+            },
+            passwords,
         },
         "encrypt" => KeyCommand::Encrypt {
             cost: cost(),
@@ -278,15 +293,20 @@ pub(super) async fn run(key_file: &Path, command: KeyCommand) -> Result<Vec<Stri
     match command {
         KeyCommand::Export {
             out,
-            print_secret,
+            plain,
             passwords,
-        } => export_key(key_file, out.as_deref(), print_secret, passwords.sources()).await,
-        KeyCommand::Import { from, encrypt } => {
-            let text = read_text(from).await?;
-            match encrypt {
-                Some(given) => import_key_encrypted(key_file, &text, given.sources()).await,
-                None => import_key(key_file, &text).await,
+        } => export_key(key_file, out.as_deref(), plain, passwords.sources()).await,
+        KeyCommand::Import {
+            from,
+            form,
+            passwords,
+        } => {
+            let terminal = from.is_none() && std::io::stdin().is_terminal();
+            if terminal {
+                eprintln!("paste the key text and press Enter:");
             }
+            let export = read_key_export(from, terminal).await?;
+            import_key_export(key_file, &export, form, passwords.sources()).await
         }
         KeyCommand::Encrypt { cost, passwords } => {
             let password = obtain_new_password(
@@ -434,13 +454,13 @@ pub(super) fn redact_operand_error(subcommand: Option<&str>, error: clap::Error)
         }
         "import" => {
             concat!(
-                "key import reads the key text from --from FILE or from the standard input; ",
+                "key import reads the export from --from FILE or from the standard input; ",
                 "it is never taken from an argument\n"
             )
         }
         _ => {
             concat!(
-                "key export writes the key text to --out FILE or to the standard output; ",
+                "key export writes to --out FILE (with --plain also to the standard output); ",
                 "it is never taken from an argument\n"
             )
         }

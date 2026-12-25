@@ -7,6 +7,8 @@
 
 use std::fmt;
 
+use super::store::seal::MAX_PASSWORD_LEN;
+
 /// Errors produced by identity creation and loading.
 #[derive(Debug)]
 #[non_exhaustive]
@@ -41,6 +43,8 @@ pub enum IdentityError {
     WrongPassword,
     /// The two answers to a new-password prompt differ.
     PasswordMismatch,
+    /// A new password, or one read from a file or the standard input, is over the length limit.
+    PasswordTooLong,
 }
 
 impl fmt::Display for IdentityError {
@@ -70,6 +74,9 @@ impl fmt::Display for IdentityError {
                 "could not decrypt the key file: a wrong password or a damaged file"
             ),
             Self::PasswordMismatch => write!(f, "the two passwords differ"),
+            Self::PasswordTooLong => {
+                write!(f, "the password is longer than {MAX_PASSWORD_LEN} bytes")
+            }
         }
     }
 }

@@ -37,16 +37,20 @@ async fn key_in(dir: &Fixture) -> (PathBuf, Identity) {
 }
 
 #[tokio::test]
-async fn the_text_is_shown_only_when_asked_for_by_name() {
+async fn the_plain_text_is_made_only_when_asked_for_by_name() {
     let dir = Fixture::new();
     let (key, identity) = key_in(&dir).await;
     let refused = export_key(&key, None, false, PasswordSources::default())
         .await
         .unwrap_err();
     assert!(
-        refused.contains("--print-secret") && refused.contains("--out"),
+        refused.contains("--plain") && refused.contains("--out") && refused.contains("password"),
         "{refused}"
     );
+    let refused = export_key(&key, None, false, sources("pw"))
+        .await
+        .unwrap_err();
+    assert!(refused.contains("--plain"), "{refused}");
     let shown = export_key(&key, None, true, PasswordSources::default())
         .await
         .unwrap();
@@ -54,11 +58,11 @@ async fn the_text_is_shown_only_when_asked_for_by_name() {
 }
 
 #[tokio::test]
-async fn the_text_is_written_to_a_new_private_file_that_imports_back() {
+async fn the_plain_text_is_written_to_a_new_private_file_that_imports_back() {
     let dir = Fixture::new();
     let (key, identity) = key_in(&dir).await;
     let out = dir.join("exported.txt");
-    let lines = export_key(&key, Some(&out), false, PasswordSources::default())
+    let lines = export_key(&key, Some(&out), true, PasswordSources::default())
         .await
         .unwrap();
     assert_eq!(lines.len(), 1, "no secret in the output: {lines:?}");
@@ -87,11 +91,13 @@ async fn an_existing_output_file_or_key_file_is_never_overwritten() {
     let (key, identity) = key_in(&dir).await;
     let out = dir.join("taken.txt");
     std::fs::write(&out, "keep").unwrap();
-    let error = export_key(&key, Some(&out), false, PasswordSources::default())
-        .await
-        .unwrap_err();
-    assert!(error.contains("not overwritten"), "{error}");
-    assert_eq!(std::fs::read_to_string(&out).unwrap(), "keep");
+    for plain in [false, true] {
+        let error = export_key(&key, Some(&out), plain, sources("pw"))
+            .await
+            .unwrap_err();
+        assert!(error.contains("not overwritten"), "{error}");
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "keep");
+    }
     let text = identity.export_text().unwrap();
     let error = import_key(&key, &text).await.unwrap_err();
     assert!(error.contains("not overwritten"), "{error}");
@@ -159,12 +165,12 @@ async fn a_key_text_is_read_from_a_file_within_the_size_bound() {
 
 #[test]
 fn a_terminal_reads_one_line_and_a_pipe_reads_to_the_end() {
-    let mut line = String::new();
+    let mut line = Vec::new();
     read_from(&b"first\nsecond\n"[..], true, &mut line).unwrap();
-    assert_eq!(line, "first\n");
-    let mut all = String::new();
+    assert_eq!(line, b"first\n");
+    let mut all = Vec::new();
     read_from(&b"first\nsecond\n"[..], false, &mut all).unwrap();
-    assert_eq!(all, "first\nsecond\n");
+    assert_eq!(all, b"first\nsecond\n");
 }
 /// Cheap enough to derive keys many times in a debug build.
 const FAST: KeyCost = KeyCost {
@@ -415,4 +421,165 @@ async fn export_and_unlock_use_the_password_sources_for_an_encrypted_key() {
         .await
         .unwrap();
     assert_eq!(unlocked.public_key_bytes(), identity.public_key_bytes());
+}
+
+async fn import(
+    path: &std::path::Path,
+    export: &[u8],
+    form: ImportForm,
+    password: &str,
+) -> Result<Vec<String>, String> {
+    import_key_export(path, export, form, sources(password)).await
+}
+
+#[tokio::test]
+async fn a_plain_key_is_exported_sealed_and_imported_in_each_form() {
+    let dir = Fixture::new();
+    let (key, identity) = key_in(&dir).await;
+    let out = dir.join("export");
+    let lines = export_key(&key, Some(&out), false, sources("pw"))
+        .await
+        .unwrap();
+    assert!(lines[0].starts_with("written: "), "{lines:?}");
+    let export = std::fs::read(&out).unwrap();
+    assert!(seal::is_sealed(&export) && export.len() == 94);
+    let seed = std::fs::read(&key).unwrap();
+    assert!(!export.windows(32).any(|window| window == seed));
+    assert!(
+        !lines
+            .join("\n")
+            .contains(identity.export_text().unwrap().as_str())
+    );
+    let kept = dir.join("kept");
+    import(&kept, &export, ImportForm::AsExported, "pw")
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&kept).unwrap(), export);
+    let sealed = dir.join("sealed");
+    import(&sealed, &export, ImportForm::Encrypted, "pw")
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&sealed).unwrap(), export);
+    let plain = dir.join("plain");
+    import(&plain, &export, ImportForm::Plain, "pw")
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&plain).unwrap(), seed);
+    // An encrypted key file is exported as it is.
+    let again = dir.join("again");
+    export_key(&kept, Some(&again), false, sources("pw"))
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&again).unwrap(), export);
+    let never = dir.join("never");
+    let wrong = export_key(&kept, Some(&never), false, sources("nope"))
+        .await
+        .unwrap_err();
+    assert!(wrong.contains("wrong password"), "{wrong}");
+    assert!(!never.exists());
+}
+
+#[tokio::test]
+async fn a_plain_text_is_imported_in_each_form() {
+    let dir = Fixture::new();
+    let text = Identity::generate().export_text().unwrap();
+    for (name, form, length) in [
+        ("as-exported", ImportForm::AsExported, 32),
+        ("plain", ImportForm::Plain, 32),
+        ("sealed", ImportForm::Encrypted, 94),
+    ] {
+        let path = dir.join(name);
+        import(&path, text.as_bytes(), form, "pw").await.unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), length, "{name}");
+    }
+    let error = import(
+        &dir.join("binary"),
+        &[0xff; 40],
+        ImportForm::AsExported,
+        "pw",
+    )
+    .await
+    .unwrap_err();
+    assert!(error.starts_with("import: "), "{error}");
+    assert!(!dir.join("binary").exists());
+}
+
+#[tokio::test]
+async fn a_wrong_password_a_damaged_export_and_an_existing_key_change_nothing() {
+    let dir = Fixture::new();
+    let (key, identity) = key_in(&dir).await;
+    let out = dir.join("export");
+    export_key(&key, Some(&out), false, sources("pw"))
+        .await
+        .unwrap();
+    let export = std::fs::read(&out).unwrap();
+    let never = dir.join("never");
+    let target = never.join("key");
+    let wrong = import(&target, &export, ImportForm::AsExported, "nope")
+        .await
+        .unwrap_err();
+    assert!(wrong.contains("wrong password"), "{wrong}");
+    let mut flipped = export.clone();
+    *flipped.last_mut().unwrap() ^= 1;
+    for damaged in [&flipped[..], &export[..93]] {
+        for form in [ImportForm::AsExported, ImportForm::Plain] {
+            let error = import(&target, damaged, form, "pw").await.unwrap_err();
+            assert!(error.starts_with("import: "), "{error}");
+        }
+    }
+    assert!(!never.exists(), "no directory for a refused import");
+    let before = std::fs::read(&key).unwrap();
+    let error = import(&key, &export, ImportForm::AsExported, "pw")
+        .await
+        .unwrap_err();
+    assert!(error.contains("not overwritten"), "{error}");
+    assert_eq!(std::fs::read(&key).unwrap(), before);
+    let loaded = Identity::load(&key).await.unwrap();
+    assert_eq!(loaded.public_key_bytes(), identity.public_key_bytes());
+}
+
+#[test]
+fn a_missing_export_password_is_refused_with_both_ways_named() {
+    let message = new_export_error(&IdentityError::PasswordRequired);
+    assert!(
+        message.contains("--password") && message.contains("--plain"),
+        "{message}"
+    );
+    let message = locked_export_error(&IdentityError::PasswordRequired);
+    assert!(
+        message.contains("--password") && message.contains("--plain"),
+        "{message}"
+    );
+}
+
+#[tokio::test]
+async fn every_call_that_seals_a_key_has_the_same_password_limit() {
+    let dir = Fixture::new();
+    let (key, _) = key_in(&dir).await;
+    let at = "a".repeat(seal::MAX_PASSWORD_LEN);
+    let over = format!("{at}a");
+    let text = Identity::generate().export_text().unwrap();
+    let never = dir.join("never");
+    for error in [
+        encrypt_key(&key, &over, FAST).await.unwrap_err(),
+        export_key(&key, Some(&never), false, sources(&over))
+            .await
+            .unwrap_err(),
+        import_key_encrypted(&never, &text, sources(&over))
+            .await
+            .unwrap_err(),
+    ] {
+        assert!(error.contains("longer than 1024 bytes"), "{error}");
+    }
+    assert!(!never.exists());
+    assert_eq!(std::fs::metadata(&key).unwrap().len(), 32);
+    encrypt_key(&key, &at, FAST).await.unwrap();
+    let error = change_key_password(&key, &at, &over, FAST)
+        .await
+        .unwrap_err();
+    assert!(error.contains("longer than 1024 bytes"), "{error}");
+    change_key_password(&key, &at, &at, FAST).await.unwrap();
+    export_key(&key, Some(&never), false, sources(&at))
+        .await
+        .unwrap();
 }

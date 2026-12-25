@@ -12,14 +12,16 @@ use std::path::{Path, PathBuf};
 
 use zeroize::Zeroizing;
 
-use crate::identity::{Identity, IdentityError, store};
+use crate::identity::store::{self, seal};
+use crate::identity::{Identity, IdentityError};
 
 /// The environment variable that holds the password.
 pub const PASSWORD_ENV: &str = "SHAAR_KEY_PASSWORD";
 /// The environment variable that holds the NEW password of `key password`.
 pub const NEW_PASSWORD_ENV: &str = "SHAAR_NEW_KEY_PASSWORD";
-/// The most bytes of a password from a file or the standard input, its line end not counted.
-const MAX_PASSWORD: u64 = 1024;
+/// The most bytes of a password from a file or the standard input, its line end not counted;
+/// every NEW password has the same limit.
+const MAX_PASSWORD: u64 = seal::MAX_PASSWORD_LEN as u64;
 /// The most bytes read for one: the password, CR LF, and one more that shows the excess.
 const MAX_PASSWORD_READ: u64 = MAX_PASSWORD + 3;
 
@@ -94,7 +96,8 @@ async fn obtain(
 }
 
 /// [`resolve`] with a terminal that is asked through `ask`: `None` for the first question, then,
-/// when a new password is set, `repeat` for the second one.
+/// when a new password is set, `repeat` for the second one. A new password over the limit is
+/// refused whatever its source.
 fn resolve_asked(
     sources: &PasswordSources,
     env_name: &str,
@@ -116,6 +119,9 @@ fn resolve_asked(
     });
     match answer {
         Err(IdentityError::PasswordRequired) if mismatch => Err(IdentityError::PasswordMismatch),
+        Ok(password) if repeat.is_some() && password.len() > seal::MAX_PASSWORD_LEN => {
+            Err(IdentityError::PasswordTooLong)
+        }
         other => other,
     }
 }
@@ -127,7 +133,8 @@ pub fn key_load_message(error: &IdentityError) -> String {
     match error {
         IdentityError::PasswordRequired
         | IdentityError::WrongPassword
-        | IdentityError::PasswordMismatch => {
+        | IdentityError::PasswordMismatch
+        | IdentityError::PasswordTooLong => {
             format!("could not load configured identity key: {error}")
         }
         _ => "could not load configured identity key".to_owned(),
@@ -232,7 +239,7 @@ fn check_length(bytes: &[u8]) -> Result<(), IdentityError> {
         .rposition(|byte| !matches!(byte, b'\n' | b'\r'))
         .map_or(0, |last| last + 1);
     if end as u64 > MAX_PASSWORD || bytes.len() as u64 >= MAX_PASSWORD_READ {
-        return Err(IdentityError::InvalidFormat);
+        return Err(IdentityError::PasswordTooLong);
     }
     Ok(())
 }
@@ -399,11 +406,11 @@ mod tests {
             assert_eq!(password.unwrap(), "a".repeat(limit), "{end:?}");
             std::fs::write(&path, format!("{}{end}", "a".repeat(limit + 1))).unwrap();
             let (password, _) = run(&with_file, None, None, None);
-            assert!(matches!(password, Err(IdentityError::InvalidFormat)));
+            assert!(matches!(password, Err(IdentityError::PasswordTooLong)));
         }
         std::fs::write(&path, vec![b'a'; 2000]).unwrap();
         let (password, _) = run(&with_file, None, None, None);
-        assert!(matches!(password, Err(IdentityError::InvalidFormat)));
+        assert!(matches!(password, Err(IdentityError::PasswordTooLong)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -439,6 +446,37 @@ mod tests {
     }
 
     #[test]
+    fn a_new_password_from_every_source_has_the_same_limit() {
+        let limit = seal::MAX_PASSWORD_LEN;
+        for length in [limit, limit + 1] {
+            let long = "a".repeat(length);
+            // Which of the parameter, the environment, the standard input and the terminal answers.
+            for source in 0..4 {
+                let of = |index: usize| (source == index).then(|| long.clone());
+                for confirm in [Some("again"), None] {
+                    let result = resolve_asked(
+                        &sources(of(0).as_deref()),
+                        PASSWORD_ENV,
+                        &|_| of(1),
+                        &mut || Ok(of(2).map(Zeroizing::new)),
+                        confirm,
+                        &mut |_| of(3).map(Zeroizing::new),
+                    );
+                    // An existing password (no confirmation) keeps what it accepted before.
+                    if length > limit && confirm.is_some() {
+                        assert!(
+                            matches!(result, Err(IdentityError::PasswordTooLong)),
+                            "source {source}"
+                        );
+                    } else {
+                        assert_eq!(result.unwrap().len(), length, "source {source}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn the_debug_form_does_not_show_the_parameter() {
         let shown = format!("{:?}", sources(Some("hunter2")));
         assert!(!shown.contains("hunter2"), "{shown}");
@@ -456,7 +494,7 @@ mod tests {
                 assert!(
                     matches!(
                         read_password_line(input.as_bytes()),
-                        Err(IdentityError::InvalidFormat)
+                        Err(IdentityError::PasswordTooLong)
                     ),
                     "{longer} {end:?}"
                 );
@@ -466,7 +504,7 @@ mod tests {
         let split = format!("a{}", "\u{e9}".repeat(limit));
         assert!(matches!(
             read_password_line(split.as_bytes()),
-            Err(IdentityError::InvalidFormat)
+            Err(IdentityError::PasswordTooLong)
         ));
         // Line ends that fill the read do not hide what follows them.
         let hidden = format!("{}\r\rmore", "a".repeat(limit));
@@ -481,10 +519,10 @@ mod tests {
             &sources(None),
             PASSWORD_ENV,
             &|_| None,
-            &mut || Err(IdentityError::InvalidFormat),
+            &mut || Err(IdentityError::PasswordTooLong),
             &mut || panic!("the terminal must not be asked"),
         );
-        assert!(matches!(result, Err(IdentityError::InvalidFormat)));
+        assert!(matches!(result, Err(IdentityError::PasswordTooLong)));
     }
 
     #[test]
