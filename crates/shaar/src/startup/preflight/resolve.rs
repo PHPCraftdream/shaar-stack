@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
+use crate::config::address_scope::is_unicast_ipv4;
 use crate::config::{
     BootstrapDns, BootstrapDnsDowngrade, BootstrapDnsDowngradeReason, BootstrapStartNote,
     NetworkSettings,
@@ -472,14 +473,7 @@ fn downgrade_line(role: &'static str, downgrade: BootstrapDnsDowngrade) -> Strin
 /// The first IPv4 address a bootstrap node can be reached at.
 fn first_usable(addresses: &[SocketAddr]) -> Option<SocketAddrV4> {
     addresses.iter().find_map(|address| match address {
-        SocketAddr::V4(v4)
-            if !v4.ip().is_unspecified()
-                && !v4.ip().is_multicast()
-                && !v4.ip().is_broadcast()
-                && v4.port() != 0 =>
-        {
-            Some(*v4)
-        }
+        SocketAddr::V4(v4) if is_unicast_ipv4(*v4.ip()) && v4.port() != 0 => Some(*v4),
         _ => None,
     })
 }

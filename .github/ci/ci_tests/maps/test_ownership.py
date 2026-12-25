@@ -124,6 +124,12 @@ class OwnershipTests(unittest.TestCase):
                 with self.subTest(suite=suite, value=value):
                     self.assertTrue(any(value in name for _, name in self.TESTS[package]))
 
+    def test_the_address_rules_select_every_layer_that_calls_them(self):
+        result = POLICY.select(["crates/shaar/src/config/raw/address_scope.rs"])
+        self.assertEqual(result["suites"], ["native-discovery", "sdk-admission", "sdk-config",
+                                            "sdk-forwarding", "sdk-signaling", "sdk-startup"])
+        self.assertEqual(POLICY.select(["crates/shaar/src/config/raw/mod.rs"])["suites"], ["sdk-config"])
+
     def test_the_packet_codec_selects_its_contract_and_a_library_case(self):
         targets = POLICY.select(["crates/shaar-p2p/src/packet.rs"])["targets"]
         self.assertEqual({(spec["kind"], spec["name"]) for spec in targets}, {("lib", "shaar_p2p"), ("test", "packet")})

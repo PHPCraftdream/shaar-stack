@@ -15,7 +15,7 @@
 
 use std::{
     future::Future,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, SocketAddr},
     sync::{
         Arc,
         atomic::{AtomicU32, Ordering},
@@ -24,6 +24,7 @@ use std::{
 };
 
 use super::{MAX_CANDIDATES, peer_claimed_probe_allowed};
+use crate::config::address_scope::is_walkable_ipv4;
 use crate::network::NetworkError;
 use crate::network::signaling::ports;
 
@@ -37,22 +38,13 @@ const _: () = assert!(SCAN_PORTS_PER_ATTEMPT * SCAN_RINGS as usize == ports::POR
 /// per address of the slice.
 pub(crate) const SCAN_SLICE: Duration = Duration::from_millis(300);
 
-/// Whether the address of a peer may be walked: a public IPv4 address with a port. Private,
-/// loopback, link-local, shared (100.64/10), unspecified, multicast and broadcast addresses are
-/// never walked; a mapped IPv6 address counts as its IPv4 form, other IPv6 addresses are not walked.
+/// Whether the address of a peer may be walked: a port and a walkable IPv4 address; a mapped
+/// IPv6 address counts as its IPv4 form, other IPv6 addresses are not walked.
 fn scan_centre(address: SocketAddr) -> bool {
     let IpAddr::V4(ip) = address.ip().to_canonical() else {
         return false;
     };
-    let shared = ip.octets()[0] == 100 && (ip.octets()[1] & 0xc0) == 64;
-    address.port() != 0
-        && !shared
-        && !ip.is_private()
-        && !ip.is_loopback()
-        && !ip.is_link_local()
-        && !ip.is_unspecified()
-        && !ip.is_multicast()
-        && ip != Ipv4Addr::BROADCAST
+    address.port() != 0 && is_walkable_ipv4(ip)
 }
 
 /// Per composed identity's first answered punch epoch. Zero until its first scan.
@@ -241,6 +233,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::Ipv4Addr;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     const KEY: [u8; 32] = [7; 32];

@@ -19,30 +19,7 @@ use std::net::Ipv4Addr;
 use serde::{Deserialize, Serialize};
 
 use super::MAX_ENTRIES;
-
-/// Whether `ip` is in any special-use/reserved (non-public) IPv4 range.
-/// Local duplicate of the catalog reader's `denied` rules: the catalog
-/// module is outside this leaf's file scope, so the exact same ranges are
-/// re-implemented here (a known duplication; keep both in sync).
-fn is_public_ipv4(ip: Ipv4Addr) -> bool {
-    let [a, b, c, _] = ip.octets();
-    !(a == 0
-        || a == 10
-        || a == 127
-        || a >= 224
-        || (a == 100 && (64..=127).contains(&b))
-        || (a == 169 && b == 254)
-        || (a == 172 && (16..=31).contains(&b))
-        || (a == 192
-            && (b == 168
-                || (b == 0 && (c == 0 || c == 2))
-                || (b == 31 && c == 196)
-                || (b == 52 && c == 193)
-                || (b == 88 && c == 99)
-                || (b == 175 && c == 48)))
-        || (a == 198 && (b == 18 || b == 19 || (b == 51 && c == 100)))
-        || (a == 203 && b == 0 && c == 113))
-}
+use crate::config::address_scope::is_ordinary_public_ipv4;
 
 /// Document format version; only version 1 is accepted.
 pub(crate) const VERSION: u32 = 1;
@@ -159,7 +136,7 @@ impl Document {
             let Ok(address) = entry.address.parse::<Ipv4Addr>() else {
                 return None;
             };
-            if !is_public_ipv4(address) {
+            if !is_ordinary_public_ipv4(address) {
                 return None;
             }
             if !is_canonical(&entry.name) || !seen.insert(entry.name.clone()) {

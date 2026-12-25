@@ -17,6 +17,7 @@ use tokio::time::{Instant, sleep, timeout_at};
 
 use super::nat_ports::{bootstrap_hosts, learn_external};
 use crate::config::MainlineNetwork;
+use crate::config::address_scope::is_unicast_ipv4;
 
 /// Start of every probe, knock and sweep datagram.
 const TAG: &[u8] = b"shaar-nat-filter/1 ";
@@ -99,7 +100,7 @@ impl Sweep {
     /// Refuses a sweep that cannot work: a bad range or rate, or one that would not finish inside
     /// the listening window.
     pub fn check(&self, window: Duration) -> Result<(), String> {
-        if self.ip.is_unspecified() || self.ip.is_multicast() || self.ip.is_broadcast() {
+        if !is_unicast_ipv4(self.ip) {
             return Err("the sweep needs a unicast IPv4 address".to_owned());
         }
         if self.from == 0 || self.from > self.to {
@@ -381,7 +382,7 @@ pub(crate) async fn listen_on(
 /// Refuses a target that cannot be probed.
 fn check_target(target: SocketAddrV4) -> Result<(), String> {
     let ip = target.ip();
-    if target.port() == 0 || ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast() {
+    if target.port() == 0 || !is_unicast_ipv4(*ip) {
         return Err("the target must be a unicast IPv4 address and a port".to_owned());
     }
     Ok(())

@@ -7,6 +7,7 @@ use std::{
 };
 
 use super::{GATEWAY_PORT, map_udp, map_upnp, release, upnp};
+use crate::config::address_scope::{Ipv4Scope, ipv4_scope, is_public_ip};
 use crate::network::observe::SinkContext;
 
 /// Lifetime asked for by the measurement: short, so that a mapping that is not released expires
@@ -147,17 +148,20 @@ pub async fn measure_upnp(
 }
 
 /// Whether an address can be reached from the internet: `private` for the ranges of a local or
-/// carrier-grade network, which a gateway behind another NAT reports as its own.
+/// carrier-grade network, which a gateway behind another NAT reports as its own, and for the
+/// protocol-assignment and 6to4 relay blocks.
 fn scope(address: IpAddr) -> &'static str {
     let private = match address {
-        IpAddr::V4(v4) => {
-            let [first, second, ..] = v4.octets();
-            v4.is_private()
-                || v4.is_loopback()
-                || v4.is_link_local()
-                || (first == 100 && (64..128).contains(&second))
-        }
-        IpAddr::V6(v6) => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00,
+        IpAddr::V4(v4) => matches!(
+            ipv4_scope(v4),
+            Ipv4Scope::Private
+                | Ipv4Scope::Shared
+                | Ipv4Scope::Loopback
+                | Ipv4Scope::LinkLocal
+                | Ipv4Scope::ProtocolAssignments
+                | Ipv4Scope::SixToFourRelay
+        ),
+        IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local(),
     };
     if private { "private" } else { "public" }
 }
@@ -199,47 +203,13 @@ pub fn compare_router_vote(router: Option<IpAddr>, vote: Option<IpAddr>) -> Addr
         return AddressComparison::Unknown;
     };
     let (router, vote) = (canonical_ip(router), canonical_ip(vote));
-    if !is_public(router) || !is_public(vote) {
+    if !is_public_ip(router) || !is_public_ip(vote) {
         return AddressComparison::Unknown;
     }
     if router == vote {
         AddressComparison::Match
     } else {
         AddressComparison::Mismatch
-    }
-}
-
-fn is_public(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => {
-            let [a, b, c, d] = ip.octets();
-            !ip.is_private()
-                && !ip.is_loopback()
-                && !ip.is_link_local()
-                && !ip.is_multicast()
-                && !ip.is_unspecified()
-                && !(a == 100 && (64..=127).contains(&b))
-                && a != 0
-                && !(a == 192 && b == 0 && (c == 0 || c == 2))
-                && !(a == 192 && b == 88 && c == 99)
-                && !(a == 198 && (b == 18 || b == 19 || (b == 51 && c == 100)))
-                && !(a == 203 && b == 0 && c == 113)
-                && a < 240
-                && !(a == 255 && b == 255 && c == 255 && d == 255)
-        }
-        IpAddr::V6(ip) => {
-            let s = ip.segments();
-            !ip.is_loopback()
-                && !ip.is_unspecified()
-                && !ip.is_multicast()
-                && (s[0] & 0xfe00) != 0xfc00
-                && (s[0] & 0xffc0) != 0xfe80
-                && !(s[0] == 0x2001 && s[1] <= 0x01ff)
-                && !(s[0] == 0x2001 && s[1] == 0x0db8)
-                && s[0] != 0x2002
-                && !(s[0] == 0x3fff && (s[1] & 0xf000) == 0)
-                && (s[0] & 0xe000) == 0x2000
-        }
     }
 }
 
@@ -257,6 +227,8 @@ mod tests {
             "100.127.255.254",
             "169.254.1.1",
             "127.0.0.1",
+            "192.0.0.2",
+            "192.88.99.1",
             "fd00::1",
             "::1",
         ] {

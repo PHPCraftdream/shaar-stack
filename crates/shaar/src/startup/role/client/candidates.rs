@@ -18,12 +18,13 @@
 //! Trade-off: a real public handshake slower than the limit does not finish in that attempt and
 //! needs the next one, unless the punch opens a path first.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use futures::stream::{FuturesUnordered, StreamExt};
 use tokio::time::{Instant, sleep_until, timeout_at};
 
+use crate::config::address_scope::is_local_ip;
 use crate::network::NetworkError;
 use crate::network::signaling::punch::EXCHANGE_BUDGET;
 use crate::path::DialError;
@@ -70,30 +71,7 @@ fn fatal_peer_error(error: &NetworkError) -> bool {
 /// record publisher admits bare `TransportAddr::Ip` entries only. Everything
 /// else is treated as public/reflexive scope.
 pub(in crate::startup::role) fn candidate_is_local(address: SocketAddr) -> bool {
-    match address.ip() {
-        IpAddr::V4(ip) => ipv4_is_local(ip),
-        IpAddr::V6(ip) => ipv6_is_local(ip),
-    }
-}
-
-/// IPv4 ranges of the documented private/local heuristic.
-fn ipv4_is_local(ip: Ipv4Addr) -> bool {
-    let [first, second, _, _] = ip.octets();
-    first == 10
-        || (first == 172 && (16..=31).contains(&second))
-        || (first == 192 && second == 168)
-        || (first == 100 && (64..=127).contains(&second))
-        || first == 127
-        || (first == 169 && second == 254)
-}
-
-/// IPv6 ranges: loopback and link-local, with IPv4-mapped addresses
-/// classified as their embedded IPv4 range.
-fn ipv6_is_local(ip: Ipv6Addr) -> bool {
-    if let Some(mapped) = ip.to_ipv4_mapped() {
-        return ipv4_is_local(mapped);
-    }
-    ip.is_loopback() || (ip.segments()[0] & 0xffc0) == 0xfe80
+    is_local_ip(address.ip())
 }
 
 /// Stable public-first reordering (R1): public/reflexive-scope candidates

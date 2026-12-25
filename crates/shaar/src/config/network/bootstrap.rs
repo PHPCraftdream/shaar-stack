@@ -8,6 +8,7 @@ use std::net::SocketAddrV4;
 use std::str::FromStr;
 
 use super::super::error::{ConfigError, ValidationKind};
+use crate::config::address_scope::is_unicast_ipv4;
 
 /// How the composed startup resolves bootstrap host names. `Auto` (the
 /// default) resolves through the embedded encrypted-resolver catalog and,
@@ -132,7 +133,7 @@ pub(super) fn parse_entry(field: &'static str, text: &str) -> Result<Entry, Conf
             return Err(invalid(ValidationKind::InvalidPort));
         }
         let ip = *addr.ip();
-        if ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast() {
+        if !is_unicast_ipv4(ip) {
             return Err(invalid(ValidationKind::InvalidAddress));
         }
         return Ok(Entry::Addr(addr));

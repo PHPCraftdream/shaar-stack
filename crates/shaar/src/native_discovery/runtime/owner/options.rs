@@ -9,6 +9,7 @@ use std::fmt;
 use std::net::SocketAddrV4;
 use std::time::Duration;
 
+use crate::config::address_scope::is_unicast_ipv4;
 use crate::identity::Identity;
 
 const MAX_BOOTSTRAP: usize = 4;
@@ -84,7 +85,7 @@ impl NativeDiscoveryOptions {
                 ));
             }
             let ip = address.ip();
-            if ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast() {
+            if !is_unicast_ipv4(*ip) {
                 return Err(invalid(
                     NativeOptionField::Bootstrap,
                     NativeOptionReason::Unusable,

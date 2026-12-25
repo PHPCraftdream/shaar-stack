@@ -21,6 +21,7 @@ use std::{
     time::Duration,
 };
 
+use crate::config::address_scope::{is_link_local, is_native_ip};
 use crate::network::observe::{self, SignalLog, Via};
 use iroh_base::PublicKey;
 use tokio::time::{Instant, timeout_at};
@@ -199,19 +200,8 @@ pub(crate) fn decode(bytes: &[u8]) -> Option<PunchMessage> {
     })
 }
 
-/// Mirror of `crate::network::admission::policy::dial_address` (that function
-/// is private to the admission module, so the predicate is duplicated here;
-/// keep both in sync). Denies port 0, unspecified/multicast/broadcast and the
-/// synthetic fabric prefix `fd15:070a:510b::/48`; allows loopback and
-/// documentation ranges (dial parity with the dialer).
-pub(crate) fn candidate_allowed(address: SocketAddr) -> bool {
-    let ip = address.ip().to_canonical();
-    address.port() != 0
-        && !ip.is_unspecified()
-        && !ip.is_multicast()
-        && ip != IpAddr::V4(Ipv4Addr::BROADCAST)
-        && native_ip(ip)
-}
+/// The candidate rule is the dial rule: parity with the dialer.
+pub(crate) use crate::config::address_scope::is_dialable as candidate_allowed;
 
 /// Production denials for candidates a server probes from a peer-claimed
 /// Offer (leaf L4 review Finding 2): loopback, unspecified, multicast,
@@ -225,9 +215,8 @@ pub(crate) fn peer_claimed_probe_denied(canonical: IpAddr) -> bool {
         || canonical.is_unspecified()
         || canonical.is_multicast()
         || canonical == IpAddr::V4(Ipv4Addr::BROADCAST)
-        || matches!(&canonical, IpAddr::V4(v4) if v4.is_link_local())
-        || matches!(&canonical, IpAddr::V6(v6) if (v6.segments()[0] & 0xffc0) == 0xfe80)
-        || !native_ip(canonical)
+        || is_link_local(canonical)
+        || !is_native_ip(canonical)
 }
 
 /// Gate applied wherever a probe target comes from a PEER-CLAIMED
@@ -243,14 +232,6 @@ pub(crate) fn peer_claimed_probe_allowed(address: SocketAddr) -> bool {
         return false;
     }
     !peer_claimed_probe_denied(canonical)
-}
-
-/// Mirror of `policy::native_ip`: conservative fabric-prefix denial only.
-fn native_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(_) => true,
-        IpAddr::V6(ip) => ip.octets()[..6] != [0xfd, 0x15, 0x07, 0x0a, 0x51, 0x0b],
-    }
 }
 
 /// Builds the local candidate list: the reflexive guess leads (when present

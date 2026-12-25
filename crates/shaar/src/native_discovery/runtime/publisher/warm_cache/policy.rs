@@ -11,6 +11,8 @@
 
 use std::net::SocketAddrV4;
 
+use crate::config::address_scope::is_public_ipv4;
+
 /// Which addresses the cache may hold. No serde is derived: the policy is
 /// a compile-time choice, never read from disk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,19 +35,7 @@ impl AddressPolicy {
         if matches!(self, Self::AllowLoopback) && ip.is_loopback() {
             return true;
         }
-        let [a, b, c, _] = ip.octets();
-        // Special-use / reserved ranges, checked as a clear chain of byte
-        // comparisons; everything else is accepted.
-        !(a == 0
-            || a == 10
-            || a == 127
-            || a >= 224
-            || (a == 100 && (64..=127).contains(&b))
-            || (a == 169 && b == 254)
-            || (a == 172 && (16..=31).contains(&b))
-            || (a == 192 && (b == 168 || (b == 0 && c == 2)))
-            || (a == 198 && (b == 18 || b == 19 || (b == 51 && c == 100)))
-            || (a == 203 && b == 0 && c == 113))
+        is_public_ipv4(*ip)
     }
 }
 
@@ -62,7 +52,9 @@ mod tests {
     /// for `PublicOnly`, plus port-0 refusal and loopback spot checks.
     #[test]
     fn public_only_boundary_table() {
-        let rejected: [([u8; 4], u16); 17] = [
+        let rejected: [([u8; 4], u16); 19] = [
+            ([192, 0, 0, 1], 6881),
+            ([192, 88, 99, 1], 6881),
             ([10, 0, 0, 1], 6881),
             ([172, 16, 0, 1], 6881),
             ([172, 31, 255, 255], 6881),

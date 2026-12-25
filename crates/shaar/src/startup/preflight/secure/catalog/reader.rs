@@ -6,6 +6,7 @@ use std::sync::OnceLock;
 
 use super::super::select::descriptor::{EndpointDesc, EndpointKind, OperatorId, ProviderId};
 use super::json::{MAX_PROFILES, Parser, Value};
+use crate::config::address_scope::is_ordinary_public_ipv4;
 
 const INPUT: &[u8] = include_bytes!("../../../../../resolver-catalog/entries/eligible.json");
 const MAX_BYTES: usize = 8 * 1024 * 1024;
@@ -362,32 +363,12 @@ fn ips(value: &Value) -> Result<Vec<Ipv4Addr>, CatalogError> {
     for value in values {
         let text = string(value)?;
         let ip = text.parse::<Ipv4Addr>().map_err(|_| CatalogError)?;
-        if ip.to_string() != text || denied(ip) || output.contains(&ip) {
+        if ip.to_string() != text || !is_ordinary_public_ipv4(ip) || output.contains(&ip) {
             return Err(CatalogError);
         }
         output.push(ip);
     }
     Ok(output)
-}
-
-fn denied(ip: Ipv4Addr) -> bool {
-    let [a, b, c, _] = ip.octets();
-    a == 0
-        || a == 10
-        || a == 127
-        || a >= 224
-        || (a == 100 && (64..=127).contains(&b))
-        || (a == 169 && b == 254)
-        || (a == 172 && (16..=31).contains(&b))
-        || (a == 192
-            && (b == 168
-                || (b == 0 && (c == 0 || c == 2))
-                || (b == 31 && c == 196)
-                || (b == 52 && c == 193)
-                || (b == 88 && c == 99)
-                || (b == 175 && c == 48)))
-        || (a == 198 && (b == 18 || b == 19 || (b == 51 && c == 100)))
-        || (a == 203 && b == 0 && c == 113)
 }
 
 fn transports(value: &Value) -> Result<Vec<Transport>, CatalogError> {

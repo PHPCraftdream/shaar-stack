@@ -15,6 +15,7 @@ use std::net::Ipv4Addr;
 use simple_dns::{CLASS, Packet, PacketFlag, RCODE, rdata::RData};
 
 use super::transport::WireError;
+use crate::config::address_scope::is_public_ipv4;
 
 /// A DNS question message may be at most 512 bytes (RFC 1035).
 pub(super) const MAX_QUESTION_BYTES: usize = 512;
@@ -34,39 +35,9 @@ pub(in crate::startup::preflight) struct AnswerSet {
     pub(in crate::startup::preflight) min_ttl: u32,
 }
 
-/// Frozen special-purpose prefixes: `(base bits, prefix length)` pairs.
-/// Loopback, private, link-local, CGNAT, multicast, reserved, documentation,
-/// unspecified, broadcast, `192.0.0.0/24`, and `198.18/15` are all unusable.
-const SPECIAL_PREFIXES: [(u32, u8); 15] = [
-    (0x0000_0000, 8),  // 0.0.0.0/8      unspecified and this network
-    (0x0A00_0000, 8),  // 10.0.0.0/8     private
-    (0x6440_0000, 10), // 100.64.0.0/10  carrier-grade NAT
-    (0x7F00_0000, 8),  // 127.0.0.0/8    loopback
-    (0xA9FE_0000, 16), // 169.254.0.0/16 link-local
-    (0xAC10_0000, 12), // 172.16.0.0/12  private
-    (0xC000_0000, 24), // 192.0.0.0/24   IETF protocol assignments
-    (0xC000_0200, 24), // 192.0.2.0/24   documentation
-    (0xC0A8_0000, 16), // 192.168.0.0/16 private
-    (0xC612_0000, 15), // 198.18.0.0/15  benchmarking
-    (0xC633_6400, 24), // 198.51.100.0/24 documentation
-    (0xCB00_7100, 24), // 203.0.113.0/24 documentation
-    (0xE000_0000, 4),  // 224.0.0.0/4    multicast
-    (0xF000_0000, 4),  // 240.0.0.0/4    reserved
-    (0xFFFF_FFFF, 32), // 255.255.255.255 broadcast
-];
-
-/// Whether `ip` falls into any frozen special-purpose prefix.
+/// Whether `ip` is in a special-purpose range, so unusable as an answer.
 pub(super) fn is_special_ipv4(ip: Ipv4Addr) -> bool {
-    let bits = ip.to_bits();
-    SPECIAL_PREFIXES
-        .iter()
-        .any(|(base, len)| in_prefix(bits, *base, *len))
-}
-
-/// Prefix membership by shared top bits; `len` is never zero in the table.
-fn in_prefix(bits: u32, base: u32, len: u8) -> bool {
-    let shift = u32::from(32 - len);
-    bits >> shift == base >> shift
+    !is_public_ipv4(ip)
 }
 
 /// Whether a name label is one ASCII `alphanumeric`, `-`, or `_` byte.

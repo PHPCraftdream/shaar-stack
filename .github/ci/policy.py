@@ -237,6 +237,9 @@ RULES = (
     ("crates/shaar/src/startup/resources/maintain/tests/publication_gate_tests.rs", ("sdk-startup",)),
     ("crates/shaar/src/startup/", ("sdk-startup",)),
     ("crates/shaar/src/identity/", ("sdk-identity",)),
+    # The shared address rules live under config/ and decide in every layer that dials or publishes.
+    ("crates/shaar/src/config/raw/address_scope", ("sdk-config", "sdk-admission", "sdk-signaling",
+                                                   "sdk-forwarding", "native-discovery", "sdk-startup")),
     ("crates/shaar/src/config/", ("sdk-config",)),
     # Documented examples are parsed verbatim by the tests of their owners.
     ("docs/guide/sdk-example", ("sdk-startup",)),

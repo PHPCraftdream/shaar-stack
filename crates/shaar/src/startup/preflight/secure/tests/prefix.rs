@@ -142,6 +142,17 @@ fn prefix_private_192_168_slash_16() {
 }
 
 #[test]
+fn prefix_6to4_relay_192_88_99_slash_24() {
+    assert_prefix(
+        "192.88.99.0/24",
+        [192, 88, 99, 0],
+        [192, 88, 99, 255],
+        ([192, 88, 98, 255], false),
+        ([192, 88, 100, 0], false),
+    );
+}
+
+#[test]
 fn prefix_benchmarking_198_18_slash_15() {
     assert_prefix(
         "198.18.0.0/15",

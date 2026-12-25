@@ -6,7 +6,9 @@ use iroh_base::TransportAddr;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV6};
 
 use crate::config::PublishAddress;
-use crate::network::signaling::ports::trace::{HopClass, classify};
+use crate::config::address_scope::{
+    Ipv4Scope, ipv4_scope, is_dialable, is_link_local, is_public_ipv4,
+};
 
 const MAX_ADDRESSES: usize = 4;
 
@@ -91,24 +93,14 @@ fn valid_chain_candidate(candidate: SocketAddr) -> bool {
 }
 
 /// An IPv4 address the publication machinery accepts as a public chain candidate:
-/// globally routable, or documentation space (the controlled fixture's whole address
-/// plan lives there). Since leaf TRACE-2 the trace destination is a fixed
-/// root-name-server address, not a vote, and no longer uses this rule.
+/// globally routable, or documentation and benchmarking space (the controlled fixture's
+/// whole address plan lives there).
 pub(crate) fn traceable_vote(v4: Ipv4Addr) -> bool {
-    classify(v4) == HopClass::Public || is_documentation_or_reserved(v4)
-}
-
-/// Mirrors the frozen documentation and reserved table of the trace
-/// classifier (`network/signaling/ports/trace/hop.rs`), which is read-only
-/// for leaf C3a.
-fn is_documentation_or_reserved(v4: Ipv4Addr) -> bool {
-    let [a, b, c, _d] = v4.octets();
-    (a == 192 && b == 0 && (c == 0 || c == 2))
-        || (a == 192 && b == 88 && c == 99)
-        || (a == 198 && b == 18)
-        || (a == 198 && b == 19)
-        || (a == 198 && b == 51 && c == 100)
-        || (a == 203 && b == 0 && c == 113)
+    is_public_ipv4(v4)
+        || matches!(
+            ipv4_scope(v4),
+            Ipv4Scope::Documentation | Ipv4Scope::Benchmarking
+        )
 }
 
 /// A vote is publishable only when it is a plausible public address that the
@@ -118,11 +110,9 @@ fn usable_vote(candidate: SocketAddr) -> bool {
     let special = ip.is_unspecified()
         || ip.is_loopback()
         || ip.is_multicast()
-        || match ip {
-            IpAddr::V4(v4) => v4.is_link_local() || v4.is_broadcast(),
-            IpAddr::V6(v6) => is_v6_link_local(&v6),
-        };
-    !special && valid_native(candidate) && portable_v6(candidate)
+        || ip == IpAddr::V4(Ipv4Addr::BROADCAST)
+        || is_link_local(ip);
+    !special && is_dialable(candidate) && portable_v6(candidate)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -164,7 +154,7 @@ pub(super) fn validate_addresses_with_snapshot(
     check_raw_count(addrs.len())?;
     let mut raw = Vec::with_capacity(addrs.len());
     for address in addrs {
-        if !valid_native(*address) || !portable_v6(*address) {
+        if !is_dialable(*address) || !portable_v6(*address) {
             return Err(SnapshotError::InvalidAddress);
         }
         raw.push(*address);
@@ -185,28 +175,13 @@ fn check_raw_count(count: usize) -> Result<(), SnapshotError> {
         Ok(())
     }
 }
-fn valid_native(address: SocketAddr) -> bool {
-    let ip = address.ip().to_canonical();
-    address.port() != 0
-        && !ip.is_unspecified()
-        && !ip.is_multicast()
-        && ip != IpAddr::V4(Ipv4Addr::BROADCAST)
-        && match ip {
-            IpAddr::V4(_) => true,
-            IpAddr::V6(v6) => v6.octets()[..6] != [0xfd, 0x15, 0x07, 0x0a, 0x51, 0x0b],
-        }
-}
 fn portable_v6(address: SocketAddr) -> bool {
     match address {
         SocketAddr::V4(_) => true,
         SocketAddr::V6(v6) => {
-            v6.scope_id() == 0 && v6.flowinfo() == 0 && !is_v6_link_local(v6.ip())
+            v6.scope_id() == 0 && v6.flowinfo() == 0 && !is_link_local(IpAddr::V6(*v6.ip()))
         }
     }
-}
-fn is_v6_link_local(ip: &std::net::Ipv6Addr) -> bool {
-    let octets = ip.octets();
-    octets[0] == 0xfe && octets[1] & 0xc0 == 0x80
 }
 fn canonical_socket(address: SocketAddr) -> SocketAddr {
     match address {
@@ -237,6 +212,16 @@ mod publish_tests {
 
     fn local() -> Vec<TransportAddr> {
         vec![ip("192.168.1.5", 7777), ip("10.0.0.2", 7777)]
+    }
+
+    #[test]
+    fn a_chain_candidate_is_public_or_fixture_space_never_a_protocol_block() {
+        for text in ["8.8.8.8:1", "203.0.113.7:1", "198.18.0.1:1"] {
+            assert!(valid_chain_candidate(text.parse().unwrap()), "{text}");
+        }
+        for text in ["192.0.0.1:1", "192.88.99.1:1", "10.0.0.1:1", "100.64.0.1:1"] {
+            assert!(!valid_chain_candidate(text.parse().unwrap()), "{text}");
+        }
     }
 
     #[test]

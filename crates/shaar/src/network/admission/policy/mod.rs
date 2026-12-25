@@ -1,6 +1,5 @@
 use std::{
     fmt,
-    net::{IpAddr, SocketAddr},
     sync::{
         Arc, RwLock,
         atomic::{AtomicU64, Ordering},
@@ -538,22 +537,9 @@ impl Default for Limits {
     }
 }
 
-pub(crate) fn native_ip(ip: IpAddr) -> bool {
-    match ip.to_canonical() {
-        IpAddr::V4(_) => true,
-        // Conservative denial only, never custom-transport authorization.
-        IpAddr::V6(ip) => ip.octets()[..6] != [0xfd, 0x15, 0x07, 0x0a, 0x51, 0x0b],
-    }
-}
-
-pub(crate) fn dial_address(address: SocketAddr) -> bool {
-    let ip = address.ip().to_canonical();
-    address.port() != 0
-        && !ip.is_unspecified()
-        && !ip.is_multicast()
-        && ip != IpAddr::V4(std::net::Ipv4Addr::BROADCAST)
-        && native_ip(ip)
-}
+pub(crate) use crate::config::address_scope::{
+    is_dialable as dial_address, is_native_ip as native_ip,
+};
 
 impl Endpoint {
     /// Accepts one fully handshaken, allowlisted peer.
