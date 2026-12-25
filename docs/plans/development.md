@@ -322,6 +322,33 @@ thing that really needed the owner was the phone.
     meanwhile, so that its result and the phone meet. The rule for the merge is written before the series. A
     number that got worse is explained from the logs before the merge, also when that rule is met.
 
+#### Lane pipeline, fourth review (2026-12-25, afternoon)
+
+Measured on the day: twelve lanes were written, read and linted between 08:00 and 10:30, and none of them reached
+`main`. The six that need no phone were stacked on the one that does (the record walk, item 153 of the focus),
+and the phone was not there for two hours. Four full runs were red, each for a check that no reader and no
+lint can see: a test that reads other sources as text, the proof of the dependency graph with the licence notices
+(a removed feature of a dependency), key seeds that another test case of the same process already holds, and a
+Windows step that died without output. A full run now takes 44 minutes, and two can run at once in the fork.
+
+22. **A lane that needs the phone does not carry lanes that do not.** Lanes are sorted when they are written:
+    what changes the direct path, the lookup or the order of the start goes to the phone train, everything else to
+    a train that is merged on a green full run alone. Nothing is stacked on the phone train. A lane with a measured
+    gate is the last one of its train, so that it leaves by itself.
+23. **A train goes to CI the moment its lint is green.** It waits for no other merge and for no other train; the
+    fork runs two at once. A later merge of `main` brings a new run, which costs less than an hour of waiting.
+24. **A manifest line of a dependency or a feature is a lane of its own**, with its own run before it joins a
+    train: the graph proof and the notices pin the set of the product build, and reading cannot predict them.
+25. **Before the first run, the checks that read the changed files are listed** (scratch `guards-of.sh`): tests
+    that embed a changed file with `include_str!`, scripts of `.github` that name it, changed manifest lines and
+    new key seeds. Each listed check is opened and read. An agent's statement that no guard is affected is
+    not evidence.
+26. **A new test case with a Yggdrasil or identity key takes a seed of two bytes** (`Wide` of the startup
+    fixtures). Keys are claimed for the whole test process, and every one-byte seed is in use.
+27. **A written leaf is `pending` and blocked by the task of its train.** The trains and the phone series are
+    tasks, because their work (the run, the comparison of the counts, the merge, the removal) is real; `in
+    progress` is only what has a live executor. This replaces the second sentence of item 7.
+
 ### 6.4. Bounded delivery commitment after the second process review
 
 The immediate outcome and the D1 sequencing of the second process review (items 1 and 2) are archived in [the development plan records](history/plan-records/development.md). Rules carried forward: a new proof mechanism is justified only by a specific unmet case, and source integration and accepted process acceptance are separate milestones.
