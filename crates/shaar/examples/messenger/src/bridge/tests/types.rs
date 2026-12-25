@@ -261,6 +261,8 @@ fn bridge_sources_never_name_sdk_secret_types() {
                     || trimmed.starts_with("use serde::")
                     || trimmed.starts_with("use crate::core::DisplayName")
                     || trimmed == "use crate::core::{DisplayName, proto};"
+                    || trimmed == "use crate::core::{DisplayName, Language, proto};"
+                    || trimmed == "use crate::core::Language;"
                     || trimmed.starts_with("use crate::bridge::")
                     || trimmed.starts_with("use super::");
                 assert!(allowed, "{name} has an unexpected import: {trimmed}");
