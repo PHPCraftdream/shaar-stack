@@ -76,7 +76,10 @@ impl Ingress {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert.der().clone()).unwrap();
         let config = ClientConfig::with_root_certificates(Arc::new(roots)).unwrap();
-        let mut endpoint = proto::Endpoint::new(Arc::new(EndpointConfig::default()), None, false);
+        // The receive buffer has the size of the largest payload; the groups go up to 60_000.
+        let mut limits = EndpointConfig::default();
+        limits.max_udp_payload_size(65_527).unwrap();
+        let mut endpoint = proto::Endpoint::new(Arc::new(limits), None, false);
         let now = Instant::now();
         let (handle, mut connection) = endpoint.connect(now, config, PEER, "localhost").unwrap();
         let mut initial = Vec::new();
@@ -113,19 +116,22 @@ impl Ingress {
         let mut socket = Feed(groups.into());
         let mut sender: Pin<Box<dyn UdpSender>> = Box::pin(Sink);
         let mut cx = Context::from_waker(Waker::noop());
-        while self
-            .state
-            .poll_socket(
+        // As the driver does: every poll is one cycle of the work limiter.
+        loop {
+            self.state.recv_limiter.start_cycle(Instant::now);
+            let progress = self.state.poll_socket(
                 &mut cx,
                 &mut self.endpoint,
                 &mut socket,
                 &mut sender,
                 &crate::TokioRuntime,
                 Instant::now(),
-            )
-            .unwrap()
-            .keep_going
-        {}
+            );
+            self.state.recv_limiter.finish_cycle(Instant::now);
+            if !progress.unwrap().keep_going {
+                break;
+            }
+        }
         assert!(socket.0.is_empty());
     }
 
