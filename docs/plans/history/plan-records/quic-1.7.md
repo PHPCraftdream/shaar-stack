@@ -108,8 +108,9 @@ Open, in this order:
 
 The first run of the tests on 1.7.0. Of the `shaar` library, 2755 tests passed on Windows and 2 failed.
 
-1. **A refused connection could block a place for 10 s.** The two failed tests refuse a connection and
-   then expect the next one to be accepted; the accept ended with the handshake deadline instead. The
+1. **A refused connection could block a place for seconds.** The two failed tests refuse a connection and
+   then expect the next one to be accepted; the accept ended with a deadline instead (the idle timeout
+   of 5 s on the native endpoint, the handshake deadline of 10 s over Yggdrasil). The
    first flight of our Client has two datagrams, because the hybrid key does not fit into one. The
    pacing of 1.3.0 held the second back for about 30 ms, and by then the refusal had arrived; 1.7.0
    sends both at once (section 3, point 4). A second datagram that reaches the Server after the
@@ -118,8 +119,8 @@ The first run of the tests on 1.7.0. Of the `shaar` library, 2755 tests passed o
    `the_late_half_of_a_refused_first_flight_takes_no_place` delivers the two halves by hand and is its
    proof once it has run. Nothing in 1.3.0 excludes the same order, it is only rare there.
    Repair: the patched iroh names an attempt (`Incoming::attempt_id`), and the native and Yggdrasil
-   accept loops remember the last 64 answers without a place. The accept of a hit pair
-   (`admission/hit`) has no such memory yet.
+   accept loops remember the last 64 answers without a place and repeat them. The accept of a hit pair
+   (`admission/hit`) needs none: its endpoint accepts once and is closed after any error.
 2. **Tests of the engine, not the product:** the receive buffer now follows the configured payload size
    and a poll needs a started work cycle (four ingress tests); the tests of noq-proto have no standard
    prelude any more (path retention); aligning the lock of an existing application needs more rounds.

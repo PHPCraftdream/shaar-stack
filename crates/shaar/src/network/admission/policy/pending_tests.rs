@@ -262,6 +262,71 @@ fn an_answer_covers_its_own_attempt_until_enough_newer_ones() {
     assert_eq!(answered.covers(id(2), true), None);
 }
 
+/// The two datagrams of a dial whose peer never answers.
+async fn first_flight(client: &Endpoint, relay: &UdpSocket) -> [Vec<u8>; 2] {
+    let mut attempt = Box::pin(client.connect(key(SERVER), relay.local_addr().unwrap()));
+    let mut flight = [Vec::new(), Vec::new()];
+    for datagram in &mut flight {
+        let mut packet = [0_u8; 2048];
+        tokio::select! {
+            result = &mut attempt => panic!("no server answered: {:?}", result.err()),
+            received = relay.recv_from(&mut packet) => {
+                *datagram = packet[..received.unwrap().0].to_vec();
+            }
+        }
+    }
+    assert_ne!(flight[0], flight[1]);
+    flight
+}
+
+/// Waits for `count` datagrams from the server and returns the last one.
+async fn answers(relay: &UdpSocket, server: SocketAddr, count: usize) -> Vec<u8> {
+    let mut packet = [0_u8; 2048];
+    let mut last = Vec::new();
+    let mut seen = 0;
+    while seen < count {
+        let (size, from) = relay.recv_from(&mut packet).await.unwrap();
+        if from == server {
+            last = packet[..size].to_vec();
+            seen += 1;
+        }
+    }
+    last
+}
+
+/// A Retry may be lost: the same Initial, sent again, must get another one and no place.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repeated_initial_gets_the_retry_again() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let mut server = bind(SERVER, &[key(ALLOWED)], CAP).await;
+        let client = bind(ALLOWED, &[], 1).await;
+        let address = server.local_addr();
+        let mut held = Vec::new();
+        for seed in 120..120 + (CAP / 2) as u8 {
+            held.push(silent(seed, address).await);
+        }
+        drive(&mut server, Duration::from_millis(500)).await;
+        assert_eq!(server.pending.len(), CAP / 2);
+
+        let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let [first, _] = first_flight(&client, &relay).await;
+        for _ in 0..2 {
+            relay.send_to(&first, address).await.unwrap();
+            tokio::select! {
+                answer = answers(&relay, address, 1) => assert!(is_retry(&answer)),
+                result = server.accept_any() => {
+                    panic!("no handshake ends here: {:?}", result.err())
+                }
+            }
+        }
+        assert_eq!(server.pending.len(), CAP / 2);
+        drop(held);
+        tokio::join!(server.close(), client.close());
+    })
+    .await
+    .expect("repeated Retry deadline");
+}
+
 /// The second datagram of a refused first flight arrives after the refusal and after the only
 /// place was freed: it must not take that place from the next peer.
 #[tokio::test(flavor = "multi_thread")]
@@ -277,19 +342,7 @@ async fn the_late_half_of_a_refused_first_flight_takes_no_place() {
 
         // The flight of a peer that never hears the server, delivered one datagram at a time.
         let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let mut attempt = Box::pin(next.connect(key(SERVER), relay.local_addr().unwrap()));
-        let mut flight = Vec::new();
-        while flight.len() < 2 {
-            let mut packet = [0_u8; 2048];
-            tokio::select! {
-                result = &mut attempt => panic!("no server answered: {:?}", result.err()),
-                received = relay.recv_from(&mut packet) => {
-                    flight.push(packet[..received.unwrap().0].to_vec());
-                }
-            }
-        }
-        drop(attempt);
-        assert_ne!(flight[0], flight[1]);
+        let flight = first_flight(&next, &relay).await;
 
         relay.send_to(&flight[0], address).await.unwrap();
         assert!(matches!(server.accept().await, Err(NetworkError::Capacity)));
@@ -299,16 +352,8 @@ async fn the_late_half_of_a_refused_first_flight_takes_no_place() {
         relay.send_to(&flight[1], address).await.unwrap();
         // The second refusal is the sign that the server has seen the late half. The client
         // that gave up writes to the relay too.
-        let refusals = async {
-            let mut answer = [0_u8; 2048];
-            let mut seen = 0;
-            while seen < 2 {
-                let (_, from) = relay.recv_from(&mut answer).await.unwrap();
-                seen += usize::from(from == address);
-            }
-        };
         tokio::select! {
-            () = refusals => {}
+            _ = answers(&relay, address, 2) => {}
             result = server.accept() => panic!("nobody dialed: {:?}", result.err()),
         }
         assert!(server.pending.is_empty());

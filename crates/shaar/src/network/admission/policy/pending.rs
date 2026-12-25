@@ -223,8 +223,8 @@ impl Pending {
         }
     }
 
-    /// `None` for the rest of an attempt that was answered already: it gets the refusal again,
-    /// in case the first was lost, and nothing after a Retry, which the peer is following.
+    /// `None` for the rest of an attempt that was answered already. It gets the same answer
+    /// again, in case the first was lost; a peer that follows a Retry discards a second one.
     pub(in crate::network::admission) fn fresh(&self, incoming: Incoming) -> Option<Incoming> {
         match self
             .answered
@@ -232,7 +232,11 @@ impl Pending {
         {
             None => return Some(incoming),
             Some(Answer::Refused) => incoming.refuse(),
-            Some(Answer::Retried) => incoming.ignore(),
+            Some(Answer::Retried) => {
+                if let Err(error) = incoming.retry() {
+                    error.into_incoming().refuse();
+                }
+            }
         }
         None
     }
