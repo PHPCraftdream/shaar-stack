@@ -301,6 +301,27 @@ of the review above:
     the identity file of a Server started without `--config` was wrong, and an independent check saved a
     needless change.
 
+#### Lane pipeline, third review (2026-12-25)
+
+Measured on the two audit trains of 2026-12-24 (33 lanes, four full runs, one merge each): a full run took 74 to
+120 minutes, the Windows job 101 to 116 of them, and `cargo test` started there only after about 85 minutes,
+behind the proofs of third-party packages. The first full run of each train was red for wrong test expectations
+and one real defect, which nothing had executed before. From 23:26 to 07:00 no work was done, although the only
+thing that really needed the owner was the phone.
+
+17. **A blocked train does not stop the work.** While a train waits for CI or the phone, the next leaf with a
+    ready default starts (item 8 above). "Waiting for the owner" is written only next to the item that needs them:
+    the phone, a change of who may connect, a new outside service, fewer checks, or a change of the owner's rules.
+18. **Each review compares the list with the goals.** Goals 1 and 2 of the north star each have a live leaf or a
+    recorded reason why not. On 2026-12-25 the list had none for goal 2, which is not met.
+19. **A check is proved by a bad input.** `rustfmt --check` on standard input always ends with 0, so a day of
+    formatting checks proved nothing. A new local check is first shown a file that must fail.
+20. **A changed recipe meets the compiler before the push.** The patched QUIC engine is type-checked in the lint
+    tree in seconds; without that a missing `mut` cost a gate run and a targeted run.
+21. **The phone is asked for when the train enters its last full run**, with the builds and keys prepared
+    meanwhile, so that its result and the phone meet. The rule for the merge is written before the series. A
+    number that got worse is explained from the logs before the merge, also when that rule is met.
+
 ### 6.4. Bounded delivery commitment after the second process review
 
 The immediate outcome and the D1 sequencing of the second process review (items 1 and 2) are archived in [the development plan records](history/plan-records/development.md). Rules carried forward: a new proof mechanism is justified only by a specific unmet case, and source integration and accepted process acceptance are separate milestones.
