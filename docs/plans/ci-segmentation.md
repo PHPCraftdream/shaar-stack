@@ -22,6 +22,21 @@ Both sides of renames and deleted paths participate. Missing history or unmapped
 source ownership fails with an actionable error, not a broad/full fallback.
 Documentation-only cumulative changes run lightweight CI policy/structural checks.
 
+## Jobs of one run
+
+Each job runs on both systems with `fail-fast: false` and waits for `plan` only, so the
+project's own tests do not wait for the proofs of third-party packages.
+
+| Job | Content | Starts when the plan selects |
+|---|---|---|
+| `checks` | formatting, lint, `cargo test` or targeted cases, actor abort, page and window tests, SEC-KEY-02, structural limits and guard tests, the protocol-close negative control, the license gate | always |
+| `proofs_wire` (`.github/actions/wire-proofs`) | real-carrier observer contracts and frames, relay operations, Carrier protocol barrier | `relay`, `carrier` or `carrier_frames` |
+| `proofs_archive` (`.github/actions/archive-proofs`) | publication and mainline archives, detached SDK consumer, resolver, DNS, discovery, Kademlia, ingress, Noq driver, native retention, the manual P08 graph | `publication`, `mainline`, `sdk`, `resolver`, `dns`, `discovery`, `kad` or `backend` |
+
+`lifecycle`, `native_graph`, `backend_gate` and `advisories` stay separate jobs. A proof job
+prepares its own sources, so a preparation may run once per job; artifact names stay unique.
+A new proof goes into one of the two actions and into `.github/ci/ci_tests/maps/test_proofs.py`.
+
 ## Gates beside the selected cases
 
 - `backend` (and a full run) calls the backend job of `iroh-gate.yml`: payload

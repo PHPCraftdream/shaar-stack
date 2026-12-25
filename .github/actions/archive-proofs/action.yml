@@ -1,0 +1,356 @@
+# Archive, SDK consumer and backend dependency proofs; the caller job checks out first.
+name: Archive proofs
+inputs:
+  selection:
+    description: Validated CI domain flags
+    required: true
+  system:
+    description: Runner label that keeps artifact names unique
+    required: true
+  p08_graph:
+    description: Whether the reviewed P08 candidate graph was requested
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+      id: python
+      with:
+        python-version: "3.11"
+    - name: Install Rust 1.99.1
+      id: toolchain
+      if: fromJSON(inputs.selection).prepare || fromJSON(inputs.selection).ci_policy
+      shell: bash
+      run: rustup toolchain install 1.99.1 --profile minimal --component rustfmt,clippy
+    - name: Verify supplied timestamp encoder against archive graph
+      if: fromJSON(inputs.selection).publication && !cancelled() && steps.python.outcome == 'success' && steps.toolchain.outcome != 'failure'
+      shell: bash
+      run: bash .github/scripts/p2p/discovery/mainline/ci/publication/execution/verify.sh
+    - name: Preserve supplied timestamp encoder evidence
+      if: always() && fromJSON(inputs.selection).publication
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: publication-${{ inputs.system }}
+        path: target/publication-evidence/
+        if-no-files-found: error
+    - name: Verify mainline lifecycle archive against planned revision
+      if: fromJSON(inputs.selection).mainline && !cancelled() && steps.python.outcome == 'success' && steps.toolchain.outcome != 'failure'
+      shell: bash
+      run: |
+        set -euo pipefail
+        python -I .github/ci/workspace.py counted python -I -m unittest discover -s .github/scripts/p2p/discovery/mainline/ci -p 'test_*.py'
+        python -I -c 'import json,os; p=json.loads(os.environ["CI_PLAN_JSON"]); assert p["selection"]["mainline"] is True; assert p["head"] and p["scope"] in {"full","targeted"}; assert p["scope"] == "full" or p["base"]'
+        mkdir -p target/mainline-archive
+        curl --fail --location --max-time 120 --max-filesize 16777216 https://static.crates.io/crates/n0-mainline/n0-mainline-0.7.0.crate --output target/mainline-archive/n0-mainline-0.7.0.crate
+        curl --fail --location --max-time 120 --max-filesize 2097152 https://static.crates.io/crates/serde_bencode/serde_bencode-0.2.4.crate --output target/mainline-archive/serde_bencode-0.2.4.crate
+        python -I .github/scripts/p2p/discovery/mainline/ci/run.py --archive target/mainline-archive/n0-mainline-0.7.0.crate --bencode-archive target/mainline-archive/serde_bencode-0.2.4.crate --destination target/mainline-lifecycle --plan-json "$CI_PLAN_JSON"
+    - name: Preserve mainline lifecycle evidence
+      if: always() && fromJSON(inputs.selection).mainline
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: mainline-lifecycle-${{ inputs.system }}
+        path: target/mainline-lifecycle/evidence/
+        if-no-files-found: error
+    - uses: ./.github/actions/prepare-sources
+      id: prepare_sources
+      if: fromJSON(inputs.selection).prepare && (fromJSON(inputs.selection).sdk || fromJSON(inputs.selection).resolver || fromJSON(inputs.selection).dns || fromJSON(inputs.selection).discovery || fromJSON(inputs.selection).kad || fromJSON(inputs.selection).backend) && !cancelled() && steps.python.outcome == 'success' && steps.toolchain.outcome != 'failure'
+      with:
+        selection: ${{ inputs.selection }}
+    - name: Preserve source preparation diagnostics
+      if: always() && steps.prepare_sources.outcome != 'skipped' && steps.prepare_sources.outcome != ''
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: source-preparation-proofs-archive-${{ inputs.system }}
+        path: target/native-graph-preparation-logs/
+        if-no-files-found: error
+    - name: Verify detached SDK consumer
+      if: fromJSON(inputs.selection).sdk && !cancelled() && steps.python.outcome == 'success' && steps.toolchain.outcome != 'failure' && steps.prepare_sources.outcome != 'failure'
+      shell: ${{ runner.os == 'Windows' && 'pwsh' || 'bash' }}
+      run: bash .github/actions/prepare-sources/sdk-consumer/run.sh
+    - name: Verify resolver locking with archive features and genuine counterfactuals
+      if: fromJSON(inputs.selection).resolver && !cancelled() && steps.python.outcome == 'success' && steps.toolchain.outcome != 'failure' && steps.prepare_sources.outcome != 'failure'
+      shell: bash
+      run: |
+        set -euo pipefail
+        for profile in plain tls; do
+          extra=()
+          if [[ "$profile" == tls ]]; then extra=(--features tls-ring); fi
+          log="$RUNNER_TEMP/shaar-resolver-$profile.log"
+          bash .github/scripts/p2p/discovery/owned_dns/cargo.sh locking_ "resolver-$profile" "$log" hickory_resolver target/resolver-locking-archive/src/lib.rs target/resolver-locking-archive/target normal --locked --manifest-path target/resolver-locking-archive/Cargo.toml --lib "${extra[@]}"
+        done
+        for mechanism in connections cleanup; do
+          if [[ "$mechanism" == connections ]]; then
+            test_name=name_server::locking_connections::transport_wait_releases_connections_and_wakes
+            marker=CONNECTIONS_HELD_WHILE_WAITING
+          else
+            test_name=name_server_pool::locking_cleanup::last_shared_future_is_destroyed_after_unlock_and_can_reenter
+            marker=FOREIGN_FUTURE_DROPPED_UNDER_LOCK
+          fi
+          log="$RUNNER_TEMP/shaar-resolver-counterfactual-$mechanism.log"
+          if cargo test --locked --manifest-path "target/resolver-locking-counterfactual-$mechanism/Cargo.toml" --lib "$test_name" -- --exact >"$log" 2>&1; then status=0; else status=$?; fi
+          python -I -X utf8 .github/scripts/scan_identity_output.py "$log"
+          cat "$log"
+          if [[ "$status" -eq 0 ]]; then printf 'Unfixed resolver unexpectedly passed\n'; exit 1; fi
+          grep -Fx "test $test_name ... FAILED" "$log"
+          grep -F "$marker" "$log"
+          grep -E '^test result: FAILED\. 0 passed; 1 failed;' "$log"
+        done
+    - name: Verify zero-capacity cache contracts and isolated counterfactuals
+      if: fromJSON(inputs.selection).resolver && !cancelled() && steps.python.outcome == 'success' && steps.toolchain.outcome != 'failure' && steps.prepare_sources.outcome != 'failure'
+      shell: bash
+      run: |
+        set -euo pipefail
+        for profile in plain dnssec; do
+          extra=()
+          if [[ "$profile" == dnssec ]]; then extra=(--features dnssec-ring,metrics,recursor,serde); fi
+          log="$RUNNER_TEMP/shaar-resolver-cache-$profile.log"
+          bash .github/scripts/p2p/discovery/owned_dns/cargo.sh no_cache_ "resolver-cache-$profile" "$log" hickory_resolver target/resolver-locking-archive/src/lib.rs target/resolver-locking-archive/target normal --locked --manifest-path target/resolver-locking-archive/Cargo.toml --lib "${extra[@]}"
+        done
+        for mechanism in cache_constructor cache_positive cache_error cache_alias cache_storage; do
+          case "$mechanism" in
+            cache_constructor)
+              test_name=cache::no_cache_storage::zero_capacity_never_constructs_moka_and_clones_share_configuration
+              marker=ZERO_CAPACITY_CONSTRUCTED_MOKA ;;
+            cache_positive)
+              test_name=caching_client::no_cache_client::positive_finalization_moves_all_nonempty_section_buffers
+              marker=DISABLED_CACHE_COPIED_POSITIVE_MESSAGE ;;
+            cache_error)
+              test_name=caching_client::no_cache_client::error_finalization_skips_cache_clone_and_preserves_original_error
+              marker=DISABLED_CACHE_CLONED_ERROR ;;
+            cache_alias)
+              test_name=caching_client::no_cache_client::alias_finalization_skips_cache_message_and_preserves_child_lookup
+              marker=DISABLED_CACHE_BUILT_ALIAS_MESSAGE ;;
+            cache_storage)
+              test_name=cache::no_cache_storage::disabled_storage_skips_upsert_work_and_clear_is_harmless
+              marker=DISABLED_CACHE_PERFORMED_STORAGE_WORK ;;
+          esac
+          log="$RUNNER_TEMP/shaar-resolver-counterfactual-$mechanism.log"
+          fixture="target/resolver-locking-counterfactual-$mechanism"
+          build="$fixture/target"
+          if [[ -e "$build" ]]; then printf 'Counterfactual target must be fresh: %s\n' "$build"; exit 1; fi
+          if cargo test --locked --verbose --target-dir "$build" --manifest-path "$fixture/Cargo.toml" --lib "$test_name" -- --exact >"$log" 2>&1; then status=0; else status=$?; fi
+          python -I -X utf8 .github/scripts/scan_identity_output.py "$log"
+          cat "$log"
+          grep -E "Compiling hickory-resolver v0\\.26\\.3 .*resolver-locking-counterfactual-$mechanism" "$log"
+          grep -E "Running .*resolver-locking-counterfactual-$mechanism.*hickory_resolver-" "$log"
+          if [[ "$status" -eq 0 ]]; then printf 'Cache counterfactual unexpectedly passed\n'; exit 1; fi
+          grep -Fx "test $test_name ... FAILED" "$log"
+          grep -F "$marker" "$log"
+          grep -E '^test result: FAILED\. 0 passed; 1 failed;' "$log"
+        done
+    - name: Verify resolver locking with product identities and host feature unions
+      if: fromJSON(inputs.selection).resolver && !cancelled() && steps.python.outcome == 'success' && steps.toolchain.outcome != 'failure' && steps.prepare_sources.outcome != 'failure'
+      id: resolver_product
+      shell: bash
+      run: |
+        set -euo pipefail
+        script=.github/scripts/p2p/discovery/resolver/product.py
+        if [[ "$RUNNER_OS" == Windows ]]; then host=x86_64-pc-windows-msvc; else host=x86_64-unknown-linux-gnu; fi
+        cargo metadata --locked --format-version 1 --filter-platform "$host" > target/resolver-locking-baseline.json
+        python -I "$script" create --source target/p2p/resolver/hickory-resolver-0.26.3 --baseline target/resolver-locking-baseline.json --lock Cargo.lock --destination target/resolver-locking-product
+        features=$(python -I "$script" features --destination target/resolver-locking-product)
+        cargo metadata --manifest-path target/resolver-locking-product/Cargo.toml --no-default-features --features "$features" --format-version 1 --filter-platform "$host" > target/resolver-locking-product/metadata.json
+        python -I "$script" verify --baseline target/resolver-locking-baseline.json --lock Cargo.lock --destination target/resolver-locking-product
+        echo "fixture=true" >> "$GITHUB_OUTPUT"
+        log="$RUNNER_TEMP/shaar-resolver-product.log"
+        bash .github/scripts/p2p/discovery/owned_dns/cargo.sh locking_ resolver-product "$log" hickory_resolver target/resolver-locking-product/src/lib.rs target normal --locked --target-dir target --manifest-path target/resolver-locking-product/Cargo.toml --no-default-features --features "$features" --lib
+    - name: Verify no-cache contracts with the unchanged product feature union
+      if: fromJSON(inputs.selection).resolver && !cancelled() && steps.python.outcome == 'success' && steps.toolchain.outcome != 'failure' && steps.prepare_sources.outcome != 'failure' && steps.resolver_product.outputs.fixture == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        features=$(python -I .github/scripts/p2p/discovery/resolver/product.py features --destination target/resolver-locking-product)
+        log="$RUNNER_TEMP/shaar-resolver-cache-product.log"
+        bash .github/scripts/p2p/discovery/owned_dns/cargo.sh no_cache_ resolver-cache-product "$log" hickory_resolver target/resolver-locking-product/src/lib.rs target normal --locked --target-dir target --manifest-path target/resolver-locking-product/Cargo.toml --no-default-features --features "$features" --lib
+    - name: Verify owned DNS foundation and its single product graph edge
+      if: fromJSON(inputs.selection).dns && !cancelled() && steps.python.outcome == 'success' && steps.toolchain.outcome != 'failure' && steps.prepare_sources.outcome != 'failure'
+      shell: bash
+      run: |
+        set -euo pipefail
+        script=.github/scripts/p2p/discovery/foundation/foundation.py
+        if [[ "$RUNNER_OS" == Windows ]]; then host=x86_64-pc-windows-msvc; else host=x86_64-unknown-linux-gnu; fi
+        python -I "$script" baseline --repository . --destination target/owned-dns-baseline
+        cargo metadata --locked --manifest-path target/owned-dns-baseline/Cargo.toml --format-version 1 --filter-platform "$host" > target/owned-dns-baseline/metadata.json
+        python -I "$script" verify --repository . --baseline target/owned-dns-baseline/metadata.json --product target/resolver-locking-baseline.json --receipt target/owned-dns-graph.json
+        python -I .github/scripts/p2p/discovery/foundation/foundation_checks.py
+        bash .github/scripts/p2p/discovery/owned_dns/run.sh
+    - name: Verify private DNS wire input envelopes
+      if: fromJSON(inputs.selection).dns && !cancelled() && steps.python.outcome == 'success' && steps.toolchain.outcome != 'failure' && steps.prepare_sources.outcome != 'failure'
+      shell: bash
+      run: bash .github/scripts/p2p/discovery/owned_dns/run.sh wire_dns_ wire-dns "$RUNNER_TEMP/shaar-wire-dns.log"
+    - name: Verify strict discovery address scope and complete grammar
+      if: fromJSON(inputs.selection).discovery && !cancelled() && steps.python.outcome == 'success' && steps.toolchain.outcome != 'failure' && steps.prepare_sources.outcome != 'failure'
+      shell: bash
+      run: bash .github/scripts/p2p/discovery/owned_dns/run.sh discovery_address_ discovery-address "$RUNNER_TEMP/shaar-discovery-address.log"
+    - name: Verify owned destination role ledger boundaries
+      if: fromJSON(inputs.selection).discovery && !cancelled() && steps.python.outcome == 'success' && steps.toolchain.outcome != 'failure' && steps.prepare_sources.outcome != 'failure'
+      shell: bash
+      run: |
+        set -euo pipefail
+        bash .github/scripts/p2p/discovery/owned_dns/run.sh destination_roles_ destination-roles "$RUNNER_TEMP/shaar-destination-roles.log"
+        bash .github/scripts/verify_infrastructure_registry.sh
+    - name: Verify guarded DNS transport root pinning
+      if: fromJSON(inputs.selection).discovery && !cancelled() && steps.python.outcome == 'success' && steps.toolchain.outcome != 'failure' && steps.prepare_sources.outcome != 'failure'
+      shell: bash
+      run: bash .github/scripts/p2p/discovery/owned_dns/run.sh destination_guard_ destination-guard "$RUNNER_TEMP/shaar-destination-guard.log"
+    - name: Verify carrier role-integration wiring
+      if: fromJSON(inputs.selection).discovery && !cancelled() && steps.python.outcome == 'success' && steps.toolchain.outcome != 'failure' && steps.prepare_sources.outcome != 'failure'
+      shell: bash
+      run: bash .github/scripts/p2p/discovery/owned_dns/run.sh carrier_destination_ carrier-destination "$RUNNER_TEMP/shaar-carrier-destination.log"
+    - name: Preserve owned DNS foundation proof receipts
+      if: always() && (fromJSON(inputs.selection).dns || fromJSON(inputs.selection).discovery)
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: owned-dns-foundation-${{ inputs.system }}
+        path: |
+          target/owned-dns-graph.json
+          target/owned-dns-baseline/*.json
+          target/owned-dns-baseline/Cargo.lock
+          target/resolver-locking-baseline.json
+          ${{ runner.temp }}/shaar-owned-dns.log
+          ${{ runner.temp }}/shaar-inventory-owned-dns/*.log
+          ${{ runner.temp }}/shaar-wire-dns.log
+          ${{ runner.temp }}/shaar-discovery-address.log
+          ${{ runner.temp }}/shaar-destination-roles.log
+          ${{ runner.temp }}/shaar-destination-guard.log
+          ${{ runner.temp }}/shaar-carrier-destination.log
+        if-no-files-found: warn
+    - name: Preserve resolver locking and cache proof receipts
+      if: always() && fromJSON(inputs.selection).resolver
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: resolver-locking-proof-${{ inputs.system }}
+        path: |
+          target/p2p/resolver/provenance.json
+          target/resolver-locking-archive/fixture-provenance.json
+          target/resolver-locking-archive/Cargo.lock
+          target/resolver-locking-counterfactual-*/fixture-provenance.json
+          target/resolver-locking-baseline.json
+          target/resolver-locking-product/fixture-provenance.json
+          target/resolver-locking-product/metadata.json
+          target/resolver-locking-product/graph-receipt.json
+          target/resolver-locking-product/Cargo.lock
+          ${{ runner.temp }}/shaar-resolver-*.log
+        if-no-files-found: warn
+    - name: Verify Kademlia internal retention with the unchanged archive lock
+      if: fromJSON(inputs.selection).kad && !cancelled() && steps.python.outcome == 'success' && steps.toolchain.outcome != 'failure' && steps.prepare_sources.outcome != 'failure'
+      shell: bash
+      run: |
+        set -euo pipefail
+        log="$RUNNER_TEMP/shaar-kad-retention.log"
+        bash .github/scripts/p2p/discovery/owned_dns/cargo.sh retention_ kad-retention "$log" libp2p_kad target/kad-retention/libp2p-kad-0.49.0/src/lib.rs target/kad-retention/libp2p-kad-0.49.0/target normal --locked --manifest-path target/kad-retention/libp2p-kad-0.49.0/Cargo.toml --lib
+    - name: Verify DNS expansion with the unchanged archive lock
+      if: fromJSON(inputs.selection).dns && !cancelled() && steps.python.outcome == 'success' && steps.toolchain.outcome != 'failure' && steps.prepare_sources.outcome != 'failure'
+      shell: bash
+      run: |
+        set -euo pipefail
+        log="$RUNNER_TEMP/shaar-dns-retention.log"
+        bash .github/scripts/p2p/discovery/owned_dns/cargo.sh retention_ dns-retention "$log" libp2p_dns target/dns-retention/libp2p-dns-0.45.0/src/lib.rs target/dns-retention/libp2p-dns-0.45.0/target normal --locked --manifest-path target/dns-retention/libp2p-dns-0.45.0/Cargo.toml --lib
+    - name: Verify ingress ownership and budget boundaries
+      if: fromJSON(inputs.selection).backend && !cancelled() && steps.python.outcome == 'success' && steps.toolchain.outcome != 'failure'
+      shell: bash
+      run: |
+        set -euo pipefail
+        mkdir -p target/ingress-budget-tests
+        rustc --edition 2024 --test -D warnings .github/scripts/backend/limits/ingress_budget.rs --out-dir target/ingress-budget-tests
+        binary=target/ingress-budget-tests/ingress_budget
+        if [ "$RUNNER_OS" = Windows ]; then binary="$binary.exe"; fi
+        python -I .github/ci/workspace.py counted "$binary"
+    - name: Verify Noq fatal driver exit and cancellation
+      if: fromJSON(inputs.selection).backend && !cancelled() && steps.python.outcome == 'success' && steps.toolchain.outcome != 'failure' && steps.prepare_sources.outcome != 'failure'
+      shell: bash
+      run: |
+        set -euo pipefail
+        script=.github/scripts/tests/noq_driver/prepare.py
+        rustfmt --edition 2024 --check .github/scripts/tests/noq_driver/{suite,support,protocol,internals}.rs
+        python -I "$script" archive --backend target/backend --destination target/noq-driver-archive
+        python -I "$script" counterfactual --backend target/backend --destination target/noq-driver-counterfactual
+        for package in noq noq-proto; do
+          log="$RUNNER_TEMP/shaar-driver-$package.log"
+          target_name="${package//-/_}"
+          bash .github/scripts/p2p/discovery/owned_dns/cargo.sh driver_failure:: "driver-$package" "$log" "$target_name" "target/noq-driver-archive/$package/src/lib.rs" target/noq-driver-build normal --locked --target-dir target/noq-driver-build --manifest-path "target/noq-driver-archive/$package/Cargo.toml" --lib
+        done
+        log="$RUNNER_TEMP/shaar-driver-counterfactual.log"
+        if cargo test --locked --target-dir target/noq-driver-build --manifest-path target/noq-driver-counterfactual/noq/Cargo.toml --lib driver_failure::suite::fatal_send_after_handshake_releases_retained_connection_and_stream -- --exact >"$log" 2>&1; then
+          status=0
+        else
+          status=$?
+        fi
+        python -I -X utf8 .github/scripts/scan_identity_output.py "$log"
+        cat "$log"
+        if [[ "$status" -eq 0 ]]; then printf 'Unfixed driver unexpectedly passed\n'; exit 1; fi
+        grep -F 'test driver_failure::suite::fatal_send_after_handshake_releases_retained_connection_and_stream ... FAILED' "$log"
+        grep -Fx 'POST_FATAL_PRECONDITIONS_OK' "$log"
+        grep -Fx 'POST_FATAL_NOTIFICATION_DEADLINE' "$log"
+        if grep -E 'Elapsed\(\(\)\)|OUTER_DEADLINE|HANDSHAKE_DEADLINE|RETAINED_STREAM_DEADLINE|TRANSMIT_BARRIER_DEADLINE|FATAL_DRIVER_JOIN_DEADLINE|ENDPOINT_IDLE_DEADLINE|SLOT_REUSE(_DATA)?_DEADLINE|CLEANUP_DEADLINE' "$log"; then exit 1; fi
+        grep -E '^test result: FAILED\. 0 passed; 1 failed;' "$log"
+    - name: Verify identical driver fixture with product dependency identities
+      if: fromJSON(inputs.selection).backend && !cancelled() && steps.python.outcome == 'success' && steps.toolchain.outcome != 'failure' && steps.prepare_sources.outcome != 'failure'
+      shell: bash
+      run: |
+        set -euo pipefail
+        script=.github/scripts/tests/noq_driver/prepare.py
+        if [[ "$RUNNER_OS" == Windows ]]; then host=x86_64-pc-windows-msvc; else host=x86_64-unknown-linux-gnu; fi
+        python -I .github/ci/workspace.py counted python -I -m unittest discover -s .github/scripts/tests/noq_driver
+        cargo metadata --locked --format-version 1 --filter-platform "$host" > target/noq-driver-baseline.json
+        python -I "$script" product --backend target/backend --product-lock Cargo.lock --baseline-metadata target/noq-driver-baseline.json --destination target/noq-driver-product
+        # Mirror all resolved driver-closure features, then verify before compilation.
+        cargo metadata --format-version 1 --filter-platform "$host" --manifest-path target/noq-driver-product/Cargo.toml > target/noq-driver-product/metadata.json
+        python -I "$script" verify-product --product-lock Cargo.lock --baseline-metadata target/noq-driver-baseline.json --destination target/noq-driver-product
+        log="$RUNNER_TEMP/shaar-driver-product.log"
+        bash .github/scripts/p2p/discovery/owned_dns/cargo.sh suite:: driver-product "$log" noq_driver_product_proof target/noq-driver-product/src/lib.rs target normal --locked --target-dir target --manifest-path target/noq-driver-product/Cargo.toml --lib
+    - name: Preserve Noq driver proof receipts
+      if: always() && fromJSON(inputs.selection).backend
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: noq-driver-proof-${{ inputs.system }}
+        path: |
+          target/noq-driver-baseline.json
+          target/noq-driver-product/metadata.json
+          target/noq-driver-product/feature-receipt.json
+          target/noq-driver-product/Cargo.lock
+          target/noq-driver-archive/fixture-hooks.json
+          target/noq-driver-archive/noq/Cargo.lock
+          target/noq-driver-archive/noq-proto/Cargo.lock
+          ${{ runner.temp }}/shaar-driver-*.log
+        if-no-files-found: warn
+    - name: Verify native path retention against the reviewed protocol archive lock
+      if: fromJSON(inputs.selection).backend && !cancelled() && steps.python.outcome == 'success' && steps.toolchain.outcome != 'failure' && steps.prepare_sources.outcome != 'failure'
+      shell: bash
+      run: bash .github/probes/iroh-paths/ci/native_retention.sh
+    - name: Resolve reviewed P08 candidate graph and verify relay expiry boundary
+      if: inputs.p08_graph == 'true' && !cancelled() && steps.python.outcome == 'success' && steps.toolchain.outcome != 'failure' && steps.prepare_sources.outcome != 'failure'
+      shell: bash
+      run: |
+        set -euo pipefail
+        mkdir -p target/p08/relay-archive target/p08/swarm-archive
+        curl --fail --location --max-time 120 --max-filesize 2097152 https://static.crates.io/crates/libp2p-relay/libp2p-relay-0.22.0.crate --output target/p08/relay-archive/relay.crate
+        curl --fail --location --max-time 120 --max-filesize 2097152 https://static.crates.io/crates/libp2p-swarm/libp2p-swarm-0.48.0.crate --output target/p08/swarm-archive/swarm.crate
+        python -I .github/scripts/p2p/prepare.py --archive target/p08/relay-archive/relay.crate --destination target/p08/relay --swarm-archive target/p08/swarm-archive/swarm.crate --swarm-destination target/p08/swarm
+        python -I .github/scripts/p2p/checks.py
+        if [[ "$RUNNER_OS" == Windows ]]; then binary="$RUNNER_TEMP/p08-lease.exe"; else binary="$RUNNER_TEMP/p08-lease"; fi
+        rustc --edition 2024 --test -D warnings .github/scripts/p2p/lease.rs -o "$binary"
+        python -I .github/ci/workspace.py counted "$binary"
+        relay=target/p08/relay/libp2p-relay-0.22.0
+        swarm=target/p08/swarm/libp2p-swarm-0.48.0
+        python -I .github/scripts/p2p/graph.py create --repository . --destination target/p08/workspace --relay-source "$relay" --swarm-source "$swarm" --kad-source target/p2p/kad/libp2p-kad-0.49.0 --dns-source target/p2p/dns/libp2p-dns-0.45.0 --resolver-source target/p2p/resolver/hickory-resolver-0.26.3
+        cargo metadata --manifest-path target/p08/workspace/Cargo.toml --format-version 1 > target/p08/metadata.json
+        python -I .github/scripts/p2p/graph.py verify --workspace target/p08/workspace --metadata target/p08/metadata.json --relay-source "$relay" --swarm-source "$swarm" --kad-source target/p2p/kad/libp2p-kad-0.49.0 --dns-source target/p2p/dns/libp2p-dns-0.45.0 --resolver-source target/p2p/resolver/hickory-resolver-0.26.3
+        cargo test --manifest-path target/p08/workspace/Cargo.toml -p shaar-p2p --locked --lib
+        python -I .github/scripts/p2p/graph.py verify --workspace target/p08/workspace --metadata target/p08/metadata.json --relay-source "$relay" --swarm-source "$swarm" --kad-source target/p2p/kad/libp2p-kad-0.49.0 --dns-source target/p2p/dns/libp2p-dns-0.45.0 --resolver-source target/p2p/resolver/hickory-resolver-0.26.3
+    - name: Preserve reviewed P08 candidate lock and provenance
+      if: always() && inputs.p08_graph == 'true'
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: p08-graph-${{ inputs.system }}
+        path: |
+          target/p08/workspace/Cargo.lock
+          target/p08/workspace/crates/shaar-p2p/Cargo.toml
+          target/p08/workspace/graph-receipt.json
+          target/p08/relay/provenance.json
+          target/p08/swarm/provenance.json
+          target/p2p/dns/provenance.json
+          target/dns-retention/libp2p-dns-0.45.0/fixture-provenance.json
+          target/p2p/kad/provenance.json
+          target/kad-retention/libp2p-kad-0.49.0/fixture-provenance.json
+        if-no-files-found: warn

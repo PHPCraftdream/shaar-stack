@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[3]
 WORKFLOW = ROOT / ".github/workflows/ci.yml"
 LIFECYCLE = (ROOT / ".github/actions/lifecycle-diagnostics/action.yml").read_text(encoding="utf-8")
 PROOF = (ROOT / ".github/actions/native-graph-proof/action.yml").read_text(encoding="utf-8")
+ARCHIVE, WIRE = ((ROOT / f".github/actions/{name}-proofs/action.yml").read_text(encoding="utf-8") for name in ("archive", "wire"))
 
 RUN_SPEC = importlib.util.spec_from_file_location("workflow_selected_runner", Path(__file__).resolve().parents[1] / "run.py")
 RUN = importlib.util.module_from_spec(RUN_SPEC)
@@ -127,7 +128,7 @@ def validate_preparation_logs(action):
 def validate_plan_control_transport(text):
     plan = job_blocks(text).get("plan", "")
     checks = job_blocks(text).get("checks", "")
-    mainline = named_steps(text).get("Verify mainline lifecycle archive against planned revision", "")
+    mainline = named_steps(ARCHIVE).get("Verify mainline lifecycle archive against planned revision", "")
     required = (
         ("control_metadata: ${{ steps.plan.outputs.control_metadata }}", plan),
         ("selection: ${{ steps.plan.outputs.selection }}", plan),
@@ -136,7 +137,7 @@ def validate_plan_control_transport(text):
         ("name: ci-selection", plan),
         ("path: ci-plan.json", plan),
         ("if-no-files-found: error", plan),
-        ("CI_PLAN_JSON: ${{ needs.plan.outputs.control_metadata }}", checks),
+        *(("CI_PLAN_JSON: ${{ needs.plan.outputs.control_metadata }}", job_blocks(text).get(name, "")) for name in ("proofs_wire", "proofs_archive", "checks")),
         ("CI_TARGETS: ${{ needs.plan.outputs.targets }}", checks),
         ("os: [ubuntu-latest, windows-latest]", checks),
         ('p=json.loads(os.environ["CI_PLAN_JSON"])', mainline),
@@ -456,7 +457,7 @@ class WorkflowTests(unittest.TestCase):
                       steps["Diagnose native-after-signaling path lifecycle (Windows only)"])
 
     def test_proof_groups_keep_explicit_owner_gates(self):
-        steps = named_steps(WORKFLOW.read_text(encoding="utf-8"))
+        steps = named_steps(WORKFLOW.read_text(encoding="utf-8") + ARCHIVE + WIRE)
         expected = {
             "Verify relay operation units, wire cases and isolated counterfactuals": "relay",
             "Verify Carrier protocol barrier and isolated guard counterfactual": "carrier",
@@ -474,10 +475,10 @@ class WorkflowTests(unittest.TestCase):
         }
         for name, owner in expected.items():
             with self.subTest(step=name):
-                self.assertTrue(steps[name].startswith("\n        if: fromJSON(needs.plan.outputs.selection)." + owner + " && !cancelled() "))
+                self.assertRegex(steps[name], r"^\n +if: fromJSON\((needs\.plan\.outputs|inputs)\.selection\)\." + owner + r" && !cancelled\(\) ")
 
     def test_publication_has_own_runner_archives_and_always_evidence(self):
-        steps = named_steps(WORKFLOW.read_text(encoding="utf-8"))
+        steps = named_steps(ARCHIVE)
         runner = steps["Verify supplied timestamp encoder against archive graph"]
         script = ".github/scripts/p2p/discovery/mainline/ci/publication/execution/verify.sh"
         self.assertIn("bash " + script, runner)
@@ -487,7 +488,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("https://static.crates.io/crates/simple-dns/simple-dns-0.12.0.crate", execution)
         self.assertNotIn("cargo test --workspace", runner)
         evidence = steps["Preserve supplied timestamp encoder evidence"]
-        self.assertIn("always() && fromJSON(needs.plan.outputs.selection).publication", evidence)
+        self.assertIn("always() && fromJSON(inputs.selection).publication", evidence)
         self.assertIn("if-no-files-found: error", evidence)
         self.assertIn("target/publication-evidence/", evidence)
 
@@ -513,8 +514,7 @@ class WorkflowTests(unittest.TestCase):
 
     def test_mainline_archive_gate_and_prepare_sources_routing(self):
         text = WORKFLOW.read_text(encoding="utf-8")
-        steps = named_steps(text)
-        mainline = steps["Verify mainline lifecycle archive against planned revision"]
+        mainline = named_steps(ARCHIVE)["Verify mainline lifecycle archive against planned revision"]
         self.assertIn("python -I -m unittest discover -s .github/scripts/p2p/discovery/mainline/ci -p 'test_*.py'", mainline)
         self.assertIn('"CI_PLAN_JSON"', mainline)
         self.assertIn('p["head"]', mainline)
@@ -524,8 +524,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("--plan-json \"$CI_PLAN_JSON\"", mainline)
         self.assertIn("https://static.crates.io/crates/serde_bencode/serde_bencode-0.2.4.crate", mainline)
         self.assertIn("--bencode-archive target/mainline-archive/serde_bencode-0.2.4.crate", mainline)
-        evidence = steps["Preserve mainline lifecycle evidence"]
-        self.assertIn("always() && fromJSON(needs.plan.outputs.selection).mainline", evidence)
+        evidence = named_steps(ARCHIVE)["Preserve mainline lifecycle evidence"]
+        self.assertIn("always() && fromJSON(inputs.selection).mainline", evidence)
         self.assertIn("if-no-files-found: error", evidence)
         ordinary_checks = text.split("  checks:\n", 1)[1]
         prepare = next(step for step in ordinary_checks.split("      - ") if "./.github/actions/prepare-sources" in step)
@@ -645,7 +645,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("if: fromJSON(needs.plan.outputs.selection).ci_policy", steps["Structural guard tests"])
         self.assertNotIn("selection).", steps["Structural limits"])
         self.assertIn("CI_TARGETS: ${{ needs.plan.outputs.targets }}", text)
-        self.assertNotIn("continue-on-error:", text)
+        self.assertNotIn("continue-on-error:", text + ARCHIVE + WIRE)
         self.assertIn("target/ci-selected/", text)
 
     def test_preparation_does_not_unconditionally_run_dependency_tests(self):
