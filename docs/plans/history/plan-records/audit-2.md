@@ -1,0 +1,62 @@
+# Second audit (2026-12-25): findings and the plan of repairs
+
+Ten read-only reviews of `main` at `b933f117`, of the phone train (`abd23537`) and of the QUIC 1.7 branch
+(`150d1cff`), asked for by the owner. Nothing was run or measured: every consequence below is read from
+the code or computed. The engineer confirmed in the code the main fact of the findings marked "read".
+The full reports stay outside the public repository.
+
+No critical finding. The repairs of the first audit that were checked are in the code, with a few small
+rests that are part of the leaves below.
+
+## 1. Findings, by weight
+
+| Weight | Leaf | What happens | Basis |
+|---|---|---|---|
+| High | SEC-DRAIN-PLACES | Limits of inbound admission; details follow with the repair | limits read, path to trace |
+| High | NETWORK-CHANGE | After a change of network a device names its old public address for 60 to 135 s, so the direct path cannot return | read; the failed punch is inferred |
+| Medium | ROUNDS-LISTEN | Between two rounds the Client does not see a direct path that opened, and closes new local connections | read; phone train only |
+| Medium | SDK-CLIENT-STATUS, SDK-HEALTH-EVENTS | A program cannot see the state of a Client, nor that the record of its Server is not published | read |
+| Medium | CI-ADVISORY-GATE | The advisory check of a full run becomes strict | read |
+| Medium | CI-SELECTION-GAPS | A targeted run skips cheap tests of the configuration and the network | read |
+| Low to medium | LOOKUP-FUTURE-RECORD | One record dated ahead fails a lookup; an address that failed once is not dialed again | reviewer |
+| Low, goal 1 | NET-INPUT-2 | Receive errors of the birthday trial and of the hit socket on Windows; details follow with the repair | read; error codes not observed |
+| Gain | IDLE-LOOKUP, IDLE-LINKS | An idle phone never rests: about 33 MB a day of lookups and 16 MB of link checks | loop read, traffic estimated |
+| Low | YGG-PER-CONTACT-PLACES, PASSWORD-INPUT, KEY-GUARDS, MSG-HARDEN-2, CI-DISPATCH-HARDENING, TEST-HONESTY-2, SDK-SMALL-TRAPS, SDK-GUIDE-2, HIT-SOCKET-BUFFERS, INITIAL-RTT, MAPPING-ROUTER-RESTART | see the leaves | mixed |
+
+A defect of the repair of the same day (a lost Retry was not repeated) was found by the review and
+repaired at once on the QUIC branch (`ed966bc3`; linted, not run).
+
+## 2. Order
+
+Goals 1 and 2 first, then what a stranger can break, then the comfort of the SDK. A lane that needs no
+phone never waits for one (rule 22). The fork holds less than one full run at a time, so the trains
+follow each other in CI while the next one is written.
+
+1. **Phone train.** ROUNDS-LISTEN on `train-four-2026-12-25`, a new full run, then one session with the
+   phone: five runs of the series and the NAT lifetime. Merge by the known criteria.
+2. **Train "network and safety"**, from `main`, no phone, written beside train 1. Lanes with separate
+   files: (a) SEC-DRAIN-PLACES, then YGG-PER-CONTACT-PLACES; (b) NETWORK-CHANGE with IDLE-LOOKUP;
+   (c) NET-INPUT-2; (d) LOOKUP-FUTURE-RECORD; (e) CI-ADVISORY-GATE.
+3. **QUIC 1.7**: notices, `main` merged into it, the full run; then the backend gate, the controlled
+   network and a phone series with both ends. INITIAL-RTT and HIT-SOCKET-BUFFERS ride with it, because
+   both are judged by the same series. SEC-DRAIN-PLACES touches the same file as its branch
+   (`admission/policy/pending.rs`): whichever is merged second takes the conflict.
+4. **Train "SDK"**: SDK-CLIENT-STATUS with SDK-HEALTH-EVENTS (one design), SDK-SMALL-TRAPS, SDK-GUIDE-2.
+5. **Train "small repairs"**: PASSWORD-INPUT, KEY-GUARDS, MSG-HARDEN-2, CI-SELECTION-GAPS,
+   CI-DISPATCH-HARDENING, TEST-HONESTY-2. It needs no phone and fills the gaps of the others.
+6. **Idle phone**: IDLE-LINKS, after QUIC 1.7 and after the measured NAT lifetime.
+7. Last: VERSION-RANGES, MAPPING-ROUTER-RESTART.
+
+## 3. Before each leaf
+
+1. Trace the claim in the code; the reviewer's word is not a proof. SEC-DRAIN-PLACES first establishes
+   whether both engine versions behave alike.
+2. Write the failing test first where the report names one, then the repair.
+
+## 4. For the owner
+
+Defaults that are built unless the owner objects: a connection ends the Client's pause, at most once in
+4 s; `address()` of the SDK becomes `key()`; roles built in code print nothing by default; an encrypted
+key is encrypted anew at its export; two old workflows with `sudo` are deleted. The seven older
+questions stay open; the one about the dependency proof also decides a part of CI-SELECTION-GAPS and
+the last proof of QUIC 1.7.
