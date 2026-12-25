@@ -89,7 +89,9 @@ class FullScopeTests(unittest.TestCase):
     def test_full_lint_and_test_enable_every_required_feature(self):
         commands = [line for line in WORKFLOW.splitlines()
                     if "cargo clippy --workspace" in line or "cargo test --workspace" in line]
-        self.assertEqual(len(commands), 2)
+        self.assertEqual(len(commands), 3)
+        # Test targets turn on shaar-p2p/relay-search, so the product build is linted without them.
+        self.assertIn("cargo clippy --workspace --lib --bins --locked ", commands[0])
         for command in commands:
             enabled = command.split("--features ", 1)[1].split()[0].split(",")
             for (package, _, _), features in POLICY.REQUIRED_FEATURES.items():
