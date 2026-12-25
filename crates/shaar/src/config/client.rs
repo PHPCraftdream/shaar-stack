@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 use super::error::{ConfigError, ValidationKind};
-use super::network::NetworkSettings;
+use super::network::{NetworkFile, NetworkSettings};
 use super::raw::{
     Fallback, merge, parse_fallback, parse_socket_addr, require_dial_destination, require_loopback,
     require_nonempty_path,
@@ -30,13 +30,12 @@ fn parse_server_key(field: &'static str, value: &str) -> Result<iroh_base::Publi
         .map_err(|_| ConfigError::validation(field, ValidationKind::InvalidKey))
 }
 
-/// Parse and validate a numeric server destination string for the given
-/// schema field.
+/// Parse a numeric server destination string for the given schema field.
 ///
 /// Control characters are rejected as [`ValidationKind::InvalidAddress`]
-/// before the real address parse and dial-destination rules; the rejected
-/// value is never echoed back.
-fn parse_server_address(
+/// before the real address parse; the rejected value is never echoed back.
+/// The dial-destination rule is applied to the parsed value by the caller.
+fn parse_numeric_address(
     field: &'static str,
     value: &str,
 ) -> Result<std::net::SocketAddr, ConfigError> {
@@ -46,9 +45,7 @@ fn parse_server_address(
             ValidationKind::InvalidAddress,
         ));
     }
-    let address = parse_socket_addr(field, value)?;
-    require_dial_destination(field, address)?;
-    Ok(address)
+    parse_socket_addr(field, value)
 }
 
 #[derive(Debug, Deserialize)]
@@ -93,6 +90,19 @@ pub struct ClientEndpointOverrides {
     pub server_address: Option<String>,
 }
 
+/// Typed values of one Client configuration after the key and listen address were read.
+pub(crate) struct ClientParts {
+    pub server_key: [u8; 32],
+    pub listen: SocketAddr,
+    /// A conversion that failed is reported after the listen rule.
+    pub server_address: Result<Option<SocketAddr>, ConfigError>,
+    /// `None`: the identity is held in memory.
+    pub key_file: Option<PathBuf>,
+    pub fallback: Fallback,
+    pub address_key_file: Option<PathBuf>,
+    pub network: Option<NetworkFile>,
+}
+
 /// Validated client startup configuration.
 ///
 /// The server endpoint key is validated at construction via the real
@@ -105,7 +115,7 @@ pub struct ClientConfig {
     server_key: [u8; 32],
     listen: SocketAddr,
     server_address: Option<SocketAddr>,
-    key_file: PathBuf,
+    key_file: Option<PathBuf>,
     fallback: Fallback,
     address_key_file: Option<PathBuf>,
     network: Option<NetworkSettings>,
@@ -127,9 +137,15 @@ impl ClientConfig {
         self.server_address
     }
 
-    /// Identity key file path (borrowed view).
+    /// Identity key file path; empty when the identity is held in memory (a
+    /// built Client); see [`ClientConfig::identity_key_file`].
     pub fn key_file(&self) -> &Path {
-        &self.key_file
+        self.identity_key_file().unwrap_or_else(|| Path::new(""))
+    }
+
+    /// The file the identity is loaded from, when there is one.
+    pub fn identity_key_file(&self) -> Option<&Path> {
+        self.key_file.as_deref()
     }
 
     /// Fallback transport selection.
@@ -172,7 +188,8 @@ impl ClientConfig {
             parse_server_key("server", key)?;
         }
         if let Some(address) = server_address {
-            parse_server_address("server_address", address)?;
+            let address = parse_numeric_address("server_address", address)?;
+            require_dial_destination("server_address", address)?;
         }
         Ok(())
     }
@@ -212,17 +229,36 @@ impl ClientConfig {
 
         let listen_text: &str = listen_raw.as_deref().unwrap_or("127.0.0.1:2222");
         let listen = parse_socket_addr("listen", listen_text)?;
-        require_loopback("listen", listen)?;
+        // The defaults of a file; a bad address is reported after the listen rule.
+        ClientConfig::from_parts(ClientParts {
+            server_key: *key.as_bytes(),
+            listen,
+            server_address: server_address_raw
+                .map(|value| parse_numeric_address("server_address", &value))
+                .transpose(),
+            key_file: Some(key_raw.unwrap_or_else(|| PathBuf::from(DEFAULT_KEY_FILE))),
+            fallback,
+            address_key_file: file.address_key_file.map(PathBuf::from),
+            network: file.network,
+        })
+    }
 
-        let server_address = server_address_raw
-            .map(|value| parse_server_address("server_address", &value))
-            .transpose()?;
+    /// The one typed constructor: the file loader and the SDK builder both
+    /// end here, so every rule on typed values lives once.
+    pub(crate) fn from_parts(parts: ClientParts) -> Result<ClientConfig, ConfigError> {
+        require_loopback("listen", parts.listen)?;
 
-        let key_file = key_raw.unwrap_or_else(|| PathBuf::from(DEFAULT_KEY_FILE));
-        require_nonempty_path("key_file", &key_file)?;
+        let server_address = parts.server_address?;
+        if let Some(address) = server_address {
+            require_dial_destination("server_address", address)?;
+        }
 
-        let network = super::network::parse(file.network)?;
-        let address_key_file = file.address_key_file.map(PathBuf::from);
+        if let Some(path) = &parts.key_file {
+            require_nonempty_path("key_file", path)?;
+        }
+
+        let network = super::network::parse(parts.network)?;
+        let address_key_file = parts.address_key_file;
         if let Some(path) = &address_key_file {
             require_nonempty_path("address_key_file", path)?;
             // Records are resolved only by the composed startup.
@@ -235,11 +271,11 @@ impl ClientConfig {
         }
 
         Ok(ClientConfig {
-            server_key: *key.as_bytes(),
-            listen,
+            server_key: parts.server_key,
+            listen: parts.listen,
             server_address,
-            key_file,
-            fallback,
+            key_file: parts.key_file,
+            fallback: parts.fallback,
             address_key_file,
             network,
         })

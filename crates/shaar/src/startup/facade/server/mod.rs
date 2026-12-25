@@ -8,7 +8,7 @@ pub(in crate::startup) mod flex;
 mod lane;
 mod peer;
 
-pub use builder::ServerBuilder;
+pub use builder::{Handler, ServerBuilder};
 pub use peer::{HARD_PEER_LIMIT, MAX_PEERS, Peer, PeerError, PeerTarget};
 
 use std::future::Future;
@@ -32,7 +32,7 @@ use crate::network::observe::{self, LogSink, SinkContext, SinkHandle};
 use crate::network::ports::mapping::RouterMapping;
 use crate::network::{
     Accepted, Allowlist, ControlContext, ControlSlots, Endpoint, ForwardError, Limits,
-    NetworkError, RefusalLines, RotationAnswers, ServeReport, ServiceStream, spawn_control,
+    NetworkError, RefusalLines, RotationAnswers, ServeReport, spawn_control,
 };
 use crate::path::PathKind;
 use crate::startup::resources::SharedResources;
@@ -46,35 +46,6 @@ use std::num::NonZeroU32;
 
 /// Most sessions a Server serves at once (the same bound as the binary).
 const MAX_SESSIONS: usize = 32;
-
-/// Application code that serves the streams of admitted clients.
-///
-/// Implemented for every `Fn(PeerKey, ServiceStream) -> impl Future<Output = ()>`.
-/// A handler runs once per stream, at most 16 per client session at a time,
-/// and sees only clients that passed the allowlist. A panic ends that stream
-/// only. The `ServiceStream` is reset when dropped without `shutdown`.
-pub trait Handler: Send + Sync + 'static {
-    /// Serves one stream of `peer`.
-    fn handle(
-        &self,
-        peer: PeerKey,
-        stream: ServiceStream,
-    ) -> Pin<Box<dyn Future<Output = ()> + Send>>;
-}
-
-impl<F, Fut> Handler for F
-where
-    F: Fn(PeerKey, ServiceStream) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = ()> + Send + 'static,
-{
-    fn handle(
-        &self,
-        peer: PeerKey,
-        stream: ServiceStream,
-    ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
-        Box::pin(self(peer, stream))
-    }
-}
 
 /// A configured Server. Nothing runs until [`Server::run`] or [`Server::start`].
 #[derive(Debug)]
@@ -109,14 +80,6 @@ impl Server {
     #[cfg(test)]
     pub(crate) fn has_stream_budget(&self) -> bool {
         self.budget.is_some()
-    }
-
-    /// Replaces the service, for example to serve a configuration file's Server with a handler.
-    /// A fixed-target replacement is validated with the configuration's rules (`target`, loopback,
-    /// non-zero port) when the Server starts; an invalid target fails that start or run.
-    pub fn with_service(mut self, service: Service) -> Self {
-        self.service = service;
-        self
     }
 
     /// Sets or replaces the synchronous per-instance [`LogSink`] for this configured

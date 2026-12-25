@@ -2,24 +2,57 @@
 //! [`ServerBuilder::build`] with the same rules as a configuration file, and
 //! the configuration-file entry points load one the same way.
 
+use std::future::Future;
 use std::net::SocketAddr;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+use super::Server;
 use super::flex::rotation::desk::{RotationConfirm, RotationSettings};
-use super::{Handler, Server};
-use crate::config::{Fallback, PublishAddress, ServerConfig, ServerOverrides, load_server};
+use crate::config::{
+    Fallback, PublishAddress, ServerConfig, ServerOverrides, ServerParts, load_server,
+};
 use crate::identity::{AddressKey, Identity};
 use crate::network::observe::{LogSink, SinkHandle};
 use crate::network::ports::mapping::RouterMapping;
-use crate::network::{FALLBACK_PLACES, RotationOffer, RotationPhase};
+use crate::network::{FALLBACK_PLACES, RotationOffer, RotationPhase, ServiceStream};
 use crate::startup::facade::{
-    AllowList, Network, PeerKey, ProgramBudget, ProgramTotals, SdkError, Service, Text,
-    attach_builder_budget, attach_config_budget,
+    AllowList, Network, PeerKey, ProgramBudget, ProgramTotals, SdkError, Service,
+    attach_builder_budget, attach_config_budget, network_file,
 };
 use crate::startup::role::server::dispatch::AdmissionGate;
+
+/// Application code that serves the streams of admitted clients.
+///
+/// Implemented for every `Fn(PeerKey, ServiceStream) -> impl Future<Output = ()>`.
+/// A handler runs once per stream, at most 16 per client session at a time,
+/// and sees only clients that passed the allowlist. A panic ends that stream
+/// only. The `ServiceStream` is reset when dropped without `shutdown`.
+pub trait Handler: Send + Sync + 'static {
+    /// Serves one stream of `peer`.
+    fn handle(
+        &self,
+        peer: PeerKey,
+        stream: ServiceStream,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send>>;
+}
+
+impl<F, Fut> Handler for F
+where
+    F: Fn(PeerKey, ServiceStream) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    fn handle(
+        &self,
+        peer: PeerKey,
+        stream: ServiceStream,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        Box::pin(self(peer, stream))
+    }
+}
 
 /// Collects the settings of a [`Server`]; every value is validated by
 /// [`ServerBuilder::build`] with the same rules as a configuration file.
@@ -294,49 +327,33 @@ impl ServerBuilder {
             .service
             .ok_or(SdkError::Setup("a Server needs forward_to or handler"))?;
         self.rotation.validate()?;
-        let mut text = Text::new();
-        // A handler needs no TCP target; the placeholder satisfies the schema and is never dialed.
-        let target = match &service {
-            Service::Target(target) => *target,
-            Service::Handler(_) => SocketAddr::from(([127, 0, 0, 1], 1)),
-        };
-        text.value("target", &target.to_string())?;
-        if let Some(bind) = self.bind {
-            text.value("bind", &bind.to_string())?;
-        }
-        text.value(
-            "fallback",
-            match self.fallback {
-                Fallback::Standby => "standby",
-                Fallback::Signal => "signal",
-            },
-        )?;
-        let encrypted_in_memory = self.publish_address == PublishAddress::Encrypted
-            && self.address_key.is_some()
-            && self.address_key_file.is_none();
-        text.value(
-            "publish_address",
-            match self.publish_address {
-                PublishAddress::Off => "off",
-                PublishAddress::Plain => "plain",
-                // An in-memory key validates as `plain` (identical rule set) and is
-                // marked encrypted afterwards, so no key file path is invented.
-                PublishAddress::Encrypted if encrypted_in_memory => "plain",
-                PublishAddress::Encrypted => "encrypted",
-            },
-        )?;
-        if let Some(path) = &self.address_key_file {
-            text.path("address_key_file", path)?;
-        }
         if self.router_mapping != RouterMapping::Off && self.network == Network::Direct {
             return Err(SdkError::Setup("router_mapping needs a network"));
         }
-        text.network(&self.network)?;
-        let mut config = ServerConfig::from_text(text.finish(), &ServerOverrides::default())
-            .map_err(SdkError::Config)?;
-        if encrypted_in_memory {
-            config.set_in_memory_address_publish();
-        }
+        let target = match &service {
+            Service::Target(target) => Some(*target),
+            Service::Handler(_) => None,
+        };
+        let totals = self.totals;
+        let config = ServerConfig::from_parts(ServerParts {
+            fallback: self.fallback,
+            publish_address: self.publish_address,
+            address_key_file: self.address_key_file,
+            memory_address_key: self.address_key.is_some(),
+            target: Ok(target),
+            bind: Ok(self.bind),
+            // The identity and the allowlist are held in memory.
+            key_file: None,
+            allowlist_path: None,
+            network: network_file(&self.network),
+            program_streams: Ok(totals.and_then(|totals| totals.streams)),
+            program_threads: Ok(totals.and_then(|totals| totals.threads)),
+            // A zero weight is refused by the budget attachment below.
+            weight: Ok(self.explicit_weight),
+            soft_streams: Ok(self.slow.map(|(soft, _)| soft)),
+            slow_bytes_per_second: Ok(self.slow.map(|(_, rate)| rate)),
+        })
+        .map_err(SdkError::Config)?;
         // One transactional attach: all fallible validation (fields, thread
         // conversion, runtime total, seal and weight compatibility, zero
         // weight, slowdown account) is read-only, then the totals and the
@@ -376,6 +393,19 @@ impl Server {
     /// Starts collecting settings for a Server with this identity.
     pub fn builder(identity: Identity) -> ServerBuilder {
         ServerBuilder::new(identity)
+    }
+
+    /// Replaces the service, for example to serve a configuration file's Server with a handler.
+    /// A fixed-target replacement is validated with the configuration's rules (`target`, loopback,
+    /// non-zero port) when the Server starts; an invalid target fails that start or run.
+    /// [`Server::config`] reports the replacement target, or none for a handler or an invalid one.
+    pub fn with_service(mut self, service: Service) -> Self {
+        self.config.replace_target(match &service {
+            Service::Target(target) => Some(*target),
+            Service::Handler(_) => None,
+        });
+        self.service = service;
+        self
     }
 
     /// Loads a Server from a configuration file: the identity from `key_file`,

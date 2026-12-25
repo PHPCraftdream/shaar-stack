@@ -19,6 +19,7 @@ mod network;
 mod raw;
 mod server;
 
+pub(crate) use client::ClientParts;
 pub use client::{ClientConfig, ClientEndpointOverrides, ClientOverrides};
 pub use error::{ConfigError, LoadKind, ValidationKind};
 pub use load::{
@@ -30,9 +31,11 @@ pub use network::{
     NetworkSettings, RelayPeerId, RelayPeerIdError, SignalingNetwork, YggNetwork,
 };
 pub(crate) use network::{BootstrapHost, BootstrapStartNote};
+pub(crate) use network::{MainlineFile, NetworkFile, SignalingFile, YggFile};
 pub(crate) use raw::address_scope;
 pub use raw::{Fallback, PublishAddress};
 pub(crate) use server::DEFAULT_KEY_FILE;
+pub(crate) use server::ServerParts;
 pub use server::{ServerConfig, ServerEndpointOverrides, ServerOverrides};
 
 /// Hard upper bound on configuration file size in bytes (1 MiB).

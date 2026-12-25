@@ -1,25 +1,28 @@
 //! Server configuration schema, merge, and validation.
 
-use std::fmt;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
-use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 
 use super::error::{ConfigError, ValidationKind};
-use super::network::NetworkSettings;
+use super::network::{NetworkFile, NetworkSettings};
 use super::raw::{
-    Fallback, PublishAddress, RawInteger, classify_integer_string, classify_integer_text, merge,
-    parse_count, parse_fallback, parse_publish_address, parse_socket_addr, require_loopback,
-    require_nonempty_path,
+    Fallback, PublishAddress, RawInteger, merge, parse_count, parse_fallback,
+    parse_publish_address, parse_socket_addr, require_loopback, require_nonempty_path,
 };
+
+mod scan;
+
+use scan::{RawRate, parse_rate, scan_raw_integers};
 
 /// Default key file path used when the schema field is absent.
 pub const DEFAULT_KEY_FILE: &str = "shaar.key";
 /// Default allowlist path used when the schema field is absent.
 pub const DEFAULT_ALLOWLIST_PATH: &str = "allowed.txt";
+/// What [`ServerConfig::target`] reports for a Server without a forward target.
+const NO_TARGET: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -63,24 +66,6 @@ pub(crate) struct ServerFile {
     slow_bytes_per_second: RawRate,
 }
 
-/// A raw scalar for `slow_bytes_per_second`, reduced to a classification
-/// against the full positive `u64` range without retaining the input.
-/// It mirrors [`RawInteger`] but accepts every nonzero value up to
-/// `u64::MAX`; rejected input never surfaces through `Display` or `Debug`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-enum RawRate {
-    /// The field was not present in the document.
-    #[default]
-    Missing,
-    /// A recognized nonzero integer in `1..=u64::MAX`.
-    Valid(u64),
-    /// Present but not an integer scalar (wrong shape, boolean, null,
-    /// quoted text, or in-range numeric text); no input text is retained.
-    InvalidInteger,
-    /// Zero, negative, or provably above `u64::MAX`.
-    OutOfRange,
-}
-
 /// Explicit server CLI overrides; supplied values win over file values
 /// and defaults, and are merged before semantic validation.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -102,13 +87,37 @@ pub struct ServerEndpointOverrides {
     pub bind: Option<String>,
 }
 
+/// Typed, not yet validated values of one Server configuration. A conversion
+/// that failed travels as `Err` and is reported in the order of the fields.
+pub(crate) struct ServerParts {
+    pub fallback: Fallback,
+    pub publish_address: PublishAddress,
+    pub address_key_file: Option<PathBuf>,
+    /// The address key is held in memory, so no key file is needed.
+    pub memory_address_key: bool,
+    /// `Ok(None)`: streams go to an application handler.
+    pub target: Result<Option<SocketAddr>, ConfigError>,
+    /// An explicitly given bind address.
+    pub bind: Result<Option<SocketAddr>, ConfigError>,
+    /// `None`: the identity is held in memory.
+    pub key_file: Option<PathBuf>,
+    /// `None`: the allowlist is held in memory.
+    pub allowlist_path: Option<PathBuf>,
+    pub network: Option<NetworkFile>,
+    pub program_streams: Result<Option<NonZeroU32>, ConfigError>,
+    pub program_threads: Result<Option<NonZeroU32>, ConfigError>,
+    pub weight: Result<Option<NonZeroU32>, ConfigError>,
+    pub soft_streams: Result<Option<NonZeroU32>, ConfigError>,
+    pub slow_bytes_per_second: Result<Option<NonZeroU64>, ConfigError>,
+}
+
 /// Validated server startup configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerConfig {
-    target: SocketAddr,
+    target: Option<SocketAddr>,
     bind: SocketAddr,
-    key_file: PathBuf,
-    allowlist_path: PathBuf,
+    key_file: Option<PathBuf>,
+    allowlist_path: Option<PathBuf>,
     fallback: Fallback,
     publish_address: PublishAddress,
     address_key_file: Option<PathBuf>,
@@ -118,343 +127,6 @@ pub struct ServerConfig {
     weight: Option<NonZeroU32>,
     soft_streams: Option<NonZeroU32>,
     slow_bytes_per_second: Option<NonZeroU64>,
-}
-
-/// The raw integer fields whose classifications the pre-scan
-/// re-derives from the original event stream.
-#[derive(Debug, Clone, Copy)]
-struct RawIntegerScan {
-    program_streams: RawInteger,
-    program_threads: RawInteger,
-    weight: RawInteger,
-    soft_streams: RawInteger,
-    slow_bytes_per_second: RawRate,
-}
-
-/// Which scan target a top-level key names, if any.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ScanField {
-    ProgramStreams,
-    ProgramThreads,
-    Weight,
-    SoftStreams,
-    SlowBytesPerSecond,
-}
-
-/// Pre-scan the original event stream to classify the raw integer
-/// fields before regular deserialization results are used.
-///
-/// `RawInteger`'s deserialization conservatively rejects every string,
-/// and the pinned ktav routes typed integer visitors only for values
-/// within `i64`, so deserialization alone cannot classify larger
-/// unquoted integer tokens. The scanner walks the public `ktav::thin`
-/// event stream, which emits `ParseEvent::Integer` for unquoted integer
-/// tokens at any magnitude and `ParseEvent::Str` for both quoted text
-/// and bare decimal tokens beyond `i64` — the text-only event cannot
-/// distinguish those two spellings. Integer tokens classify through
-/// [`classify_integer_text`]; string events classify through
-/// [`classify_integer_string`], whose heuristic accepts that a forced
-/// string spelling a huge or negative number reports `OutOfRange`
-/// rather than `InvalidInteger`. `slow_bytes_per_second` is the sole
-/// exception: it classifies against the full positive `u64` range via
-/// [`classify_rate_text`] and [`classify_rate_string`] instead of the
-/// `u32`-bounded helpers. Only the top-level raw integer fields
-/// are classified; everything else is walked without retaining or
-/// formatting any text.
-fn scan_raw_integers(text: &str) -> Result<RawIntegerScan, ConfigError> {
-    use ktav::thin::{ParseEvent, parse_events};
-
-    let mut scan = RawIntegerScan {
-        program_streams: RawInteger::Missing,
-        program_threads: RawInteger::Missing,
-        weight: RawInteger::Missing,
-        soft_streams: RawInteger::Missing,
-        slow_bytes_per_second: RawRate::Missing,
-    };
-    // Current compound nesting depth; the implicit document root
-    // object makes top-level keys live at depth one.
-    let mut depth: usize = 0;
-    // The top-level key awaiting its value, if it names a scan target.
-    let mut pending: Option<ScanField> = None;
-
-    parse_events(text, |event| match event {
-        ParseEvent::Key(key) if depth == 1 => {
-            pending = match key {
-                "program_streams" => Some(ScanField::ProgramStreams),
-                "program_threads" => Some(ScanField::ProgramThreads),
-                "weight" => Some(ScanField::Weight),
-                "soft_streams" => Some(ScanField::SoftStreams),
-                "slow_bytes_per_second" => Some(ScanField::SlowBytesPerSecond),
-                _ => None,
-            };
-        }
-        ParseEvent::Integer(token) => {
-            if depth == 1
-                && let Some(field) = pending.take()
-            {
-                if field == ScanField::SlowBytesPerSecond {
-                    scan.slow_bytes_per_second = classify_rate_text(token);
-                } else {
-                    assign(&mut scan, field, classify_integer_text(token));
-                }
-            }
-        }
-        ParseEvent::Float(_) | ParseEvent::Bool(_) | ParseEvent::Null => {
-            if depth == 1
-                && let Some(field) = pending.take()
-            {
-                if field == ScanField::SlowBytesPerSecond {
-                    scan.slow_bytes_per_second = RawRate::InvalidInteger;
-                } else {
-                    assign(&mut scan, field, RawInteger::InvalidInteger);
-                }
-            }
-        }
-        ParseEvent::Str(text) => {
-            if depth == 1
-                && let Some(field) = pending.take()
-            {
-                // `Str` covers quoted text, `::`-forced strings, and
-                // bare decimal tokens beyond `i64`; the heuristic
-                // classifier separates provably out-of-range numeric
-                // magnitudes from wrong shapes without retaining text.
-                if field == ScanField::SlowBytesPerSecond {
-                    scan.slow_bytes_per_second = classify_rate_string(text);
-                } else {
-                    assign(&mut scan, field, classify_integer_string(text));
-                }
-            }
-        }
-        ParseEvent::BeginObject | ParseEvent::BeginArray => {
-            if depth == 1
-                && let Some(field) = pending.take()
-            {
-                if field == ScanField::SlowBytesPerSecond {
-                    scan.slow_bytes_per_second = RawRate::InvalidInteger;
-                } else {
-                    assign(&mut scan, field, RawInteger::InvalidInteger);
-                }
-            }
-            depth += 1;
-        }
-        ParseEvent::EndObject | ParseEvent::EndArray => {
-            depth = depth.saturating_sub(1);
-        }
-        // `ParseEvent` is `#[non_exhaustive]`: consume any future unknown
-        // event without guessing compound nesting. If a top-level pending
-        // target still awaits its value, treat it as an invalid integer;
-        // otherwise walk on without action.
-        _ => {
-            if depth == 1
-                && let Some(field) = pending.take()
-            {
-                if field == ScanField::SlowBytesPerSecond {
-                    scan.slow_bytes_per_second = RawRate::InvalidInteger;
-                } else {
-                    assign(&mut scan, field, RawInteger::InvalidInteger);
-                }
-            }
-        }
-    })
-    .map_err(|e| ConfigError::from_ktav(&e))?;
-    Ok(scan)
-}
-
-/// Store a finished classification for one scan target. The rate field
-/// is classified separately against the positive `u64` range, so this
-/// helper never receives [`ScanField::SlowBytesPerSecond`]; the arm
-/// stays for exhaustiveness and is statically unreachable.
-fn assign(scan: &mut RawIntegerScan, field: ScanField, value: RawInteger) {
-    match field {
-        ScanField::ProgramStreams => scan.program_streams = value,
-        ScanField::ProgramThreads => scan.program_threads = value,
-        ScanField::Weight => scan.weight = value,
-        ScanField::SoftStreams => scan.soft_streams = value,
-        ScanField::SlowBytesPerSecond => {
-            unreachable!("the rate field is classified via classify_rate_*")
-        }
-    }
-}
-
-/// Classify an unquoted integer token's canonical base-10 decimal text
-/// against the full positive `u64` range; only `slow_bytes_per_second`
-/// uses this path. Zero, negative, and magnitudes that overflow `u128`
-/// are out of range; more than 39 digits cannot fit any bounded integer
-/// and are out of range without parsing; no input text is retained.
-fn classify_rate_text(text: &str) -> RawRate {
-    if text.starts_with('-') {
-        return RawRate::OutOfRange;
-    }
-    if text.len() > 39 {
-        return RawRate::OutOfRange;
-    }
-    match text.parse::<u128>() {
-        Ok(0) => RawRate::OutOfRange,
-        Ok(m) if m <= u128::from(u64::MAX) => RawRate::Valid(m as u64),
-        // Canonical decimal text cannot fail except on overflow.
-        _ => RawRate::OutOfRange,
-    }
-}
-
-/// Classify a string value's text for `slow_bytes_per_second` with the
-/// same heuristic as `classify_integer_string`, but bounded by the
-/// positive `u64` range: numeric text whose magnitude provably escapes
-/// that range is out of range, canonical positive decimal text beyond
-/// `i64::MAX` (the bare-integer-token spelling) is valid, while numeric
-/// text within `i64` stays a wrong shape. No input text is retained.
-fn classify_rate_string(text: &str) -> RawRate {
-    let digits = match text.strip_prefix('-') {
-        Some(rest) => {
-            if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
-                return RawRate::InvalidInteger;
-            }
-            return RawRate::OutOfRange;
-        }
-        None => text,
-    };
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return RawRate::InvalidInteger;
-    }
-    let digits = digits.trim_start_matches('0');
-    // ktav::thin emits `Str` both for quoted/forced strings and for bare
-    // decimal tokens beyond `i64`, and the event API cannot distinguish
-    // those spellings, so canonical positive decimal text beyond
-    // `i64::MAX` is accepted as valid; values representable within `i64`
-    // stay a wrong shape because their `Str` spelling must be a
-    // quoted/forced string, not an integer scalar.
-    // Above `u64::MAX` (any more than 20 digits, or 20 digits beyond
-    // the bound) cannot be valid.
-    if digits.len() > 20 || (digits.len() == 20 && digits > "18446744073709551615") {
-        RawRate::OutOfRange
-    } else if digits.len() > 19 || digits > "9223372036854775807" {
-        // Canonical decimal text within `u64::MAX` cannot fail to parse.
-        RawRate::Valid(digits.parse::<u64>().expect("validated u64 digits"))
-    } else {
-        RawRate::InvalidInteger
-    }
-}
-
-/// Classify an exact integer value against the positive `u64` range.
-fn classify_rate(value: i128) -> RawRate {
-    if value > 0 && value <= i128::from(u64::MAX) {
-        RawRate::Valid(value as u64)
-    } else {
-        RawRate::OutOfRange
-    }
-}
-
-impl<'de> Deserialize<'de> for RawRate {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct RawRateVisitor;
-
-        impl<'de> Visitor<'de> for RawRateVisitor {
-            type Value = RawRate;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a positive integer")
-            }
-
-            fn visit_str<E>(self, _text: &str) -> Result<Self::Value, E>
-            where
-                E: serde::de::Error,
-            {
-                // Deserialization alone conservatively rejects every
-                // string as a wrong shape; the pre-scan re-classifies
-                // unquoted tokens before `parse_rate`.
-                Ok(RawRate::InvalidInteger)
-            }
-
-            fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E>
-            where
-                E: serde::de::Error,
-            {
-                Ok(classify_rate(i128::from(value)))
-            }
-
-            fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E>
-            where
-                E: serde::de::Error,
-            {
-                Ok(classify_rate(i128::from(value)))
-            }
-
-            fn visit_i128<E>(self, value: i128) -> Result<Self::Value, E>
-            where
-                E: serde::de::Error,
-            {
-                Ok(classify_rate(value))
-            }
-
-            fn visit_u128<E>(self, value: u128) -> Result<Self::Value, E>
-            where
-                E: serde::de::Error,
-            {
-                if value != 0 && value <= u64::MAX as u128 {
-                    Ok(RawRate::Valid(value as u64))
-                } else {
-                    Ok(RawRate::OutOfRange)
-                }
-            }
-
-            fn visit_f64<E>(self, _value: f64) -> Result<Self::Value, E>
-            where
-                E: serde::de::Error,
-            {
-                Ok(RawRate::InvalidInteger)
-            }
-
-            fn visit_bool<E>(self, _value: bool) -> Result<Self::Value, E>
-            where
-                E: serde::de::Error,
-            {
-                Ok(RawRate::InvalidInteger)
-            }
-
-            fn visit_unit<E>(self) -> Result<Self::Value, E>
-            where
-                E: serde::de::Error,
-            {
-                Ok(RawRate::InvalidInteger)
-            }
-
-            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
-            where
-                A: SeqAccess<'de>,
-            {
-                // Consume every element without retaining or formatting it.
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
-                Ok(RawRate::InvalidInteger)
-            }
-
-            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
-            where
-                A: MapAccess<'de>,
-            {
-                // Consume every entry without retaining or formatting it.
-                while map.next_key::<IgnoredAny>()?.is_some() {
-                    map.next_value::<IgnoredAny>()?;
-                }
-                Ok(RawRate::InvalidInteger)
-            }
-        }
-
-        deserializer.deserialize_any(RawRateVisitor)
-    }
-}
-
-/// Validate the classified byte-rate field; a missing field stays
-/// missing, which preserves the paired-field semantics. A present
-/// `null` or unit value is wrong-shaped, not missing.
-fn parse_rate(field: &'static str, raw: RawRate) -> Result<Option<NonZeroU64>, ConfigError> {
-    match raw {
-        RawRate::Missing => Ok(None),
-        RawRate::Valid(value) => Ok(Some(NonZeroU64::new(value).expect("Valid is nonzero"))),
-        RawRate::InvalidInteger => Err(ConfigError::validation(
-            field,
-            ValidationKind::InvalidInteger,
-        )),
-        RawRate::OutOfRange => Err(ConfigError::validation(field, ValidationKind::OutOfRange)),
-    }
 }
 
 /// Validates a parsed target address with the one shared rule set (loopback
@@ -471,8 +143,15 @@ fn validate_target(target: SocketAddr) -> Result<SocketAddr, ConfigError> {
 }
 
 impl ServerConfig {
-    /// Loopback address the forwarded traffic is directed at.
+    /// Loopback address the forwarded traffic is directed at. A Server with a
+    /// handler has none and reports the unspecified `0.0.0.0:0`; see
+    /// [`ServerConfig::forward_target`].
     pub fn target(&self) -> SocketAddr {
+        self.target.unwrap_or(NO_TARGET)
+    }
+
+    /// The fixed forward target; `None` when streams go to a handler.
+    pub fn forward_target(&self) -> Option<SocketAddr> {
         self.target
     }
 
@@ -481,14 +160,26 @@ impl ServerConfig {
         self.bind
     }
 
-    /// Identity key file path (borrowed view).
+    /// Identity key file path; empty when the identity is held in memory (a
+    /// built Server); see [`ServerConfig::identity_key_file`].
     pub fn key_file(&self) -> &Path {
-        &self.key_file
+        self.identity_key_file().unwrap_or_else(|| Path::new(""))
     }
 
-    /// Allowlist file path (borrowed view).
+    /// The file the identity is loaded from, when there is one.
+    pub fn identity_key_file(&self) -> Option<&Path> {
+        self.key_file.as_deref()
+    }
+
+    /// Allowlist file path; empty when the list is held in memory (a built
+    /// Server); see [`ServerConfig::allowlist_file`].
     pub fn allowlist_path(&self) -> &Path {
-        &self.allowlist_path
+        self.allowlist_file().unwrap_or_else(|| Path::new(""))
+    }
+
+    /// The file the allowlist is read from, when there is one.
+    pub fn allowlist_file(&self) -> Option<&Path> {
+        self.allowlist_path.as_deref()
     }
 
     /// Fallback transport selection.
@@ -550,8 +241,21 @@ impl ServerConfig {
     /// validation. Crate-private: only the facade's service replacement
     /// calls it, before any networking starts.
     pub(crate) fn set_target(&mut self, target: SocketAddr) -> Result<(), ConfigError> {
-        self.target = validate_target(target)?;
+        // A configuration without a target that is asked to serve none.
+        if target == NO_TARGET && self.target.is_none() {
+            return Err(ConfigError::validation(
+                "target",
+                ValidationKind::MissingRequired,
+            ));
+        }
+        self.target = Some(validate_target(target)?);
         Ok(())
+    }
+
+    /// Records a service replacement: the new target if it is valid, none for
+    /// a handler. The start still validates the replacement itself.
+    pub(crate) fn replace_target(&mut self, target: Option<SocketAddr>) {
+        self.target = target.and_then(|target| validate_target(target).ok());
     }
 
     /// Swaps in network settings derived from the validated ones (resolved
@@ -560,13 +264,9 @@ impl ServerConfig {
         self.network = Some(network);
     }
 
-    /// Marks `publish_address: encrypted` as served by an in-memory key instead
-    /// of a file; the config keeps `address_key_file: None`, so no filesystem
-    /// path is invented. Crate-private: only the facade builder calls it, on a
-    /// config that validated as `plain` with no address key file (identical
-    /// validation state) while holding the key.
+    /// Test seam: an encrypted configuration that carries no key source.
+    #[cfg(test)]
     pub(crate) fn set_in_memory_address_publish(&mut self) {
-        debug_assert!(self.address_key_file.is_none());
         self.publish_address = PublishAddress::Encrypted;
     }
 
@@ -602,7 +302,6 @@ impl ServerConfig {
         file.weight = scan.weight;
         file.soft_streams = scan.soft_streams;
         file.slow_bytes_per_second = scan.slow_bytes_per_second;
-        let composed = file.network.is_some();
         let target_raw = merge(file.target, over.target.clone());
         let bind_raw = merge(file.bind, endpoint_overrides.bind.clone());
         let key_raw = merge(file.key_file.map(PathBuf::from), over.key_file.clone());
@@ -612,18 +311,51 @@ impl ServerConfig {
         );
         let fallback = parse_fallback(file.fallback.as_deref(), over.fallback)?;
         let publish_address = parse_publish_address(file.publish_address.as_deref())?;
-        let address_key_file = file.address_key_file.map(PathBuf::from);
+        // The defaults of a file; conversion errors are deferred to the
+        // constructor, which keeps the order of the reported errors.
+        ServerConfig::from_parts(ServerParts {
+            fallback,
+            publish_address,
+            address_key_file: file.address_key_file.map(PathBuf::from),
+            memory_address_key: false,
+            target: target_raw
+                .ok_or_else(|| ConfigError::validation("target", ValidationKind::MissingRequired))
+                .and_then(|text| parse_socket_addr("target", &text))
+                .map(Some),
+            bind: bind_raw
+                .map(|text| parse_socket_addr("bind", &text))
+                .transpose(),
+            key_file: Some(key_raw.unwrap_or_else(|| PathBuf::from(DEFAULT_KEY_FILE))),
+            allowlist_path: Some(
+                allow_raw.unwrap_or_else(|| PathBuf::from(DEFAULT_ALLOWLIST_PATH)),
+            ),
+            network: file.network,
+            program_streams: parse_count("program_streams", file.program_streams),
+            program_threads: parse_count("program_threads", file.program_threads),
+            weight: parse_count("weight", file.weight),
+            soft_streams: parse_count("soft_streams", file.soft_streams),
+            // The paced rate accepts the full positive `u64` range; the
+            // gate contract stores it directly as `NonZeroU64`.
+            slow_bytes_per_second: parse_rate("slow_bytes_per_second", file.slow_bytes_per_second),
+        })
+    }
+
+    /// The one typed constructor: the file loader and the SDK builder both
+    /// end here, so every rule on typed values lives once.
+    pub(crate) fn from_parts(parts: ServerParts) -> Result<ServerConfig, ConfigError> {
+        let publish_address = parts.publish_address;
+        let address_key_file = parts.address_key_file;
         if let Some(path) = &address_key_file {
             require_nonempty_path("address_key_file", path)?;
         }
         match (publish_address, &address_key_file) {
-            (PublishAddress::Encrypted, None) => {
+            (PublishAddress::Encrypted, None) if !parts.memory_address_key => {
                 return Err(ConfigError::validation(
                     "address_key_file",
                     ValidationKind::MissingRequired,
                 ));
             }
-            (PublishAddress::Encrypted, Some(_)) | (_, None) => {}
+            (PublishAddress::Encrypted, _) | (_, None) => {}
             (_, Some(_)) => {
                 return Err(ConfigError::validation(
                     "address_key_file",
@@ -632,35 +364,33 @@ impl ServerConfig {
             }
         }
 
-        let target_text = target_raw
-            .ok_or_else(|| ConfigError::validation("target", ValidationKind::MissingRequired))?;
-        let target = validate_target(parse_socket_addr("target", &target_text)?)?;
+        let target = parts.target?.map(validate_target).transpose()?;
 
-        let bind_text = bind_raw.as_deref().unwrap_or("0.0.0.0:0");
-        let bind = parse_socket_addr("bind", bind_text)?;
+        let bind = parts.bind?;
         // The composed startup binds its own native sockets (IPv4 wildcard
         // plus optional IPv6); an explicit `bind` there would be ignored.
-        if composed && bind_raw.is_some() {
+        if parts.network.is_some() && bind.is_some() {
             return Err(ConfigError::validation(
                 "bind",
                 ValidationKind::NotApplicable,
             ));
         }
+        let bind =
+            bind.unwrap_or_else(|| SocketAddr::from(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)));
 
-        let key_file = key_raw.unwrap_or_else(|| PathBuf::from(DEFAULT_KEY_FILE));
-        require_nonempty_path("key_file", &key_file)?;
-        let allowlist_path = allow_raw.unwrap_or_else(|| PathBuf::from(DEFAULT_ALLOWLIST_PATH));
-        require_nonempty_path("allowlist_path", &allowlist_path)?;
+        if let Some(path) = &parts.key_file {
+            require_nonempty_path("key_file", path)?;
+        }
+        if let Some(path) = &parts.allowlist_path {
+            require_nonempty_path("allowlist_path", path)?;
+        }
 
-        let network = super::network::parse(file.network)?;
-        let program_streams = parse_count("program_streams", file.program_streams)?;
-        let program_threads = parse_count("program_threads", file.program_threads)?;
-        let weight = parse_count("weight", file.weight)?;
-        let soft_streams = parse_count("soft_streams", file.soft_streams)?;
-        // The paced rate accepts the full positive `u64` range; the
-        // gate contract stores it directly as `NonZeroU64`.
-        let slow_bytes_per_second =
-            parse_rate("slow_bytes_per_second", file.slow_bytes_per_second)?;
+        let network = super::network::parse(parts.network)?;
+        let program_streams = parts.program_streams?;
+        let program_threads = parts.program_threads?;
+        let weight = parts.weight?;
+        let soft_streams = parts.soft_streams?;
+        let slow_bytes_per_second = parts.slow_bytes_per_second?;
         // The slowdown is a pair: both fields together or neither; a lone
         // field reports the missing partner's field name.
         match (soft_streams, &slow_bytes_per_second) {
@@ -682,9 +412,9 @@ impl ServerConfig {
         Ok(ServerConfig {
             target,
             bind,
-            key_file,
-            allowlist_path,
-            fallback,
+            key_file: parts.key_file,
+            allowlist_path: parts.allowlist_path,
+            fallback: parts.fallback,
             publish_address,
             address_key_file,
             network,

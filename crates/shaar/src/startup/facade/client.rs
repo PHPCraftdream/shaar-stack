@@ -12,10 +12,10 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 
 use super::runtime::{self, Ready, Running};
-use super::{Network, Text};
+use super::{Network, network_file};
 use super::{OpenedStream, StreamPath};
 use super::{PeerKey, SdkError, WorkLane, WorkRole};
-use crate::config::{ClientConfig, ClientOverrides, Fallback, load_client};
+use crate::config::{ClientConfig, ClientOverrides, ClientParts, Fallback, load_client};
 use crate::identity::{AddressKey, Identity};
 use crate::network::observe::{LogSink, SinkContext, SinkHandle};
 use crate::network::{
@@ -126,28 +126,19 @@ impl ClientBuilder {
                 "the direct shape needs the Server's address (server_address); to find the Server by its key, set a network with network(..)",
             ));
         }
-        let mut text = Text::new();
-        text.value("server", &self.server.to_string())?;
-        if let Some(address) = self.server_address {
-            text.value("server_address", &address.to_string())?;
-        }
-        let listen = self
-            .listen
-            .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 0)));
-        text.value("listen", &listen.to_string())?;
-        text.value(
-            "fallback",
-            match self.fallback {
-                Fallback::Standby => "standby",
-                Fallback::Signal => "signal",
-            },
-        )?;
-        if let Some(path) = &self.address_key_file {
-            text.path("address_key_file", path)?;
-        }
-        text.network(&self.network)?;
-        let config = ClientConfig::from_text(text.finish(), &ClientOverrides::default())
-            .map_err(SdkError::Config)?;
+        let config = ClientConfig::from_parts(ClientParts {
+            server_key: *self.server.as_bytes(),
+            listen: self
+                .listen
+                .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 0))),
+            server_address: Ok(self.server_address),
+            // The identity is held in memory.
+            key_file: None,
+            fallback: self.fallback,
+            address_key_file: self.address_key_file,
+            network: network_file(&self.network),
+        })
+        .map_err(SdkError::Config)?;
         Ok(Client {
             config,
             identity: self.identity,

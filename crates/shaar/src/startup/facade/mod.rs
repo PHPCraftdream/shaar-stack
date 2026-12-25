@@ -31,10 +31,9 @@ pub(crate) mod tests;
 
 use std::fmt;
 use std::net::SocketAddr;
-use std::path::Path;
 use std::sync::Arc;
 
-use crate::config::ConfigError;
+use crate::config::{ConfigError, MainlineFile, NetworkFile, SignalingFile, YggFile};
 use crate::identity::{IdentityError, public_network_text};
 use crate::network::{ForwardError, NetworkError, ServiceStream};
 use crate::path::PathKind;
@@ -148,75 +147,51 @@ impl std::fmt::Debug for NetworkSpec {
     }
 }
 
-/// Builds one configuration text; values are written as literal strings.
-pub(super) struct Text(String);
-
-impl Text {
-    pub(super) fn new() -> Self {
-        Self(String::new())
-    }
-
-    /// `key:: value`; a value with a control character cannot be one line.
-    pub(super) fn value(&mut self, key: &str, value: &str) -> Result<(), SdkError> {
-        self.entry(0, key, value)
-    }
-
-    pub(super) fn path(&mut self, key: &str, path: &Path) -> Result<(), SdkError> {
-        let value = path
-            .to_str()
-            .ok_or(SdkError::Setup("a path is not valid UTF-8"))?;
-        self.entry(0, key, value)
-    }
-
-    fn entry(&mut self, depth: usize, key: &str, value: &str) -> Result<(), SdkError> {
-        if value.chars().any(char::is_control) {
-            return Err(SdkError::Setup("a value contains a control character"));
+/// The `network` object of a typed shape, in the raw form of the configuration
+/// schema; it is validated by the rules of a file.
+fn network_file(network: &Network) -> Option<NetworkFile> {
+    match network {
+        Network::Direct => None,
+        // The defaults `init` writes have one source: its template.
+        Network::Public => {
+            #[derive(serde::Deserialize)]
+            struct Template {
+                network: NetworkFile,
+            }
+            let template: Template = ktav::from_str(public_network_text())
+                .expect("the public network template is valid");
+            Some(template.network)
         }
-        self.0.push_str(&"    ".repeat(depth));
-        self.0.push_str(&format!("{key}:: {value}\n"));
-        Ok(())
-    }
-
-    fn list(&mut self, depth: usize, key: &str, items: &[String]) -> Result<(), SdkError> {
-        let pad = "    ".repeat(depth);
-        self.0.push_str(&format!("{pad}{key}: [\n"));
-        for item in items {
-            if item.chars().any(char::is_control) {
-                return Err(SdkError::Setup("a value contains a control character"));
-            }
-            self.0.push_str(&format!("{pad}    :: {item}\n"));
-        }
-        self.0.push_str(&format!("{pad}]\n"));
-        Ok(())
-    }
-
-    pub(super) fn network(&mut self, network: &Network) -> Result<(), SdkError> {
-        match network {
-            Network::Direct => Ok(()),
-            Network::Public => {
-                self.0.push_str(public_network_text());
-                Ok(())
-            }
-            Network::Custom(spec) => {
-                self.0.push_str("network: {\n    mainline: {\n");
-                self.list(2, "bootstrap", &spec.bootstrap)?;
-                self.0.push_str("    }\n    signaling: {\n");
-                self.entry(2, "bind", "0.0.0.0:0")?;
-                if let Some((peer_id, address)) = &spec.relay {
-                    self.entry(2, "relay", peer_id)?;
-                    self.entry(2, "relay_address", &address.to_string())?;
-                }
-                self.0.push_str("    }\n    ygg: {\n");
-                self.list(2, "peers", &spec.ygg_peers)?;
-                self.0.push_str("    }\n}\n");
-                Ok(())
-            }
+        Network::Custom(spec) => {
+            let (relay, relay_address) = match &spec.relay {
+                Some((peer_id, address)) => (Some(value(peer_id)), Some(address.to_string())),
+                None => (None, None),
+            };
+            Some(NetworkFile {
+                mainline: Some(MainlineFile {
+                    bind: None,
+                    bootstrap: Some(spec.bootstrap.iter().map(|item| value(item)).collect()),
+                    pkarr_relays: None,
+                }),
+                bootstrap_dns: None,
+                signaling: Some(SignalingFile {
+                    bind: None,
+                    relay,
+                    relay_address,
+                }),
+                ygg: Some(YggFile {
+                    peers: Some(spec.ygg_peers.iter().map(|item| value(item)).collect()),
+                }),
+            })
         }
     }
+}
 
-    pub(super) fn finish(&self) -> &str {
-        &self.0
-    }
+/// A string as a configuration file holds it: without surrounding blanks.
+/// Control characters stay, for the validation to refuse.
+fn value(text: &str) -> String {
+    text.trim_matches(|c: char| c.is_whitespace() && !c.is_control())
+        .to_owned()
 }
 
 /// Which payload path opened one stream, reported by [`RunningClient::connect_with_path`].

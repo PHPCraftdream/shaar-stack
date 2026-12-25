@@ -91,44 +91,44 @@ const MAX_YGG_PEERS: usize = 4;
 #[serde(deny_unknown_fields)]
 pub(crate) struct NetworkFile {
     #[serde(default)]
-    mainline: Option<MainlineFile>,
+    pub(crate) mainline: Option<MainlineFile>,
     /// How bootstrap host names are resolved; omitted means `auto`.
     #[serde(default)]
-    bootstrap_dns: Option<String>,
+    pub(crate) bootstrap_dns: Option<String>,
     #[serde(default)]
-    signaling: Option<SignalingFile>,
+    pub(crate) signaling: Option<SignalingFile>,
     #[serde(default)]
-    ygg: Option<YggFile>,
+    pub(crate) ygg: Option<YggFile>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct MainlineFile {
     #[serde(default)]
-    bind: Option<String>,
+    pub(crate) bind: Option<String>,
     #[serde(default)]
-    bootstrap: Option<Vec<String>>,
+    pub(crate) bootstrap: Option<Vec<String>>,
     /// Public pkarr relays that the Server mirrors its signed record to (leaf PKARR-2).
     #[serde(default)]
-    pkarr_relays: Option<Vec<String>>,
+    pub(crate) pkarr_relays: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SignalingFile {
     #[serde(default)]
-    bind: Option<String>,
+    pub(crate) bind: Option<String>,
     #[serde(default)]
-    relay: Option<String>,
+    pub(crate) relay: Option<String>,
     #[serde(default)]
-    relay_address: Option<String>,
+    pub(crate) relay_address: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct YggFile {
     #[serde(default)]
-    peers: Option<Vec<String>>,
+    pub(crate) peers: Option<Vec<String>>,
 }
 
 // ---------------------------------------------------------------------------

@@ -9,6 +9,9 @@ use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
+mod parity;
+mod redaction;
+
 use super::direct::WAIT;
 use super::{FixtureDir, identity};
 use crate::config::{ConfigError, Fallback, PublishAddress, ValidationKind};
@@ -71,12 +74,13 @@ fn a_direct_server_takes_a_target_a_bind_and_a_handler_without_a_target() {
         format!("{:?}", Service::Target(target())),
         "Target(127.0.0.1:9000)"
     );
-    // A handler needs no target; the placeholder is never dialed.
+    // A handler has no target.
     let handled = Server::builder(identity(1))
         .handler(|_peer: PeerKey, _stream: crate::network::ServiceStream| async {})
         .build()
         .unwrap();
     assert!(handled.config().network().is_none());
+    assert_eq!(handled.config().forward_target(), None);
 }
 
 #[test]
@@ -175,12 +179,15 @@ fn a_custom_network_is_validated_and_a_relay_needs_a_valid_peer_id() {
     );
     let mut multiline = spec();
     multiline.ygg_peers = vec!["tcp://192.0.2.30:1514\nfallback: x".to_owned()];
-    let error = Server::builder(identity(1))
-        .forward_to(target())
-        .network(Network::Custom(multiline))
-        .build()
-        .unwrap_err();
-    assert!(matches!(error, SdkError::Setup(_)), "{error}");
+    assert_eq!(
+        config_error(
+            Server::builder(identity(1))
+                .forward_to(target())
+                .network(Network::Custom(multiline))
+                .build()
+        ),
+        ("network.ygg.peers", ValidationKind::InvalidUri)
+    );
 }
 
 #[test]
@@ -423,123 +430,6 @@ fn encrypted_publication_without_any_key_stays_the_existing_error() {
         ),
         ("address_key_file", ValidationKind::MissingRequired)
     );
-}
-
-#[test]
-fn builder_debug_output_leaks_no_key_material() {
-    let bytes = [0xA1; 32];
-    let secret = AddressKey::from_bytes(bytes);
-    let text = secret.export_text().unwrap();
-    let hex = bytes
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-    let server = format!(
-        "{:?}",
-        Server::builder(identity(1)).address_key(secret.duplicate())
-    );
-    assert!(!server.contains(&hex), "server debug holds the raw bytes");
-    assert!(
-        !server.contains(text.as_str()),
-        "server debug holds the text"
-    );
-    let client = format!(
-        "{:?}",
-        Client::builder(identity(2), key(1)).address_key(secret.duplicate())
-    );
-    assert!(!client.contains(&hex), "client debug holds the raw bytes");
-    assert!(
-        !client.contains(text.as_str()),
-        "client debug holds the text"
-    );
-    let built_server = Server::builder(identity(1))
-        .forward_to(target())
-        .address_key(secret.duplicate())
-        .build()
-        .unwrap();
-    let rendered = format!("{built_server:?}");
-    assert!(
-        !rendered.contains(&hex),
-        "built server debug holds the bytes"
-    );
-    assert!(
-        !rendered.contains(text.as_str()),
-        "built server debug holds the text"
-    );
-    let built_client = Client::builder(identity(2), key(1))
-        .server_address("198.51.100.8:49152".parse().unwrap())
-        .address_key(secret.duplicate())
-        .build()
-        .unwrap();
-    let rendered = format!("{built_client:?}");
-    assert!(
-        !rendered.contains(&hex),
-        "built client debug holds the bytes"
-    );
-    assert!(
-        !rendered.contains(text.as_str()),
-        "built client debug holds the text"
-    );
-}
-
-#[test]
-fn network_spec_debug_redacts_peer_credentials_but_keeps_counts() {
-    let secret_spec = NetworkSpec {
-        bootstrap: vec!["192.0.2.10:6881".to_owned()],
-        ygg_peers: vec!["tcp://192.0.2.30:1514?password=sentinel-password".to_owned()],
-        relay: Some((
-            "12D3KooWExamplePeerId".to_owned(),
-            "192.0.2.20:4001".parse().unwrap(),
-        )),
-    };
-    let client_builder =
-        Client::builder(identity(2), key(1)).network(Network::Custom(secret_spec.clone()));
-    let server_builder = Server::builder(identity(1))
-        .forward_to(target())
-        .network(Network::Custom(secret_spec.clone()));
-    let cases: [(&str, String); 8] = [
-        ("NetworkSpec {:?}", format!("{:?}", secret_spec.clone())),
-        ("NetworkSpec {:#?}", format!("{:#?}", secret_spec.clone())),
-        (
-            "Network::Custom {:?}",
-            format!("{:?}", Network::Custom(secret_spec.clone())),
-        ),
-        (
-            "Network::Custom {:#?}",
-            format!("{:#?}", Network::Custom(secret_spec.clone())),
-        ),
-        ("ClientBuilder {:?}", format!("{client_builder:?}")),
-        ("ClientBuilder {:#?}", format!("{client_builder:#?}")),
-        ("ServerBuilder {:?}", format!("{server_builder:?}")),
-        ("ServerBuilder {:#?}", format!("{server_builder:#?}")),
-    ];
-    for (label, output) in &cases {
-        assert!(
-            !output.contains("sentinel-password"),
-            "{label} reveals the sentinel password: {output}"
-        );
-        assert!(
-            !output.contains("tcp://192.0.2.30:1514?password=sentinel-password"),
-            "{label} reveals the full peer URI: {output}"
-        );
-        assert!(
-            !output.contains("192.0.2.20:4001"),
-            "{label} reveals the relay address: {output}"
-        );
-        // Useful nonsecret data is still exposed.
-        assert!(
-            output.contains("NetworkSpec"),
-            "{label} lacks the name: {output}"
-        );
-        assert!(output.contains("bootstrap_count"), "{label}: {output}");
-        assert!(output.contains("ygg_peer_count"), "{label}: {output}");
-        assert!(output.contains("relay_present"), "{label}: {output}");
-    }
-    // A spec without a relay still reports its absence, not a placeholder leak.
-    let plain = spec();
-    let output = format!("{plain:?}");
-    assert!(output.contains("ygg_peer_count: 1"), "{output}");
-    assert!(output.contains("relay_present: false"), "{output}");
 }
 
 /// A fake tracked-open stream whose peer greets with `greeting` and closes;
