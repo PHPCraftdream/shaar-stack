@@ -1,5 +1,6 @@
 //! The `diag` subcommands of `shaar-server`: measurements of this machine's network (leaves
-//! NAT-3a to NAT-3c and NAT-9). They print ports and counts, and an address only on request.
+//! NAT-3a to NAT-3c and NAT-9, and the lifetime of an idle mapping). They print ports and counts,
+//! and an address only on request.
 
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::Duration;
@@ -7,11 +8,12 @@ use std::time::Duration;
 use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
 use shaar::network::observe::{
     ANSWER_WAIT, CATCH_EVERY, Catch, DEFAULT_CATCH_SECONDS, DEFAULT_KNOCK_AFTER_SECONDS,
-    DEFAULT_LISTEN_SECONDS, DEFAULT_PROBE_WAIT_SECONDS, DEFAULT_SWEEP_AFTER_SECONDS,
-    DEFAULT_SWEEP_FROM, DEFAULT_SWEEP_RATE, DEFAULT_SWEEP_TO, KNOCK_EVERY, KNOCK_PORT, Knock,
-    Listen, MAX_CATCH_SECONDS, MAX_DESTINATIONS, MAX_LISTEN_SECONDS, MAX_PROBE_WAIT_SECONDS,
-    MAX_RATE, MAX_SOCKETS, MAX_SWEEP_RATE, Sweep, nat_fanout, nat_filter_catch, nat_filter_listen,
-    nat_filter_probe, nat_ports,
+    DEFAULT_LISTEN_SECONDS, DEFAULT_PROBE_WAIT_SECONDS, DEFAULT_SILENCES,
+    DEFAULT_SWEEP_AFTER_SECONDS, DEFAULT_SWEEP_FROM, DEFAULT_SWEEP_RATE, DEFAULT_SWEEP_TO,
+    KNOCK_EVERY, KNOCK_PORT, Knock, Listen, MAX_CATCH_SECONDS, MAX_DESTINATIONS,
+    MAX_LISTEN_SECONDS, MAX_PROBE_WAIT_SECONDS, MAX_RATE, MAX_SILENCE_SECONDS, MAX_SILENCES,
+    MAX_SOCKETS, MAX_SWEEP_RATE, Sweep, nat_fanout, nat_filter_catch, nat_filter_listen,
+    nat_filter_probe, nat_lifetime, nat_ports,
 };
 use shaar::network::ports::{PORTS, mapping};
 
@@ -190,6 +192,22 @@ pub(super) fn command() -> Command {
         )
         .subcommand(port_map_command())
         .subcommand(
+            Command::new("nat-lifetime")
+                .about("Measure how long the NAT keeps a UDP mapping that carries no traffic")
+                .arg(
+                    Arg::new("silence")
+                        .long("silence")
+                        .value_name("S[,S...]")
+                        .value_delimiter(',')
+                        .value_parser(value_parser!(u16).range(1..=i64::from(MAX_SILENCE_SECONDS)))
+                        .help(
+                            "Silence times in seconds, at most 8 values \
+                             (default 10,15,20,25,30,45,60,90)",
+                        ),
+                )
+                .arg(show_address_arg()),
+        )
+        .subcommand(
             Command::new("nat-fanout")
                 .about("Count the answers of one socket that sends one query to each of many distinct DHT nodes")
                 .arg(
@@ -298,6 +316,22 @@ pub(super) fn parse(sub: &ArgMatches) -> Result<Invocation, ParseError> {
             rate: *args.get_one::<u16>("rate").expect("has a default"),
         });
     }
+    if what == "nat-lifetime" {
+        let silences: Vec<u16> = args.get_many::<u16>("silence").map_or_else(
+            || DEFAULT_SILENCES.to_vec(),
+            |values| values.copied().collect(),
+        );
+        if silences.len() > MAX_SILENCES {
+            return Err(ParseError::Value(format!(
+                "--silence takes at most {MAX_SILENCES} values"
+            )));
+        }
+        return Ok(Invocation::DiagNatLifetime {
+            place: place_of(sub),
+            silences,
+            show_address: args.get_flag("show-address"),
+        });
+    }
     if what == "port-map" {
         return Ok(Invocation::DiagPortMap {
             port: args.get_one::<u16>("port").copied().unwrap_or(PORTS[0]),
@@ -342,6 +376,15 @@ pub(super) async fn fanout(
     rate: u16,
 ) -> Result<Vec<String>, String> {
     nat_fanout(&mainline_of(place).await?, destinations, rate).await
+}
+
+/// `diag nat-lifetime`.
+pub(super) async fn lifetime(
+    place: &Place,
+    silences: &[u16],
+    show_address: bool,
+) -> Result<Vec<String>, String> {
+    nat_lifetime(&mainline_of(place).await?, silences, show_address).await
 }
 
 /// `diag port-map`: one mapping at the home router of this machine by PCP or NAT-PMP, and one by

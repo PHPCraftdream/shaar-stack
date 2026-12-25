@@ -105,6 +105,12 @@ pub(crate) enum Invocation {
         destinations: u16,
         rate: u16,
     },
+    /// `diag nat-lifetime`: how long an idle mapping lives, for each of `silences` seconds.
+    DiagNatLifetime {
+        place: Place,
+        silences: Vec<u16>,
+        show_address: bool,
+    },
     /// `diag port-map`: asks the home router to map `port` to the same external port.
     DiagPortMap {
         port: u16,
@@ -488,6 +494,11 @@ pub(crate) async fn execute(
             destinations,
             rate,
         } => diag::fanout(&place, destinations, rate).await,
+        Invocation::DiagNatLifetime {
+            place,
+            silences,
+            show_address,
+        } => diag::lifetime(&place, &silences, show_address).await,
         Invocation::DiagPortMap { port, show_address } => {
             Ok(diag::port_map(port, show_address).await)
         }

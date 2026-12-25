@@ -7,13 +7,12 @@ use super::{ForwardError, ForwardStats, ServeReport};
 use crate::path::PathKind;
 
 mod dht;
-mod fanout;
 mod nat_filter;
 mod nat_ports;
+mod nat_sessions;
 mod trace;
 pub(crate) use dht::dht_trace_dispatch;
 pub(crate) use dht::{MIN_VOTES, VOTES};
-pub use fanout::{DEFAULT_DESTINATIONS, DEFAULT_RATE, MAX_DESTINATIONS, MAX_RATE, nat_fanout};
 pub use nat_filter::{
     CATCH_EVERY, Catch, DEFAULT_CATCH_SECONDS, DEFAULT_KNOCK_AFTER_SECONDS, DEFAULT_LISTEN_SECONDS,
     DEFAULT_PROBE_WAIT_SECONDS, DEFAULT_SWEEP_AFTER_SECONDS, DEFAULT_SWEEP_FROM,
@@ -22,6 +21,10 @@ pub use nat_filter::{
     catch as nat_filter_catch, listen as nat_filter_listen, probe as nat_filter_probe,
 };
 pub use nat_ports::{ANSWER_WAIT, DEFAULT_SOCKETS, MAX_SOCKETS, nat_ports};
+pub use nat_sessions::{
+    DEFAULT_DESTINATIONS, DEFAULT_RATE, DEFAULT_SILENCES, MAX_DESTINATIONS, MAX_RATE,
+    MAX_SILENCE_SECONDS, MAX_SILENCES, nat_fanout, nat_lifetime,
+};
 pub(crate) use trace::signal::{SignalLog, Via};
 pub use trace::{
     PortMapping, client_direct, client_lookup, forward_lost_line, native_resume_line,

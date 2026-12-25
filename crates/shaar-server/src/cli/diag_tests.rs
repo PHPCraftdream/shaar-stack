@@ -616,3 +616,44 @@ fn diag_port_map_takes_the_first_port_of_the_set_by_default_or_a_given_port() {
         assert!(matches!(refused(bad), ParseError::Clap(_)), "{bad:?}");
     }
 }
+
+#[tokio::test]
+async fn diag_nat_lifetime_takes_default_or_bounded_silences_and_needs_bootstrap_hosts() {
+    let invocation = |silences: &[u16], show_address| Invocation::DiagNatLifetime {
+        place: Place::default(),
+        silences: silences.to_vec(),
+        show_address,
+    };
+    assert_eq!(
+        parsed(&["diag", "nat-lifetime"]),
+        invocation(&[10, 15, 20, 25, 30, 45, 60, 90], false)
+    );
+    assert_eq!(
+        parsed(&[
+            "diag",
+            "nat-lifetime",
+            "--silence",
+            "1,100",
+            "--show-address"
+        ]),
+        invocation(&[1, 100], true)
+    );
+    for bad in ["0", "101", "10,", "soon"] {
+        let args = ["diag", "nat-lifetime", "--silence", bad];
+        assert!(matches!(refused(&args), ParseError::Clap(_)), "{bad}");
+    }
+    let many = ["diag", "nat-lifetime", "--silence", "1,2,3,4,5,6,7,8,9"];
+    assert!(matches!(refused(&many), ParseError::Value(_)));
+
+    let fixture = Fixture::new();
+    run(&["init", "--dir", fixture.dir(), "--private"])
+        .await
+        .unwrap();
+    let direct_only = run(&["diag", "nat-lifetime", "--dir", fixture.dir()])
+        .await
+        .unwrap_err();
+    assert!(
+        direct_only.contains("no DHT bootstrap hosts"),
+        "{direct_only}"
+    );
+}

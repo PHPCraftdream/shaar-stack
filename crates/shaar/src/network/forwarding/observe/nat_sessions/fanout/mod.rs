@@ -14,7 +14,9 @@ use std::time::Duration;
 use tokio::net::UdpSocket;
 use tokio::time::{Instant, MissedTickBehavior, interval};
 
-use super::nat_ports::{bootstrap_hosts, plausible, random_id, reply_nodes, top_level_bytes};
+use super::super::nat_ports::{
+    bootstrap_hosts, plausible, random_id, reply_nodes, top_level_bytes,
+};
 use crate::config::MainlineNetwork;
 
 /// Destinations contacted when the operator names no number.
