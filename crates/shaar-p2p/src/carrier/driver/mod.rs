@@ -14,10 +14,11 @@ use libp2p::{
 };
 use tokio::sync::{mpsc, watch};
 
+#[cfg(any(test, feature = "relay-search"))]
+use super::DiscoveredRelay;
 use super::{
-    CarrierHandle, Command, DiscoveredRelay, Link, PEER_LIMIT, PENDING_LIMIT, QUEUE_LIMIT,
-    RELAY_LIMIT, REQUEST_LIMIT, Received, Reply, admission::Admission, capacity, multiaddr,
-    socket_address,
+    CarrierHandle, Command, Link, PEER_LIMIT, PENDING_LIMIT, QUEUE_LIMIT, RELAY_LIMIT,
+    REQUEST_LIMIT, Received, Reply, admission::Admission, capacity, multiaddr, socket_address,
 };
 use crate::discovery::roles::AttemptKey;
 #[cfg(test)]
@@ -54,6 +55,7 @@ mod boundary;
 mod events;
 #[path = "runtime/infrastructure.rs"]
 mod infrastructure;
+#[cfg(any(test, feature = "relay-search"))]
 #[path = "runtime/protocols/mod.rs"]
 mod protocols;
 #[path = "runtime/setup.rs"]
@@ -66,6 +68,7 @@ use events::request_owner;
 enum BehaviourEvent {
     Relays(libp2p::relay::client::Event),
     Packets(rpc::Event<Datagram, ()>),
+    #[cfg(any(test, feature = "relay-search"))]
     Protocols(protocols::Event),
     Dial(DialOpts),
 }
@@ -88,6 +91,7 @@ impl From<rpc::Event<Datagram, ()>> for BehaviourEvent {
     }
 }
 
+#[cfg(any(test, feature = "relay-search"))]
 impl From<protocols::Event> for BehaviourEvent {
     fn from(event: protocols::Event) -> Self {
         Self::Protocols(event)
@@ -99,6 +103,7 @@ impl From<protocols::Event> for BehaviourEvent {
 struct Behaviour {
     admission: Admission,
     relays: libp2p::relay::client::Behaviour,
+    #[cfg(any(test, feature = "relay-search"))]
     protocols: protocols::Behaviour,
     packets: rpc::Behaviour<DatagramCodec>,
 }
@@ -112,6 +117,7 @@ pub struct Carrier {
 struct Core {
     // Declared first so the authority closes before Swarm and executor teardown.
     discovery: Option<discovery::State>,
+    #[cfg(any(test, feature = "relay-search"))]
     discovery_operation: Option<protocols::Operation>,
     #[cfg(test)]
     discovery_witnesses: [Option<(PeerId, SocketAddr)>; 4],
@@ -271,10 +277,13 @@ impl Core {
                     self.relay_tick(now)?;
                 },
                 _ = async {
-                    match &mut self.discovery_operation {
-                        Some(operation) => operation.waiter_closed().await,
-                        None => std::future::pending::<()>().await,
+                    #[cfg(any(test, feature = "relay-search"))]
+                    {
+                        if let Some(operation) = &mut self.discovery_operation {
+                            return operation.waiter_closed().await;
+                        }
                     }
+                    std::future::pending::<()>().await
                 } => {},
                 _ = &mut stop => return Ok(()),
                 _ = self.incoming.closed() => return Ok(()),
@@ -569,13 +578,16 @@ impl Core {
                     let _ = reply.send(Ok(()));
                 }
             }
+            #[cfg(any(test, feature = "relay-search"))]
             Command::Discover(reply) => self.start_discovery(reply),
             Command::Reserve(relay, reply) => self.reserve_relay(relay, reply),
+            #[cfg(any(test, feature = "relay-search"))]
             Command::ReserveDiscovered(candidate, reply) => {
                 self.reserve_discovered_relay(candidate, reply)
             }
             Command::ReleaseRelay(peer, reply) => self.release_relay(peer, reply),
             Command::ConnectVia(peer, relay, reply) => self.connect_via(peer, relay, reply),
+            #[cfg(any(test, feature = "relay-search"))]
             Command::Collect(reply) => self.start_collection(reply),
         }
     }

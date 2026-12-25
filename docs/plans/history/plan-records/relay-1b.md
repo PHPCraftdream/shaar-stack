@@ -14,6 +14,13 @@ their sources are the decision log of `docs/plans/north-star.md` (rows of
 text and the notes of section 6; whatever those do not settle is called
 unknown in the text.
 
+**Note (2026-12-25):** the search code is now behind the cargo feature
+`relay-search` of `shaar-p2p`, off by default, so no product contains it; a
+relay pinned in the configuration does not need it. Build the example with
+`cargo build -p shaar-p2p --features relay-search --example relay_measure`.
+Library tests of `shaar-p2p` compile the search through `cfg(test)`; the SDK
+tests enable the feature through a development dependency.
+
 ## 1. What RELAY-1b is and why
 
 RELAY-1b is the research-and-measurement leaf for the second backup data path:

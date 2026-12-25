@@ -124,6 +124,7 @@ impl Core {
             }
             SwarmEvent::Behaviour(BehaviourEvent::Relays(event)) => self.relay_event(event),
             SwarmEvent::Behaviour(BehaviourEvent::Packets(event)) => self.packet(event),
+            #[cfg(any(test, feature = "relay-search"))]
             SwarmEvent::Behaviour(BehaviourEvent::Protocols(event)) => {
                 self.discovery_protocol_event(event)
             }
@@ -137,7 +138,10 @@ impl Core {
         self.request_owner_tick();
         Ok(())
     }
+}
 
+#[cfg(any(test, feature = "relay-search"))]
+impl Core {
     fn discovery_protocol_event(&mut self, event: protocols::Event) {
         match event {
             protocols::Event::Kad(event) => self.discovery_query_event(event),
@@ -203,5 +207,24 @@ impl Core {
         } else {
             self.discovery_identified_control(peer, connection);
         }
+    }
+}
+
+/// The driver's hooks when the relay search is not built.
+#[cfg(not(any(test, feature = "relay-search")))]
+impl Core {
+    pub(super) fn discovery_tick(&mut self, _: tokio::time::Instant) {}
+
+    pub(super) fn discovery_deadline(&self) -> Option<tokio::time::Instant> {
+        None
+    }
+
+    pub(super) fn discovery_lost_control(&mut self, _: AttemptKey) {}
+
+    pub(super) fn retire_discovery_on_drop(&mut self) {}
+
+    /// Child behaviours (the relay client among them) still ask the Swarm to dial.
+    pub(super) fn discovery_dependency_dial(&mut self, options: DialOpts) {
+        let _ = self.swarm.dial(options);
     }
 }

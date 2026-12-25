@@ -66,6 +66,7 @@ enum RecordState {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Authority {
     Explicit,
+    #[cfg(any(test, feature = "relay-search"))]
     Discovery(roles::AttemptKey),
 }
 
@@ -73,6 +74,7 @@ impl Authority {
     fn permits(self, view: &roles::View, peer: PeerId, endpoint: SocketAddr) -> bool {
         match self {
             Self::Explicit => view.role(peer) == Some(Role::ExplicitRelay(endpoint)),
+            #[cfg(any(test, feature = "relay-search"))]
             Self::Discovery(key) => {
                 key.peer == peer
                     && view.role(peer) == Some(Role::Infrastructure)
@@ -81,9 +83,11 @@ impl Authority {
         }
     }
 
+    #[cfg_attr(not(any(test, feature = "relay-search")), allow(unused_variables))]
     fn accepts_control(self, control: Option<ConnectionId>) -> bool {
         match self {
             Self::Explicit => true,
+            #[cfg(any(test, feature = "relay-search"))]
             Self::Discovery(key) => control.is_none_or(|control| control == key.connection),
         }
     }
@@ -392,6 +396,7 @@ impl Gate {
     }
 
     /// The Core validates the current HOP claim before transferring its exact control.
+    #[cfg(any(test, feature = "relay-search"))]
     pub(crate) fn stage_discovered_reserve(
         &self,
         key: roles::AttemptKey,
@@ -422,23 +427,27 @@ impl Gate {
         destination: PeerId,
         deadline: Instant,
     ) -> io::Result<Ticket> {
-        let inherited = {
-            let records = lock(&self.core.records);
-            records.iter().find_map(|(key, record)| {
-                (key.0 == relay
-                    && key.1 == Slot::Reserve
-                    && record.endpoint == endpoint
-                    && matches!(record.state, RecordState::Issued)
-                    && record.deadline > Instant::now()
-                    && record.control.is_some()
-                    && matches!(record.authority, Authority::Discovery(_)))
-                .then_some((record.authority, record.deadline))
+        #[cfg(any(test, feature = "relay-search"))]
+        let (authority, deadline) = {
+            let inherited = {
+                let records = lock(&self.core.records);
+                records.iter().find_map(|(key, record)| {
+                    (key.0 == relay
+                        && key.1 == Slot::Reserve
+                        && record.endpoint == endpoint
+                        && matches!(record.state, RecordState::Issued)
+                        && record.deadline > Instant::now()
+                        && record.control.is_some()
+                        && matches!(record.authority, Authority::Discovery(_)))
+                    .then_some((record.authority, record.deadline))
+                })
+            };
+            inherited.map_or((Authority::Explicit, deadline), |(authority, expiry)| {
+                (authority, deadline.min(expiry))
             })
         };
-        let (authority, deadline) = inherited
-            .map_or((Authority::Explicit, deadline), |(authority, expiry)| {
-                (authority, deadline.min(expiry))
-            });
+        #[cfg(not(any(test, feature = "relay-search")))]
+        let authority = Authority::Explicit;
         let generation = self.next()?;
         self.stage(
             relay,
@@ -471,14 +480,12 @@ impl Gate {
                     .then_some((record.endpoint, record.authority))
                 })
         };
-        match permitted {
-            Some((_, Authority::Explicit)) => true,
-            Some((endpoint, authority)) => {
+        permitted.is_some_and(|(endpoint, authority)| {
+            authority == Authority::Explicit || {
                 let view = lock(&self.core.roles).clone();
                 view.is_some_and(|view| authority.permits(&view, peer, endpoint))
             }
-            None => false,
-        }
+        })
     }
 
     /// A reservation acceptance renews the exact staged Reserve generation so

@@ -261,6 +261,8 @@ jobs:
         shell: bash
         run: |
           if ${{ fromJSON(needs.plan.outputs.selection).full }}; then
+            # The product build first: test targets turn on features that no product has.
+            cargo clippy --workspace --lib --bins --locked --features shaar-server/unified -- -D warnings
             cargo clippy --workspace --all-targets --locked --features shaar/peer-probe,shaar-server/unified -- -D warnings
             cargo clippy --locked --target-dir target --manifest-path crates/shaar-ygg-core/Cargo.toml --all-targets -- -D warnings
           else

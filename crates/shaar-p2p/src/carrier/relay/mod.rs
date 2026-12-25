@@ -206,11 +206,13 @@ impl Core {
             .roles_view()
             .is_some_and(|view| view.role(address.peer) == Some(Role::Infrastructure))
         {
-            return if self.discovered_relay_active(address) {
-                Ok(())
-            } else {
-                Err(io::Error::from(io::ErrorKind::PermissionDenied))
-            };
+            #[cfg(any(test, feature = "relay-search"))]
+            {
+                if self.discovered_relay_active(address) {
+                    return Ok(());
+                }
+            }
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
         }
         self.swarm
             .behaviour_mut()
@@ -244,7 +246,10 @@ impl Core {
         );
         Ok(())
     }
+}
 
+#[cfg(any(test, feature = "relay-search"))]
+impl Core {
     fn reserve_admission_deadline(
         &self,
         discovered: Option<crate::discovery::roles::AttemptKey>,
@@ -401,6 +406,18 @@ impl Core {
                 )),
             );
         }
+    }
+}
+
+/// Only an operator's relay is reserved when the search is not built.
+#[cfg(not(any(test, feature = "relay-search")))]
+impl Core {
+    fn reserve_admission_deadline(
+        &self,
+        _: Option<crate::discovery::roles::AttemptKey>,
+        now: Instant,
+    ) -> io::Result<Instant> {
+        Ok(now + DEADLINE)
     }
 }
 

@@ -14,8 +14,11 @@ struct Entry {
     permit: InfrastructurePermit,
     deadline: Instant,
     phase: Phase,
+    #[cfg(any(test, feature = "relay-search"))]
     protocols: u8,
+    #[cfg(any(test, feature = "relay-search"))]
     identified: bool,
+    #[cfg(any(test, feature = "relay-search"))]
     epoch: Option<roles::DiscoveryEpoch>,
 }
 
@@ -63,6 +66,7 @@ impl State {
     }
 }
 
+#[cfg(any(test, feature = "relay-search"))]
 impl Core {
     pub(super) fn infrastructure_empty(&self) -> bool {
         self.infrastructure.entries.is_empty()
@@ -252,7 +256,9 @@ impl Core {
         entry.protocols = capabilities;
         Some(capabilities)
     }
+}
 
+impl Core {
     /// Shared explicit native path; public commands perform APP authorization before calling.
     pub(super) fn prepare_native(
         &mut self,
@@ -323,8 +329,11 @@ impl Core {
                     permit,
                     deadline,
                     phase: Phase::Pending,
+                    #[cfg(any(test, feature = "relay-search"))]
                     protocols: 0,
+                    #[cfg(any(test, feature = "relay-search"))]
                     identified: false,
+                    #[cfg(any(test, feature = "relay-search"))]
                     epoch: None,
                 },
             );
@@ -385,12 +394,16 @@ impl Core {
             entry.phase = Phase::Closing;
             entry.deadline = now + DEADLINE;
         }
-        entry.protocols = 0;
+        #[cfg(any(test, feature = "relay-search"))]
+        {
+            entry.protocols = 0;
+        }
         self.swarm
             .behaviour_mut()
             .inner
             .admission
             .withdraw_infrastructure(key);
+        #[cfg(any(test, feature = "relay-search"))]
         protocols::update_seed(
             &mut self.swarm.behaviour_mut().inner.protocols,
             key.peer,
@@ -434,6 +447,7 @@ impl Core {
             let admission = &mut self.swarm.behaviour_mut().inner.admission;
             admission.terminal(entry.key, None);
             admission.terminal_infrastructure(entry.key);
+            #[cfg(any(test, feature = "relay-search"))]
             protocols::update_seed(
                 &mut self.swarm.behaviour_mut().inner.protocols,
                 entry.key.peer,
@@ -441,10 +455,14 @@ impl Core {
                 0,
             );
             drop(entry.permit);
-            if entry.epoch.is_some()
-                && let Some(owner) = self.swarm.behaviour_mut().inner.admission.discovery_owner()
+            #[cfg(any(test, feature = "relay-search"))]
             {
-                let _ = owner.forget_identity(entry.key.peer);
+                if entry.epoch.is_some()
+                    && let Some(owner) =
+                        self.swarm.behaviour_mut().inner.admission.discovery_owner()
+                {
+                    let _ = owner.forget_identity(entry.key.peer);
+                }
             }
         }
     }

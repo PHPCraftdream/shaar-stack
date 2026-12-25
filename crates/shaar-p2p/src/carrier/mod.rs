@@ -36,11 +36,13 @@ pub struct Received {
 
 /// A HOP claim observed on an authenticated control, not a reservation or APP authority.
 /// The carrier owns the control; retaining this value does not keep its socket alive.
+#[cfg(any(test, feature = "relay-search"))]
 #[derive(Debug)]
 pub struct DiscoveredRelay {
     key: crate::discovery::roles::AttemptKey,
 }
 
+#[cfg(any(test, feature = "relay-search"))]
 impl DiscoveredRelay {
     pub fn peer_id(&self) -> PeerId {
         self.key.peer
@@ -62,40 +64,22 @@ type Reply<T> = oneshot::Sender<io::Result<T>>;
 // At most 32 queued inline packets; boxing would add a needless per-packet allocation.
 #[allow(clippy::large_enum_variant)]
 enum Command {
+    #[cfg(any(test, feature = "relay-search"))]
     Discover(Reply<Vec<DiscoveredRelay>>),
     Connect(PeerId, SocketAddr, Reply<ConnectionId>),
     Send(PeerId, Datagram, Reply<()>),
     SendOn(Link, Datagram, Reply<()>),
     Disconnect(PeerId, Reply<()>),
     Reserve(RelayAddr, Reply<RelayLease>),
+    #[cfg(any(test, feature = "relay-search"))]
     ReserveDiscovered(DiscoveredRelay, Reply<RelayLease>),
     ReleaseRelay(PeerId, Reply<()>),
     ConnectVia(PeerId, RelayAddr, Reply<ConnectionId>),
+    #[cfg(any(test, feature = "relay-search"))]
     Collect(Reply<Vec<crate::discovery::Referral>>),
 }
 
 impl CarrierHandle {
-    /// Runs one bounded discovery operation using only constructor-validated seeds.
-    /// Claims remain tied to current controls and do not reserve a relay or permit APP traffic.
-    /// cancel-safe: NO — the owner retires admitted work after observing waiter cancellation.
-    pub async fn discover_relays(&self) -> io::Result<Vec<DiscoveredRelay>> {
-        let (reply, result) = oneshot::channel();
-        self.submit(Command::Discover(reply))?;
-        result.await.map_err(|_| closed())?
-    }
-
-    /// Consumes an observed candidate; the owner revalidates its exact live control.
-    /// Pending admission retains the discovery deadline; an accepted lease owns its expiry.
-    /// cancel-safe: NO — admitted reservation cleanup follows owner cancellation observation.
-    pub async fn reserve_discovered_relay(
-        &self,
-        candidate: DiscoveredRelay,
-    ) -> io::Result<RelayLease> {
-        let (reply, result) = oneshot::channel();
-        self.submit(Command::ReserveDiscovered(candidate, reply))?;
-        result.await.map_err(|_| closed())?
-    }
-
     pub fn peer_id(&self) -> PeerId {
         self.peer
     }
@@ -201,6 +185,39 @@ impl CarrierHandle {
         result.await.map_err(|_| closed())?
     }
 
+    fn submit(&self, command: Command) -> io::Result<()> {
+        self.commands
+            .try_send(command)
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => capacity(),
+                mpsc::error::TrySendError::Closed(_) => closed(),
+            })
+    }
+}
+
+#[cfg(any(test, feature = "relay-search"))]
+impl CarrierHandle {
+    /// Runs one bounded discovery operation using only constructor-validated seeds.
+    /// Claims remain tied to current controls and do not reserve a relay or permit APP traffic.
+    /// cancel-safe: NO — the owner retires admitted work after observing waiter cancellation.
+    pub async fn discover_relays(&self) -> io::Result<Vec<DiscoveredRelay>> {
+        let (reply, result) = oneshot::channel();
+        self.submit(Command::Discover(reply))?;
+        result.await.map_err(|_| closed())?
+    }
+
+    /// Consumes an observed candidate; the owner revalidates its exact live control.
+    /// Pending admission retains the discovery deadline; an accepted lease owns its expiry.
+    /// cancel-safe: NO — admitted reservation cleanup follows owner cancellation observation.
+    pub async fn reserve_discovered_relay(
+        &self,
+        candidate: DiscoveredRelay,
+    ) -> io::Result<RelayLease> {
+        let (reply, result) = oneshot::channel();
+        self.submit(Command::ReserveDiscovered(candidate, reply))?;
+        result.await.map_err(|_| closed())?
+    }
+
     /// Runs one bounded referral collection: one seed, one query, at most two
     /// records. Collection never dials a referred peer. The result exposes only
     /// public `(PeerId, SocketAddr)` tuples, not private `Referral` values.
@@ -213,15 +230,6 @@ impl CarrierHandle {
             .into_iter()
             .map(|referral| (referral.peer, referral.endpoint))
             .collect())
-    }
-
-    fn submit(&self, command: Command) -> io::Result<()> {
-        self.commands
-            .try_send(command)
-            .map_err(|error| match error {
-                mpsc::error::TrySendError::Full(_) => capacity(),
-                mpsc::error::TrySendError::Closed(_) => closed(),
-            })
     }
 }
 

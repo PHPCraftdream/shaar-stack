@@ -16,9 +16,9 @@ pub use bridge::{
     PunchPort, PunchSender, Reject, SignalingPump, SignalingTransport, hit_custom_addr,
     hit_endpoint,
 };
-pub use carrier::{
-    Carrier, CarrierHandle, DiscoveredRelay, Link, Received, RelayAddr, RelayLease, Route,
-};
+#[cfg(any(test, feature = "relay-search"))]
+pub use carrier::DiscoveredRelay;
+pub use carrier::{Carrier, CarrierHandle, Link, Received, RelayAddr, RelayLease, Route};
 pub use discovery::DiscoveryConfig;
 pub use executor::{ExecutorHandle, OwnedExecutor};
 pub use packet::{CONTROL_PROTOCOL, Datagram, DatagramCodec, MAX_DATAGRAM};

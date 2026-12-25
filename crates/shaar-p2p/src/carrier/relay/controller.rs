@@ -56,8 +56,9 @@ impl Core {
             }
         };
         let authorized = match discovered {
+            #[cfg(any(test, feature = "relay-search"))]
             Some(key) => self.authorize_discovered_relay(address, key),
-            None => self.authorize_relay(address),
+            _ => self.authorize_relay(address),
         };
         if let Err(error) = authorized {
             let _ = reply.send(Err(error));
@@ -66,12 +67,13 @@ impl Core {
         // Stage the trusted intent before listen_on: the patched transport
         // invokes the factory synchronously inside listen_on (kind=Reserve).
         let staged = match discovered {
+            #[cfg(any(test, feature = "relay-search"))]
             Some(key) => {
                 self.relay
                     .gate
                     .stage_discovered_reserve(key, address.socket_addr(), deadline)
             }
-            None => self
+            _ => self
                 .relay
                 .gate
                 .stage_reserve(address.peer, address.socket_addr(), deadline),

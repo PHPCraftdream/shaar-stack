@@ -40,10 +40,16 @@ impl Carrier {
         let roles = match &discovery {
             Some(config) => {
                 let seeds: Vec<PeerId> = config.seed_peers().collect();
-                let mut owner = discovery::roles::Owner::new(&allowed, &seeds)?;
-                for (peer, address) in config.seed_descriptors() {
-                    owner.reserve_discovery_address(*peer, address)?;
-                }
+                let owner = discovery::roles::Owner::new(&allowed, &seeds)?;
+                // Seed address slots matter only to the relay search.
+                #[cfg(any(test, feature = "relay-search"))]
+                let owner = {
+                    let mut owner = owner;
+                    for (peer, address) in config.seed_descriptors() {
+                        owner.reserve_discovery_address(*peer, address)?;
+                    }
+                    owner
+                };
                 Some(owner)
             }
             None => None,
@@ -112,10 +118,12 @@ impl Carrier {
         };
         let relay_roles = admission.roles_view();
         let (transport, relays) = relay::transport(transport, &key, factory, relay_roles)?;
+        #[cfg(any(test, feature = "relay-search"))]
         let protocols = protocols::new(peer, key.public(), admission.roles_view());
         let behaviour = Behaviour {
             admission,
             relays,
+            #[cfg(any(test, feature = "relay-search"))]
             protocols,
             packets: rpc::Behaviour::with_codec(
                 DatagramCodec,
@@ -163,6 +171,7 @@ impl Carrier {
         };
         let mut core = Core {
             discovery,
+            #[cfg(any(test, feature = "relay-search"))]
             discovery_operation: None,
             #[cfg(test)]
             discovery_witnesses: [None; 4],

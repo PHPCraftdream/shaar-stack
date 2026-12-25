@@ -3,7 +3,9 @@
 use std::{io, net::SocketAddr};
 
 use hickory_resolver::proto::rr::Name;
-use libp2p::{Multiaddr, PeerId, multiaddr::Protocol};
+#[cfg(any(test, feature = "relay-search"))]
+use libp2p::multiaddr::Protocol;
+use libp2p::{Multiaddr, PeerId};
 
 mod address;
 pub(crate) mod roles;
@@ -94,6 +96,7 @@ impl DiscoveryConfig {
         self.seeds.iter().map(|(peer, _)| *peer)
     }
 
+    #[cfg(any(test, feature = "relay-search"))]
     pub(crate) fn seed_descriptors(&self) -> impl Iterator<Item = &(PeerId, Multiaddr)> {
         self.seeds.iter()
     }
@@ -103,6 +106,7 @@ impl DiscoveryConfig {
     }
 
     /// Collection is specified for one seed query only.
+    #[cfg(any(test, feature = "relay-search"))]
     pub(crate) fn seed_count(&self) -> usize {
         self.seeds.len()
     }
@@ -124,6 +128,7 @@ impl State {
         self.config.is_seed(peer)
     }
 
+    #[cfg(any(test, feature = "relay-search"))]
     pub(crate) fn seed_at(&self, index: usize) -> Option<(PeerId, Multiaddr)> {
         let (peer, address) = self.config.seeds.get(index)?;
         address
@@ -134,11 +139,13 @@ impl State {
     }
 
     /// Delegates to the retained configuration; seeds stay crate-private.
+    #[cfg(any(test, feature = "relay-search"))]
     pub(crate) fn seed_peers(&self) -> impl Iterator<Item = PeerId> + '_ {
         self.config.seed_peers()
     }
 
     /// Delegates to the retained configuration; collection allows one seed.
+    #[cfg(any(test, feature = "relay-search"))]
     pub(crate) fn seed_count(&self) -> usize {
         self.config.seed_count()
     }
@@ -152,10 +159,12 @@ impl State {
 }
 
 /// At most two retained referral records per collection operation.
+#[cfg(any(test, feature = "relay-search"))]
 pub(crate) const REFERRAL_LIMIT: usize = 2;
 
 /// A typed seed-referral record. The carrier reports these to the application;
 /// collection itself never dials a referred peer.
+#[cfg(any(test, feature = "relay-search"))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Referral {
     pub(crate) peer: PeerId,
@@ -167,6 +176,7 @@ pub(crate) struct Referral {
 /// The address must pass the conservative `discovery_ip_allowed` scope, so
 /// loopback, RFC1918, shared, link-local, special and documentation ranges
 /// are all rejected; collection records strictly public endpoints only.
+#[cfg(any(test, feature = "relay-search"))]
 pub(crate) fn canonical_public_ipv4_tcp(
     address: &Multiaddr,
     expected: PeerId,

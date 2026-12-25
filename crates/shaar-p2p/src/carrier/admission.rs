@@ -67,6 +67,7 @@ impl Admission {
         self.owner.as_ref().map(roles::Owner::view)
     }
 
+    #[cfg(any(test, feature = "relay-search"))]
     pub(super) fn discovery_owner(&mut self) -> Option<&mut roles::Owner> {
         self.owner.as_mut()
     }

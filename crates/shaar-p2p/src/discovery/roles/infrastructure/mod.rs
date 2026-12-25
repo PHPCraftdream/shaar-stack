@@ -5,8 +5,11 @@ use std::net::SocketAddr;
 
 use super::{AttemptKey, Owner, State};
 
+#[cfg(any(test, feature = "relay-search"))]
 mod referrals;
+#[cfg(any(test, feature = "relay-search"))]
 pub(crate) use referrals::Epoch;
+#[cfg(any(test, feature = "relay-search"))]
 pub(super) use referrals::{Admission, Hint};
 
 /// Counted permit whose only effect is its exact row's count and Drop.
