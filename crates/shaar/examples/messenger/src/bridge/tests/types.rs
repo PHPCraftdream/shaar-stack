@@ -4,7 +4,7 @@ use crate::bridge::{
     Action, AddressId, AddressState, AddressView, AddressesView, Command, ContactFollowedView,
     ContactId, ContactMovedView, ContactPath, ContactState, ContactView, ContactsView,
     ConversationPage, DisplayName, ErrorCode, Event, EventBody, Fingerprint, FollowResult,
-    Grouping, MessageDirection, MessageId, MessageState, MessageStateView, MessageText,
+    Grouping, Language, MessageDirection, MessageId, MessageState, MessageStateView, MessageText,
     MessageView, RequestId, RotationGroupStateView, RotationGroupView, RotationId,
     RotationMemberView, RotationPreviewView, RotationProgress, RotationStateView,
     RotationTargetCode, RotationWarning, RotationsView, ScanFrame, ShareCodeText, ShareCodeView,
@@ -62,6 +62,7 @@ const ALLOWED_FIELDS: &[&str] = &[
     "result",
     "path",
     "router_mapping",
+    "language",
     "enabled",
     "pixels",
 ];
@@ -192,6 +193,7 @@ fn touch_action(action: &Action) -> &'static str {
         | Action::AddressRemove { .. }
         | Action::AddressRename { .. }
         | Action::RouterMappingSet { .. }
+        | Action::LanguageSet { .. }
         | Action::ShareExport { .. }
         | Action::ShareImport { .. }
         | Action::ShareScanFrame { .. }
@@ -223,6 +225,7 @@ fn touch_event_body(body: &EventBody) -> &'static str {
         | EventBody::ContactFollowed(_)
         | EventBody::ShareCode(_)
         | EventBody::ShareImported(_)
+        | EventBody::Language(_)
         | EventBody::SharePictureSaved(_)
         | EventBody::Error(_)
         | EventBody::ContactError { .. } => "event",
@@ -405,6 +408,9 @@ fn public_types_have_no_secret_fields_by_construction() {
             name: name.clone(),
         },
         Action::RouterMappingSet { enabled: true },
+        Action::LanguageSet {
+            language: Language::Ru,
+        },
         Action::ShareExport {
             address_id: address_id.clone(),
         },
@@ -584,6 +590,7 @@ fn public_types_have_no_secret_fields_by_construction() {
         Event::push(EventBody::ContactFollowed(contact_followed)),
         Event::answer(request_id.clone(), EventBody::ShareCode(share_code_view)),
         Event::push(EventBody::ShareImported(share_imported_view)),
+        Event::push(EventBody::Language(Language::He)),
         Event::answer(
             request_id.clone(),
             EventBody::SharePictureSaved(address_id.clone()),

@@ -26,6 +26,7 @@ export const en = {
   'addresses.summary': '{serving} serving, {paused} paused, {stopped} stopped',
   'addresses.action.start': 'Start',
   'addresses.action.pause': 'Pause',
+  'addresses.pause.hint': 'While an address is paused, no new connection to it is accepted and it is no longer published; connected conversations go on.',
   'addresses.action.resume': 'Resume',
   'addresses.action.stop': 'Stop',
   'addresses.action.share': 'Share',

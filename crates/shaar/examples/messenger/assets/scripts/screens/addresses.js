@@ -212,14 +212,19 @@ export function createAddressesScreen() {
       onClick: handler,
     });
     const state = address.state;
+    const hintId = 'pause-hint-' + address.id;
+    const explained = (node) => {
+      node.setAttribute('aria-describedby', hintId);
+      return node;
+    };
     if (state === 'stopped') {
       actions.appendChild(make('start', t('addresses.action.start'), 'play', 'primary', () => runAction(address.id, 'start')));
     } else if (state === 'waiting') {
       actions.appendChild(make('start', t('addresses.action.start'), 'play', 'primary', () => runAction(address.id, 'start')));
     } else if (state === 'serving') {
-      actions.appendChild(make('pause', t('addresses.action.pause'), 'pause', 'secondary', () => runAction(address.id, 'pause')));
+      actions.appendChild(explained(make('pause', t('addresses.action.pause'), 'pause', 'secondary', () => runAction(address.id, 'pause'))));
     } else if (state === 'paused') {
-      actions.appendChild(make('resume', t('addresses.action.resume'), 'play', 'primary', () => runAction(address.id, 'resume')));
+      actions.appendChild(explained(make('resume', t('addresses.action.resume'), 'play', 'primary', () => runAction(address.id, 'resume'))));
     }
     if (state === 'serving' || state === 'starting' || state === 'paused' || state === 'waiting') {
       actions.appendChild(make('stop', t('addresses.action.stop'), 'stop', 'danger', () => confirmStop(address)));
@@ -230,6 +235,9 @@ export function createAddressesScreen() {
       actions.appendChild(make('remove', t('addresses.action.remove'), 'trash', 'danger', () => confirmRemove(address)));
     }
     card.appendChild(actions);
+    if (state === 'serving' || state === 'paused') {
+      card.appendChild(el('p', { id: hintId, class: 'hint-text pause-hint', text: t('addresses.pause.hint') }));
+    }
     if (entry && entry.code) card.appendChild(errorPanel(entry.code, entry.retry));
     return card;
   }

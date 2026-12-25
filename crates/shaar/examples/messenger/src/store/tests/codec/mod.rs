@@ -512,6 +512,7 @@ fn model(addresses: Vec<AddressSnapshot>, contacts: Vec<ContactSnapshot>) -> Sna
         cuts: Vec::new(),
         rotations_expected: false,
         router_mapping: false,
+        language: None,
     }
 }
 

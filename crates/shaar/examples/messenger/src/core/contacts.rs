@@ -547,6 +547,7 @@ impl Model {
             cuts: self.cuts().collect(),
             rotations_expected: self.expects_rotations(),
             router_mapping: self.router_mapping(),
+            language: self.language(),
         }
     }
 
@@ -589,6 +590,9 @@ impl Model {
         model.apply(Command::SetRouterMapping {
             on: snapshot.router_mapping,
         })?;
+        if let Some(language) = snapshot.language {
+            model.apply(Command::SetLanguage { language })?;
+        }
         model.check()?;
         Ok(model)
     }

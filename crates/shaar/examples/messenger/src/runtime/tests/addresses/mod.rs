@@ -14,7 +14,8 @@ use shaar::PeerKey;
 use super::{App, TestJournal, TestKeys, lock, settle, within};
 use crate::bridge::{
     Action, AddressId, AddressState, AddressView, AddressesView, ContactId, ContactState,
-    ContactView, ContactsView, DisplayName, ErrorCode, Event, EventBody, Fingerprint, RequestId,
+    ContactView, ContactsView, DisplayName, ErrorCode, Event, EventBody, Fingerprint, Language,
+    RequestId,
 };
 use crate::core::contacts::{self, ConversationId};
 use crate::core::share::to_picture;
@@ -153,6 +154,33 @@ async fn create_rename_and_remove_change_the_addresses_and_the_contacts() {
     // An id is not used again.
     let (id, events) = app.ask(create("Work")).await;
     assert_eq!(events[0], listed(id, vec![stopped("2", "Work")]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_language_is_kept_over_a_restart_and_told_before_the_first_list() {
+    let hebrew = || Action::LanguageSet {
+        language: Language::He,
+    };
+    let mut app = App::new();
+    let (id, events) = app.ask(Action::PageReady).await;
+    assert_eq!(events, [listed(id, Vec::new())]);
+    let (id, events) = app.ask(hebrew()).await;
+    let body = EventBody::Language(Language::He);
+    assert_eq!(events, [Event::answer(id, body.clone())]);
+    let revision = app.journal.revision();
+    app.ask(hebrew()).await;
+    assert_eq!(app.journal.revision(), revision, "nothing changed");
+
+    let App {
+        handle,
+        keys,
+        journal,
+        ..
+    } = app;
+    within(handle.shutdown()).await;
+    let mut app = App::start(keys, journal);
+    let (id, events) = app.ask(Action::PageReady).await;
+    assert_eq!(events, [Event::push(body), listed(id, Vec::new())]);
 }
 
 #[tokio::test(start_paused = true)]

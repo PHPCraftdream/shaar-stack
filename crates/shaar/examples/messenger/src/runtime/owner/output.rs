@@ -1,8 +1,9 @@
 //! What the window is owed: the answers to its commands and what changed since.
 //!
 //! Nothing is rendered until a place of the output channel is free, and then from the
-//! current state, so a slow window gets each changed thing once and at its newest. Answers
-//! come first, then the addresses, contacts, message states, conversation pages and errors.
+//! current state, so a slow window gets each changed thing once and at its newest. The saved
+//! language of a page load comes first, then the answers, the addresses, contacts, message
+//! states, conversation pages and errors.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write;
@@ -15,6 +16,7 @@ use crate::bridge::{
     FollowResult, MAX_CONTACTS, MessageStateView, RequestId, RotationGroupStateView,
     RotationMemberView, RotationProgress, RotationStateView, RotationsView, encode_event,
 };
+use crate::core::Language;
 use crate::core::contacts::{Contact, ContactId, ContactPhase, TrustState};
 use crate::core::proto::MessageId;
 use crate::core::state::{AddressId, CutState, Model};
@@ -65,6 +67,8 @@ pub(super) struct Output {
     parked: usize,
     /// Codes to push, each once. They outlive a reload of the page.
     errors: VecDeque<ErrorCode>,
+    /// The saved language, not yet told to the page that just loaded.
+    pub(super) language: Option<Language>,
     /// The addresses changed.
     pub(super) addresses: bool,
     /// The addresses that wait to be tried again. They outlive a reload of the page.
@@ -95,6 +99,7 @@ impl Output {
         self.ready = true;
         self.page += 1;
         self.replies.clear();
+        self.language = None;
         self.addresses = false;
         self.contacts.clear();
         self.states.clear();
@@ -253,6 +258,7 @@ impl Output {
     pub(super) fn has_work(&self) -> bool {
         self.ready
             && (!self.replies.is_empty()
+                || self.language.is_some()
                 || self.addresses
                 || !self.contacts.is_empty()
                 || !self.states.is_empty()
@@ -279,6 +285,10 @@ impl Output {
 
     /// Takes the first thing owed; `None` when what it names no longer exists.
     fn next_event(&mut self, model: &Model, history: &History) -> Option<Event> {
+        // Before anything that shows a text.
+        if let Some(language) = self.language.take() {
+            return Some(Event::push(EventBody::Language(language)));
+        }
         if let Some((request, reply)) = self.replies.pop_front() {
             let body = match reply {
                 Reply::Addresses => {

@@ -13,7 +13,7 @@ use crate::bridge::view::{
     AddressId, ContactId, MAX_ROTATION_CONTACTS, MAX_ROTATION_GROUPS, MessageId, MessageText,
     RequestId, RotationId, ShareCodeText,
 };
-use crate::core::{DisplayName, proto};
+use crate::core::{DisplayName, Language, proto};
 
 /// One command from the page: the request identifier and the intent.
 ///
@@ -50,6 +50,8 @@ pub enum Action {
     },
     /// Set whether addresses started from now on ask the home router to open a port.
     RouterMappingSet { enabled: bool },
+    /// Save the language the user chose for the page.
+    LanguageSet { language: Language },
     /// Export the share code text of an address.
     ShareExport { address_id: AddressId },
     /// Validate an imported share code text and return its fingerprint.
@@ -220,6 +222,10 @@ impl Serialize for Command {
             Action::RouterMappingSet { enabled } => {
                 map.serialize_entry("cmd", "router_mapping_set")?;
                 map.serialize_entry("enabled", enabled)?;
+            }
+            Action::LanguageSet { language } => {
+                map.serialize_entry("cmd", "language_set")?;
+                map.serialize_entry("language", language)?;
             }
             Action::ShareExport { address_id } => {
                 map.serialize_entry("cmd", "share_export")?;

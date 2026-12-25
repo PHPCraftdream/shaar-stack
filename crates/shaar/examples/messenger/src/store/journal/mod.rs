@@ -19,9 +19,11 @@ pub use writer::FileJournal;
 
 use std::fmt;
 
+use serde::{Deserialize, Deserializer};
 use zeroize::Zeroizing;
 
 use self::codec::{Block, Plain};
+use crate::core::Language;
 
 /// Every plaintext is padded with spaces to a multiple of this.
 pub const PAD_BYTES: usize = 256;
@@ -65,6 +67,19 @@ impl fmt::Display for CodecError {
 }
 
 impl std::error::Error for CodecError {}
+
+// Settings are read leniently: a damaged value never refuses the store.
+
+/// Anything but `true` reads as off.
+fn switch<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    Ok(serde_json::Value::deserialize(deserializer)?.as_bool() == Some(true))
+}
+
+/// Anything but a known code reads as no choice.
+fn choice<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Language>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(value.as_str().and_then(Language::from_code))
+}
 
 /// A `batch` text being filled with whole appends.
 pub struct Batch(Block);

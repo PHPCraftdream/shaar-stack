@@ -26,6 +26,7 @@ export const ru = {
   'addresses.summary': '{serving} работают, {paused} на паузе, {stopped} остановлены',
   'addresses.action.start': 'Запустить',
   'addresses.action.pause': 'Приостановить',
+  'addresses.pause.hint': 'Пока адрес на паузе, новые подключения к нему не принимаются и он больше не публикуется; уже соединённые разговоры продолжаются.',
   'addresses.action.resume': 'Продолжить',
   'addresses.action.stop': 'Остановить',
   'addresses.action.share': 'Поделиться',

@@ -2,6 +2,7 @@
 //! oversized texts, padding, order, counts and changes that do not fit.
 
 use super::*;
+use crate::core::Language;
 use crate::core::state::MAX_CUT_MARKS;
 use crate::store::journal::{MAX_FRAME_CHANGES, MAX_PARTS, MAX_REMOVED_KEYS};
 
@@ -383,6 +384,45 @@ fn a_damaged_router_mapping_value_reads_as_off() {
         let model = replay.finish().and_then(|mirror| mirror.saved().model);
         assert_eq!(model.map(|model| model.router_mapping), Some(on), "{value}");
     }
+}
+
+#[test]
+fn the_language_replays_from_batches_and_parts() {
+    let mut log = Log::new();
+    for language in [None, Some(Language::He), Some(Language::Ru)] {
+        let snapshot = Snapshot {
+            language,
+            ..model(Vec::new(), Vec::new())
+        };
+        log.append(vec![Record::Model(snapshot.clone())]);
+        assert!(log.replay().saved().model == Some(snapshot.clone()));
+        log.compact();
+        assert!(log.replay().saved().model == Some(snapshot));
+    }
+}
+
+#[test]
+fn a_damaged_language_value_reads_as_no_choice() {
+    for (value, language) in [
+        (r#""en""#, Some(Language::En)),
+        (r#""ru""#, Some(Language::Ru)),
+        (r#""he""#, Some(Language::He)),
+        (r#""de""#, None),
+        (r#""""#, None),
+        ("1", None),
+        ("null", None),
+        (r#"{"en":null}"#, None),
+    ] {
+        let op = format!(r#"{{"language":{value}}}"#);
+        let mut replay = Replay::default();
+        replay.read(&padded(EMPTY_END)).unwrap();
+        let plain = format!(r#"{{"batch":{{"ops":[{MODEL},{op}]}}}}"#);
+        assert_eq!(replay.read(&padded(&plain)), Ok(()), "{value}");
+        let model = replay.finish().and_then(|mirror| mirror.saved().model);
+        assert_eq!(model.map(|model| model.language), Some(language), "{value}");
+    }
+    // Before a model it is refused like every setting.
+    assert_eq!(batch(r#"{"language":"en"}"#), Err(CodecError::Refused));
 }
 
 #[test]

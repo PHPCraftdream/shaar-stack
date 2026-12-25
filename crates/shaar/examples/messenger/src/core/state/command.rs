@@ -3,8 +3,8 @@
 use shaar::{PeerKey, ServingState};
 
 use super::{AddressId, Offered, RunState};
-use crate::core::DisplayName;
 use crate::core::contacts::{ContactId, ContactPhase, ConversationId, KeyLabel, TrustState};
+use crate::core::{DisplayName, Language};
 
 /// One intent applied to the model by [`Model::apply`](super::Model::apply).
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -85,6 +85,8 @@ pub enum Command {
     ExpectRotations,
     /// Sets whether addresses started from now on ask the home router to open a port.
     SetRouterMapping { on: bool },
+    /// Saves the language the user chose for the page.
+    SetLanguage { language: Language },
     /// Sets how many keys one contact may hold: 1 to
     /// [`MAX_KEYS_PER_CONTACT`](crate::core::contacts::MAX_KEYS_PER_CONTACT), never below
     /// the keys a contact already holds.
@@ -148,6 +150,8 @@ pub enum Change {
     RotationsExpected,
     /// The router mapping setting changed.
     RouterMapping { on: bool },
+    /// The saved language changed.
+    Language { language: Language },
     /// The key limit of the model changed.
     KeyLimit { limit: usize },
     /// A contact entered another rotation phase on its address.

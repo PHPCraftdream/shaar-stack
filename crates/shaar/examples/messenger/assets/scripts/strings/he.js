@@ -26,6 +26,7 @@ export const he = {
   'addresses.summary': '{serving} פועלות, {paused} מושהות, {stopped} עצורות',
   'addresses.action.start': 'הפעלה',
   'addresses.action.pause': 'השהיה',
+  'addresses.pause.hint': 'כשכתובת מושהית, לא מתקבלים אליה חיבורים חדשים והיא לא מתפרסמת עוד; שיחות שכבר מחוברות נמשכות.',
   'addresses.action.resume': 'המשך',
   'addresses.action.stop': 'עצירה',
   'addresses.action.share': 'שיתוף',

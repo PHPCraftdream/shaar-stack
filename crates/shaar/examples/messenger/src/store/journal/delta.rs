@@ -9,6 +9,7 @@ use zeroize::Zeroizing;
 
 use super::codec::{self, Block, Counts, Op, Wiped};
 use super::{CodecError, FRAME_BYTES, MAX_FRAME_CHANGES, MAX_PARTS, MAX_REMOVED_KEYS};
+use crate::core::Language;
 use crate::core::contacts::{
     ContactId, ContactSnapshot, ConversationId, KeyLabel, MAX_CONTACTS_PER_ADDRESS,
     MAX_KEYS_PER_CONTACT,
@@ -37,6 +38,8 @@ pub(super) enum Change {
     RotationsExpected(bool),
     /// Whether started addresses ask the home router to open a port.
     RouterMapping(bool),
+    /// The language the user chose; `None` leaves it to the page.
+    Language(Option<Language>),
     RemovedKey(KeyLabel),
     /// Any record but a model.
     History(Record),
@@ -65,6 +68,7 @@ impl Change {
                 | Self::CutPut(_)
                 | Self::RotationsExpected(_)
                 | Self::RouterMapping(_)
+                | Self::Language(_)
                 | Self::RemovedKey(_)
                 | Self::History(Record::Appended(..))
         )
@@ -123,6 +127,7 @@ struct Model {
     cuts: BTreeMap<(PeerKey, AddressId), CutMark>,
     rotations_expected: bool,
     router_mapping: bool,
+    language: Option<Language>,
 }
 
 impl Model {
@@ -141,6 +146,7 @@ impl Model {
             cuts: self.cuts.values().copied().collect(),
             rotations_expected: self.rotations_expected,
             router_mapping: self.router_mapping,
+            language: self.language,
         }
     }
 }
@@ -268,6 +274,9 @@ impl Mirror {
         if old.is_some_and(|m| m.router_mapping) != new.router_mapping {
             changes.push(Change::RouterMapping(new.router_mapping));
         }
+        if old.and_then(|m| m.language) != new.language {
+            changes.push(Change::Language(new.language));
+        }
         changes.extend(removed_keys.into_iter().map(Change::RemovedKey));
         Ok(changes)
     }
@@ -329,6 +338,10 @@ impl Mirror {
             Change::RouterMapping(on) => {
                 let model = self.model.as_mut().ok_or(CodecError::Refused)?;
                 model.router_mapping = on;
+            }
+            Change::Language(language) => {
+                let model = self.model.as_mut().ok_or(CodecError::Refused)?;
+                model.language = language;
             }
             Change::RemovedKey(label) => {
                 if self.model.as_ref().is_some_and(|model| model.names(&label)) {
@@ -398,6 +411,9 @@ impl Mirror {
             }
             if model.router_mapping {
                 cutter.push(&Op::RouterMapping(true))?;
+            }
+            if model.language.is_some() {
+                cutter.push(&Op::Language(model.language))?;
             }
         }
         for label in &self.removed_keys {

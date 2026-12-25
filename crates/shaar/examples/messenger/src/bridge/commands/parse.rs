@@ -7,7 +7,7 @@ use crate::bridge::view::{
     AddressId, ContactId, MAX_ROTATION_CONTACTS, MAX_ROTATION_GROUPS, MessageId, MessageText,
     RequestId, RotationId, ShareCodeText, parse_display_name,
 };
-use crate::core::{DisplayName, proto};
+use crate::core::{DisplayName, Language, proto};
 
 pub(crate) fn command_from_wire(value: WireValue) -> Result<Command, ErrorCode> {
     let mut fields = Fields::new(value)?;
@@ -80,6 +80,12 @@ pub(crate) fn command_from_wire(value: WireValue) -> Result<Command, ErrorCode> 
             fields.deny_unknown(&["enabled"])?;
             Action::RouterMappingSet {
                 enabled: fields.take_bool("enabled")?,
+            }
+        }
+        "language_set" => {
+            fields.deny_unknown(&["language"])?;
+            Action::LanguageSet {
+                language: take_language(&mut fields)?,
             }
         }
         "share_export" => {
@@ -209,6 +215,10 @@ fn take_choice(fields: &mut Fields) -> Result<(AddressId, Vec<ContactId>, Groupi
     let chosen = take_contacts(fields, "chosen")?;
     let grouping = grouping_from_fields(fields.take_object("grouping")?)?;
     Ok((address_id, chosen, grouping))
+}
+
+fn take_language(fields: &mut Fields) -> Result<Language, ErrorCode> {
+    Language::from_code(&fields.take_string("language")?).ok_or(ErrorCode::InvalidField)
 }
 
 fn take_address_id(fields: &mut Fields) -> Result<AddressId, ErrorCode> {

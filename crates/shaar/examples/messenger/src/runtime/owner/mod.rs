@@ -43,8 +43,9 @@ use super::net::{Inbound, Net, ViewChanges};
 use super::{
     INBOUND_QUEUE, KeysRequest, MAX_GATED_EFFECTS, MAX_UNSAVED, NOTES_QUEUE, OWN_UNSAVED, QrKeys,
 };
-use crate::bridge::{Action, ErrorCode, decode_command};
-use crate::core::state::Model;
+use crate::bridge::{Action, ErrorCode, EventBody, decode_command};
+use crate::core::Language;
+use crate::core::state::{Command, Model};
 
 /// The types of the seams under one owner.
 trait Env: 'static {
@@ -208,6 +209,7 @@ fn adds(action: &Action) -> bool {
             | Action::AddressResume { .. }
             | Action::AddressRename { .. }
             | Action::RouterMappingSet { enabled: true }
+            | Action::LanguageSet { .. }
             | Action::ContactAdd { .. }
             | Action::ContactRename { .. }
             | Action::ContactAccept { .. }
@@ -307,6 +309,7 @@ impl<E: Env> Owner<E> {
                 self.rename_address(ticket, &address_id, name);
             }
             Action::RouterMappingSet { enabled } => self.set_router_mapping(ticket, enabled),
+            Action::LanguageSet { language } => self.set_language(ticket, language),
             Action::ShareExport { address_id } => self.export_share(ticket, &address_id),
             Action::ShareImport { code } => self.import_share(ticket, code),
             Action::SharePickPicture => self.pick_share_picture(ticket),
@@ -395,8 +398,24 @@ impl<E: Env> Owner<E> {
         }
     }
 
-    /// The addresses as the answer, then the contacts of every address, empty ones too.
+    /// Saves the language the user chose on the page.
+    fn set_language(&mut self, ticket: Ticket, language: Language) {
+        match self.model.apply(Command::SetLanguage { language }) {
+            Ok(changes) => {
+                if !changes.is_empty() {
+                    self.commit();
+                }
+                let body = EventBody::Language(language);
+                self.output.reply(ticket, Reply::Body(body));
+            }
+            Err(error) => self.output.fail(ticket, (&error).into()),
+        }
+    }
+
+    /// The saved language, then the addresses as the answer, then the contacts of every
+    /// address, empty ones too.
     fn page_ready(&mut self, ticket: Ticket) {
+        self.output.language = self.model.language();
         let addresses = self.model.addresses().map(|address| address.id());
         self.output.contacts.extend(addresses);
         self.output.rotations = self.changes.open();

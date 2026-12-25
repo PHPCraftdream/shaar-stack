@@ -5,13 +5,14 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import {
-  advance, answer, body, lastSent, outcome, sentCount, settled, withoutCore,
+  advance, answer, body, lastSent, outcome, sent, sentCount, settled, withoutCore,
 } from './standin.mjs';
 import * as bridge from '../assets/scripts/bridge.js';
 import * as state from '../assets/scripts/state.js';
 import {
   FRAME_SIDE, createScanner, encodeGray, frameGrabber,
 } from '../assets/scripts/screens/add_contact/scanner.js';
+import { createAddressesScreen } from '../assets/scripts/screens/addresses.js';
 import { createAddContactScreen } from '../assets/scripts/screens/add_contact/screen.js';
 import * as strings from '../assets/scripts/strings/index.js';
 import { createContactsScreen } from '../assets/scripts/screens/contacts.js';
@@ -585,4 +586,59 @@ test('field borders stand out by at least 3 to 1 in both themes', () => {
   }
   const fields = css('components.css').match(/\.text-input, \.text-area, \.select-input \{[^}]*\}/);
   assert.ok(fields[0].includes('var(--field-border)'));
+});
+
+test('pause is explained beside its control in every language', () => {
+  const items = ['serving', 'paused', 'stopped'].map((now) => ({ id: now, name: now, state: now }));
+  state.setAddresses({ status: 'ready', items, error: null });
+  const screen = createAddressesScreen();
+  for (const language of ['ru', 'he', 'en']) {
+    strings.setLanguage(language);
+    screen.update(state.getState());
+    const hint = strings.t('addresses.pause.hint');
+    assert.notEqual(hint, 'addresses.pause.hint', language);
+    for (const [now, control] of [['serving', 'pause'], ['paused', 'resume']]) {
+      const focus = 'address:' + now + ':' + control;
+      const node = screen.element.find((child) => child.getAttribute('data-focus') === focus);
+      const id = node.getAttribute('aria-describedby');
+      const said = screen.element.find((child) => child.getAttribute('id') === id);
+      assert.equal(said.textContent, hint, language + ' ' + now);
+    }
+    const stopped = screen.element.find((child) => child.getAttribute('id') === 'pause-hint-stopped');
+    assert.equal(stopped, null);
+  }
+});
+
+test('the saved language is applied as it arrives and an unknown one is not', () => {
+  strings.setLanguage('en');
+  state.setUiLanguage('en');
+  for (const language of ['de', 'EN', undefined, 7]) {
+    state.applyEvent({ type: 'language', language });
+    assert.equal(state.getState().language, 'en', String(language));
+    assert.equal(strings.getLanguage(), 'en', String(language));
+  }
+  state.applyEvent({ type: 'language', language: 'he' });
+  assert.equal(state.getState().language, 'he');
+  assert.equal(strings.getLanguage(), 'he');
+});
+
+// The last case: a picked language stays for the life of the module.
+test('a picked language is saved, and the saved one no longer replaces it', async () => {
+  const before = sentCount('language_set');
+  state.chooseLanguage('ru');
+  assert.equal(sentCount('language_set'), before, 'the store is not open yet');
+  assert.equal(strings.getLanguage(), 'ru');
+  const loaded = state.loadPage();
+  assert.deepEqual(sent.slice(-2).map((message) => message.cmd), ['language_set', 'page_ready']);
+  assert.equal(lastSent('language_set').language, 'ru');
+  state.applyEvent({ type: 'language', language: 'he' });
+  assert.equal(state.getState().language, 'ru');
+  await answer(lastSent('page_ready'), { type: 'addresses', addresses: [] });
+  await loaded;
+  const chosen = state.chooseLanguage('en');
+  assert.equal(lastSent('language_set').language, 'en');
+  await answer(lastSent('language_set'), { type: 'error', code: 'limit_exceeded' });
+  await chosen;
+  assert.equal(state.getState().notice.code, 'limit_exceeded');
+  state.dismissNotice();
 });

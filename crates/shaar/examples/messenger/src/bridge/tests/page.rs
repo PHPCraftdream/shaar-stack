@@ -218,6 +218,7 @@ fn sample(field: &str) -> Cow<'static, str> {
         "grouping" => r#"{"kind":"per_contact"}"#,
         "groups" => r#"[["1"]]"#,
         "enabled" => "true",
+        "language" => r#""en""#,
         "pixels" => {
             let frame = ScanFrame::from_gray(&[0; FRAME_PIXELS]).expect("a whole frame");
             return Cow::Owned(format!(r#""{}""#, frame.as_str()));
@@ -262,7 +263,7 @@ fn the_page_sends_exactly_the_fields_of_the_bridge_commands() {
             added.extend(assigned.filter(|field| is_name(field)));
         }
     }
-    assert_eq!(sent.len(), 27, "{sent:?}");
+    assert_eq!(sent.len(), 28, "{sent:?}");
     assert_eq!(groupings.len(), 3, "{groupings:?}");
     // The one field a script adds after the literal.
     assert_eq!(added, ["before"]);
@@ -290,6 +291,7 @@ fn the_page_handles_exactly_the_events_of_the_bridge() {
         "contacts",
         "conversation",
         "error",
+        "language",
         "message_state",
         "rotation_preview",
         "rotations",

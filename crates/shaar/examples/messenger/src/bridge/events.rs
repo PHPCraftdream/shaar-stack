@@ -14,6 +14,7 @@ use crate::bridge::view::{
     RotationPreviewView, RotationProgress, RotationStateView, RotationTargetCode, RotationWarning,
     RotationsView, ShareCodeText, ShareCodeView, ShareImportedView, parse_display_name,
 };
+use crate::core::Language;
 
 /// One message from the core to the page.
 ///
@@ -32,6 +33,8 @@ pub struct Event {
 pub enum EventBody {
     /// The addresses snapshot.
     Addresses(AddressesView),
+    /// The saved language of the page.
+    Language(Language),
     /// The contacts snapshot of one address.
     Contacts(ContactsView),
     /// One bounded page of a conversation.
@@ -102,6 +105,10 @@ impl Serialize for Event {
                 if view.router_mapping {
                     map.serialize_entry("router_mapping", &true)?;
                 }
+            }
+            EventBody::Language(language) => {
+                map.serialize_entry("type", "language")?;
+                map.serialize_entry("language", language)?;
             }
             EventBody::Contacts(view) => {
                 map.serialize_entry("type", "contacts")?;
@@ -194,6 +201,11 @@ pub(crate) fn event_from_wire(value: WireValue) -> Result<Event, ErrorCode> {
                 addresses: parse_addresses(items)?,
                 router_mapping,
             })
+        }
+        "language" => {
+            fields.deny_unknown(&["language"])?;
+            let code = fields.take_string("language")?;
+            EventBody::Language(Language::from_code(&code).ok_or(ErrorCode::InvalidField)?)
         }
         "contacts" => {
             fields.deny_unknown(&["address_id", "contacts"])?;
@@ -556,6 +568,7 @@ pub(crate) fn validate_event(event: &Event) -> Result<(), ErrorCode> {
         | EventBody::MessageState(_)
         | EventBody::ShareCode(_)
         | EventBody::ShareImported(_)
+        | EventBody::Language(_)
         | EventBody::SharePictureSaved(_)
         | EventBody::Error(_)
         | EventBody::ContactError { .. } => {}

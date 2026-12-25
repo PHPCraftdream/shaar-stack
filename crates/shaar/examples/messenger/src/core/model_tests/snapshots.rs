@@ -4,6 +4,7 @@ use super::errors::{
     ADDRESS_A, accept, add_address, add_contact, addr_key, cid, contact_key, conv, label, name,
     want,
 };
+use crate::core::Language;
 use crate::core::contacts::{ContactPhase, ContactSnapshot, DEFAULT_KEY_LIMIT, TrustState};
 use crate::core::state::{
     AddressId, AddressSnapshot, Change, Command, Model, ModelError, RunState, SNAPSHOT_VERSION,
@@ -147,6 +148,7 @@ fn from_snapshot_refuses_duplicate_addresses() {
             cuts: vec![],
             rotations_expected: false,
             router_mapping: false,
+            language: None,
         })
     };
     assert_eq!(
@@ -173,4 +175,18 @@ fn router_mapping_is_off_by_default_and_kept_by_a_snapshot() {
     assert_eq!(model.apply(set), Ok(Vec::new()));
     let restored = Model::from_snapshot(model.snapshot()).expect("the snapshot is valid");
     assert!(restored.router_mapping());
+}
+
+#[test]
+fn the_language_is_not_chosen_by_default_and_kept_by_a_snapshot() {
+    let mut model = Model::empty();
+    assert_eq!(model.language(), None);
+    for language in [Language::Ru, Language::He, Language::En] {
+        let set = Command::SetLanguage { language };
+        let changes = vec![Change::Language { language }];
+        assert_eq!(model.apply(set.clone()), Ok(changes));
+        assert_eq!(model.apply(set), Ok(Vec::new()));
+        let restored = Model::from_snapshot(model.snapshot()).expect("the snapshot is valid");
+        assert_eq!(restored.language(), Some(language));
+    }
 }

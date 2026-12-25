@@ -2,9 +2,10 @@ use std::cell::Cell;
 
 use crate::bridge::convert::conversation_page;
 use crate::bridge::{
-    AddressId, ContactId, ErrorCode, Event, EventBody, MAX_MESSAGE_BYTES, MAX_PAGE_MESSAGES,
-    MESSAGE_TEXT_MAX_BYTES, MessageDirection, MessageId, MessageState, MessageText, MessageView,
-    RequestId, encode_event,
+    Action, AddressId, Command, ContactId, ErrorCode, Event, EventBody, Language,
+    MAX_MESSAGE_BYTES, MAX_PAGE_MESSAGES, MESSAGE_TEXT_MAX_BYTES, MessageDirection, MessageId,
+    MessageState, MessageText, MessageView, RequestId, decode_command, decode_event,
+    encode_command, encode_event,
 };
 use crate::core::{contacts, proto, state};
 
@@ -126,4 +127,42 @@ fn a_page_of_short_messages_is_bounded_by_count_and_ordered_oldest_first() {
     let page = conversation_page(address, contact, Vec::new()).expect("page is built");
     assert!(page.messages.is_empty());
     assert!(!page.has_more);
+}
+
+#[test]
+fn the_three_languages_round_trip_and_every_other_value_is_refused() {
+    let request_id = RequestId::new("r1").expect("valid request id");
+    for (language, code) in [
+        (Language::En, "en"),
+        (Language::Ru, "ru"),
+        (Language::He, "he"),
+    ] {
+        assert_eq!(Language::from_code(code), Some(language));
+        let command = Command {
+            request_id: request_id.clone(),
+            action: Action::LanguageSet { language },
+        };
+        let wire = format!(r#"{{"id":"r1","cmd":"language_set","language":"{code}"}}"#);
+        assert_eq!(encode_command(&command), Ok(wire.clone()));
+        assert_eq!(decode_command(&wire), Ok(command));
+        let event = Event::push(EventBody::Language(language));
+        let wire = format!(r#"{{"type":"language","language":"{code}"}}"#);
+        assert_eq!(encode_event(&event), Ok(wire.clone()));
+        assert_eq!(decode_event(&wire), Ok(event));
+    }
+    for (rest, refusal) in [
+        ("", ErrorCode::MissingField),
+        (r#","language":1"#, ErrorCode::WrongType),
+        (r#","language":null"#, ErrorCode::WrongType),
+        (r#","language":"""#, ErrorCode::InvalidField),
+        (r#","language":"EN""#, ErrorCode::InvalidField),
+        (r#","language":"de""#, ErrorCode::InvalidField),
+        (r#","language":"en-US""#, ErrorCode::InvalidField),
+        (r#","language":"en","x":1"#, ErrorCode::UnknownField),
+    ] {
+        let command = format!(r#"{{"id":"r1","cmd":"language_set"{rest}}}"#);
+        assert_eq!(decode_command(&command), Err(refusal), "{rest}");
+        let event = format!(r#"{{"type":"language"{rest}}}"#);
+        assert_eq!(decode_event(&event), Err(refusal), "{rest}");
+    }
 }

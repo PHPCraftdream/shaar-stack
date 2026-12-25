@@ -31,7 +31,7 @@ pub mod view;
 #[cfg(test)]
 mod tests;
 
-pub use crate::core::DisplayName;
+pub use crate::core::{DisplayName, Language};
 pub use codec::{
     MAX_CONTACTS_MESSAGE_BYTES, MAX_DEPTH, MAX_MESSAGE_BYTES, decode_command, decode_event,
     encode_command, encode_event, escape_for_script,

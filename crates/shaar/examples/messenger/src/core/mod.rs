@@ -17,6 +17,27 @@ pub const DISPLAY_NAME_MIN: usize = 1;
 /// Longest allowed display name, counted in characters after trimming.
 pub const DISPLAY_NAME_MAX: usize = 64;
 
+/// A language of the page that the user can choose.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Language {
+    En,
+    Ru,
+    He,
+}
+
+impl Language {
+    /// Parse the code of the page: `en`, `ru` or `he`.
+    pub fn from_code(code: &str) -> Option<Self> {
+        match code {
+            "en" => Some(Self::En),
+            "ru" => Some(Self::Ru),
+            "he" => Some(Self::He),
+            _ => None,
+        }
+    }
+}
+
 /// A trimmed, display-safe peer name.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DisplayName(String);

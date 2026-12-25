@@ -1,4 +1,5 @@
 import { post, request } from './bridge.js';
+import { setLanguage as setStringsLanguage } from './strings/index.js';
 
 /* The names of the key-change messages of the bridge live here and in the `case` labels
    of `applyEvent`. The screens see only the values on the right of these tables. */
@@ -28,6 +29,11 @@ const listeners = new Set();
 /* The messages already reported as seen, oldest first. */
 const MAX_REPORTED = 4096;
 const reported = new Set();
+
+/* The language the user picked in this page: the saved one no longer replaces it. */
+let picked = null;
+/* True once `page_ready` is sent: the store is open. */
+let opened = false;
 
 const state = {
   language: 'en',
@@ -90,6 +96,19 @@ export function setSelectedAddress(addressId) {
 export function setUiLanguage(language) {
   state.language = language;
   notify();
+}
+
+const languageIntent = () => ({ cmd: 'language_set', language: picked });
+
+/* The user's choice. Before the store is open it is held in memory only and saved by
+   `loadPage`. */
+export function chooseLanguage(language) {
+  picked = setStringsLanguage(language);
+  setUiLanguage(picked);
+  if (!opened) return Promise.resolve();
+  return command(languageIntent()).catch((error) => {
+    applyEvent({ type: 'error', code: error && error.code ? error.code : 'internal' });
+  });
 }
 
 export function setShare(share) {
@@ -166,6 +185,9 @@ export function setConversation(key, change) {
 
 /* Tells the core that the page is loaded; also the retry of a failed first load. */
 export function loadPage() {
+  opened = true;
+  // Ahead of `page_ready`, so the core answers with the new choice; nothing waits for it.
+  if (picked) post(languageIntent());
   setAddresses({ status: 'loading', items: [], error: null });
   return command({ cmd: 'page_ready' }).catch((error) => {
     const code = error && error.code ? error.code : 'internal';
@@ -233,6 +255,10 @@ export function applyEvent(event) {
       notify();
       return true;
     }
+    case 'language':
+      // An unknown value leaves the page as it is.
+      if (!picked && setStringsLanguage(event.language) === event.language) setUiLanguage(event.language);
+      return true;
     case 'contacts': {
       const entry = {
         status: 'ready',

@@ -24,6 +24,10 @@ The window compiles and its parts that need no window are tested in CI (run 5126
 - A damaged journal or vault is refused and left as it is; the screen then offers the same start over. One instance uses the folder at a time.
 - Each wrong password, also at a change, delays the answer longer, up to 30 seconds. The password crosses the web view, whose copies of it cannot be wiped.
 
+The chosen language (English, Russian or Hebrew) is saved with the other data and applied when the store opens. The screens before that (first start, password) cannot read it: they use the system language, or the one picked there, which is then saved once the store is open. It is kept nowhere outside the store, and a keys backup does not carry it.
+
+"Pause" on an address refuses new connections to it, also from contacts, and stops publishing its record (copies already in the DHT last until they expire); connections that are already open go on. The page says so beside the control.
+
 "Keys backup" in the open window writes the secret keys of the addresses with their contacts into one file under a password of its own, and imports such a file without changing what is there. Message history is not in it, and imported addresses arrive stopped.
 
 Present limits: a share code is imported from a PNG picture through the Windows open-file dialog, scanned with a camera, or pasted as text; a contact is reached by its key, over a direct path or, when that is not available, over Yggdrasil standby (the window then says so). Neither path is promised on a real network.

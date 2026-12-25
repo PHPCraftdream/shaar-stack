@@ -26,11 +26,11 @@ use std::collections::BTreeMap;
 
 use shaar::{PeerKey, ServingState};
 
-use super::DisplayName;
 use super::contacts::{
     Contact, ContactId, ContactPhase, ContactSnapshot, DEFAULT_KEY_LIMIT, KeyLabel,
     MAX_CONTACTS_PER_ADDRESS, MAX_KEYS_PER_CONTACT, TrustState,
 };
+use super::{DisplayName, Language};
 
 /// Most addresses one model may hold.
 pub const MAX_ADDRESSES: usize = 32;
@@ -127,6 +127,7 @@ pub struct Model {
     cuts: BTreeMap<cuts::CutPlace, CutState>,
     rotations_expected: bool,
     router_mapping: bool,
+    language: Option<Language>,
 }
 
 impl Model {
@@ -139,6 +140,7 @@ impl Model {
             cuts: BTreeMap::new(),
             rotations_expected: false,
             router_mapping: false,
+            language: None,
         }
     }
 
@@ -150,6 +152,11 @@ impl Model {
     /// Whether a started address asks the home router to open a port; off by default.
     pub fn router_mapping(&self) -> bool {
         self.router_mapping
+    }
+
+    /// The language the user chose; `None` leaves it to the page.
+    pub fn language(&self) -> Option<Language> {
+        self.language
     }
 
     /// Every address, in ascending [`AddressId`] order.
@@ -414,6 +421,13 @@ impl Model {
                 self.router_mapping = on;
                 Ok(vec![Change::RouterMapping { on }])
             }
+            Command::SetLanguage { language } => {
+                if self.language == Some(language) {
+                    return Ok(Vec::new());
+                }
+                self.language = Some(language);
+                Ok(vec![Change::Language { language }])
+            }
             Command::SetKeyLimit { limit } => {
                 ensure(
                     (1..=MAX_KEYS_PER_CONTACT).contains(&limit),
@@ -534,4 +548,6 @@ pub struct Snapshot {
     pub rotations_expected: bool,
     /// Whether a started address asks the home router to open a port.
     pub router_mapping: bool,
+    /// The language the user chose, if any.
+    pub language: Option<Language>,
 }

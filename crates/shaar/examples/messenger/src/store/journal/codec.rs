@@ -22,7 +22,7 @@ use crate::core::contacts::{
 };
 use crate::core::proto::{MessageId, MessageText, TEXT_MAX_BYTES, check_text};
 use crate::core::state::{AddressId, AddressSnapshot, CutMark, CutState, RunState};
-use crate::core::{DISPLAY_NAME_MAX, DisplayName};
+use crate::core::{DISPLAY_NAME_MAX, DisplayName, Language};
 use crate::runtime::data::{DeliveryState, Entry, Record};
 
 /// Bytes of the longest display name.
@@ -290,7 +290,8 @@ pub(super) enum Op<'a> {
     CutPut(Cut),
     CutRemove(Uncut),
     RotationsExpected(bool),
-    RouterMapping(#[serde(deserialize_with = "switch")] bool),
+    RouterMapping(#[serde(deserialize_with = "super::switch")] bool),
+    Language(#[serde(deserialize_with = "super::choice")] Option<Language>),
     RemovedKey(#[serde(borrow)] Text<'a, KEY_LABEL_MAX>),
     Appended(#[serde(borrow)] Appended<'a>),
     State(Advanced),
@@ -394,6 +395,7 @@ impl<'a> Op<'a> {
             Self::CutRemove(gone) => Change::CutRemove(AddressId::new(gone.address), gone.key.0),
             Self::RotationsExpected(expected) => Change::RotationsExpected(expected),
             Self::RouterMapping(on) => Change::RouterMapping(on),
+            Self::Language(language) => Change::Language(language),
             Self::RemovedKey(label) => Change::RemovedKey(key_label(&label.0)?),
             Self::Appended(appended) => {
                 check_text(&appended.text.0).map_err(|_| CodecError::Malformed)?;
@@ -434,6 +436,7 @@ impl<'a> From<&'a Change> for Op<'a> {
             }),
             Change::RotationsExpected(expected) => Self::RotationsExpected(*expected),
             Change::RouterMapping(on) => Self::RouterMapping(*on),
+            Change::Language(language) => Self::Language(*language),
             Change::RemovedKey(label) => Self::removed_key(label),
             Change::History(record) => match record {
                 Record::Appended(conversation, entry) => Self::appended(*conversation, entry),
@@ -449,11 +452,6 @@ impl<'a> From<&'a Change> for Op<'a> {
             },
         }
     }
-}
-
-/// A setting: anything but `true` reads as off, so a damaged value never refuses the store.
-fn switch<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
-    Ok(serde_json::Value::deserialize(deserializer)?.as_bool() == Some(true))
 }
 
 fn number(id: MessageId) -> u128 {

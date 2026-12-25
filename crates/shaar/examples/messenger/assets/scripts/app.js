@@ -1,5 +1,6 @@
 import {
   applyEvent,
+  chooseLanguage,
   dismissNotice,
   loadPage,
   navigate,
@@ -83,12 +84,15 @@ buildNavigation();
 const initialLanguage = systemLanguage(typeof navigator !== 'undefined' ? navigator.language : 'en');
 setStringsLanguage(initialLanguage);
 setUiLanguage(initialLanguage);
-// The core takes no command until the store is open.
+// The core takes no command until the store is open. The saved language is inside the store,
+// so the screens before it show the system's language or the one picked here.
 gate = createGate(document.getElementById('gate'), () => {
   document.getElementById('gate').hidden = true;
-  document.getElementById('main').hidden = false;
-  addVaultButtons();
-  loadPage();
+  // Nothing of the workspace is shown before the saved language has arrived.
+  loadPage().then(() => {
+    document.getElementById('main').hidden = false;
+    addVaultButtons();
+  });
 }, document.getElementById('app'));
 
 function buildSkip() {
@@ -112,11 +116,7 @@ function buildShell() {
   for (const language of LANGUAGES) {
     languageSelect.appendChild(el('option', { value: language.code, text: language.label }));
   }
-  languageSelect.addEventListener('change', () => {
-    const next = languageSelect.value;
-    setStringsLanguage(next);
-    setUiLanguage(next);
-  });
+  languageSelect.addEventListener('change', () => chooseLanguage(languageSelect.value));
   topbar.appendChild(el('div', { class: 'topbar-brand' }, [
     titleNode,
     el('div', { class: 'language-field' }, [languageLabel, languageSelect]),
