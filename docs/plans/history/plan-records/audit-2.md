@@ -12,13 +12,13 @@ rests that are part of the leaves below.
 
 | Weight | Leaf | What happens | Basis |
 |---|---|---|---|
-| High | SEC-DRAIN-PLACES | Limits of inbound admission; details follow with the repair | limits read, path to trace |
+| High | SEC-DRAIN-PLACES | Limits of inbound admission; details follow with the repair | read on both engine versions; the rate is computed |
 | High | NETWORK-CHANGE | After a change of network a device names its old public address for 60 to 135 s, so the direct path cannot return | read; the failed punch is inferred |
 | Medium | ROUNDS-LISTEN | Between two rounds the Client does not see a direct path that opened, and closes new local connections | read; phone train only |
 | Medium | SDK-CLIENT-STATUS, SDK-HEALTH-EVENTS | A program cannot see the state of a Client, nor that the record of its Server is not published | read |
 | Medium | CI-ADVISORY-GATE | The advisory check of a full run becomes strict | read |
 | Medium | CI-SELECTION-GAPS | A targeted run skips cheap tests of the configuration and the network | read |
-| Low to medium | LOOKUP-FUTURE-RECORD | One record dated ahead fails a lookup; an address that failed once is not dialed again | reviewer |
+| Medium | LOOKUP-FUTURE-RECORD | One record dated ahead fails a lookup; an address that failed once is not dialed again | read |
 | Low, goal 1 | NET-INPUT-2 | Receive errors of the birthday trial and of the hit socket on Windows; details follow with the repair | read; error codes not observed |
 | Gain | IDLE-LOOKUP, IDLE-LINKS | An idle phone never rests: about 33 MB a day of lookups and 16 MB of link checks | loop read, traffic estimated |
 | Low | YGG-PER-CONTACT-PLACES, PASSWORD-INPUT, KEY-GUARDS, MSG-HARDEN-2, CI-DISPATCH-HARDENING, TEST-HONESTY-2, SDK-SMALL-TRAPS, SDK-GUIDE-2, HIT-SOCKET-BUFFERS, INITIAL-RTT, MAPPING-ROUTER-RESTART | see the leaves | mixed |
@@ -35,8 +35,9 @@ follow each other in CI while the next one is written.
 1. **Phone train.** ROUNDS-LISTEN on `train-four-2026-12-25`, a new full run, then one session with the
    phone: five runs of the series and the NAT lifetime. Merge by the known criteria.
 2. **Train "network and safety"**, from `main`, no phone, written beside train 1. Lanes with separate
-   files: (a) SEC-DRAIN-PLACES, then YGG-PER-CONTACT-PLACES; (b) NETWORK-CHANGE with IDLE-LOOKUP;
-   (c) NET-INPUT-2; (d) LOOKUP-FUTURE-RECORD; (e) CI-ADVISORY-GATE.
+   files: (a) SEC-DRAIN-PLACES, then YGG-PER-CONTACT-PLACES; (b) LOOKUP-FUTURE-RECORD; (c) NET-INPUT-2;
+   (d) NETWORK-CHANGE with IDLE-LOOKUP; (e) CI-ADVISORY-GATE. Lanes (b), (c) and (e) are small: if (a)
+   or (d) takes long, the train leaves without it and the lane takes the next one.
 3. **QUIC 1.7**: notices, `main` merged into it, the full run; then the backend gate, the controlled
    network and a phone series with both ends. INITIAL-RTT and HIT-SOCKET-BUFFERS ride with it, because
    both are judged by the same series. SEC-DRAIN-PLACES touches the same file as its branch
@@ -49,14 +50,17 @@ follow each other in CI while the next one is written.
 
 ## 3. Before each leaf
 
-1. Trace the claim in the code; the reviewer's word is not a proof. SEC-DRAIN-PLACES first establishes
-   whether both engine versions behave alike.
+1. Trace the claim in the code; the reviewer's word is not a proof. A second pass of the engineer on
+   the same day confirmed the main fact of every leaf of trains 1 and 2. Still the reviewers' word:
+   SDK-HEALTH-EVENTS, most of SDK-SMALL-TRAPS, the WebView2 part of MSG-HARDEN-2, the Windows part of
+   KEY-GUARDS, the sums of the traffic, and what Windows reports for a long datagram.
 2. Write the failing test first where the report names one, then the repair.
 
 ## 4. For the owner
 
 Defaults that are built unless the owner objects: a connection ends the Client's pause, at most once in
 4 s; `address()` of the SDK becomes `key()`; roles built in code print nothing by default; an encrypted
-key is encrypted anew at its export; two old workflows with `sudo` are deleted. The seven older
+key is encrypted anew at its export; two old workflow files with `sudo` are deleted
+(their probes stay, the controlled network uses them). The seven older
 questions stay open; the one about the dependency proof also decides a part of CI-SELECTION-GAPS and
 the last proof of QUIC 1.7.
