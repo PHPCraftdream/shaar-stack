@@ -280,8 +280,11 @@ jobs:
           log="$RUNNER_TEMP/shaar-test.log"
           status=0
           mapfile -t skips < <(python -I .github/ci/workspace.py isolated-skips)
+          # One line per stage: on 2026-12-25 this step ended after 4 s with 0x80000004 and no output.
+          echo "stage: ${#skips[@]} skips read, workspace cases start"
           cargo test --workspace --locked --features shaar/peer-probe,shaar-server/unified --no-fail-fast -- "${skips[@]}" >"$log" 2>&1 || status=$?
           cargo test --locked --target-dir target --manifest-path crates/shaar-ygg-core/Cargo.toml --no-fail-fast >>"$log" 2>&1 || status=$?
+          echo "stage: cases ended with status $status, output scan starts"
           if ! python -I -X utf8 .github/scripts/scan_identity_output.py "$log"; then exit 1; fi
           cat "$log"
           alone=0
