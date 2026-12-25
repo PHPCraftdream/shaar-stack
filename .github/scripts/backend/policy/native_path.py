@@ -116,6 +116,18 @@ NATIVE_PATH_API = """    /// Establishes an explicit native path on this authent
 """
 
 
+ATTEMPT_ID_API = """    /// Names one attempt of a peer: length and bytes of its original destination CID.
+    pub fn attempt_id(&self) -> [u8; 21] {
+        let cid = self.inner.orig_dst_cid();
+        let mut id = [0; 21];
+        id[0] = cid.len() as u8;
+        id[1..=cid.len()].copy_from_slice(&cid);
+        id
+    }
+
+"""
+
+
 def native_path_bridge(root: Path):
     path = root / "src/endpoint/connection.rs"
     text = path.read_text(encoding="utf-8")
@@ -123,6 +135,7 @@ def native_path_bridge(root: Path):
         raise ValueError("unexpected existing native path bridge")
     text = replace(text, "impl Connection<HandshakeCompleted> {\n",
                    "impl Connection<HandshakeCompleted> {\n" + NATIVE_PATH_API)
+    text = replace(text, "impl Incoming {\n", "impl Incoming {\n" + ATTEMPT_ID_API)
     remote_path = root / "src/socket/remote_map/remote_state.rs"
     remote = replace(remote_path.read_text(encoding="utf-8"),
                      "NoqPathEvent::RemoteStatus { .. } | NoqPathEvent::ObservedAddr { .. } => {",

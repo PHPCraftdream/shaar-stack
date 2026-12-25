@@ -86,7 +86,8 @@ class PreparationChecks(unittest.TestCase):
                     if package == "iroh" and relative in prepare.runtime.NATIVE_GATE_SWAPS:
                         actual = prepare.runtime.native_gate_text(relative, actual.decode("utf-8"), reverse=True).encode("utf-8")
                     if package == "iroh" and relative == "src/endpoint/connection.rs":
-                        actual = policy.replace(actual.decode("utf-8"), policy.NATIVE_PATH_API, "").encode("utf-8")
+                        actual = policy.replace(actual.decode("utf-8"), policy.NATIVE_PATH_API, "")
+                        actual = policy.replace(actual, policy.ATTEMPT_ID_API, "").encode("utf-8")
                     elif package == "iroh" and relative == "src/socket/transports.rs":
                         actual = policy.replace(actual.decode("utf-8"), policy.NATIVE_SOCKET_HANDLES, "").encode("utf-8")
                     elif package == "iroh" and relative == "src/socket/transports/ip.rs":

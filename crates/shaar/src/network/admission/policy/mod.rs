@@ -588,11 +588,14 @@ impl Endpoint {
                 }
                 incoming = self.inner.accept() => match incoming {
                     Some(incoming) => {
+                        let Some(incoming) = self.pending.fresh(incoming) else {
+                            continue;
+                        };
                         // A saturated pool refuses before any handshake work, as before;
                         // the check is read-only, so it takes and drops no permit and
                         // parked handshakes still hold none.
                         let Some(offer) = self.offer() else {
-                            incoming.refuse();
+                            self.pending.refuse(incoming);
                             return Err(NetworkError::Capacity);
                         };
                         #[cfg(test)]
@@ -600,12 +603,8 @@ impl Endpoint {
                         match self.pending.verdict(self.pending_cap, &incoming) {
                             Verdict::Park => self.pending.park(incoming, offer),
                             // A Retry is refused only for a source that one has proven.
-                            Verdict::Retry => {
-                                if let Err(error) = incoming.retry() {
-                                    error.into_incoming().refuse();
-                                }
-                            }
-                            Verdict::Refuse => incoming.refuse(),
+                            Verdict::Retry => self.pending.retry(incoming),
+                            Verdict::Refuse => self.pending.refuse(incoming),
                         }
                     }
                     None => return Err(NetworkError::Closed),

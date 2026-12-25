@@ -4,7 +4,7 @@ from pathlib import Path
 from .budgets import connection_limit_bridge, endpoint_capacity, listener_limits
 from .common import replace
 from .native_path import (
-    NATIVE_CID_EVENT, NATIVE_CID_FIRST, NATIVE_CID_READY, NATIVE_PATH_API, NATIVE_PRUNE_SURVIVOR,
+    ATTEMPT_ID_API, NATIVE_CID_EVENT, NATIVE_CID_FIRST, NATIVE_CID_READY, NATIVE_PATH_API, NATIVE_PRUNE_SURVIVOR,
     NATIVE_PRUNE_SWAPS, NATIVE_RETENTION_FIELD, NATIVE_RETENTION_INITIAL, NATIVE_RETENTION_PROTO_API,
     native_cid_events, native_path_bridge, native_path_retention, native_path_retention_bridge,
     strip_native_path_retention,

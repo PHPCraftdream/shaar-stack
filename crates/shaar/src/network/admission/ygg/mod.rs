@@ -238,20 +238,23 @@ impl YggEndpoint {
                 }
                 incoming = self.inner.accept() => match incoming {
                     Some(incoming) => {
+                        let Some(incoming) = self.pending.fresh(incoming) else {
+                            continue;
+                        };
                         // It takes no pending place from the admitted keys.
                         if self.dialed_only(&incoming.remote_addr()) {
-                            incoming.refuse();
+                            self.pending.refuse(incoming);
                             continue;
                         }
                         // Read-only: a full data pool offers control alone, and
                         // with nothing free the attempt is refused before any
                         // handshake work.
                         let Some(offer) = Offer::of(&self.slots, self.control.as_ref()) else {
-                            incoming.refuse();
+                            self.pending.refuse(incoming);
                             return Err(NetworkError::Capacity);
                         };
                         if self.pending.len() >= self.pending_cap {
-                            incoming.refuse();
+                            self.pending.refuse(incoming);
                             continue;
                         }
                         let handshake = park_handshake(incoming, offer);

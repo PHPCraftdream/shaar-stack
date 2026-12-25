@@ -10,7 +10,7 @@ platform build leaf; its digests are read from the proofs of full CI run
 43672795289 and keep their own version and recipe digests.
 """
 OLD_RECIPE = "331d95d85eb52c0f6262e755a89e00f85fd4dc0f53c0b88938a7588b1e6b73a3"
-NEW_RECIPE = "a9509553c02f919545ef935788d411a128ed43ea4b55d6d1474ba2ce3005845b"
+NEW_RECIPE = "82a508bc813a93aaad2f7bbe8224dde46fed98293820ebc0a35d6cb47b34b42e"
 # The control stays on the old release; the candidate carries the new one.
 DEFAULT_VERSIONS = {"old": "1.3.0", "new": "1.7.0"}
 SOURCES = {
@@ -18,7 +18,7 @@ SOURCES = {
         "old_archive": "885787b892b5e2507c701f132ecbd45d2bad4bbb75157a19427087c16dadb833",
         "new_archive": "1a77268a1eee8cc08d4379f5ec1fb141ed801e8d3b002cd2eaa339505dcb0359",
         "old_tree": "c8182c55a66810eed855e52543edb1d0691e6b4e2393d3025588c2da67615be6",
-        "new_tree": "affca9eaa6423e2b30f8f3f6b46f80525b1ada1c7f21b0cd7e5142a8acf925f0",
+        "new_tree": "062359aacc3827c59ce8e197c22f379781c8bd2848f88101e62733a1e0ed0997",
         "old_manifest": "d9d5c5df6b0ee9358e9310f0d941cc58fb2bd03d9368c9c0215fff8011e831d1",
         "new_manifest": "760857b0c69a2156978a2d8388ff9a228bb7f40e3c813ac728d3df8dc7bde300",
     },

@@ -238,3 +238,87 @@ async fn one_proven_source_holds_a_few_places_and_frees_them_when_they_end() {
     .await
     .expect("per-source limit deadline");
 }
+
+#[test]
+fn an_answer_covers_its_own_attempt_until_enough_newer_ones() {
+    let id = |byte: u8| [byte; 21];
+    let mut answered = Answered::new();
+    assert_eq!(answered.covers(id(0), false), None);
+    answered.note(id(1), Answer::Refused);
+    answered.note(id(2), Answer::Retried);
+    for proven in [false, true] {
+        assert_eq!(answered.covers(id(1), proven), Some(Answer::Refused));
+        assert_eq!(answered.covers(id(3), proven), None);
+    }
+    assert_eq!(answered.covers(id(2), false), Some(Answer::Retried));
+    // The peer followed the Retry: its attempt is a new one, unless it was refused after that.
+    assert_eq!(answered.covers(id(2), true), None);
+    answered.note(id(2), Answer::Refused);
+    assert_eq!(answered.covers(id(2), true), Some(Answer::Refused));
+    for _ in 0..Answered::KEPT {
+        answered.note(id(9), Answer::Refused);
+    }
+    assert_eq!(answered.covers(id(1), false), None);
+    assert_eq!(answered.covers(id(2), true), None);
+}
+
+/// The second datagram of a refused first flight arrives after the refusal and after the only
+/// place was freed: it must not take that place from the next peer.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_late_half_of_a_refused_first_flight_takes_no_place() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let mut server = bind(SERVER, &[key(ALLOWED), key(ALLOWED + 1)], 1).await;
+        let first = bind(ALLOWED, &[], 1).await;
+        let next = bind(ALLOWED + 1, &[], 1).await;
+        let address = server.local_addr();
+        let (accepted, connected) =
+            tokio::join!(server.accept(), first.connect(key(SERVER), address));
+        let held = (accepted.unwrap(), connected.unwrap());
+
+        // The flight of a peer that never hears the server, delivered one datagram at a time.
+        let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut attempt = Box::pin(next.connect(key(SERVER), relay.local_addr().unwrap()));
+        let mut flight = Vec::new();
+        while flight.len() < 2 {
+            let mut packet = [0_u8; 2048];
+            tokio::select! {
+                result = &mut attempt => panic!("no server answered: {:?}", result.err()),
+                received = relay.recv_from(&mut packet) => {
+                    flight.push(packet[..received.unwrap().0].to_vec());
+                }
+            }
+        }
+        drop(attempt);
+        assert_ne!(flight[0], flight[1]);
+
+        relay.send_to(&flight[0], address).await.unwrap();
+        assert!(matches!(server.accept().await, Err(NetworkError::Capacity)));
+        held.0.close();
+        held.1.close();
+        assert_eq!(server.slots.available_permits(), 1);
+        relay.send_to(&flight[1], address).await.unwrap();
+        // The second refusal is the sign that the server has seen the late half. The client
+        // that gave up writes to the relay too.
+        let refusals = async {
+            let mut answer = [0_u8; 2048];
+            let mut seen = 0;
+            while seen < 2 {
+                let (_, from) = relay.recv_from(&mut answer).await.unwrap();
+                seen += usize::from(from == address);
+            }
+        };
+        tokio::select! {
+            () = refusals => {}
+            result = server.accept() => panic!("nobody dialed: {:?}", result.err()),
+        }
+        assert!(server.pending.is_empty());
+
+        let (accepted, connected) =
+            tokio::join!(server.accept(), next.connect(key(SERVER), address));
+        assert_eq!(accepted.unwrap().peer_id(), key(ALLOWED + 1));
+        drop(connected.unwrap());
+        tokio::join!(server.close(), first.close(), next.close());
+    })
+    .await
+    .expect("late half deadline");
+}

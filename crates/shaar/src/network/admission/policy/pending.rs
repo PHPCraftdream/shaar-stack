@@ -125,6 +125,51 @@ fn counted_handshake(incoming: Incoming, offer: Offer) -> (Option<IpAddr>, Pendi
     (held, handshake)
 }
 
+/// Names one attempt of a peer, the same for every packet of its first flight.
+type AttemptId = [u8; 21];
+
+/// How an attempt that got no place was answered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Answer {
+    Refused,
+    Retried,
+}
+
+/// The last answers without a place. A first flight has two datagrams (the hybrid key does not
+/// fit into one), and the second may arrive after the answer to the first: the engine then
+/// reports a new attempt that can never complete and would hold a place for the deadline.
+struct Answered {
+    last: [Option<(AttemptId, Answer)>; Self::KEPT],
+    next: usize,
+}
+
+impl Answered {
+    /// Two full sets of places; an older answer is forgotten, which costs one place at most.
+    const KEPT: usize = 64;
+
+    const fn new() -> Self {
+        Self {
+            last: [None; Self::KEPT],
+            next: 0,
+        }
+    }
+
+    fn note(&mut self, id: AttemptId, answer: Answer) {
+        self.last[self.next] = Some((id, answer));
+        self.next = (self.next + 1) % Self::KEPT;
+    }
+
+    /// The answer that covers this attempt. A proven source has followed its Retry, so only a
+    /// refusal covers it.
+    fn covers(&self, id: AttemptId, proven: bool) -> Option<Answer> {
+        self.last
+            .iter()
+            .flatten()
+            .find(|(known, answer)| *known == id && !(proven && *answer == Answer::Retried))
+            .map(|(_, answer)| *answer)
+    }
+}
+
 /// Parked inbound handshakes. The `Mutex` is only a `Sync` adapter for the boxed
 /// futures: every access goes through `&mut self` and `get_mut`, so it is never
 /// locked, never contended and never held across an await.
@@ -132,6 +177,7 @@ pub(in crate::network::admission) struct Pending {
     handshakes: std::sync::Mutex<FuturesUnordered<PendingHandshake>>,
     /// The proven IP source of each parked handshake that has one, at most one per place.
     held: Vec<IpAddr>,
+    answered: Answered,
 }
 
 impl Pending {
@@ -139,6 +185,7 @@ impl Pending {
         Self {
             handshakes: std::sync::Mutex::new(FuturesUnordered::new()),
             held: Vec::new(),
+            answered: Answered::new(),
         }
     }
 
@@ -159,6 +206,35 @@ impl Pending {
     /// Adds a handshake without a counted source (a custom-only endpoint).
     pub(in crate::network::admission) fn push(&mut self, handshake: PendingHandshake) {
         self.set().push(handshake);
+    }
+
+    /// Refuses an attempt and what is left of its first flight.
+    pub(in crate::network::admission) fn refuse(&mut self, incoming: Incoming) {
+        self.answered.note(incoming.attempt_id(), Answer::Refused);
+        incoming.refuse();
+    }
+
+    /// Asks an attempt to prove its source; one that has proven it is refused.
+    pub(in crate::network::admission) fn retry(&mut self, incoming: Incoming) {
+        let id = incoming.attempt_id();
+        match incoming.retry() {
+            Ok(()) => self.answered.note(id, Answer::Retried),
+            Err(error) => self.refuse(error.into_incoming()),
+        }
+    }
+
+    /// `None` for the rest of an attempt that was answered already: it gets the refusal again,
+    /// in case the first was lost, and nothing after a Retry, which the peer is following.
+    pub(in crate::network::admission) fn fresh(&self, incoming: Incoming) -> Option<Incoming> {
+        match self
+            .answered
+            .covers(incoming.attempt_id(), incoming.remote_addr_validated())
+        {
+            None => return Some(incoming),
+            Some(Answer::Refused) => incoming.refuse(),
+            Some(Answer::Retried) => incoming.ignore(),
+        }
+        None
     }
 
     /// Whether `incoming` may take one of `cap` places. One scan of at most `cap` entries.
