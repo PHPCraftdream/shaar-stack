@@ -307,7 +307,9 @@ async fn a_dial_only_binding_admits_no_control_and_no_data_from_its_key() {
 #[tokio::test]
 async fn a_dial_only_key_takes_no_pending_place_until_it_is_admitted() {
     tokio::time::timeout(Duration::from_secs(60), async {
-        let mut fix = pair(0xFC, 0xFB, 2).await;
+        // Four sessions give the key two places: the late half of the refused first flight
+        // may hold one until its deadline.
+        let mut fix = pair(0xFC, 0xFB, 4).await;
         let (client, server) = (fix.client.id(), fix.server.id());
         let follower = follow_without_client(&fix).await;
         let dial = fix.server.dial_handle();
@@ -327,7 +329,7 @@ async fn a_dial_only_key_takes_no_pending_place_until_it_is_admitted() {
                 .allowlist
                 .allow(PeerKey::from_iroh(client))
                 .expect("allowed");
-            // A retransmission of the refused attempt may arrive first and fail on its own.
+            // A rest of the refused attempt may fail on its own first.
             let served = async {
                 loop {
                     match fix.server.accept_any().await {
