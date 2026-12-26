@@ -153,6 +153,12 @@ fn answer_with_retry(
         Some(DatagramEvent::ConnectionEvent(_, event)) => conn.handle_event(event),
         _ => panic!("a Retry must be routed to the client connection"),
     }
+    assert_eq!(conn.total_authed_packets, 1, "the Retry reached the packet handler");
+    assert!(conn.retry_src_cid.is_some(), "the Retry was accepted");
+    assert!(
+        !conn.spaces[SpaceId::Initial].pending.crypto.is_empty(),
+        "the ClientHello is queued again"
+    );
 }
 
 fn retry_client(cert: &CertificateDer<'static>) -> (Endpoint, Connection) {
@@ -217,7 +223,7 @@ fn a_fitting_retry_token_leaves_a_normal_initial() {
 fn closing_with_a_pending_ack_leaves_exact_close_room() {
     // Long-header budget: flags, version, two CID length bytes, the token width
     // (two bytes for these token lengths), the 2-byte payload length and the
-    // 1-byte packet number 0 add up to 11 bytes beside the two CID lengths and
+    // 1-byte packet number 0 add up to 12 bytes beside the two CID lengths and
     // the token itself; the datagram budget minus the 16-byte tag is 1184. An
     // ACK of one received packet number without ECN encodes to exactly 5 bytes,
     // so a reservation of ConnectionClose::SIZE_BOUND (25) makes 30 remaining
@@ -235,7 +241,7 @@ fn closing_with_a_pending_ack_leaves_exact_close_room() {
         let (_probe_ch, probe_conn) = endpoint
             .connect(Instant::now(), probe_config, ADDRESS, "localhost")
             .unwrap();
-        let overhead = 11 + MAX_CID_SIZE + probe_conn.handshake_cid.len();
+        let overhead = 12 + MAX_CID_SIZE + probe_conn.handshake_cid.len();
         let token_len = MAX_SIZE - overhead - remaining;
 
         let mut config = client_config_trusting(&cert);
