@@ -182,6 +182,7 @@ async fn tracked_open_during_a_pause_is_refused_without_renewing_the_round() {
         pump_finished: false,
         outcome: None,
         events: None,
+        path_observer: None,
     };
     let mut rounds = Rounds::new(PolicyConfig::default());
     for _ in 0..4 {
