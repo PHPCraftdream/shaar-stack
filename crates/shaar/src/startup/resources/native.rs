@@ -121,16 +121,15 @@ impl super::SharedResourcesStart {
             identity,
             plan,
             limits,
-            false,
-            false,
-            shared_admission,
-            None,
-            false,
-            Some(super::test_access::StageGates {
-                after_bridge: None,
-                after_native_close: None,
-                native_bind: Some(SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 0))),
-            }),
+            super::start::StartOptions {
+                shared_admission,
+                gates: Some(super::test_access::StageGates {
+                    after_bridge: None,
+                    after_native_close: None,
+                    native_bind: Some(SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 0))),
+                }),
+                ..Default::default()
+            },
         )
     }
 }

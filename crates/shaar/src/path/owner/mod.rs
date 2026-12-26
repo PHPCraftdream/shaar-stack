@@ -63,6 +63,9 @@ pub(crate) trait Dialer {
         std::future::pending::<()>().await;
     }
 
+    /// A fresh round of attempts follows a spent budget: what failed before may be dialed again.
+    fn new_round(&mut self) {}
+
     /// Whether the peer has denied this dialer's key, in a dial or on a link: it dials no more,
     /// and a standby owner that holds no link ends.
     fn denied(&self) -> bool {

@@ -77,3 +77,40 @@ async fn startup_error_is_returned_without_replacing_its_cause() {
         Some(Err("bind failure"))
     );
 }
+
+/// A role that never finds its bootstrap names.
+struct Unnamed(u32);
+
+impl shaar::startup::RepeatableStart for Unnamed {
+    async fn attempt_start(&mut self) -> Result<(), shaar::startup::StartupError> {
+        self.0 += 1;
+        Err(shaar::startup::StartupError::BootstrapUnresolved)
+    }
+}
+
+#[tokio::test]
+async fn shutdown_ends_a_repeated_start_during_its_pause() {
+    let mut role = Unnamed(0);
+    let (stop, stopped) = oneshot::channel();
+    let shutdown = async { stopped.await.expect("stop sender retained") };
+    {
+        let start = shaar::startup::start_repeating(&mut role, true, |_| {});
+        let racing = super::start_until_shutdown(start, shutdown);
+        tokio::pin!(racing);
+        assert!(poll_fn(|cx| Poll::Ready(racing.as_mut().poll(cx).is_pending())).await);
+        stop.send(()).unwrap();
+        assert_eq!(racing.await, None);
+    }
+    assert_eq!(role.0, 1);
+}
+
+#[tokio::test]
+async fn a_start_without_the_repetition_returns_its_first_failure() {
+    let mut role = Unnamed(0);
+    let start = shaar::startup::start_repeating(&mut role, false, |_| {});
+    assert_eq!(
+        super::start_until_shutdown(start, pending::<()>()).await,
+        Some(Err(shaar::startup::StartupError::BootstrapUnresolved))
+    );
+    assert_eq!(role.0, 1);
+}

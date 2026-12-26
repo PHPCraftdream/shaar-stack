@@ -1,5 +1,5 @@
-//! One bounded resolution of the Mainline bootstrap host names before the
-//! composed startup. Numeric entries pass through unchanged; each host name
+//! One bounded resolution of the Mainline bootstrap host names of a composed
+//! startup; only Mainline waits for it. Numeric entries pass through unchanged; each host name
 //! contributes its first usable IPv4 address. Lookup errors and host names
 //! are never echoed. The mode comes from `network.bootstrap_dns`: `auto`
 //! (the default) resolves through the encrypted catalog and, for every name

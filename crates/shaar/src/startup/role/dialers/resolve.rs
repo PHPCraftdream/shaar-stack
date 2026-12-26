@@ -115,7 +115,7 @@ impl<P: NativePort> NativeDialer<P> {
         } else if listed > 0 {
             // Candidates already carried: the configured hint, or the retained
             // list of an earlier resolve. No lookup happens this dial.
-            let (record, hint) = if self.hint_count > 0 {
+            let (record, hint) = if !self.hints.is_empty() {
                 (0, listed)
             } else {
                 (listed, 0)

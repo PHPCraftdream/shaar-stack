@@ -8,7 +8,8 @@
 //! Publication walks, maintenance and a walk that holds an item are not repeated, nor is a
 //! round whose repeat leaves no time for the remaining rounds before the deadline: a walk
 //! that finds nothing is to end as completed (a miss), not as expired. A walk sends at most (6 rounds + 2 repeats) x 16 = 128
-//! GET requests.
+//! GET requests. A steady walk (leaf LOOKUP-NO-ROUNDS) is repeated by the same rule, at most
+//! `PLACES` nodes at once.
 
 use std::net::SocketAddrV4;
 use std::time::Duration;
@@ -16,6 +17,7 @@ use std::time::Duration;
 use tracing::debug;
 
 use super::IterativeQuery;
+use super::steady_walk::PLACES;
 use crate::actor::socket::KrpcSocket;
 use crate::common::RequestTypeSpecific;
 use crate::resource::OperationId;
@@ -34,7 +36,7 @@ pub(super) struct SilentRounds {
     mark: u8,
     repeats: u8,
     /// Sticky: a PUT rode this walk.
-    publication: bool,
+    pub(super) publication: bool,
 }
 
 impl SilentRounds {
@@ -112,10 +114,20 @@ impl IterativeQuery {
         self.owned_next_round = None;
         self.silent.repeats += 1;
         self.silent.mark = socket.owned_get_answers(operation);
-        debug!(round = ?self.owned_rounds, candidates = ?self.silent.asked.len(), room = ?socket.owned_rpc_room(operation), timeout_ms = ?socket.owned_request_timeout(&self.request).as_millis(), "Owned GET repeat");
+        // A silent steady walk has asked start nodes only: depth 0.
+        let steady = self.owned_steady();
+        let (round, width) = if steady {
+            (0, PLACES)
+        } else {
+            (self.owned_rounds, MAX_ASKED)
+        };
+        debug!(round = ?round, candidates = ?self.silent.asked.len().min(width), room = ?socket.owned_rpc_room(operation), timeout_ms = ?socket.owned_request_timeout(&self.request).as_millis(), "Owned GET repeat");
         // These nodes stay in the visited set: they are asked again here and nowhere else.
         self.inflight_requests.clear();
-        for &address in &self.silent.asked {
+        if steady {
+            socket.set_owned_trace_round(Some(0));
+        }
+        for &address in self.silent.asked.iter().take(width) {
             match socket.request_owned(address, self.request.clone(), operation) {
                 Ok(tid) => self.inflight_requests.push(tid),
                 Err(error) => {
@@ -124,6 +136,7 @@ impl IterativeQuery {
                 }
             }
         }
+        socket.set_owned_trace_round(None);
         true
     }
 }

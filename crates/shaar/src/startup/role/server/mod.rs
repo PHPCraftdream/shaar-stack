@@ -331,11 +331,6 @@ impl ServerRole {
                     if self.handler.is_none() && self.config.forward_target().is_none() {
                         return Err(StartupError::ServiceRequired);
                     }
-                    // Cancel-safe: the phase stays `New` until the lookup completes.
-                    if let Some(network) = resolve_for_role("server", self.config.network()).await?
-                    {
-                        self.config.set_network(network);
-                    }
                     let keys: Vec<PeerKey> = self.allowlist.keys().collect();
                     let mut plan = preflight_server(&self.config, &self.identity, &keys)?;
                     plan.install_in_memory_address_key(self.address_key.as_ref());
@@ -355,6 +350,23 @@ impl ServerRole {
                     self.phase = ServerPhase::Starting(start);
                     let ServerPhase::Starting(start) = &mut self.phase else {
                         unreachable!("re-seated starting phase")
+                    };
+                    // Cancel-safe: the config keeps its host names until success.
+                    let resolution = resolve_for_role("server", self.config.network());
+                    let named = start.name_bootstrap(resolution).await;
+                    match named {
+                        Ok(Some(network)) => self.config.set_network(network),
+                        Ok(None) => {}
+                        Err(unnamed) => {
+                            // A joined failure lets the next call resolve again.
+                            if unnamed.closed {
+                                self.phase = ServerPhase::New;
+                            }
+                            return Err(unnamed.error);
+                        }
+                    }
+                    let ServerPhase::Starting(start) = &mut self.phase else {
+                        unreachable!("still starting")
                     };
                     let resources = match start.wait().await {
                         Err(error) => return Err(error),

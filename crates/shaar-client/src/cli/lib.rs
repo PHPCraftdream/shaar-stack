@@ -79,6 +79,7 @@ fn composed_banner(identity: &Identity, server_hex: &str, fallback: &str, hint: 
 /// cancel-safe: NO — dropping the binary future can abandon joined cleanup.
 async fn run_from_config(
     config_path: PathBuf,
+    exit_without_path: bool,
     program: &'static str,
 ) -> Result<(), Box<dyn Error>> {
     let config = read_config(
@@ -90,7 +91,7 @@ async fn run_from_config(
     let identity =
         shaar::identity::load_unlocked_default(config.key_file().to_path_buf(), "Key password: ")
             .await?;
-    run_configured(config, identity, None, program).await
+    run_configured(config, identity, None, exit_without_path, program).await
 }
 
 /// Shared startup tail: composed or legacy direct-only. `announce` lines are
@@ -99,6 +100,7 @@ async fn run_configured(
     config: ClientConfig,
     identity: Identity,
     announce: Option<&[String]>,
+    exit_without_path: bool,
     program: &'static str,
 ) -> Result<(), Box<dyn Error>> {
     let key_hex = peer_from_config(&config)?;
@@ -130,6 +132,10 @@ async fn run_configured(
             shaar::startup::RoleOptions::products(),
         )
         .map_err(|error| -> Box<dyn Error> { format!("composed startup: {error}").into() })?;
+        // The program stays up when every path is gone and tries again.
+        if !exit_without_path {
+            role = role.retrying_after_exhaustion();
+        }
         let mut shutdown = std::pin::pin!(async {
             if let Err(error) = shutdown_signal().await {
                 *slot
@@ -142,7 +148,11 @@ async fn run_configured(
         // pending rollback in `Starting`, so the production error caller
         // still drives `role.shutdown()` instead of dropping the role into
         // the runtime-exit drop path.
-        let started = start_until_shutdown(role.start(), &mut shutdown).await;
+        // Without internet the start itself is repeated too, unless the caller wants the exit.
+        let start = shaar::startup::start_repeating(&mut role, !exit_without_path, |line| {
+            eprintln!("{line}");
+        });
+        let started = start_until_shutdown(start, &mut shutdown).await;
         let mut primary: Option<shaar::startup::StartupError> = match started {
             Some(Ok(())) => {
                 // Announce the bound listener while the run loop serves.
@@ -230,7 +240,7 @@ async fn legacy_config_present(path: &std::path::Path) -> Result<bool, std::io::
 
 async fn run_auto(program: &'static str) -> Result<(), Box<dyn Error>> {
     match legacy_config_present(std::path::Path::new("client.ktav")).await {
-        Ok(true) => run_from_config(PathBuf::from("client.ktav"), program).await,
+        Ok(true) => run_from_config(PathBuf::from("client.ktav"), false, program).await,
         Ok(false) => run_first_run(None, None, program).await,
         Err(error) => Err(error.into()),
     }
@@ -356,7 +366,7 @@ async fn run_first_run(
             config,
             identity,
             block,
-        }) => run_configured(*config, *identity, Some(block.as_slice()), program).await,
+        }) => run_configured(*config, *identity, Some(block.as_slice()), false, program).await,
     }
 }
 
@@ -413,7 +423,7 @@ pub async fn run_as(program: &'static str, args: Vec<String>) -> std::process::E
         return cli::main_as(program, args).await;
     }
     let result = match parse_invocation(program, args) {
-        Ok(Invocation::Config(path)) => run_from_config(path, program).await,
+        Ok(Invocation::Config(path)) => run_from_config(path, false, program).await,
         Ok(Invocation::Auto) => run_auto(program).await,
         Ok(Invocation::FirstRun {
             server,
@@ -442,10 +452,14 @@ pub fn is_client_role_invocation(program_args: &[String]) -> bool {
 }
 
 /// The `connect` subcommand: the legacy `--config` start on the file of the chosen place.
-async fn connect_command(place: cli::Place, program: &'static str) -> std::process::ExitCode {
+async fn connect_command(
+    place: cli::Place,
+    exit_without_path: bool,
+    program: &'static str,
+) -> std::process::ExitCode {
     let result: Result<(), Box<dyn Error>> = match cli::config_path(&place) {
         Ok(path) => match tokio::fs::try_exists(&path).await {
-            Ok(true) => run_from_config(path, program).await,
+            Ok(true) => run_from_config(path, exit_without_path, program).await,
             Ok(false) => Err(missing_config_message(program, &path).into()),
             Err(error) => Err(error.into()),
         },

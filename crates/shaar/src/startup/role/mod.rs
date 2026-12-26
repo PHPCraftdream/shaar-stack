@@ -124,6 +124,8 @@ pub(crate) enum RoleEvent {
     },
     /// The client role switched its active route to native at this instant.
     NativeRouteActive(tokio::time::Instant),
+    /// A round of attempts ended and the pause before the next one began.
+    RoundPaused,
     BirthdayResolve,
     BirthdayDirect,
     BirthdayPunch,

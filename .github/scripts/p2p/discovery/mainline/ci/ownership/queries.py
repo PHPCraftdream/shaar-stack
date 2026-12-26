@@ -8,6 +8,10 @@ def edits() -> dict[str, list[tuple[str, str]]]:
     return {
         "src/core/handle_response.rs": [
             (
+                "            if let Some(nodes) = message.get_closer_nodes() {\n",
+                "            if let Some(nodes) = message.get_closer_nodes() {\n                query.owned_note_named(from, nodes);\n",
+            ),
+            (
                 "                    // Mark storage at that node as a success.\n                    query.success();\n",
                 "                    // Mark storage at that node as a success.\n                    query.success();\n                    crate::resource::overlap_put_ack(query.target.as_bytes(), from);\n",
             ),
@@ -81,6 +85,14 @@ def edits() -> dict[str, list[tuple[str, str]]]:
     pub(crate) fn set_owned_reseed_eligible(&mut self, eligible: bool) { self.owned_reseed_eligible = eligible; }
     pub(crate) fn owned_reseed_eligible(&self) -> bool { self.owned_reseed_eligible }
 '''),
+            ("mod silent_round;\n", "mod silent_round;\nmod steady_walk;\n"),
+            ("    silent: silent_round::SilentRounds,\n", "    silent: silent_round::SilentRounds,\n    steady: steady_walk::SteadyWalk,\n"),
+            ("            silent: Default::default(),\n", "            silent: Default::default(),\n            steady: Default::default(),\n"),
+            # LOOKUP-NO-ROUNDS: a steady walk takes its visit before the wait for a whole round.
+            ("            if self.inflight_requests.iter().any(|tid| socket.inflight(tid)) { return; }\n", "            if self.visit_steady(socket, now) { return; }\n            if self.inflight_requests.iter().any(|tid| socket.inflight(tid)) { return; }\n"),
+            ("            let visited = self.owned_visited.as_mut().expect(\"owned query visited store\");\n", "            if self.steady_full(socket) { return; }\n            let visited = self.owned_visited.as_mut().expect(\"owned query visited store\");\n"),
+            ("            match socket.request_owned(address, self.request.clone(), operation) {\n", "            match self.request_walk(socket, address, operation) {\n"),
+            ("        if self.operation.is_some() && self.owned_rounds < self.owned_effective_round_cap(socket) && ", "        if self.steady_has_work() { return false; }\n        if self.operation.is_some() && self.owned_rounds < self.owned_effective_round_cap(socket) && "),
         ],
         "src/core/put_query.rs": [
             ("use tracing::{debug, trace};\n", "use tracing::{debug, trace};\nuse std::collections::HashSet;\nuse std::sync::Arc;\nuse crate::resource::{HolderLease, OperationId, ResourceError, StoreBudget, VisitedStore};\n"),

@@ -121,8 +121,9 @@ pub(crate) struct NativeDialer<P: NativePort = Arc<SignaledEndpoint>> {
     lease: Option<RelayLease>,
     /// Shared OBS-1 resolve observation written after every route decision.
     note: tokio::sync::watch::Sender<Option<ResolveObservation>>,
-    /// Configured hint candidate count; splits the cached observation by source.
-    hint_count: usize,
+    /// The configured hint candidates: they split the cached observation by source and
+    /// come back with a new round.
+    hints: Vec<SocketAddr>,
     /// Set only for the attached role.
     lane: Option<LaneDial>,
     /// A denial that a dial of any phase, a trial's handover or a link received.
@@ -154,7 +155,7 @@ impl NativeDialer {
             #[cfg(test)]
             events,
         );
-        dialer.hint_count = candidates.len();
+        dialer.hints.clone_from(&candidates);
         dialer.candidates = candidates;
         dialer.relay = relay;
         dialer.punch = punch.map(DialLink::Own);
@@ -242,7 +243,7 @@ impl<P: NativePort> NativeDialer<P> {
             spray,
             lease: None,
             note,
-            hint_count: 0,
+            hints: Vec::new(),
             lane: None,
             denial: Denial::default(),
             #[cfg(test)]

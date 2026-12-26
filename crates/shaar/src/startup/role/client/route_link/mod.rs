@@ -414,8 +414,18 @@ pub(crate) trait ErasedClientOwner {
         lease: &'a mut Option<(PathKind, Arc<dyn RouteLink>)>,
         client_idle: Option<&'a tokio::sync::watch::Sender<bool>>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<PathKind, StandbyError>> + 'a>>;
+    /// [`StandbyOwner::wait_for_ready`]: resolves once the pause is over, so a
+    /// fresh budget round can start immediately; returns the kind of a route
+    /// installed along the way, if any.
+    fn wait_for_ready(
+        &mut self,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Option<PathKind>, StandbyError>> + '_>,
+    >;
     /// [`StandbyOwner::stream_opened`].
     fn stream_opened(&mut self);
+    /// [`StandbyOwner::new_round`].
+    fn new_round(&mut self);
     /// A lease on the active route, erased into a shared handle.
     fn route(&self) -> Option<std::sync::Arc<dyn RouteLink>>;
     /// Joined close of both dial sides; the native dialer releases its owned
@@ -463,8 +473,20 @@ where
         }))
     }
 
+    fn wait_for_ready(
+        &mut self,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Option<PathKind>, StandbyError>> + '_>,
+    > {
+        Box::pin(StandbyOwner::wait_for_ready(self))
+    }
+
     fn stream_opened(&mut self) {
         StandbyOwner::stream_opened(self);
+    }
+
+    fn new_round(&mut self) {
+        StandbyOwner::new_round(self);
     }
 
     fn route(&self) -> Option<std::sync::Arc<dyn RouteLink>> {

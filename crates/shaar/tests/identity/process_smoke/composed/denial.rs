@@ -223,7 +223,9 @@ async fn start_client(
         .await
         .map_err(|e| e.to_string())?;
     let exe = std::env::var("SHAAR_CLIENT_EXE").map_err(|e| e.to_string())?;
-    let index = processes.spawn(Role::Client, &exe, &config, &temp.0)?;
+    // A refusal that does not reach the Client has to end it as well.
+    let words = ["connect", "--exit-without-path", "--config"];
+    let index = processes.spawn_as(Role::Client, &exe, &words, &config, &temp.0)?;
     timeout(IO_TIMEOUT, received)
         .await
         .map_err(|_| "no actual service-key GET from Client")?

@@ -149,7 +149,7 @@ class OwnershipTests(unittest.TestCase):
                            if name.startswith(module) and not any(value in name for value in filters)]
                 self.assertEqual(outside, [])
         for path in ("preflight/mod.rs", "preflight/resolve.rs", "facade/server/mod.rs", "facade/client.rs",
-                     "facade/runtime/generation/work.rs", "role/server/mod.rs", "resources/start.rs"):
+                     "facade/runtime/generation/work.rs", "role/server/mod.rs", "resources/start/mod.rs"):
             with self.subTest(shared=path):
                 self.assertIn("sdk-startup", POLICY.select([source + path])["suites"])
 

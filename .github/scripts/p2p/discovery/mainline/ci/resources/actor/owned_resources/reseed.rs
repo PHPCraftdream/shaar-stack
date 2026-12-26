@@ -325,7 +325,10 @@ impl Actor {
             }
             return OfferOutcome::Failed;
         }
-        if self.socket.owned_get_rounds(operation) > rounds_before {
+        // A steady walk sends without a new round: its requests in flight show the offer.
+        if self.socket.owned_get_rounds(operation) > rounds_before
+            || query.owned_in_flight(&self.socket)
+        {
             if traced {
                 self.trace_owned_reseed(operation, ReseedDecision::Scheduled, ReseedReason::None);
             }

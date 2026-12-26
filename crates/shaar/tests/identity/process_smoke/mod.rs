@@ -98,36 +98,6 @@ impl Role {
 #[derive(Default)]
 struct Processes(Vec<Process>);
 impl Processes {
-    fn spawn(
-        &mut self,
-        role: Role,
-        exe: &str,
-        config: &Path,
-        working_dir: &Path,
-    ) -> Result<usize, String> {
-        let mut command = Command::new(exe);
-        role.apply(&mut command)?;
-        command
-            .arg("--config")
-            .arg(config)
-            .current_dir(working_dir)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .kill_on_drop(true);
-        #[cfg(windows)]
-        {
-            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-            command.creation_flags(CREATE_NEW_PROCESS_GROUP);
-        }
-        let mut child = command.spawn().map_err(|error| error.to_string())?;
-        let stdout = child.stdout.take().ok_or("piped stdout unavailable")?;
-        self.0.push(Process {
-            child,
-            stdout: BufReader::new(stdout),
-        });
-        Ok(self.0.len() - 1)
-    }
-
     async fn cleanup(&mut self) -> Result<(), String> {
         let mut errors = Vec::new();
         for process in &mut self.0 {

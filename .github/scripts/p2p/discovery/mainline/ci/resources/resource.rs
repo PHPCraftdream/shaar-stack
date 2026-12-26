@@ -56,6 +56,10 @@ impl FreshnessHint {
         self.1 = Some(std::sync::Arc::new(usable));
         self
     }
+    /// Whether the hint opted in: the mark of the resolver's lookup.
+    pub(crate) fn hands_over_early(&self) -> bool {
+        self.1.is_some()
+    }
     /// Reports whether `item` may end the walk early; `false` without the opt-in.
     pub fn delivers_early(&self, item: &crate::MutableItem) -> bool {
         self.1.as_ref().is_some_and(|usable| usable(item))

@@ -370,14 +370,23 @@ impl PathPolicy {
         }
     }
 
-    /// `backoff_cap`, then double up to `maintenance_cap` (never below `backoff_cap`).
     fn grow_pause(&mut self) {
-        let floor = self.config.backoff_cap;
-        self.pause = self
-            .pause
-            .saturating_mul(2)
-            .min(self.config.maintenance_cap)
-            .max(floor);
+        self.pause = self.config.next_pause(self.pause);
+    }
+
+    /// A fresh attempt budget with an attempt due at once, for an owner whose caller tries
+    /// again after the budget was spent. Nothing changes while native is up.
+    pub(crate) fn new_round(&mut self, now: Millis) {
+        if self.closed || self.native.up {
+            return;
+        }
+        self.clock = self.clock.max(now);
+        self.attempts_used = 0;
+        self.in_flight = None;
+        self.next_attempt_at = Some(self.clock);
+        self.exhausted_reported = false;
+        self.last_failure_at = None;
+        self.pause = 0;
     }
 
     fn decide(&mut self, now: Millis) -> Decision {

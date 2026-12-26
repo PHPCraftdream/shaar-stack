@@ -189,7 +189,9 @@ class Run:
 
     def product(self, name, ns, config, binary=None, extra=()):
         exe = self.products["shaar-" + (binary or name)]["executable"]
-        child = self.launch(name, ns, exe, ["--config", config], markers=(STARTUP, *extra))
+        # The cases without a path read the Client's exit status; without the flag it would keep trying.
+        words = ["connect", "--exit-without-path"] if (binary or name) == "client" else []
+        child = self.launch(name, ns, exe, [*words, "--config", config], markers=(STARTUP, *extra))
         self.ev["markers"][name] = self.sup.mark(child, STARTUP, self.limit(30))
         self.identity(child)
         return child
