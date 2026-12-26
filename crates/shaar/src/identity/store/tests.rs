@@ -144,8 +144,9 @@ async fn cancelled_waiter_does_not_interrupt_owned_worker_cleanup() {
 #[test]
 fn only_open_not_found_is_classified_as_absent() {
     let dir = FixtureDir::new();
-    let absent = load_if_present_with(&dir.0.join("missing"), |_| panic!("read on missing file"))
-        .expect("missing file is not a read error");
+    let absent =
+        load_if_present_with::<()>(&dir.0.join("missing"), |_| panic!("read on missing file"))
+            .expect("missing file is not a read error");
     assert!(absent.is_none());
 }
 
@@ -154,7 +155,7 @@ fn read_not_found_is_an_error_not_permission_to_create() {
     let dir = FixtureDir::new();
     let path = dir.0.join("existing");
     std::fs::write(&path, [2; 32]).unwrap();
-    let err = load_if_present_with(&path, |_| {
+    let err = load_if_present_with::<()>(&path, |_| {
         Err(IdentityError::Io(io::Error::from(io::ErrorKind::NotFound)))
     })
     .unwrap_err();
@@ -528,8 +529,8 @@ fn a_tampered_kind_byte_with_a_stale_checksum_is_a_checksum_error() {
 
 fn fast_cost() -> seal::Cost {
     seal::Cost {
-        memory_kib: 8,
-        passes: 1,
+        memory_kib: 19456,
+        passes: 2,
         lanes: 1,
     }
 }

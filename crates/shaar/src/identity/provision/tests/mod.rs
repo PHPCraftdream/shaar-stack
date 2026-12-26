@@ -63,8 +63,8 @@ fn server_config_text_round_trips_with_target_missing() {
     );
     let text = format!("target: 127.0.0.1:8080\n{text}");
     let cfg = ServerConfig::from_text(&text, &ServerOverrides::default()).expect("server config");
-    assert_eq!(cfg.key_file(), paths.key.as_path());
-    assert_eq!(cfg.allowlist_path(), paths.allowlist.as_deref().unwrap());
+    assert_eq!(cfg.identity_key_file(), Some(paths.key.as_path()));
+    assert_eq!(cfg.allowlist_file(), paths.allowlist.as_deref());
 }
 
 #[test]

@@ -185,7 +185,7 @@ async fn the_direct_loop_bounds_the_lines_of_refused_dials() {
     let outsider = Endpoint::bind(
         &identity(3),
         loopback(),
-        Allowlist::new(&[server.address()]).unwrap(),
+        Allowlist::new(&[server.key()]).unwrap(),
         Limits::new(32).unwrap(),
     )
     .await
@@ -194,7 +194,7 @@ async fn the_direct_loop_bounds_the_lines_of_refused_dials() {
     for _ in 0..DIALS {
         // A typed denial proves the loop's side answered this attempt.
         let denial = timeout(WAIT, async {
-            match outsider.connect(server.address(), address).await {
+            match outsider.connect(server.key(), address).await {
                 Ok(session) => session.closed().await,
                 Err(error) => error,
             }
@@ -243,14 +243,14 @@ async fn the_direct_loop_reports_the_route_and_end_of_admitted_sessions_only() {
     let outsider = Endpoint::bind(
         &identity(3),
         loopback(),
-        Allowlist::new(&[server.address()]).unwrap(),
+        Allowlist::new(&[server.key()]).unwrap(),
         Limits::new(1).unwrap(),
     )
     .await
     .unwrap();
     let denial = timeout(WAIT, async {
         let address = server.local_addr().unwrap();
-        match outsider.connect(server.address(), address).await {
+        match outsider.connect(server.key(), address).await {
             Ok(session) => session.closed().await,
             Err(error) => error,
         }

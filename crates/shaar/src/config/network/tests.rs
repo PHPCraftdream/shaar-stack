@@ -641,7 +641,10 @@ fn overrides_and_legacy_fields_interoperate() {
     );
     let cfg = ServerConfig::from_text(&text, &ServerOverrides::default()).unwrap();
     assert_eq!(cfg.fallback(), Fallback::Signal);
-    assert_eq!(cfg.key_file(), Path::new("keys/identity.key"));
+    assert_eq!(
+        cfg.identity_key_file(),
+        Some(Path::new("keys/identity.key"))
+    );
     assert!(
         cfg.network().is_some(),
         "network object survives legacy fields"
@@ -655,7 +658,7 @@ fn overrides_and_legacy_fields_interoperate() {
         ..Default::default()
     };
     let cfg = ClientConfig::from_text(&text, &over).unwrap();
-    assert_eq!(cfg.listen().to_string(), "127.0.0.1:2345");
+    assert_eq!(cfg.listen().unwrap().to_string(), "127.0.0.1:2345");
     assert!(cfg.network().is_some(), "network object survives overrides");
 }
 

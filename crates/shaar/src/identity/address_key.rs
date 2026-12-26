@@ -78,6 +78,11 @@ impl AddressKey {
         Self(Zeroizing::new(*self.0))
     }
 
+    pub(super) fn matches_identity(&self, identity: &super::Identity) -> bool {
+        let seed = Zeroizing::new(identity.secret.to_bytes());
+        *self.0 == *seed
+    }
+
     /// Loads a key file: exactly 32 bytes, owner-only, checked on the opened handle.
     ///
     /// The blocking file I/O runs in `tokio::task::spawn_blocking` so a slow or contended disk

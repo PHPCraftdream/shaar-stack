@@ -12,7 +12,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 
 use super::runtime::{self, Ready, Running};
-use super::{Network, network_file};
+use super::{Network, SdkLog, network_file};
 use super::{OpenedStream, StreamPath};
 use super::{PeerKey, SdkError, WorkLane, WorkRole};
 use crate::config::{ClientConfig, ClientOverrides, ClientParts, Fallback, load_client};
@@ -128,9 +128,7 @@ impl ClientBuilder {
         }
         let config = ClientConfig::from_parts(ClientParts {
             server_key: *self.server.as_bytes(),
-            listen: self
-                .listen
-                .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 0))),
+            listen: self.listen,
             server_address: Ok(self.server_address),
             // The identity is held in memory.
             key_file: None,
@@ -142,9 +140,8 @@ impl ClientBuilder {
         Ok(Client {
             config,
             identity: self.identity,
-            listener: self.listen.is_some(),
             address_key: self.address_key,
-            log_sink: self.log_sink,
+            log_sink: SdkLog::from_builder(self.log_sink),
         })
     }
 }
@@ -154,10 +151,8 @@ impl ClientBuilder {
 pub struct Client {
     config: ClientConfig,
     identity: Identity,
-    /// Whether the Client also listens for local TCP connections.
-    listener: bool,
     address_key: Option<AddressKey>,
-    log_sink: Option<SinkHandle>,
+    pub(super) log_sink: SdkLog,
 }
 
 impl Client {
@@ -192,14 +187,20 @@ impl Client {
         Ok(Self::from_config(config, identity))
     }
 
-    /// A Client over an already validated configuration; it listens locally.
+    /// A Client over an already validated configuration. A configuration that
+    /// holds its identity in memory (a built Client) stays silent without an
+    /// explicit sink; one loaded from files keeps the stderr fallback.
     pub fn from_config(config: ClientConfig, identity: Identity) -> Self {
+        let from_file = config.identity_key_file().is_some();
         Self {
             config,
             identity,
-            listener: true,
             address_key: None,
-            log_sink: None,
+            log_sink: if from_file {
+                SdkLog::Stderr
+            } else {
+                SdkLog::Silent
+            },
         }
     }
 
@@ -208,7 +209,7 @@ impl Client {
     /// sink. Successful joined shutdown releases it; dropping while running is
     /// best-effort and may allow calls until exit.
     pub fn with_log_sink(mut self, sink: impl LogSink) -> Self {
-        self.log_sink = Some(SinkHandle::new(sink));
+        self.log_sink = SdkLog::Explicit(SinkHandle::new(sink));
         self
     }
 
@@ -243,7 +244,7 @@ impl Client {
         let role = self.work_role();
         let running = runtime::spawn_with_role(
             "shaar-client",
-            self.log_sink.clone(),
+            self.log_sink.sink(),
             role,
             move |stop, mut ready: Ready<Up>| async move {
                 let mut stop = std::pin::pin!(stop.wait());
@@ -271,7 +272,6 @@ impl Client {
         let Client {
             mut config,
             identity,
-            listener,
             address_key,
             log_sink: _,
         } = self;
@@ -281,14 +281,13 @@ impl Client {
                 &mut config,
                 &identity,
                 address_key.as_ref(),
-                listener,
                 denied,
                 shutdown,
                 ready,
             )
             .await
         } else {
-            direct(&config, &identity, listener, denied, shutdown, ready).await
+            direct(&config, &identity, denied, shutdown, ready).await
         }
     }
 }
@@ -322,7 +321,6 @@ async fn composed(
     config: &mut ClientConfig,
     identity: &Identity,
     address_key: Option<&AddressKey>,
-    listener: bool,
     denied: Arc<AtomicBool>,
     shutdown: &mut std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
     ready: &mut Ready<Up>,
@@ -333,9 +331,7 @@ async fn composed(
     if let Some(key) = address_key {
         role = role.with_address_key(key.duplicate());
     }
-    if !listener {
-        role = role.without_listener();
-    }
+    let listener = config.listen().is_some();
     // Tracked-open ingress of the composed shape only; the role answers each
     // request with the stream and the path of its successful open.
     let (composed_tx, composed_rx) = mpsc::channel::<OpenReply>(OPEN_QUEUE);
@@ -414,7 +410,6 @@ async fn dial(
 async fn direct(
     config: &ClientConfig,
     identity: &Identity,
-    listener: bool,
     denied: Arc<AtomicBool>,
     shutdown: &mut std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
     ready: &mut Ready<Up>,
@@ -447,12 +442,8 @@ async fn direct(
             }
         },
     };
-    let listener = if listener {
-        Some(
-            TcpListener::bind(config.listen())
-                .await
-                .map_err(SdkError::Io)?,
-        )
+    let listener = if let Some(listen) = config.listen() {
+        Some(TcpListener::bind(listen).await.map_err(SdkError::Io)?)
     } else {
         None
     };

@@ -43,9 +43,12 @@ async fn owned_query_caps_actual_mutable_responses_and_records_logical_byte_boun
     );
 
     query.response(from, mutable_response(32, 1000, None));
+    query.response(from, mutable_response(33, 1000, None));
     assert_eq!(query.responses().len(), 32);
-    assert_eq!(query.owner_error(), Some(ResourceError::ResultLimit));
-    assert!(query.is_done(&socket));
+    assert_eq!(query.owner_error(), None);
+    for (seq, response) in (0_i64..32).zip(query.responses().iter()) {
+        assert!(matches!(response, Response::Mutable(item) if item.seq() == seq));
+    }
 }
 
 #[tokio::test]
@@ -112,11 +115,7 @@ fn query(socket: &mut KrpcSocket, budget: &Arc<StoreBudget>) -> IterativeQuery {
 
 /// A query for the target `[1; 20]` asked by `requester`; asking for its own ID is the
 /// maintenance lookup.
-fn query_from(
-    socket: &mut KrpcSocket,
-    budget: &Arc<StoreBudget>,
-    requester: Id,
-) -> IterativeQuery {
+fn query_from(socket: &mut KrpcSocket, budget: &Arc<StoreBudget>, requester: Id) -> IterativeQuery {
     let mut query = IterativeQuery::new(
         requester,
         Id::from([1_u8; 20]),

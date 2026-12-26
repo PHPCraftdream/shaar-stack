@@ -61,7 +61,7 @@ fn direct_target(peer: &Peer) -> PeerTarget {
     let address = peer
         .local_addr()
         .expect("a Direct Peer has a bound loopback address");
-    PeerTarget::direct(peer.address(), address)
+    PeerTarget::direct(peer.key(), address)
 }
 
 #[tokio::test]

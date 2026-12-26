@@ -16,8 +16,8 @@ use crate::identity::{Identity, KeyCost, change_key_password, encrypt_key};
 
 /// Cheap enough to derive keys many times in a debug build.
 const FAST: KeyCost = KeyCost {
-    memory_kib: 8,
-    passes: 1,
+    memory_kib: 19456,
+    passes: 2,
     lanes: 1,
 };
 
@@ -268,4 +268,69 @@ async fn a_verbatim_key_path_takes_the_password_change_and_loads() {
         "the old password must be refused through the verbatim path"
     );
     assert_no_stage(&dir.0, &["key"]);
+}
+
+/// Runs the exact PowerShell 5.1 password-file example in the operations guide.
+#[test]
+fn operations_guide_password_file_example_creates_an_owner_only_utf8_file_once() {
+    const GUIDE: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../docs/guide/operations.md"
+    ));
+    let guide = GUIDE.replace("\r\n", "\n");
+    let snippets: Vec<&str> = guide
+        .split("```powershell\n")
+        .skip(1)
+        .filter_map(|part| part.split_once("\n```").map(|(code, _)| code))
+        .filter(|code| code.contains("key-password.txt"))
+        .collect();
+    let [example] = snippets.as_slice() else {
+        panic!("expected exactly one fenced PowerShell example containing key-password.txt");
+    };
+
+    let fixture = FixtureDir::new();
+    let local_app_data = fixture.join("local-app-data");
+    let shaar_dir = local_app_data.join("shaar");
+    std::fs::create_dir_all(&shaar_dir).expect("isolated shaar directory");
+    assert!(local_app_data.is_absolute());
+
+    let command = format!(
+        "$ErrorActionPreference = 'Stop'\nfunction Read-Host {{ [void]$Prompt; [void]$AsSecureString; $secure = New-Object System.Security.SecureString; foreach ($point in @(0xE9, 0x732B)) {{ $secure.AppendChar([char]$point) }}; $secure.MakeReadOnly(); return $secure }}\n{example}\n"
+    );
+    let output = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &command])
+        .env("LOCALAPPDATA", &local_app_data)
+        .output()
+        .expect("start PowerShell 5.1");
+    assert!(
+        output.status.success(),
+        "PowerShell example failed with status {:?}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let password_file = shaar_dir.join("key-password.txt");
+    let mut file = std::fs::File::open(&password_file).expect("password file created");
+    super::check_private_file(&file).expect("password file owner-only check");
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).expect("read password file");
+    assert_eq!(bytes, "é猫".as_bytes(), "exact UTF-8 without a BOM");
+    drop(file);
+
+    let second = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &command])
+        .env("LOCALAPPDATA", &local_app_data)
+        .output()
+        .expect("start PowerShell for overwrite refusal");
+    assert!(!second.status.success(), "second run must refuse overwrite");
+    let mut after = Vec::new();
+    std::fs::File::open(&password_file)
+        .expect("original password file remains")
+        .read_to_end(&mut after)
+        .expect("read original password file");
+    assert_eq!(
+        after, bytes,
+        "refused overwrite leaves original bytes intact"
+    );
 }

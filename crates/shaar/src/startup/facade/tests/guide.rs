@@ -10,6 +10,65 @@ mod contacts;
 #[path = "../../../../../../docs/guide/sdk-example.rs"]
 mod example;
 
+/// Keep the public-network programs as linked, compile-only sources, not inline copies.
+#[test]
+fn walkthroughs_show_explicit_telemetry_and_current_stream_contracts() {
+    let guide = include_str!("../../../../../../docs/guide/sdk-api.md");
+    let contacts = guide
+        .split_once("## A program with its own key and contacts")
+        .unwrap()
+        .1;
+    let (contacts, rest) = contacts
+        .split_once("## A Client that knows only the Server's key")
+        .unwrap();
+    let key_only = rest.split_once("\n## SDK shutdown").unwrap().0;
+    for section in [contacts, key_only] {
+        assert!(section.contains(".log_sink("));
+        assert!(section.contains("Yggdrasil") && section.contains("stderr"));
+    }
+    for (name, source) in [
+        (
+            "key_only_server",
+            include_str!("../../../../examples/key_only_server.rs"),
+        ),
+        (
+            "key_only_client",
+            include_str!("../../../../examples/key_only_client.rs"),
+        ),
+    ] {
+        assert!(key_only.contains(&format!("(../../crates/shaar/examples/{name}.rs)")));
+        assert!(source.contains(".log_sink("));
+    }
+    assert!(!key_only.contains("fn main("));
+    assert!(!guide.contains(".address()"));
+    assert!(!guide.contains("ordinary TCP wrapper"));
+    assert!(guide.contains("ServiceStream::pair(buffer)"));
+    assert!(contacts.contains("Framed::new(from.connect(to).await?)"));
+    assert!(contacts.contains("peer.shutdown().await"));
+    assert!(contacts.contains("AsyncRead + AsyncWrite"));
+    assert!(guide.contains("ClientConfig::listen() -> Option<SocketAddr>"));
+    assert!(guide.contains("ServerConfig::forward_target()"));
+}
+
+/// Exercise the guide's bounded local stream without starting a role.
+#[tokio::test]
+async fn the_guide_pair_delivers_bytes_after_half_close() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (mut sender, mut receiver) = crate::ServiceStream::pair(4);
+    let exchange = async {
+        sender.write_all(b"ping").await.unwrap();
+        sender.shutdown().await.unwrap();
+        let mut reply = [0; 4];
+        receiver.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"ping");
+        assert_eq!(receiver.read(&mut reply).await.unwrap(), 0);
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), exchange)
+        .await
+        .expect("the local exchange finishes");
+}
+
 /// Rotation of one contact of two, a restart from the state directories, and the refusal of
 /// the old key; the run bounds itself.
 #[tokio::test]

@@ -54,7 +54,7 @@ impl Control {
                 .await
                 .expect("the client endpoint binds in time")
                 .expect("the client endpoint binds"),
-            server: server.address(),
+            server: server.key(),
             address,
             table: server.control().cell.allowlist().clone(),
         }

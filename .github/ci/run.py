@@ -168,7 +168,16 @@ def process_feedback_required(targets):
                for spec in targets)
 
 
+def windows_only_skips(targets):
+    if sys.platform == "win32":
+        return []
+    winfile = [index for index, spec in enumerate(targets)
+               if (spec["package"], spec["kind"], spec["name"]) == ("shaar-platform", "test", "winfile")]
+    return winfile if len(winfile) < len(targets) else []
+
+
 def tests(targets):
+    skips = set(windows_only_skips(targets))
     directory = ROOT / "target/ci-selected"
     directory.mkdir(parents=True, exist_ok=True)
     receipt = []
@@ -176,6 +185,8 @@ def tests(targets):
     # fails the run in minutes instead of after the earlier targets' cases.
     built = []
     for index, spec in enumerate(targets):
+        if index in skips:
+            continue
         prefix = directory / str(index)
         arguments = ["cargo", "test", "--locked", *package_arguments(spec), *cargo_target(spec), *feature_arguments(spec)]
         messages, status = capture(arguments + ["--no-run", "--message-format=json"],

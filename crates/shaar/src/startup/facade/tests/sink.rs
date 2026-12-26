@@ -17,8 +17,8 @@ use tokio::time::timeout;
 
 const WAIT: Duration = Duration::from_secs(20);
 
-type Lines = Arc<Mutex<Vec<String>>>;
-fn capture(lines: &Lines) -> impl Fn(&str) + Send + Sync + 'static {
+pub(super) type Lines = Arc<Mutex<Vec<String>>>;
+pub(super) fn capture(lines: &Lines) -> impl Fn(&str) + Send + Sync + 'static {
     let lines = Arc::clone(lines);
     move |line: &str| lines.lock().unwrap().push(line.to_owned())
 }
@@ -38,6 +38,85 @@ async fn wait_for_line(lines: &Lines, prefix: &str) {
     })
     .await
     .unwrap_or_else(|_| panic!("no `{prefix}` line: {:?}", snapshot(lines)));
+}
+
+pub(super) const SERVER: &str = "shaar-server: route path=native";
+pub(super) const CLIENT: &str = "shaar-client: route path=native candidates=";
+const CASE: &str = "SHAAR_FACADE_LOG_CASE";
+
+#[test]
+fn builders_suppress_fallback_but_config_keeps_stderr() {
+    use crate::startup::tests::child_support::run_bounded_child_stderr;
+    use std::process::{Command, Stdio};
+
+    let name = "startup::facade::tests::sink::logging_child";
+    for mode in ["builder", "builder-clone", "file", "file-clone", "explicit"] {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--ignored", "--exact", name, "--nocapture"])
+            .env(CASE, mode)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let stderr = run_bounded_child_stderr(&mut command, name, Duration::from_secs(90));
+        let done = format!("logging exchange complete: {mode}");
+        assert!(stderr.lines().any(|line| line == done), "{mode}: {stderr}");
+        if mode.starts_with("file") {
+            assert!(stderr.lines().any(|line| line == SERVER), "{stderr}");
+            assert!(
+                stderr.lines().any(|line| line.starts_with(CLIENT)),
+                "{stderr}"
+            );
+        } else {
+            // Ygg writes its own diagnostics to stderr independently of the role sinks.
+            for prefix in [SERVER, CLIENT] {
+                assert!(
+                    !stderr.lines().any(|line| line.starts_with(prefix)),
+                    "{mode}: {stderr}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "run by the bounded stderr regression"]
+async fn logging_child() {
+    let Ok(mode) = std::env::var(CASE) else {
+        return;
+    };
+    timeout(WAIT * 3, super::exercise_logging(&mode))
+        .await
+        .expect("logging exchange and shutdown complete");
+    eprintln!("logging exchange complete: {mode}");
+}
+
+#[tokio::test]
+async fn silent_run_scopes_the_caller_runtime_and_restores_its_sink() {
+    let server = Server::builder(super::wide(18))
+        .allow(AllowList::new([PeerKey::of(&super::wide(19))]).unwrap())
+        .bind(super::direct::loopback())
+        .forward_to(SocketAddr::from(([127, 0, 0, 1], 8080)))
+        .build()
+        .unwrap();
+    let lines = Lines::default();
+    let outer = SinkContext::from_sink(SinkHandle::new(capture(&lines)));
+    let mut polled = false;
+    outer
+        .wrap_scope(async {
+            let stop = async {
+                polled = true;
+                assert!(observe::current_sink().is_some());
+                observe::emit_str("inside");
+                tokio::task::yield_now().await;
+                SinkContext::capture().emit("resumed".into());
+            };
+            timeout(WAIT, server.run(stop)).await.unwrap().unwrap();
+            observe::emit_str("restored");
+        })
+        .await;
+    assert!(polled);
+    assert_eq!(snapshot(&lines), ["restored"]);
 }
 
 #[tokio::test]
@@ -405,7 +484,7 @@ async fn t5_direct_loopback_exchange_keeps_server_and_client_sinks_separate() {
     .unwrap();
     let client = timeout(
         DIRECT_WAIT,
-        Client::builder(identity(2), server.address())
+        Client::builder(identity(2), server.key())
             .server_address(server.local_addr().unwrap())
             .network(Network::Direct)
             .log_sink(capture(&client_lines))
@@ -483,7 +562,7 @@ async fn t6_run_with_sink_uses_role_thread_and_resolves_on_shutdown() {
         .build()
         .unwrap();
     let (stop_tx, stop_rx) = oneshot::channel::<()>();
-    let server_key = server.address();
+    let server_key = server.key();
     let run = server.run(async move {
         let _ = stop_rx.await;
     });
@@ -557,7 +636,7 @@ async fn t7_from_config_instances_and_both_builders_accept_sinks() {
         .start();
     let server = timeout(WAIT, server).await.unwrap().unwrap();
     let client_seed = identity(2);
-    let configured_client = Client::builder(client_identity, server.address())
+    let configured_client = Client::builder(client_identity, server.key())
         .server_address(server.local_addr().unwrap())
         .network(Network::Direct)
         .log_sink(capture(&client_lines))

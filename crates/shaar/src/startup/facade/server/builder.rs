@@ -10,10 +10,11 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::Server;
 use super::flex::rotation::desk::{RotationConfirm, RotationSettings};
+use super::{SdkLog, Server};
 use crate::config::{
-    Fallback, PublishAddress, ServerConfig, ServerOverrides, ServerParts, load_server,
+    ConfigError, Fallback, PublishAddress, ServerConfig, ServerOverrides, ServerParts,
+    ValidationKind, load_server,
 };
 use crate::identity::{AddressKey, Identity};
 use crate::network::observe::{LogSink, SinkHandle};
@@ -31,6 +32,8 @@ use crate::startup::role::server::dispatch::AdmissionGate;
 /// A handler runs once per stream, at most 16 per client session at a time,
 /// and sees only clients that passed the allowlist. A panic ends that stream
 /// only. The `ServiceStream` is reset when dropped without `shutdown`.
+/// On stop, the Server aborts and joins running handlers rather than waiting
+/// for them to finish their work.
 pub trait Handler: Send + Sync + 'static {
     /// Serves one stream of `peer`.
     fn handle(
@@ -115,6 +118,7 @@ impl ServerBuilder {
     }
 
     /// The clients to admit; the default list is empty and admits nobody.
+    /// [`ServerBuilder::build`] rejects a list containing the Server's own key.
     pub fn allow(mut self, allow: AllowList) -> Self {
         self.allow = allow;
         self
@@ -308,6 +312,12 @@ impl ServerBuilder {
 
     /// Validates everything and builds the Server; nothing is bound or contacted yet.
     pub fn build(mut self) -> Result<Server, SdkError> {
+        let key = self.key();
+        if self.allow.contains(&key) {
+            return Err(SdkError::Setup(
+                "the allowlist must not contain the Server's own key",
+            ));
+        }
         // Before the records take the cut contacts out: a cut name is skipped, not refused.
         if self.priority.len() > FALLBACK_PLACES {
             return Err(SdkError::Setup("fallback_priority names more than 16 keys"));
@@ -360,14 +370,8 @@ impl ServerBuilder {
         // registration commit together — a refused build installs nothing.
         // The builder default weight is one; an explicit `.budget(handle,
         // weight)` carries its own weight and overrides it.
-        let server_budget = attach_builder_budget(
-            self.budget,
-            self.slow,
-            self.totals,
-            1,
-            &PeerKey::of(&self.identity),
-        )
-        .map_err(SdkError::Budget)?;
+        let server_budget = attach_builder_budget(self.budget, self.slow, self.totals, 1, &key)
+            .map_err(SdkError::Budget)?;
         Ok(Server {
             config,
             identity: self.identity,
@@ -375,7 +379,7 @@ impl ServerBuilder {
             service,
             priority: self.priority,
             address_key: self.address_key,
-            log_sink: self.log_sink,
+            log_sink: SdkLog::from_builder(self.log_sink),
             budget: server_budget,
             // A zero explicit weight was refused by the attach above, so
             // the surviving `None` here can only mean no explicit call.
@@ -387,6 +391,13 @@ impl ServerBuilder {
             rotation: self.rotation,
         })
     }
+}
+
+fn missing(field: &'static str) -> SdkError {
+    SdkError::Config(ConfigError::validation(
+        field,
+        ValidationKind::MissingRequired,
+    ))
 }
 
 impl Server {
@@ -414,12 +425,14 @@ impl Server {
         let config = load_server(path.as_ref(), &ServerOverrides::default())
             .await
             .map_err(SdkError::Config)?;
-        let identity = Identity::load(config.key_file())
-            .await
-            .map_err(SdkError::Identity)?;
-        let allow = AllowList::read(config.allowlist_path())
-            .await
-            .map_err(SdkError::AllowList)?;
+        let key = config
+            .identity_key_file()
+            .ok_or_else(|| missing("key_file"))?;
+        let identity = Identity::load(key).await.map_err(SdkError::Identity)?;
+        let path = config
+            .allowlist_file()
+            .ok_or_else(|| missing("allowlist_path"))?;
+        let allow = AllowList::read(path).await.map_err(SdkError::AllowList)?;
         Self::from_config(config, identity, allow)
     }
 
@@ -431,23 +444,31 @@ impl Server {
         let config = load_server(path.as_ref(), &ServerOverrides::default())
             .await
             .map_err(SdkError::Config)?;
-        let identity = Identity::load_with_password(config.key_file(), password)
+        let key = config
+            .identity_key_file()
+            .ok_or_else(|| missing("key_file"))?;
+        let identity = Identity::load_with_password(key, password)
             .await
             .map_err(SdkError::Identity)?;
-        let allow = AllowList::read(config.allowlist_path())
-            .await
-            .map_err(SdkError::AllowList)?;
+        let path = config
+            .allowlist_file()
+            .ok_or_else(|| missing("allowlist_path"))?;
+        let allow = AllowList::read(path).await.map_err(SdkError::AllowList)?;
         Self::from_config(config, identity, allow)
     }
 
     /// A Server over an already validated configuration; the service is its
-    /// fixed `target`.
+    /// fixed `target`. A configuration that holds its identity in memory (a
+    /// built Server) stays silent without an explicit sink; one loaded from
+    /// files keeps the stderr fallback.
     pub fn from_config(
         config: ServerConfig,
         identity: Identity,
         allow: AllowList,
     ) -> Result<Self, SdkError> {
-        let service = Service::Target(config.target());
+        let from_file = config.identity_key_file().is_some();
+        let target = config.forward_target().ok_or_else(|| missing("target"))?;
+        let service = Service::Target(target);
         // One attachment per built Server: the budget is installed and the
         // identity registered exactly once, here.
         let budget = attach_config_budget(&config, &identity)?;
@@ -462,7 +483,11 @@ impl Server {
             allow,
             service,
             address_key: None,
-            log_sink: None,
+            log_sink: if from_file {
+                SdkLog::Stderr
+            } else {
+                SdkLog::Silent
+            },
             budget,
             explicit_weight,
             admission: AdmissionGate::new(),

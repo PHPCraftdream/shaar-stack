@@ -173,6 +173,14 @@ async fn acknowledge<P: Datagrams>(
     }
 }
 
+/// Whether one receive error is a lost datagram that the trial must ride out: a reset (the port
+/// the last write reached is gone) or, on Windows only, the raw receive-buffer error 10040 from a
+/// datagram bigger than the buffer. Neither ends the trial: the loop keeps listening.
+fn lost_datagram(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::ConnectionReset
+        || (cfg!(windows) && error.raw_os_error() == Some(10040))
+}
+
 /// One socket of the hard side: writes one probe to the easy endpoint, then listens until the
 /// deadline for the token from that endpoint.
 async fn drive<P: Datagrams>(
@@ -203,7 +211,7 @@ async fn drive<P: Datagrams>(
                     None => {}
                 }
             }
-            Ok(Err(error)) if error.kind() == io::ErrorKind::ConnectionReset => {}
+            Ok(Err(error)) if lost_datagram(&error) => {}
             Ok(Err(_)) | Err(_) => return None,
         }
     }
@@ -337,7 +345,7 @@ pub(crate) async fn run_easy<P: Datagrams>(
                             return Some(from);
                         }
                     }
-                    Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {}
+                    Err(error) if lost_datagram(&error) => {}
                     Err(_) => return None,
                 },
                 _ = sleep_until(wake) => break,
@@ -425,6 +433,79 @@ pub(crate) async fn run_easy_agreed<P: Datagrams>(
         found,
         report: counters.report(),
         elapsed: started.elapsed(),
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_lost_datagram_cases {
+    use std::time::Duration;
+
+    use tokio::time::Instant;
+
+    use super::*;
+
+    struct Port {
+        first: bool,
+        from: SocketAddrV4,
+        probe: [u8; DATAGRAM_LEN],
+    }
+
+    impl Datagrams for Port {
+        async fn send_to(&mut self, _bytes: &[u8], _to: SocketAddrV4) -> io::Result<()> {
+            Ok(())
+        }
+
+        async fn recv_from(&mut self, buffer: &mut [u8]) -> io::Result<(usize, SocketAddrV4)> {
+            if self.first {
+                self.first = false;
+                Err(io::Error::from_raw_os_error(10040))
+            } else {
+                buffer[..DATAGRAM_LEN].copy_from_slice(&self.probe);
+                Ok((DATAGRAM_LEN, self.from))
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lost_datagram_then_hit() {
+        let mut rng = Rng::seeded(7);
+        let token = rng.token();
+        let easy = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 40000);
+        let counters = Arc::new(Counters::new());
+        let (_keep, cancel) = watch::channel(false);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let probe = datagram(&token, Mark::Probe);
+        let hit = drive(
+            Port {
+                first: true,
+                from: easy,
+                probe,
+            },
+            easy,
+            token,
+            Arc::clone(&counters),
+            deadline,
+        )
+        .await
+        .expect("the hit after the lost datagram")
+        .peer;
+        assert_eq!(hit, easy);
+        let mut port2 = Port {
+            first: true,
+            from: easy,
+            probe,
+        };
+        let trial = Trial {
+            token,
+            counters: Arc::clone(&counters),
+            deadline,
+            cancel,
+        };
+        assert_eq!(
+            run_easy(&mut port2, *easy.ip(), EasyPlan::new(1), &mut rng, trial).await,
+            Some(easy)
+        );
+        assert_eq!(counters.report().recv_datagrams, 2);
     }
 }
 

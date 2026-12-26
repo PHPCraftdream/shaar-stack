@@ -3,7 +3,7 @@
 //! key is never taken from an argument (an argument stays in process lists and shell histories).
 
 use std::fs::File;
-use std::io::{BufRead, Read};
+use std::io::{BufRead, IsTerminal, Read};
 use std::path::{Path, PathBuf};
 
 use zeroize::Zeroizing;
@@ -39,11 +39,12 @@ fn describe(error: &IdentityError, what: &str) -> String {
 }
 
 /// Exports the key in `key_file`. Without `plain` the export is an encrypted key file written to
-/// the new owner-only file `out`: an encrypted `key_file` is copied as it is, after its password
-/// from `sources` opened it; a plain one is sealed under a new password from `sources`, by the
-/// rules of `key encrypt`. With `plain` the export is the unencrypted text, which is the key
-/// itself: written to `out`, or returned as a line. Without `out` and without `plain` the command
-/// refuses.
+/// the new owner-only file `out`: an encrypted `key_file` is opened with its password from
+/// `sources` and sealed again with a fresh salt at [`DEFAULT_KEY_COST`], so no export carries the
+/// cost or the salt of the file at rest; a plain one is sealed under a new password from
+/// `sources`, by the rules of `key encrypt`. With `plain` the export is the unencrypted text,
+/// which is the key itself: written to `out`, or returned as a line. Without `out` and without
+/// `plain` the command refuses.
 /// cancel-safe: NO — a running file write may finish after the waiter is dropped.
 pub async fn export_key(
     key_file: &Path,
@@ -74,11 +75,13 @@ pub async fn export_key(
             let password = obtain_password(sources, "Key password: ")
                 .await
                 .map_err(|error| locked_export_error(&error))?;
-            let bytes =
-                tokio::task::spawn_blocking(move || seal::open(&bytes, &password).map(|_| bytes))
-                    .await
-                    .map_err(|error| format!("key file: {error}"))?
-                    .map_err(|error| key_error(&error))?;
+            let bytes = tokio::task::spawn_blocking(move || {
+                let seed = seal::open(&bytes, &password)?;
+                seal::reseal(&seed, &password)
+            })
+            .await
+            .map_err(|error| format!("key file: {error}"))?
+            .map_err(|error| key_error(&error))?;
             (bytes, "the password of the key file")
         }
         Stored::Plain(seed) => {
@@ -183,7 +186,8 @@ async fn import_sealed(
 ) -> Result<Vec<String>, String> {
     let refused = |error: IdentityError| format!("import: {}", describe(&error, "the key file"));
     // The form and an existing key file are refused before a password is asked for.
-    seal::cost_of(export).map_err(|_| "import: the encrypted export is damaged".to_owned())?;
+    let cost =
+        seal::cost_of(export).map_err(|_| "import: the encrypted export is damaged".to_owned())?;
     if tokio::fs::symlink_metadata(key_file).await.is_ok() {
         return Err(refused(IdentityError::AlreadyExists));
     }
@@ -192,7 +196,13 @@ async fn import_sealed(
         .map_err(|error| format!("password: {error}"))?;
     let bytes = export.to_vec();
     let (seed, bytes) = tokio::task::spawn_blocking(move || {
-        seal::open(&bytes, &password).map(|seed| (seed, bytes))
+        let seed = seal::open(&bytes, &password)?;
+        let bytes = if !plain && !cost.within_write_bounds() {
+            seal::reseal(&seed, &password)?
+        } else {
+            bytes
+        };
+        Ok::<_, IdentityError>((seed, bytes))
     })
     .await
     .map_err(|error| format!("import: {error}"))?
@@ -313,19 +323,14 @@ fn replace_error(error: &IdentityError, key_file: &Path) -> String {
 
 // Refused before the key file is claimed; sealing enforces the same limit.
 fn check_new_password(password: &str) -> Result<(), String> {
-    if password.len() > seal::MAX_PASSWORD_LEN {
-        Err(format!("password: {}", IdentityError::PasswordTooLong))
-    } else {
-        Ok(())
-    }
+    super::password::validate_new_password(password).map_err(|error| format!("password: {error}"))
 }
 
 fn check_cost(cost: KeyCost) -> Result<(), String> {
-    if cost.within_bounds() {
-        Ok(())
+    if !cost.within_write_bounds() {
+        Err("the cost is outside the bounds for a new file: at least 19456 KiB of memory and 2 passes, at most 256 MiB of memory, 10 passes, 1 to 4 lanes".to_owned())
     } else {
-        Err("the cost is outside the bounds: 8 KiB per lane to 256 MiB of memory, 1 to 10 passes, 1 to 4 lanes"
-            .to_owned())
+        Ok(())
     }
 }
 
@@ -431,8 +436,10 @@ pub async fn change_key_password(
     Ok(vec![format!("password changed: {}", key_file.display())])
 }
 
-/// Reads a key text from `from`, or from the standard input; with `line_only` (a terminal) one
-/// line only, otherwise to the end. At most [`MAX_INPUT`] bytes are read.
+/// Reads a key text from `from`, or from the standard input. For a terminal, `rpassword` collects
+/// the complete local line without echo, then the 256-byte limit is checked. Files and pipes are
+/// read with a 257-byte cap (including the oversize sentinel); `line_only` keeps pipe input to one
+/// line. At most [`MAX_INPUT`] bytes are accepted.
 /// cancel-safe: NO — a blocking read continues after the waiter is dropped.
 pub async fn read_key_text(
     from: Option<PathBuf>,
@@ -455,22 +462,45 @@ pub async fn read_key_export(
 }
 
 fn read_blocking(from: Option<&Path>, line_only: bool) -> Result<Zeroizing<Vec<u8>>, String> {
-    // Sized up front, so that reading leaves no unwiped copy behind a reallocation.
+    read_dispatch(
+        from,
+        std::io::stdin().is_terminal(),
+        line_only,
+        || rpassword::prompt_password("Key text: "),
+        || std::io::stdin().lock(),
+    )
+}
+
+fn read_dispatch<R: BufRead>(
+    from: Option<&Path>,
+    terminal: bool,
+    line_only: bool,
+    no_echo: impl FnOnce() -> std::io::Result<String>,
+    pipe: impl FnOnce() -> R,
+) -> Result<Zeroizing<Vec<u8>>, String> {
     let mut bytes = Zeroizing::new(Vec::with_capacity(2 * MAX_INPUT as usize));
     let read = match from {
         Some(path) => {
             File::open(path).and_then(|file| file.take(MAX_INPUT + 1).read_to_end(&mut bytes))
         }
-        None => {
-            let stdin = std::io::stdin().lock().take(MAX_INPUT + 1);
-            read_from(stdin, line_only, &mut bytes)
-        }
+        None if terminal => return read_terminal_key_text(no_echo),
+        None => read_from(pipe().take(MAX_INPUT + 1), line_only, &mut bytes),
     };
     read.map_err(|error| format!("input: {error}"))?;
     if bytes.len() as u64 > MAX_INPUT {
         return Err("input: too long to be a key".to_owned());
     }
     Ok(bytes)
+}
+
+fn read_terminal_key_text(
+    read: impl FnOnce() -> std::io::Result<String>,
+) -> Result<Zeroizing<Vec<u8>>, String> {
+    let text = Zeroizing::new(read().map_err(|error| format!("input: {error}"))?);
+    if text.len() > MAX_INPUT as usize {
+        return Err("input: too long to be a key".to_owned());
+    }
+    Ok(Zeroizing::new(text.as_bytes().to_vec()))
 }
 
 fn read_from(

@@ -21,8 +21,6 @@ use scan::{RawRate, parse_rate, scan_raw_integers};
 pub const DEFAULT_KEY_FILE: &str = "shaar.key";
 /// Default allowlist path used when the schema field is absent.
 pub const DEFAULT_ALLOWLIST_PATH: &str = "allowed.txt";
-/// What [`ServerConfig::target`] reports for a Server without a forward target.
-const NO_TARGET: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -143,13 +141,6 @@ fn validate_target(target: SocketAddr) -> Result<SocketAddr, ConfigError> {
 }
 
 impl ServerConfig {
-    /// Loopback address the forwarded traffic is directed at. A Server with a
-    /// handler has none and reports the unspecified `0.0.0.0:0`; see
-    /// [`ServerConfig::forward_target`].
-    pub fn target(&self) -> SocketAddr {
-        self.target.unwrap_or(NO_TARGET)
-    }
-
     /// The fixed forward target; `None` when streams go to a handler.
     pub fn forward_target(&self) -> Option<SocketAddr> {
         self.target
@@ -160,21 +151,9 @@ impl ServerConfig {
         self.bind
     }
 
-    /// Identity key file path; empty when the identity is held in memory (a
-    /// built Server); see [`ServerConfig::identity_key_file`].
-    pub fn key_file(&self) -> &Path {
-        self.identity_key_file().unwrap_or_else(|| Path::new(""))
-    }
-
     /// The file the identity is loaded from, when there is one.
     pub fn identity_key_file(&self) -> Option<&Path> {
         self.key_file.as_deref()
-    }
-
-    /// Allowlist file path; empty when the list is held in memory (a built
-    /// Server); see [`ServerConfig::allowlist_file`].
-    pub fn allowlist_path(&self) -> &Path {
-        self.allowlist_file().unwrap_or_else(|| Path::new(""))
     }
 
     /// The file the allowlist is read from, when there is one.
@@ -241,13 +220,6 @@ impl ServerConfig {
     /// validation. Crate-private: only the facade's service replacement
     /// calls it, before any networking starts.
     pub(crate) fn set_target(&mut self, target: SocketAddr) -> Result<(), ConfigError> {
-        // A configuration without a target that is asked to serve none.
-        if target == NO_TARGET && self.target.is_none() {
-            return Err(ConfigError::validation(
-                "target",
-                ValidationKind::MissingRequired,
-            ));
-        }
         self.target = Some(validate_target(target)?);
         Ok(())
     }

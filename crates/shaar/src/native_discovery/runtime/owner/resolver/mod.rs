@@ -47,6 +47,8 @@ pub(crate) enum ResolveError {
 #[derive(Debug)]
 pub(crate) struct ResolvedAddresses {
     addresses: Vec<SocketAddr>,
+    /// The signed sequence of the winning record this result came from.
+    sequence: i64,
     // Retain the actual backend result charge through delivery and caller use.
     _completion: Option<OwnedQueryCompletion>,
     // Owner-wide delivery budget charge; released when the caller drops the result.
@@ -58,12 +60,24 @@ impl ResolvedAddresses {
         &self.addresses
     }
 
+    /// The signed sequence of the winning record this result came from.
+    pub(crate) fn sequence(&self) -> i64 {
+        self.sequence
+    }
+
     /// A result with its own delivery charge, for the cases of its holders.
     #[cfg(test)]
     pub(crate) fn for_tests(addresses: Vec<SocketAddr>) -> Self {
+        Self::for_tests_with_sequence(addresses, 0)
+    }
+
+    /// A result with an explicit sequence, for the cases of its holders.
+    #[cfg(test)]
+    pub(crate) fn for_tests_with_sequence(addresses: Vec<SocketAddr>, sequence: i64) -> Self {
         let permit = Arc::new(Semaphore::new(1)).try_acquire_owned();
         Self {
             addresses,
+            sequence,
             _completion: None,
             _delivery: permit.expect("a fresh semaphore has a permit"),
         }
@@ -163,8 +177,13 @@ impl ResolverState {
             .addresses(key, now)
             .map_err(ResolveError::Policy)?
             .to_vec();
+        let sequence = self
+            .policy
+            .winner_sequence(key)
+            .ok_or(ResolveError::Policy(RecordError::CacheMiss))?;
         Ok(Some(ResolvedAddresses {
             addresses,
+            sequence,
             _completion: None,
             _delivery: permit,
         }))
@@ -183,8 +202,13 @@ impl ResolverState {
         if completion.items().len() > 32 {
             return Err(ResolveError::Policy(RecordError::BatchTooLarge));
         }
-        let records = decode_replicas(completion.items(), key, self.address_key.as_ref())
-            .map_err(ResolveError::Decode)?;
+        let records = decode_replicas(
+            completion.items(),
+            key,
+            self.address_key.as_ref(),
+            sample.wall_us,
+        )
+        .map_err(ResolveError::Decode)?;
         self.deliver(key, records, Some(completion), sample, deadline)
             .await
     }
@@ -281,8 +305,13 @@ impl ResolverState {
                 return Err(ResolveError::Policy(RecordError::CacheExpired));
             }
         };
+        let sequence = self
+            .policy
+            .winner_sequence(key)
+            .ok_or(ResolveError::Policy(RecordError::CacheMiss))?;
         Ok(ResolvedAddresses {
             addresses,
+            sequence,
             _completion: completion,
             _delivery: permit,
         })

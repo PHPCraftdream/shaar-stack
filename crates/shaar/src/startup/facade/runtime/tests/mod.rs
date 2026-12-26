@@ -455,7 +455,7 @@ fn server_of(target: SocketAddr, seed: u8) -> Server {
 }
 
 async fn client_of(server: &RunningServer, seed: u8) -> RunningClient {
-    Client::builder(Identity::from_seed([seed; 32]), server.address())
+    Client::builder(Identity::from_seed([seed; 32]), server.key())
         .server_address(server.local_addr().expect("the Server bound loopback"))
         .build()
         .expect("the Client builds")

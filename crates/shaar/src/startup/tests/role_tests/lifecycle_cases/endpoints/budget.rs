@@ -25,7 +25,7 @@ async fn isolated_program_budget_tracks_server_lifecycle_weights() {
 
     async fn start_client(seed: u8, server: &RunningServer) -> RunningClient {
         let address = server.local_addr().expect("direct server address");
-        Client::builder(identity(seed), server.address())
+        Client::builder(identity(seed), server.key())
             .server_address(address)
             .build()
             .expect("direct client builds")

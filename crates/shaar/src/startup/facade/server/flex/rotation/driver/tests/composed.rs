@@ -99,7 +99,7 @@ fn at(server: &RunningServer) -> PeerTarget {
     } else {
         bound
     };
-    PeerTarget::direct(server.address(), listening)
+    PeerTarget::direct(server.key(), listening)
 }
 
 #[tokio::test]
@@ -182,7 +182,7 @@ async fn a_composed_target_is_offered_only_once_its_record_is_published() {
         .control()
         .rotation(&key(CONTACT))
         .expect("offered on the source");
-    assert_eq!(offer.target, new.address());
+    assert_eq!(offer.target, new.key());
     assert_eq!(phase, RotationPhase::Offered);
 
     let told = dht
@@ -192,14 +192,14 @@ async fn a_composed_target_is_offered_only_once_its_record_is_published() {
     let RotationNotice::Offered(rotation) = told else {
         panic!("expected an offer: {told:?}");
     };
-    assert_eq!(rotation.target(), new.address());
+    assert_eq!(rotation.target(), new.key());
     // The contact has the new key only: the target is found by its stored record.
     timeout(WAIT * 4, async {
         tokio::select! {
             accepted = peer.accept_rotation(
                 &rotation,
                 at(&home),
-                PeerTarget::by_key(new.address()),
+                PeerTarget::by_key(new.key()),
             ) => accepted,
             () = dht.node.serve_record(&record) => {
                 unreachable!("the record is served until the answer arrives")

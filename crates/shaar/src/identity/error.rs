@@ -43,6 +43,12 @@ pub enum IdentityError {
     WrongPassword,
     /// The two answers to a new-password prompt differ.
     PasswordMismatch,
+    /// A password source file has permissions that allow group or other access.
+    PasswordFileInsecurePermissions,
+    /// A password source file is not valid UTF-8.
+    PasswordFileInvalidUtf8,
+    /// A new password has a forbidden representation (BOM, line break or edge whitespace).
+    InvalidNewPassword,
     /// A new password, or one read from a file or the standard input, is over the length limit.
     PasswordTooLong,
 }
@@ -74,6 +80,14 @@ impl fmt::Display for IdentityError {
                 "could not decrypt the key file: a wrong password or a damaged file"
             ),
             Self::PasswordMismatch => write!(f, "the two passwords differ"),
+            Self::PasswordFileInsecurePermissions => {
+                write!(f, "password file permissions are too broad")
+            }
+            Self::PasswordFileInvalidUtf8 => write!(f, "password file is not valid UTF-8"),
+            Self::InvalidNewPassword => write!(
+                f,
+                "new password must not start with a BOM, contain line breaks, or have leading or trailing whitespace"
+            ),
             Self::PasswordTooLong => {
                 write!(f, "the password is longer than {MAX_PASSWORD_LEN} bytes")
             }

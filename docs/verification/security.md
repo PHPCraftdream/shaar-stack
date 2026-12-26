@@ -185,7 +185,7 @@ control)
 - Steps: exceeding the connections/streams limit.
 - Expected: rejection above the limit; existing sessions unaffected.
 - Oracle: admission counters, limit errors in the log. Stage: CI-integration.
-- **Status:** partly shown. `pending_handshake_cap_bounds_silent_initials`, `one_key_holds_at_most_its_session_cap_and_every_release_frees_one_place`, the stream budget gate cases. Allowed clients get in while silent handshakes press: `silent_initials_hold_half_of_the_places_and_an_allowed_client_connects`. Missing: descriptor and memory counters under load.
+- **Status:** partly shown. `the_verdict_follows_the_places_and_the_proof_of_the_source` (total cap verdict), `one_key_holds_at_most_its_session_cap_and_every_release_frees_one_place`, the stream budget gate cases. The endpoint test `silent_initials_hold_half_of_the_places_and_an_allowed_client_connects` shows silent handshakes hold half the pending capacity while no session slots are taken and an allowed client still connects. Missing: descriptor and memory counters under load.
 
 **SEC-RES-03 — slowloris against absolute deadlines** (I8)
 - Steps: the client sends one byte before each idle timeout, keeping the

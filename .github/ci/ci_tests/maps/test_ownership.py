@@ -153,6 +153,71 @@ class OwnershipTests(unittest.TestCase):
             with self.subTest(shared=path):
                 self.assertIn("sdk-startup", POLICY.select([source + path])["suites"])
 
+    def test_real_source_paths_reach_every_integration_binary(self):
+        # Every declared integration target: tests/*.rs, tests/*/main.rs and the
+        # explicit witness target whose source path sits outside the crate.
+        binaries = set()
+        for package in POLICY.PACKAGES:
+            tests = ROOT / "crates" / package / "tests"
+            if not tests.is_dir():
+                continue
+            binaries |= {(package, path.stem) for path in tests.glob("*.rs")}
+            binaries |= {(package, path.parent.name) for path in tests.glob("*/main.rs")}
+        binaries.add(("shaar", "native_graph_witness"))
+        # One real source per shared subtree: config, network, facade, identity,
+        # carrier, platform and ygg-core each compile integration binaries.
+        sources = (
+            "crates/shaar/src/config/mod.rs",
+            "crates/shaar/src/network/admission/mod.rs",
+            "crates/shaar/src/startup/facade/mod.rs",
+            "crates/shaar/src/identity/mod.rs",
+            "crates/shaar/src/lib.rs",
+            "crates/shaar-p2p/src/carrier/mod.rs",
+            "crates/shaar-p2p/src/discovery/address.rs",
+            "crates/shaar-p2p/src/packet.rs",
+            "crates/shaar-p2p/src/executor.rs",
+            "crates/shaar-platform/src/lib.rs",
+            "crates/shaar-ygg-core/src/lib.rs",
+        )
+        reached = set()
+        per_source = {}
+        for path in sources:
+            reached |= {(spec["package"], spec["name"]) for spec in POLICY.select([path])["targets"]
+                        if spec["kind"] == "test"}
+            per_source[path] = {spec["name"] for spec in POLICY.select([path])["targets"]
+                                if spec["kind"] == "test"}
+        self.assertEqual(binaries - reached, set())
+        # The specific mappings this policy exists to guarantee.
+        config = per_source["crates/shaar/src/config/mod.rs"]
+        self.assertTrue({"config", "config_load", "config_endpoints"} <= config)
+        admission = per_source["crates/shaar/src/network/admission/mod.rs"]
+        self.assertIn("sdk_network", admission)
+        self.assertIn("backend_gate", admission)
+        self.assertIn("sdk_network", per_source["crates/shaar/src/startup/facade/mod.rs"])
+        self.assertIn("identity", per_source["crates/shaar/src/identity/mod.rs"])
+        self.assertIn("native_graph_witness", per_source["crates/shaar/src/lib.rs"])
+        self.assertIn("relay_lifecycle", per_source["crates/shaar-p2p/src/carrier/mod.rs"])
+        self.assertIn("multibase_base58", per_source["crates/shaar-p2p/src/discovery/address.rs"])
+        executor = per_source["crates/shaar-p2p/src/executor.rs"]
+        self.assertIn("relay_expiry", executor)
+        self.assertIn("relay_lifecycle", executor)
+        self.assertIn("trace", per_source["crates/shaar-platform/src/lib.rs"])
+        self.assertIn("exchange", per_source["crates/shaar-ygg-core/src/lib.rs"])
+
+    def test_proof_actions_select_their_whole_job_even_for_nested_changes(self):
+        wire = POLICY.select([".github/actions/wire-proofs/src/deep/nested/step.rs"])["selection"]
+        self.assertTrue(all(wire[name] for name in ("ci_policy", "relay", "carrier", "carrier_frames")))
+        archive = POLICY.select([".github/actions/archive-proofs/steps/inner/run.py"])["selection"]
+        self.assertTrue(all(archive[name] for name in
+                            ("ci_policy", "publication", "mainline", "sdk", "resolver", "dns",
+                             "discovery", "kad", "backend")))
+
+    def test_nested_action_docs_keep_proof_flags_and_unknown_workflows_fail_closed(self):
+        docs = POLICY.select([".github/actions/wire-proofs/docs/nested/note.md"])["selection"]
+        self.assertTrue(all(docs[name] for name in ("ci_policy", "relay", "carrier", "carrier_frames")))
+        with self.assertRaisesRegex(ValueError, "No test impact rule"):
+            POLICY.select([".github/workflows/never-existed.yml"])
+
 
 if __name__ == "__main__":
     unittest.main()

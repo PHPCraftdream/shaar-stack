@@ -184,7 +184,7 @@ impl Peer {
         let route = self.route(old).await?;
         match self.request(old.key(), &route, &Request::AskProof).await? {
             Answer::NoRotation => Ok(RotationNotice::NotOffered),
-            Answer::Proof(wire) => verify_offer(&wire, unix_now(), &old.key(), &self.address())
+            Answer::Proof(wire) => verify_offer(&wire, unix_now(), &old.key(), &self.key())
                 .map(RotationNotice::Offered)
                 .map_err(|error| RotationFailure::Proof(error).into()),
             Answer::WindowClosed => Ok(RotationNotice::WindowClosed),
@@ -225,7 +225,7 @@ impl Peer {
         old: PeerTarget,
         target: PeerTarget,
     ) -> Result<(), SdkError> {
-        let own = self.address();
+        let own = self.key();
         if offer.contact != own || offer.old != old.key() || offer.target != target.key() {
             return Err(RotationFailure::OtherKeys.into());
         }

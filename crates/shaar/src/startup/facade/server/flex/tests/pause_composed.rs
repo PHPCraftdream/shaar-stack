@@ -137,7 +137,7 @@ async fn start_paused_composed_server_publishes_nothing_without_resume() {
     assert_eq!(control.state(), ServingState::Paused);
     assert_eq!(*status.borrow_and_update(), ServingState::Paused);
     assert!(server.local_addr().is_some(), "start-paused still binds");
-    assert_eq!(server.address(), PeerKey::of(&server_identity));
+    assert_eq!(server.key(), PeerKey::of(&server_identity));
     assert!(matches!(
         events.try_recv(),
         Err(broadcast::error::TryRecvError::Empty)

@@ -187,7 +187,7 @@ pub(super) fn target(peer: &Peer) -> PeerTarget {
     } else {
         address
     };
-    PeerTarget::direct(peer.address(), address)
+    PeerTarget::direct(peer.key(), address)
 }
 
 /// The two typed access denials; a generic `Closed` is not a denial witness.
@@ -242,7 +242,7 @@ async fn distinct_direct_targets_open_concurrently_and_reuse_one_client_per_targ
     let mut b = start_peer(B, vec![key(A)], b_probe.clone()).await;
     let mut c = start_peer(C, vec![key(A)], c_probe.clone()).await;
 
-    assert_eq!(a.address(), key(A));
+    assert_eq!(a.key(), key(A));
     let bound = a.local_addr().expect("a started Server has an address");
     assert!(
         bound.ip().is_unspecified(),
@@ -378,7 +378,7 @@ async fn a_denied_outbound_never_reaches_the_destination_handler() {
     // A's outbound target must never have been added to its inbound list.
     stop(&mut other).await;
     stop(&mut b).await;
-    let crossed = Client::builder(marked(B), a.address())
+    let crossed = Client::builder(marked(B), a.key())
         .server_address(a.local_addr().expect("A has a bound address"))
         .build()
         .expect("the crossed Client builds")

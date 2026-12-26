@@ -138,7 +138,7 @@ async fn the_direct_client_can_also_listen_for_local_tcp_connections() {
         .start()
         .await
         .unwrap();
-    let client = Client::builder(identity(2), server.address())
+    let client = Client::builder(identity(2), server.key())
         .server_address(server.local_addr().unwrap())
         .listen(loopback())
         .build()
@@ -256,12 +256,12 @@ async fn a_peer_lane_names_a_close_that_came_before_the_open_and_dials_again() {
     };
     let at = |server: &RunningServer| {
         let address = server.local_addr().expect("a started Server is bound");
-        PeerTarget::direct(server.address(), address)
+        PeerTarget::direct(server.key(), address)
     };
     let server = serve().await.expect("started in time").unwrap();
     let target = at(&server);
     let own_server = server_builder_for(own).handler(hold).build().unwrap();
-    let mut peer = timeout(WAIT, Peer::start(own_server))
+    let peer = timeout(WAIT, Peer::start(own_server))
         .await
         .expect("started in time")
         .unwrap();
@@ -306,10 +306,12 @@ async fn a_peer_lane_names_a_close_that_came_before_the_open_and_dials_again() {
     assert!(again.is_ok(), "{again:?}");
 
     drop(again);
-    timeout(WAIT, peer.wait())
+    let control = peer.server_control();
+    timeout(WAIT, peer.shutdown())
         .await
         .expect("stopped in time")
         .unwrap();
+    assert_eq!(control.state(), crate::ServingState::Stopped);
     timeout(WAIT, server.shutdown())
         .await
         .expect("stopped in time")

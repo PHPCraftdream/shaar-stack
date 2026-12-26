@@ -200,6 +200,8 @@ mod tests {
                 .finalize();
             assert_eq!(&decoded[BODY_LEN..], &digest[..CHECKSUM_LEN]);
             assert_eq!(PeerKey::from_share_code(&code), Ok(key));
+            assert_eq!(code.parse::<PeerKey>().unwrap(), key);
+            assert!(format!("{code}0").parse::<PeerKey>().is_err());
             codes.push(code);
         }
         assert_ne!(codes[0], codes[1]);
@@ -218,10 +220,12 @@ mod tests {
             format!("\t{code}\n"),
         ] {
             assert_eq!(PeerKey::from_share_code(&text), Ok(key));
+            assert_eq!(text.parse::<PeerKey>(), Ok(key));
         }
         let encoded = code.strip_prefix(PREFIX).unwrap();
         let inner = format!("{PREFIX}{} {}", &encoded[..10], &encoded[10..]);
         assert_eq!(rejected(&inner), ShareCodeError::InvalidBase58);
+        assert!(inner.parse::<PeerKey>().is_err());
     }
 
     #[test]

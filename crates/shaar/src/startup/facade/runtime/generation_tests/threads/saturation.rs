@@ -120,7 +120,7 @@ fn allowlist_of(seed: u8) -> crate::startup::facade::AllowList {
 /// still-running Server for the caller's joined shutdown.
 pub(super) async fn drive_saturation_round(seed: u8) -> RunningServer {
     let (server, entered, mut submitted, gate_tx, excess) = saturating_server(seed);
-    let server_key = server.address();
+    let server_key = server.key();
     let server = server.start().await.expect("the Server starts");
     let client = Client::builder(Identity::from_seed([seed.wrapping_add(1); 32]), server_key)
         .server_address(server.local_addr().expect("the Server bound loopback"))

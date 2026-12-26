@@ -555,15 +555,24 @@ async fn an_offered_key_is_tried_when_the_current_one_opens_and_never_greets() {
     within(app.handle.shutdown()).await;
     let mut old = Raw::start(&directory, 133, 1, own).await;
     let mut new = Raw::start(&directory, 133, 2, own).await;
-    // Asked by an address that is gone: the old key's "nothing offered" is not of it.
+    // Asked by a stopped address: the old key's "nothing offered" is not of it.
     left_waiting(&home, old.key, new.key).await;
-    home.edit([state::Command::SetOffered {
-        contact: contacts::ContactId::new(1),
-        offered: Some(Offered {
-            target: new.key,
-            asker: state::AddressId::new(9),
-        }),
-    }])
+    let asker = state::AddressId::new(9);
+    home.edit([
+        state::Command::AddAddress {
+            id: asker,
+            label: DisplayName::new("Asker").expect("valid name"),
+            key: key(246, 3),
+            key_label: contacts::KeyLabel::new("asker").expect("valid label"),
+        },
+        state::Command::SetOffered {
+            contact: contacts::ContactId::new(1),
+            offered: Some(Offered {
+                target: new.key,
+                asker,
+            }),
+        },
+    ])
     .await;
 
     let mut app = home.boot();
