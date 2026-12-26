@@ -337,6 +337,32 @@ async fn a_silent_steady_walk_is_asked_three_times() {
     assert!(wait_completion(charged).await.items().is_empty());
 }
 
+#[tokio::test]
+async fn an_answer_frees_its_place_at_once() {
+    let _clock = super::super::owned_resources::reseed::paused_clock();
+    let (bootstrap, bootstrap_address) = captured_peer();
+    let (peers, addresses) = captured_peers(13);
+    let mut owner = actor(bootstrap_address);
+    let record = item(b"free place");
+    let walk = item_target(&record);
+    let _charged = admit_steady(&mut owner, walk, LONG, false);
+    let nodes = ranked(&walk, &addresses);
+    refer(&mut owner, &walk, &bootstrap, &nodes).await;
+    let asked = requests(&peers[..12]).await;
+    let operation = owner.owned_walk_operation(&walk).expect("walk operation");
+    assert_eq!(
+        owner.socket.operation_rpc_len(operation),
+        12,
+        "twelve places"
+    );
+    assert!(quiet(&peers[12]));
+    let reply = referral_get_response(asked[0].transaction_id, &nodes[1]);
+    answer(&peers[0], &mut owner, reply).await;
+    step(&mut owner, &walk).await;
+    wait_request(&peers[12]).await;
+    assert_eq!(owner.owned_walk_rounds(&walk), Some(1));
+}
+
 /// The re-seed offer of a steady walk sends without a new round and keeps the walk open.
 #[tokio::test]
 async fn a_reseeded_steady_walk_waits_for_the_offered_node() {

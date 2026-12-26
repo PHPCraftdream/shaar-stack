@@ -76,6 +76,141 @@ fn composed_banner(identity: &Identity, server_hex: &str, fallback: &str, hint: 
     )
 }
 
+trait RetryWrap: Sized {
+    fn retrying_after_exhaustion(self) -> Self;
+
+    /// Test-only observation at the attempt/role startup boundary.
+    #[cfg(test)]
+    fn retries_observed(&self) -> Option<bool> {
+        None
+    }
+}
+
+impl RetryWrap for shaar::startup::ClientRole {
+    fn retrying_after_exhaustion(self) -> Self {
+        shaar::startup::ClientRole::retrying_after_exhaustion(self)
+    }
+
+    #[cfg(test)]
+    fn retries_observed(&self) -> Option<bool> {
+        Some(self.retries_after_exhaustion())
+    }
+}
+
+async fn retrying_start_until_shutdown<R, S>(
+    role: R,
+    exit_without_path: bool,
+    shutdown: S,
+    report: impl FnMut(String),
+) -> (R, Option<Result<(), shaar::startup::StartupError>>)
+where
+    R: RetryWrap + shaar::startup::RepeatableStart,
+    S: std::future::Future<Output = ()>,
+{
+    let mut role = if exit_without_path {
+        role
+    } else {
+        role.retrying_after_exhaustion()
+    };
+    #[cfg(test)]
+    if startup_boundary_test_hook(exit_without_path, &role) {
+        return (
+            role,
+            Some(Err(shaar::startup::StartupError::BootstrapUnresolved)),
+        );
+    }
+    let start = shaar::startup::start_repeating(&mut role, !exit_without_path, report);
+    let started = start_until_shutdown(start, shutdown).await;
+    (role, started)
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    static STARTUP_BOUNDARY: std::cell::Cell<Option<(bool, Option<bool>)>>;
+}
+
+#[cfg(test)]
+fn startup_boundary_test_hook<R: RetryWrap>(exit_without_path: bool, role: &R) -> bool {
+    STARTUP_BOUNDARY
+        .try_with(|slot| {
+            if slot.get().is_some() {
+                slot.set(Some((exit_without_path, role.retries_observed())));
+                true
+            } else {
+                false
+            }
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn connect_dispatch_forwards_exit_policy_to_composed_role_start() {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let directory = std::env::temp_dir().join(format!(
+        "shaar-client-dispatch-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&directory).unwrap();
+    let key = directory.join("client.key");
+    let seed = std::array::from_fn(|index| if index < 16 { 0xDC } else { 0x47 });
+    let text = shaar::identity::Identity::from_seed(seed)
+        .export_text()
+        .unwrap();
+    shaar::identity::Identity::import_text(&key, &text)
+        .await
+        .unwrap();
+    let config = directory.join("client.ktav");
+    let key_path = key.to_string_lossy().replace('\\', "/");
+    std::fs::write(
+        &config,
+        format!(
+            "server: d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a\n\
+             listen: 127.0.0.1:0\n\
+             key_file: {key_path}\n\
+             fallback: standby\n\
+             network: {{\n\
+             \x20   mainline: {{\n\
+             \x20       bind: 127.0.0.1:0\n\
+             \x20       bootstrap: [\n\
+             \x20           127.0.0.1:6881\n\
+             \x20       ]\n\
+             \x20   }}\n\
+             \x20   signaling: {{\n\
+             \x20       relay: 12D3KooWRhxsqdyvN1Cy4HDzPjKtdscPa9XUyqoqJwHSsGY8LQTQ\n\
+             \x20       relay_address: 127.0.0.1:4001\n\
+             \x20   }}\n\
+             \x20   ygg: {{\n\
+             \x20       peers: [\n\
+             \x20           tcp://127.0.0.1:9001\n\
+             \x20       ]\n\
+             \x20   }}\n\
+             }}\n"
+        ),
+    )
+    .unwrap();
+    for (flag, expected_retry) in [(false, true), (true, false)] {
+        let mut args = vec!["shaar-client".to_owned(), "connect".to_owned()];
+        if flag {
+            args.push("--exit-without-path".to_owned());
+        }
+        args.extend(["--config".to_owned(), config.to_string_lossy().into_owned()]);
+        // Distinct from either expected pair, so only a real hook write passes.
+        STARTUP_BOUNDARY
+            .scope(std::cell::Cell::new(Some((true, Some(true)))), async {
+                let code = cli::main_as("shaar-client", args).await;
+                assert_eq!(code, std::process::ExitCode::FAILURE);
+                assert_eq!(
+                    STARTUP_BOUNDARY.with(std::cell::Cell::get),
+                    Some((flag, Some(expected_retry)))
+                );
+            })
+            .await;
+    }
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
 /// cancel-safe: NO — dropping the binary future can abandon joined cleanup.
 async fn run_from_config(
     config_path: PathBuf,
@@ -125,17 +260,13 @@ async fn run_configured(
         // swallowed, after the role future returns.
         let signal_failure = std::sync::Arc::new(std::sync::Mutex::new(None::<std::io::Error>));
         let slot = std::sync::Arc::clone(&signal_failure);
-        let mut role = shaar::startup::ClientRole::new(
+        let role = shaar::startup::ClientRole::new(
             config.clone(),
             &identity,
             limits,
             shaar::startup::RoleOptions::products(),
         )
         .map_err(|error| -> Box<dyn Error> { format!("composed startup: {error}").into() })?;
-        // The program stays up when every path is gone and tries again.
-        if !exit_without_path {
-            role = role.retrying_after_exhaustion();
-        }
         let mut shutdown = std::pin::pin!(async {
             if let Err(error) = shutdown_signal().await {
                 *slot
@@ -148,11 +279,11 @@ async fn run_configured(
         // pending rollback in `Starting`, so the production error caller
         // still drives `role.shutdown()` instead of dropping the role into
         // the runtime-exit drop path.
-        // Without internet the start itself is repeated too, unless the caller wants the exit.
-        let start = shaar::startup::start_repeating(&mut role, !exit_without_path, |line| {
-            eprintln!("{line}");
-        });
-        let started = start_until_shutdown(start, &mut shutdown).await;
+        let (mut role, started) =
+            retrying_start_until_shutdown(role, exit_without_path, &mut shutdown, |line| {
+                eprintln!("{line}")
+            })
+            .await;
         let mut primary: Option<shaar::startup::StartupError> = match started {
             Some(Ok(())) => {
                 // Announce the bound listener while the run loop serves.

@@ -318,7 +318,15 @@ impl ClientRole {
         let resolution = resolve_for_role("client", self.config.network());
         let named = start.name_bootstrap(resolution).await;
         match named {
-            Ok(Some(network)) => self.config.set_network(network),
+            Ok(Some(network)) => {
+                self.config.set_network(network);
+                #[cfg(test)]
+                crate::startup::resources::record_installed_role_network(
+                    self.config
+                        .network()
+                        .expect("a network section was installed"),
+                );
+            }
             Ok(None) => {}
             Err(unnamed) => {
                 // A joined failure lets the next call resolve again.
@@ -613,6 +621,14 @@ impl ClientRole {
             result
         } else {
             unreachable!("await_closing is only called on Closing")
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::startup) fn idle_for_tests(&self) -> tokio::sync::watch::Receiver<bool> {
+        match &self.phase {
+            ClientPhase::Live(parts) => parts.resources.client_idle_sender().unwrap().subscribe(),
+            _ => unreachable!("idle watch exists only on the Live phase"),
         }
     }
 }

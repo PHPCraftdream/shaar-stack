@@ -4,9 +4,9 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
+use iroh::EndpointAddr;
 #[cfg(test)]
 use iroh::TransportAddr;
-use iroh::{EndpointAddr, Watcher};
 use iroh_base::EndpointId;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -21,7 +21,7 @@ use crate::network::observe::{emit, server_publication, server_publication_queue
 use crate::network::signaling::ports::chain::ChainState;
 use crate::network::signaling::ports::mapping::State;
 
-mod handle;
+pub(super) mod handle;
 pub(crate) use handle::{
     MaintenanceExit, MaintenanceJoin, MaintenanceJoinFailure, PublicationControl,
     PublicationControlError,
@@ -76,14 +76,12 @@ pub(crate) enum MaintenanceCommand {
         expect(dead_code, reason = "Retained readiness query contract")
     )]
     Status(oneshot::Sender<Option<PublicationStatus>>),
-    /// The deadline is the absolute cutoff the caller chose; the owner caps it by its own
-    /// lookup bound.
     Resolve(EndpointId, bool, tokio::time::Instant, ResolveReply),
-    /// Pause publication: mark the loop withheld and withdraw the record.
     Pause(ControlReply, Option<Withheld>),
-    /// Resume publication: force a fresh publish from the current inputs.
     Resume(ControlReply, Option<Withheld>),
     Endpoint(EndpointAddr),
+    #[cfg(test)]
+    Supersede,
     #[cfg(test)]
     Submit(EndpointAddr, oneshot::Sender<Result<(), RuntimeError>>),
     #[cfg(test)]
@@ -120,7 +118,7 @@ pub(crate) struct Maintenance {
 )]
 pub(crate) async fn maintain(
     owner: &mut RuntimeOwner,
-    mut watcher: impl Watcher<Value = EndpointAddr> + Send + 'static,
+    mut watcher: impl handle::EndpointWatch + 'static,
     publish_mode: PublishAddress,
     mut commands: mpsc::Receiver<MaintenanceCommand>,
     mut stop: oneshot::Receiver<()>,
@@ -135,7 +133,7 @@ pub(crate) async fn maintain(
     let mut reflexive = owner.reflexive_control();
     // Moving only the reference leaves the owner in the spawning frame for joined close.
     let mut owner_lease: Option<&mut RuntimeOwner> = Some(owner);
-    let mut endpoint = watcher.get();
+    let mut endpoint = watcher.initial();
     let mut base = snapshot(&endpoint);
     let mut mapping: Option<watch::Receiver<State>> = None;
     let mut chain: Option<watch::Receiver<ChainState>> = None;
@@ -284,6 +282,11 @@ pub(crate) async fn maintain(
         };
 
         let event = match event {
+            #[cfg(test)]
+            Event::Command(Some(MaintenanceCommand::Supersede)) => {
+                assert!(publication.active() && publication.latest().is_none());
+                Event::Published(Err(RuntimeError::Superseded))
+            }
             Event::Command(Some(MaintenanceCommand::Endpoint(address))) => {
                 base = publication::endpoint_update(&mut endpoint, address, || {
                     publisher.network_changed(&reflexive);
@@ -418,17 +421,11 @@ pub(crate) async fn maintain(
             }
             #[cfg(test)]
             Event::Command(Some(MaintenanceCommand::Fault(reply))) => {
-                // No watcher-stop preack here: the wrapper publishes the real
-                // stop after catching this panic, exactly as for any ordinary
-                // loop fault.
                 let _ = reply.send(());
                 panic!("injected maintenance loop fault");
             }
             #[cfg(test)]
             Event::Command(Some(MaintenanceCommand::ResolveIdle(reply))) => {
-                // Completion barrier, not a snapshot: with an active resolver
-                // the reply is deferred to that resolver's completion event;
-                // without one it is answered immediately.
                 if resolve.is_none() {
                     let _ = reply.send(true);
                 } else if let Some(previous) = idle_reply.replace(reply) {
@@ -437,6 +434,8 @@ pub(crate) async fn maintain(
             }
             Event::Command(None) => break,
             Event::Command(Some(MaintenanceCommand::Endpoint(_))) => unreachable!(),
+            #[cfg(test)]
+            Event::Command(Some(MaintenanceCommand::Supersede)) => unreachable!(),
             Event::Snapshot(next) => {
                 publisher.desire(&next);
                 publication.record_composition(&next);

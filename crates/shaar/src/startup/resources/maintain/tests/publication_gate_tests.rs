@@ -7,6 +7,7 @@ use std::time::Duration;
 use crate::native_discovery::runtime::owner::RuntimeOwner;
 use crate::startup::resources::PublicationStatus;
 use crate::startup::resources::{Maintenance, PublicationControl, PublicationControlError};
+use crate::startup::tests::resources::{Seed, Wide};
 use tokio::sync::{mpsc, watch};
 
 use super::*;
@@ -76,6 +77,7 @@ async fn rig_withheld(seed: u8, publish: PublishAddress, seal: Option<AddressKey
     )
     .await
     .expect("owned runtime owner");
+    let publisher = owner.publication_handle();
     let (votes_tx, votes) = watch::channel(None);
     let (line_tx, queued_lines) = mpsc::channel(1);
     let queue_events = std::sync::Arc::new(AtomicUsize::new(0));
@@ -101,6 +103,7 @@ async fn rig_withheld(seed: u8, publish: PublishAddress, seal: Option<AddressKey
         queued_lines,
         queue_events,
         native,
+        publisher,
     }
 }
 
@@ -475,9 +478,7 @@ async fn a_withdraw_against_a_closed_owner_is_typed_and_the_loop_stays_withheld(
 
 #[test]
 fn only_changed_over_cap_sockets_clear_the_reflexive_signal() {
-    let mut seed = [0_u8; 32];
-    seed[..2].copy_from_slice(&0xd4a7_u16.to_le_bytes());
-    let key = crate::identity::Identity::from_seed(seed).public_key_bytes();
+    let key = Identity::from_seed(Wide(0xA7, 0xD4).bytes()).public_key_bytes();
     let id = iroh_base::EndpointId::from_bytes(&key).expect("endpoint key");
     let endpoint = |last| {
         let sockets = [1, 2, 3, 4, last]
@@ -501,9 +502,7 @@ async fn wake_during_endpoint_recomposition_cannot_sign_the_old_snapshot() {
     use crate::native_discovery::runtime::owner::{RuntimeError, TestClock};
     use iroh_dns::endpoint_info::EndpointInfo;
 
-    let mut seed = [0_u8; 32];
-    seed[..2].copy_from_slice(&0xd7e7_u16.to_le_bytes());
-    let identity = Identity::from_seed(seed);
+    let identity = Identity::from_seed(Wide(0xE7, 0xD7).bytes());
     let id = EndpointId::from_bytes(&identity.public_key_bytes()).expect("endpoint key");
     let mut peer = LoopbackPeer::bind().await;
     let SocketAddr::V4(bootstrap) = peer.address else {
@@ -564,14 +563,24 @@ async fn wake_during_endpoint_recomposition_cannot_sign_the_old_snapshot() {
     owner.close().await.expect("owner joined");
 }
 
+/// A queued successor wakes only into the new endpoint; a queued vote wakes
+/// into the voted address without touching the reflexive epoch.
 #[tokio::test]
 async fn wake_after_queued_endpoint_change_signs_only_the_new_endpoint() {
+    check_wake_after_queued_change(true).await;
+}
+
+#[tokio::test]
+async fn wake_after_queued_vote_signs_the_voted_address() {
+    check_wake_after_queued_change(false).await;
+}
+
+async fn check_wake_after_queued_change(endpoint_changed: bool) {
     use crate::native_discovery::runtime::owner::TestClock;
     use iroh_dns::endpoint_info::EndpointInfo;
 
-    let mut seed = [0_u8; 32];
-    seed[..2].copy_from_slice(&0xd7b9_u16.to_le_bytes());
-    let identity = Identity::from_seed(seed);
+    let tag = [Wide(0x21, 0x4E), Wide(0xB9, 0xD7)][usize::from(endpoint_changed)];
+    let identity = Identity::from_seed(tag.bytes());
     let id = EndpointId::from_bytes(&identity.public_key_bytes()).expect("endpoint key");
     let bind = "127.0.0.1:0".parse().expect("loopback");
     let native = SignaledEndpoint::bind(&identity, bind, bind, &[], Limits::default())
@@ -591,17 +600,20 @@ async fn wake_after_queued_endpoint_change_signs_only_the_new_endpoint() {
     )
     .await
     .expect("owner");
-    let control = owner.reflexive_control().idle_watch_for_tests();
-    let (_votes, votes) = watch::channel(None);
+    let reflexive = owner.reflexive_control();
+    let control = reflexive.idle_watch_for_tests();
+    let (vote_tx, votes) = watch::channel(None);
     let (queued, mut lines) = mpsc::channel(1);
     install_sink(Some(SinkHandle::new(move |line: &str| {
         if line.contains(QUEUE_LINE) {
             let _ = queued.try_send(());
         }
     })));
+    use iroh::Watcher as _;
+    let (updates, watcher) = watch::channel(native.native_addr_watcher().get());
     let mut maintenance = Maintenance::spawn_controlled_for_tests(
         owner,
-        native.native_addr_watcher(),
+        crate::startup::resources::maintain::handle::TestEndpoints(watcher),
         PublishAddress::Plain,
         votes,
         false,
@@ -613,19 +625,28 @@ async fn wake_after_queued_endpoint_change_signs_only_the_new_endpoint() {
     let old = EndpointInfo::from_pkarr_signed_packet(&held).expect("initial record");
     let next = SocketAddr::from(([192, 0, 2, 9], 9125));
     assert!(!old.ip_addrs().any(|socket| *socket == next));
-    let endpoint = EndpointAddr::from_parts(id, [TransportAddr::Ip(next)]);
     let epoch = control.borrow().0;
-    maintenance
-        .commands
-        .send(MaintenanceCommand::Endpoint(endpoint))
-        .await
-        .expect("endpoint update");
+    if endpoint_changed {
+        let endpoint = EndpointAddr::from_parts(id, [TransportAddr::Ip(next)]);
+        updates.send(endpoint).expect("endpoint update");
+    } else {
+        vote_tx.send_replace(Some(VOTE.parse().expect("vote address")));
+    }
     tokio::time::timeout(BUDGET, lines.recv())
         .await
-        .expect("endpoint update processed")
+        .expect("queued input processed")
         .expect("successor queued");
-    assert_ne!(control.borrow().0, epoch);
-    assert!(control.borrow().3.is_some());
+    assert_eq!(
+        control.borrow().0 != epoch,
+        endpoint_changed,
+        "only a queued successor raises the reflexive epoch"
+    );
+    if endpoint_changed {
+        assert!(
+            control.borrow().3.is_some(),
+            "the network change is stamped"
+        );
+    }
     let Some(PublicationStatus::Pending { generation }) =
         Maintenance::query_status(&maintenance.commands).await
     else {
@@ -639,7 +660,21 @@ async fn wake_after_queued_endpoint_change_signs_only_the_new_endpoint() {
     assert_eq!(sequence_of(&fresh), 1_700_000_600_000_000);
     let record = EndpointInfo::from_pkarr_signed_packet(&fresh).expect("fresh record");
     assert_eq!(record.endpoint_id, id);
-    assert_eq!(record.ip_addrs().copied().collect::<Vec<_>>(), [next]);
+    let old_addrs: Vec<SocketAddr> = old.ip_addrs().copied().collect();
+    let expected: Vec<SocketAddr> = if endpoint_changed {
+        vec![next]
+    } else {
+        let mut voted = old_addrs.clone();
+        voted.push(voted_socket(
+            old_addrs.first().expect("old candidate").port(),
+        ));
+        voted
+    };
+    let mut fresh_addrs: Vec<_> = record.ip_addrs().copied().collect();
+    let mut expected = expected;
+    fresh_addrs.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(fresh_addrs, expected);
     peer.acknowledge(old_source, &old_tx).await;
     assert!(matches!(
         Maintenance::query_status(&maintenance.commands).await,

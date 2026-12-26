@@ -355,7 +355,15 @@ impl ServerRole {
                     let resolution = resolve_for_role("server", self.config.network());
                     let named = start.name_bootstrap(resolution).await;
                     match named {
-                        Ok(Some(network)) => self.config.set_network(network),
+                        Ok(Some(network)) => {
+                            self.config.set_network(network);
+                            #[cfg(test)]
+                            crate::startup::resources::record_installed_role_network(
+                                self.config
+                                    .network()
+                                    .expect("a network section was installed"),
+                            );
+                        }
                         Ok(None) => {}
                         Err(unnamed) => {
                             // A joined failure lets the next call resolve again.

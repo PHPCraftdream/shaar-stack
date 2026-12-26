@@ -185,6 +185,14 @@ impl ClientRole {
         self
     }
 
+    /// Read-only observation for cross-crate command-line tests: whether the
+    /// retry-on-exhaustion rounds are installed.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn retries_after_exhaustion(&self) -> bool {
+        self.rounds.is_some()
+    }
+
     /// Installs the facade builder's in-memory address key for sealed address records.
     pub(crate) fn with_address_key(mut self, key: AddressKey) -> Self {
         self.address_key = Some(key);
