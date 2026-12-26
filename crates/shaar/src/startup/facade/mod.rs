@@ -54,15 +54,16 @@ pub(crate) use budget::{TaskHandle, WorkLane, WorkRole, WorkRoute, program_hard_
 pub(crate) use budget::{attach_builder_budget, attach_config_budget};
 #[cfg(test)]
 pub(crate) use client::tracked_open;
-pub use client::{Client, ClientBuilder, RunningClient};
+pub use client::{Client, ClientBuilder, ClientStatus, RunningClient};
 #[doc(hidden)]
 pub use peers::{AllowAction, allowlist_command};
 pub use peers::{AllowList, AllowListError};
 pub use server::flex::{
     AccessError, AddressError, AddressId, AddressInfo, AddressRegistry, Contact, ContactState,
     ControlError, DEFAULT_LIVE_LIMIT, Grouping, HARD_LIVE_LIMIT, KeyAccess, PlanError,
-    PublicationFailure, RotationBounds, RotationGroup, RotationPlan, RotationRequest,
-    RotationTarget, ServerControl, ServerEvent, ServingState, SessionClose, plan_rotation,
+    PublicationFailure, PublicationOutcome, RotationBounds, RotationGroup, RotationPlan,
+    RotationRequest, RotationTarget, ServerControl, ServerEvent, ServingState, SessionClose,
+    plan_rotation,
 };
 pub use server::flex::{
     ContactProgress, GroupFailure, GroupStatus, JournalSeal, RotationHost, RotationStage,

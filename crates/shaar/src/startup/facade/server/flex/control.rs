@@ -18,7 +18,7 @@ use crate::network::Allowlist;
 use crate::startup::resources::{PublicationControl, PublicationControlError};
 use crate::startup::role::server::dispatch::AdmissionGate;
 
-/// The most lifecycle events one receiver may lag behind before it reports
+/// The most events one receiver may lag behind before it reports
 /// `Lagged`; the state watch is always current regardless.
 pub(in crate::startup::facade) const EVENT_CAPACITY: usize = 16;
 
@@ -56,7 +56,26 @@ impl fmt::Display for ServingState {
     }
 }
 
-/// One lifecycle change of a Server.
+/// The outcome of a publication attempt or a change of publication owner.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PublicationOutcome {
+    /// A nonempty address list was published, including each successful periodic
+    /// refresh. Empty lists emit no success event.
+    Published,
+    /// A publication attempt or periodic refresh failed without a clock fault.
+    Failing {
+        /// Zero on the first maintenance attempt; increases on consecutive retries.
+        /// Independent periodic refreshes always report zero and do not advance backoff.
+        retry_step: usize,
+    },
+    /// The current owner detected a terminal clock fault.
+    ClockFault,
+    /// Maintenance adopted a new owner, not necessarily published yet.
+    Replaced,
+}
+
+/// One lifecycle or publication change of a Server.
 ///
 /// More variants may be added in later versions: match with a wildcard arm.
 #[non_exhaustive]
@@ -64,6 +83,8 @@ impl fmt::Display for ServingState {
 pub enum ServerEvent {
     /// The Server entered the given state.
     State(ServingState),
+    /// A publication outcome; this does not change the serving state.
+    Publication(PublicationOutcome),
 }
 
 /// Why a pause or resume request was refused or failed.
@@ -220,6 +241,13 @@ impl ControlCell {
     /// A bounded receiver of lifecycle events.
     pub(in crate::startup::facade) fn events(&self) -> broadcast::Receiver<ServerEvent> {
         self.events.subscribe()
+    }
+
+    pub(in crate::startup::facade) async fn observe_publication(
+        &self,
+        control: &PublicationControl,
+    ) -> Result<(), PublicationControlError> {
+        control.observe(self.events.downgrade()).await
     }
 
     /// Installs the composition's publication control once; later calls are
@@ -444,7 +472,7 @@ impl ServerControl {
         self.cell.status()
     }
 
-    /// A bounded stream of lifecycle events (capacity 16). A slow receiver
+    /// A bounded stream of lifecycle and publication events (capacity 16). A slow receiver
     /// observes `RecvError::Lagged` and then reads `state()` for the current
     /// value, which is always current.
     pub fn events(&self) -> broadcast::Receiver<ServerEvent> {

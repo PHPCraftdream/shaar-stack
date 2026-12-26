@@ -234,7 +234,7 @@ impl Server {
         };
         let cell = Arc::new(cell.with_confirmation(server.rotation.confirm.is_some()));
         let role_cell = Arc::clone(&cell);
-        let running = runtime::spawn_with_role_guard(
+        let mut running = runtime::spawn_with_role_guard(
             "shaar-server",
             sink,
             // The Server's OWN key names its single work account, so a
@@ -285,6 +285,13 @@ impl Server {
             },
         )
         .await?;
+        // Do not expose the control until maintenance has attached both event sources.
+        if let Some(publication) = cell.publication()
+            && cell.observe_publication(publication).await.is_err()
+        {
+            running.shutdown().await?;
+            return Err(SdkError::Closed);
+        }
         let stop_requests = cell.stop_receiver();
         Ok(RunningServer {
             address,

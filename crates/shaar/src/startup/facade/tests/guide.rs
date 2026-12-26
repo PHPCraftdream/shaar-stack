@@ -46,6 +46,15 @@ fn walkthroughs_show_explicit_telemetry_and_current_stream_contracts() {
     assert!(contacts.contains("Framed::new(from.connect(to).await?)"));
     assert!(contacts.contains("peer.shutdown().await"));
     assert!(contacts.contains("AsyncRead + AsyncWrite"));
+    let client = guide
+        .lines()
+        .find(|line| line.starts_with("| `Client::start()` / `RunningClient` |"))
+        .expect("RunningClient contract");
+    assert!(client.contains("`status()`"));
+    assert!(client.contains("without another open"));
+    assert!(client.contains("drop the guard from `borrow`, `borrow_and_update` or `wait_for`"));
+    assert!(client.contains("before any `.await` or blocking work"));
+    assert!(client.contains("stall other roles on the shared host"));
     assert!(guide.contains("ClientConfig::listen() -> Option<SocketAddr>"));
     assert!(guide.contains("ServerConfig::forward_target()"));
 }

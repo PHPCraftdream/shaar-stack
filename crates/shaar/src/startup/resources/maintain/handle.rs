@@ -15,6 +15,58 @@ use crate::network::observe::SinkContext;
 use super::replacement::Restart;
 use super::{COMMANDS, Event, Maintenance, MaintenanceCommand, maintain};
 
+/// Complete a non-discarded flight using its pre-transition retry step.
+pub(super) fn finish_publication(
+    publication: &mut super::Publication,
+    events: &super::PublicationEvents,
+    result: &Result<(), RuntimeError>,
+) -> Result<(), PublicationControlError> {
+    let empty = publication.current().is_some_and(Vec::is_empty);
+    report(events, result, publication.retry_step(), empty);
+    match result {
+        Ok(()) => {
+            // An empty list writes no record and cannot complete a resume.
+            publication.succeeded();
+            if empty {
+                return Err(PublicationControlError::NoAddress);
+            }
+            Ok(())
+        }
+        Err(error) => {
+            publication.failed(tokio::time::Instant::now());
+            Err(super::publication_control_error(error))
+        }
+    }
+}
+
+fn report(
+    events: &super::PublicationEvents,
+    result: &Result<(), RuntimeError>,
+    retry_step: usize,
+    empty: bool,
+) {
+    use crate::PublicationOutcome;
+    use crate::native_discovery::runtime::publisher::fault::is_clock_error;
+    use crate::network::observe::{emit, server_publication};
+
+    let (outcome, token) = match result {
+        Ok(()) => (
+            (!empty).then_some(PublicationOutcome::Published),
+            "ok".to_owned(),
+        ),
+        // The owner reports a clock fault once, including faults outside a PUT.
+        Err(error) if is_clock_error(error) => return,
+        Err(error) => (
+            Some(PublicationOutcome::Failing { retry_step }),
+            format!("failed:{}", error.trace_token()),
+        ),
+    };
+    if let Some(outcome) = outcome {
+        events.report(outcome);
+    }
+    emit(server_publication(&token, retry_step));
+}
+
 pub(crate) struct MaintenanceExit {
     pub(crate) owner: RuntimeOwner,
     pub(crate) faulted: bool,
@@ -324,6 +376,21 @@ pub(super) async fn abandoned<T>(waiters: &mut [oneshot::Sender<T>]) {
 }
 
 impl PublicationControl {
+    pub(crate) async fn observe(
+        &self,
+        sender: tokio::sync::broadcast::WeakSender<crate::ServerEvent>,
+    ) -> Result<(), PublicationControlError> {
+        use crate::native_discovery::runtime::publisher::fault::PublicationEvents;
+
+        let observer = PublicationEvents(Some(sender));
+        let (installed, ready) = oneshot::channel();
+        self.commands
+            .send(MaintenanceCommand::Observe(observer, installed))
+            .await
+            .map_err(|_| PublicationControlError::Closed)?;
+        ready.await.map_err(|_| PublicationControlError::Closed)
+    }
+
     pub(crate) fn from_commands(commands: mpsc::Sender<MaintenanceCommand>) -> Self {
         Self {
             commands,
@@ -371,4 +438,110 @@ impl PublicationControl {
             .await
             .map_err(|_| PublicationControlError::Closed)?
     }
+}
+
+#[cfg(test)]
+#[test]
+fn injected_failures_report_the_pre_backoff_step_and_recovery() {
+    use super::{PublicationEvents, tests};
+    use crate::{PublicationOutcome, ServerEvent};
+    use tokio::sync::broadcast;
+
+    let (sender, mut events) = broadcast::channel(8);
+    let observer = PublicationEvents(Some(sender.downgrade()));
+    let mut publication = tests::started();
+    for retry_step in 0..3 {
+        let control =
+            finish_publication(&mut publication, &observer, &Err(RuntimeError::PutFailed));
+        assert!(matches!(control, Err(PublicationControlError::Failed)));
+        assert!(publication.retry_at().is_some());
+        assert!(publication.begin().is_none());
+        assert_eq!(
+            events.try_recv().expect("failure"),
+            ServerEvent::Publication(PublicationOutcome::Failing { retry_step })
+        );
+        publication.retry_elapsed();
+        assert_eq!(publication.begin(), Some(tests::list(1)));
+    }
+    assert_eq!(publication.retry_step(), 3);
+    finish_publication(&mut publication, &observer, &Ok(())).expect("successful retry");
+    assert_eq!(publication.retry_step(), 0);
+    assert_eq!(
+        events.try_recv().expect("recovery"),
+        ServerEvent::Publication(PublicationOutcome::Published)
+    );
+    report(&observer, &Err(RuntimeError::Clock), 0, false);
+    assert!(matches!(
+        events.try_recv(),
+        Err(broadcast::error::TryRecvError::Empty)
+    ));
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn observer_waits_for_capacity_and_installation_or_reports_closure() {
+    use std::future::Future;
+    use std::task::{Context, Waker};
+
+    let (commands, mut queue) = mpsc::channel(1);
+    let (reply, _status) = oneshot::channel();
+    assert!(commands.try_send(MaintenanceCommand::Status(reply)).is_ok());
+    let control = PublicationControl::from_commands(commands);
+    let (sender, _events) = tokio::sync::broadcast::channel(1);
+    let mut observe = Box::pin(control.observe(sender.downgrade()));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(observe.as_mut().poll(&mut cx).is_pending());
+    assert!(matches!(
+        queue.try_recv(),
+        Ok(MaintenanceCommand::Status(_))
+    ));
+    assert!(observe.as_mut().poll(&mut cx).is_pending());
+    let Ok(MaintenanceCommand::Observe(_, installed)) = queue.try_recv() else {
+        panic!("observer was not queued after capacity returned");
+    };
+    installed.send(()).expect("registration still waiting");
+    assert!(matches!(
+        observe.as_mut().poll(&mut cx),
+        std::task::Poll::Ready(Ok(()))
+    ));
+    drop(queue);
+    assert!(matches!(
+        control.observe(sender.downgrade()).await,
+        Err(PublicationControlError::Closed)
+    ));
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn empty_success_keeps_the_ok_trace_without_a_publication_event() {
+    use super::{Publication, PublicationEvents};
+    use crate::network::observe::SinkHandle;
+    use tokio::sync::broadcast;
+
+    let (sender, mut events) = broadcast::channel(4);
+    let observer = PublicationEvents(Some(sender.downgrade()));
+    let mut publication = Publication::new(Vec::new());
+    assert_eq!(publication.begin(), Some(Vec::new()));
+    publication.failed(tokio::time::Instant::now());
+    publication.retry_elapsed();
+    assert_eq!(publication.begin(), Some(Vec::new()));
+    let (lines, mut trace) = mpsc::unbounded_channel();
+    let sink = SinkHandle::new(move |line: &str| {
+        lines.send(line.to_owned()).expect("trace receiver");
+    });
+    let result = SinkContext::from_sink(sink)
+        .wrap(async { finish_publication(&mut publication, &observer, &Ok(())) })
+        .await;
+    assert!(matches!(result, Err(PublicationControlError::NoAddress)));
+    assert_eq!(publication.retry_step(), 0);
+    assert!(publication.retry_at().is_none());
+    assert!(!publication.active());
+    assert_eq!(
+        trace.try_recv().expect("operator trace"),
+        "shaar-server: record publication outcome=ok retries=1"
+    );
+    assert!(matches!(
+        events.try_recv(),
+        Err(broadcast::error::TryRecvError::Empty)
+    ));
 }

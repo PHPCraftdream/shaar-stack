@@ -93,7 +93,7 @@ pub(crate) fn layout_for_total(total: u32) -> Option<(usize, usize)> {
 
 /// Handle to a role running in the shared generation.
 pub(super) struct Running<R> {
-    stop: Option<oneshot::Sender<()>>,
+    stop: Mutex<Option<oneshot::Sender<()>>>,
     done: Option<oneshot::Receiver<Result<(), SdkError>>>,
     /// The role-side join receipt (the role task's own completion, including
     /// a contained panic). For the role that triggered the generation drain,
@@ -131,7 +131,11 @@ impl<R> Running<R> {
     /// receiver is dropped, which the retained sender sees. A running role
     /// has sent nothing and keeps an open `stop`.
     pub(super) fn stopping(&self) -> bool {
-        self.stop.as_ref().is_none_or(oneshot::Sender::is_closed)
+        self.stop
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_none_or(oneshot::Sender::is_closed)
             || self.outcome.is_some()
             || self.done.as_ref().is_none_or(|done| !done.is_empty())
     }
@@ -139,8 +143,9 @@ impl<R> Running<R> {
     /// Asks the role to stop without waiting for it to end. Synchronous and
     /// idempotent: only the first call sends the signal; later calls do
     /// nothing. Combine with [`Running::wait`] to observe the outcome.
-    pub(super) fn request_stop(&mut self) {
-        if let Some(stop) = self.stop.take() {
+    pub(super) fn request_stop(&self) {
+        let stop = self.stop.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(stop) = stop {
             let _ = stop.send(());
         }
         // The Server's stop point retires its work account: new gated
@@ -246,7 +251,12 @@ impl<R> std::fmt::Debug for Running<R> {
 impl<R> Drop for Running<R> {
     fn drop(&mut self) {
         // Best effort: ask the role to stop; the generation joins the host.
-        if let Some(stop) = self.stop.take() {
+        if let Some(stop) = self
+            .stop
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
             let _ = stop.send(());
         }
         generation::work::retire(self.retire.as_ref());
@@ -541,7 +551,7 @@ where
                 guard.commit();
             }
             Ok(Running {
-                stop: Some(stop_tx),
+                stop: Mutex::new(Some(stop_tx)),
                 done: Some(done_rx),
                 joining: Some(joined_rx),
                 outcome: None,

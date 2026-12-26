@@ -284,6 +284,9 @@ async fn superseded_pending_put_completion_cannot_mark_published() {
 // actor barriers establish timer setup and subsequent responsiveness.
 #[tokio::test]
 async fn refresh_failure_clears_published() {
+    use crate::native_discovery::runtime::publisher::fault::PublicationEvents;
+    use crate::{PublicationOutcome, ServerEvent};
+    use tokio::sync::broadcast;
     let mut peer = LoopbackPeer::bind().await;
     let bootstrap = match peer.address {
         std::net::SocketAddr::V4(address) => address,
@@ -299,6 +302,10 @@ async fn refresh_failure_clears_published() {
     .await
     .expect("owned DHT binds on loopback");
 
+    let (sender, mut events) = broadcast::channel(8);
+    owner
+        .publication_handle()
+        .observe(PublicationEvents(Some(sender.downgrade())));
     let address = TransportAddr::Ip("127.0.0.1:9200".parse().expect("published address"));
     let mut put = Box::pin(owner.replace(vec![address]));
     let (source, transaction, _) = tokio::select! {
@@ -317,6 +324,11 @@ async fn refresh_failure_clears_published() {
         .await
         .expect("initial completion and timer setup are observable");
 
+    // Maintenance, not the publisher, reports the initial attempt.
+    assert_eq!(
+        events.try_recv(),
+        Err(broadcast::error::TryRecvError::Empty)
+    );
     let mut updates = owner.publication_updates();
     assert!(matches!(
         *updates.borrow_and_update(),
@@ -352,6 +364,44 @@ async fn refresh_failure_clears_published() {
     assert!(
         receipt.refresh_count > 0,
         "refresh timer fired before rejection"
+    );
+    assert_eq!(
+        events.try_recv(),
+        Ok(ServerEvent::Publication(PublicationOutcome::Failing {
+            retry_step: 0
+        }))
+    );
+    assert_eq!(
+        events.try_recv(),
+        Err(broadcast::error::TryRecvError::Empty)
+    );
+
+    clock.set_wall(1_700_000_120_000_000);
+    clock.set_monotonic(120_000_000);
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(60)).await;
+    tokio::time::resume();
+    let (source, transaction, _) =
+        tokio::time::timeout(std::time::Duration::from_secs(5), peer.capture_put())
+            .await
+            .expect("next periodic PUT arrives");
+    peer.acknowledge(source, &transaction).await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), updates.changed())
+        .await
+        .expect("publisher processes the recovery acknowledgment")
+        .expect("publication watch remains open");
+    owner.barrier().await.expect("recovery completion barrier");
+    assert!(matches!(
+        *updates.borrow_and_update(),
+        PublicationStatus::Published { generation, .. } if generation == initial_generation
+    ));
+    assert_eq!(
+        events.try_recv(),
+        Ok(ServerEvent::Publication(PublicationOutcome::Published))
+    );
+    assert_eq!(
+        events.try_recv(),
+        Err(broadcast::error::TryRecvError::Empty)
     );
 
     owner
@@ -418,6 +468,203 @@ async fn delayed_put_ack_does_not_extend_signed_freshness() {
         .close()
         .await
         .expect("publisher and actor joins observed");
+}
+
+mod periodic_failures {
+    use super::super::bounds::fill_request_budget;
+    use super::{
+        Identity, LoopbackPeer, PublicationStatus, RuntimeOwner, TestClock, TransportAddr,
+    };
+    use crate::native_discovery::runtime::owner::PUBLISH_BOUND;
+    use crate::native_discovery::runtime::publisher::fault::{PublicationEvents, RefreshFailure};
+    use crate::{PublicationOutcome, ServerEvent};
+    use std::time::Duration;
+    use tokio::sync::broadcast;
+    use tokio::time::{advance, pause, resume, timeout};
+
+    struct Wide(u8, u8);
+
+    #[tokio::test]
+    async fn deadline_reports_once() {
+        check(Wide(0xF4, 0x11), None).await;
+    }
+
+    #[tokio::test]
+    async fn admission_error_reports_once() {
+        check(Wide(0xF4, 0x12), Some(RefreshFailure::Admission)).await;
+    }
+
+    #[tokio::test]
+    async fn missing_admitted_operation_reports_once() {
+        check(Wide(0xF4, 0x13), Some(RefreshFailure::MissingOperation)).await;
+    }
+
+    #[tokio::test]
+    async fn wake_cleanup_error_reports_once() {
+        check(Wide(0xF4, 0x14), Some(RefreshFailure::WakeCleanup)).await;
+    }
+
+    /// A full request budget refuses the periodic PUT before any work exists for it.
+    #[tokio::test]
+    async fn refused_admission_reports_once() {
+        let (_peer, mut owner, clock, _sender, mut events) = published(Wide(0xF4, 0x15)).await;
+        let held = fill_request_budget(&owner);
+        let mut updates = owner.publication_updates();
+        updates.borrow_and_update();
+        clock.set_wall(WALL + 10_000_000);
+        clock.set_monotonic(10_000_000);
+        pause();
+        advance(Duration::from_secs(11)).await;
+        resume();
+
+        let bound = Duration::from_secs(5);
+        timeout(bound, updates.changed())
+            .await
+            .expect("refresh failure changes status")
+            .expect("publisher remains open");
+        let receipt = timeout(bound, owner.barrier())
+            .await
+            .expect("owner stays responsive")
+            .expect("publisher responds");
+        assert_eq!(receipt.refresh_count, 1);
+        assert_eq!(
+            events.try_recv(),
+            Ok(ServerEvent::Publication(PublicationOutcome::Failing {
+                retry_step: 0
+            }))
+        );
+        assert_eq!(
+            events.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        );
+        for mut admission in held {
+            assert_eq!(
+                admission.cancel_and_wait().await,
+                n0_mainline::OwnedPutCleanup::Clean
+            );
+        }
+        owner.close().await.expect("publisher and actor joined");
+    }
+
+    const WALL: i64 = 1_700_000_000_000_000;
+
+    /// One publication that a subscriber watches and has heard nothing more about.
+    async fn published(
+        Wide(first, second): Wide,
+    ) -> (
+        LoopbackPeer,
+        RuntimeOwner,
+        TestClock,
+        broadcast::Sender<ServerEvent>,
+        broadcast::Receiver<ServerEvent>,
+    ) {
+        let mut seed = [first; 32];
+        seed[16..].fill(second);
+        let mut peer = LoopbackPeer::bind().await;
+        let std::net::SocketAddr::V4(bootstrap) = peer.address else {
+            panic!("expected IPv4 loopback");
+        };
+        let clock = TestClock::new(WALL);
+        let mut owner = RuntimeOwner::start_controlled(
+            Identity::from_seed(seed),
+            "127.0.0.1:0".parse().expect("loopback bind"),
+            &[bootstrap],
+            clock.clone(),
+        )
+        .await
+        .expect("controlled publisher");
+        let (sender, events) = broadcast::channel(8);
+        owner
+            .publication_handle()
+            .observe(PublicationEvents(Some(sender.downgrade())));
+        let address = TransportAddr::Ip("127.0.0.1:9200".parse().expect("published address"));
+        let mut put = Box::pin(owner.replace(vec![address]));
+        let (source, transaction, _) = tokio::select! {
+            held = peer.capture_put() => held,
+            result = &mut put => panic!("initial PUT ended early: {result:?}"),
+        };
+        peer.acknowledge(source, &transaction).await;
+        put.await.expect("initial publication succeeds");
+        (peer, owner, clock, sender, events)
+    }
+
+    async fn check(wide: Wide, failure: Option<RefreshFailure>) {
+        let (mut peer, mut owner, clock, _sender, mut events) = published(wide).await;
+        let initial = owner.barrier().await.expect("initial completion");
+        assert_eq!(initial.refresh_count, 0);
+        let mut updates = owner.publication_updates();
+        assert!(matches!(
+            *updates.borrow_and_update(),
+            PublicationStatus::Published { .. }
+        ));
+        assert_eq!(
+            events.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        );
+        if let Some(cause) = failure {
+            owner
+                .publication_handle()
+                .clock_fault
+                .refresh_failure
+                .set(cause)
+                .expect("one failure per owner");
+        }
+        clock.set_wall(WALL + 10_000_000);
+        clock.set_monotonic(10_000_000);
+        pause();
+        advance(Duration::from_secs(11)).await;
+        resume();
+
+        let bound = Duration::from_secs(5);
+        if matches!(failure, None | Some(RefreshFailure::WakeCleanup)) {
+            // Hold an admitted refresh without replying. The biased deadline wins
+            // over ready work; a wall-only jump instead drives the wake branch.
+            timeout(bound, peer.capture_put())
+                .await
+                .expect("periodic PUT reached the peer");
+            pause();
+            if failure.is_none() {
+                advance(PUBLISH_BOUND).await;
+            } else {
+                clock.set_wall(WALL + 610_000_000);
+                advance(Duration::from_secs(6)).await;
+            }
+            resume();
+        }
+        timeout(bound, updates.changed())
+            .await
+            .expect("refresh failure changes status")
+            .expect("publisher remains open");
+        let receipt = timeout(bound, owner.barrier())
+            .await
+            .expect("cleanup completes")
+            .expect("publisher responds");
+        assert_eq!(receipt.refresh_count, 1);
+        assert!(matches!(
+            *updates.borrow(),
+            PublicationStatus::Unavailable { .. }
+        ));
+        assert_eq!(
+            receipt.active,
+            matches!(failure, None | Some(RefreshFailure::Admission))
+        );
+        let cleaned = failure != Some(RefreshFailure::WakeCleanup);
+        assert_eq!(
+            receipt.cleanup_count,
+            initial.cleanup_count + u64::from(cleaned)
+        );
+        assert_eq!(
+            events.try_recv(),
+            Ok(ServerEvent::Publication(PublicationOutcome::Failing {
+                retry_step: 0
+            }))
+        );
+        assert_eq!(
+            events.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        );
+        owner.close().await.expect("publisher and actor joined");
+    }
 }
 
 fn signed_envelope(put: &super::fixture::CapturedPut) -> Vec<u8> {

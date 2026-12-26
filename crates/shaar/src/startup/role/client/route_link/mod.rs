@@ -409,10 +409,20 @@ where
 pub(crate) trait ErasedClientOwner {
     /// One policy advance; all state lives in the owner, so this is
     /// cancel-safe.
+    #[cfg(test)]
     fn follow<'a>(
         &'a mut self,
         lease: &'a mut Option<(PathKind, Arc<dyn RouteLink>)>,
         client_idle: Option<&'a tokio::sync::watch::Sender<bool>>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<PathKind, StandbyError>> + 'a>>
+    {
+        self.follow_with_path(lease, client_idle, None)
+    }
+    fn follow_with_path<'a>(
+        &'a mut self,
+        lease: &'a mut Option<(PathKind, Arc<dyn RouteLink>)>,
+        client_idle: Option<&'a tokio::sync::watch::Sender<bool>>,
+        observe: Option<&'a dyn Fn(Option<PathKind>)>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<PathKind, StandbyError>> + 'a>>;
     /// [`StandbyOwner::wait_for_ready`]: resolves once the pause is over, so a
     /// fresh budget round can start immediately; returns the kind of a route
@@ -442,14 +452,18 @@ where
     F: Dialer + 'static,
     F::Link: RouteLink,
 {
-    fn follow<'a>(
+    fn follow_with_path<'a>(
         &'a mut self,
         lease: &'a mut Option<(PathKind, Arc<dyn RouteLink>)>,
         client_idle: Option<&'a tokio::sync::watch::Sender<bool>>,
+        observe: Option<&'a dyn Fn(Option<PathKind>)>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<PathKind, StandbyError>> + 'a>>
     {
         // Keep the full waiter alive: its owned timers must survive Pending polls.
         Box::pin(self.follow_observing_dials(move |route, dialing| {
+            if let Some(observe) = observe {
+                observe(route);
+            }
             // The lease still names the native link when that link goes away.
             let lost =
                 matches!(lease, Some((PathKind::Native, _))) && route != Some(PathKind::Native);

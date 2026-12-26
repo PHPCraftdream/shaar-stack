@@ -314,6 +314,31 @@ fn decoded_addresses(captured: &CapturedPut) -> Vec<std::net::SocketAddr> {
         .collect()
 }
 
+/// Takes every place of the owner's request budget, so its next PUT is refused at once.
+pub(super) fn fill_request_budget(owner: &RuntimeOwner) -> Vec<n0_mainline::OwnedPutAdmission> {
+    let handle = owner.dht_handle().expect("actual owned DHT handle");
+    (0..24u8)
+        .map(|index| {
+            let identity = Identity::from_seed([index + 1; 32]);
+            let mut publisher =
+                PublisherState::new(endpoint_key(&identity).expect("valid identity key"));
+            let sample = ClockSample {
+                wall_us: 1_700_000_000_000_000,
+                monotonic_before_us: 0,
+                monotonic_after_us: 0,
+            };
+            let (_, snapshot) = publisher
+                .replace(&identity, &[address(9300 + u16::from(index))], sample)
+                .expect("signed mutable item");
+            let item =
+                to_mutable(&snapshot.expect("nonempty snapshot")).expect("convert signed item");
+            handle
+                .put_mutable_until(item, tokio::time::Instant::now() + Duration::from_secs(60))
+                .expect("admission acquires request budget before polling")
+        })
+        .collect()
+}
+
 #[tokio::test]
 async fn request_budget_capacity_recovers_after_admission_cleanup() {
     let mut peer = LoopbackPeer::bind().await;
@@ -324,27 +349,7 @@ async fn request_budget_capacity_recovers_after_admission_cleanup() {
     )
     .await
     .expect("owned loopback DHT");
-    let handle = owner.dht_handle().expect("actual owned DHT handle");
-    let mut admissions = Vec::with_capacity(24);
-    for index in 0..24u8 {
-        let identity = Identity::from_seed([index + 1; 32]);
-        let mut publisher =
-            PublisherState::new(endpoint_key(&identity).expect("valid identity key"));
-        let sample = ClockSample {
-            wall_us: 1_700_000_000_000_000,
-            monotonic_before_us: 0,
-            monotonic_after_us: 0,
-        };
-        let (_, snapshot) = publisher
-            .replace(&identity, &[address(9300 + u16::from(index))], sample)
-            .expect("signed mutable item");
-        let item = to_mutable(&snapshot.expect("nonempty snapshot")).expect("convert signed item");
-        admissions.push(
-            handle
-                .put_mutable_until(item, tokio::time::Instant::now() + Duration::from_secs(10))
-                .expect("admission acquires request budget before polling"),
-        );
-    }
+    let admissions = fill_request_budget(&owner);
 
     let result = owner.replace(vec![address(9200)]).await;
     assert!(matches!(result, Err(RuntimeError::PutAdmission(error))

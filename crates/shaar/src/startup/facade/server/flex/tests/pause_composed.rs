@@ -95,6 +95,10 @@ async fn composed_pause_withdraws_and_resume_republishes_a_newer_record() {
         next_event(&mut events).await,
         ServerEvent::State(ServingState::Serving)
     );
+    assert_eq!(
+        next_event(&mut events).await,
+        ServerEvent::Publication(crate::PublicationOutcome::Published)
+    );
     assert!(matches!(
         events.try_recv(),
         Err(broadcast::error::TryRecvError::Empty)

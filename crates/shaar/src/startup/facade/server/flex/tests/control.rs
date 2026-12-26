@@ -416,14 +416,18 @@ async fn a_composed_peer_control_reports_the_same_lifecycle() {
     wait_state(&mut status, ServingState::Stopped).await;
     assert_eq!(control.state(), ServingState::Stopped);
     assert_eq!(peer.server_control().state(), ServingState::Stopped);
-    assert_eq!(
-        next_event(&mut events).await,
-        ServerEvent::State(ServingState::Stopping)
-    );
-    assert_eq!(
-        next_event(&mut events).await,
-        ServerEvent::State(ServingState::Stopped)
-    );
+    // An unacknowledged publication can fail during shutdown. Only this
+    // lifecycle assertion filters publication events; lag still fails the test.
+    let mut states = Vec::new();
+    loop {
+        match events.try_recv() {
+            Ok(ServerEvent::State(state)) => states.push(state),
+            Ok(ServerEvent::Publication(_)) => {}
+            Err(TryRecvError::Empty) => break,
+            Err(error) => panic!("lost lifecycle events: {error}"),
+        }
+    }
+    assert_eq!(states, [ServingState::Stopping, ServingState::Stopped]);
     timeout(WAIT, peer.wait())
         .await
         .expect("the Peer joins in time")

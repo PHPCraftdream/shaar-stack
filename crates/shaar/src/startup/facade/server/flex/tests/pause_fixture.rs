@@ -218,9 +218,15 @@ pub(super) async fn start_composed_recording(
         .expect("the start result is retained")
         .expect("the composed Server starts");
     let (source, transaction, signed, _item) = held.expect("the first PUT is captured");
+    let mut events = server.control().events();
     timeout(WAIT, bootstrap.acknowledge(source, &transaction))
         .await
         .expect("the first PUT is acknowledged");
+    // Owner status can advance before maintenance consumes the result.
+    assert_eq!(
+        next_event(&mut events).await,
+        ServerEvent::Publication(crate::PublicationOutcome::Published)
+    );
     let (addresses, sequence) = decode_record(&signed);
     (server, addresses, sequence)
 }

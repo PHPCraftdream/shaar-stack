@@ -127,14 +127,39 @@ impl Replacing {
 
 #[tokio::test]
 async fn each_clock_fault_gets_a_new_owner_that_publishes_the_same_list() {
+    use crate::{PublicationOutcome, ServerEvent};
+
     let seed = 0xE1;
     let mut rig = replacing(seed, Duration::from_millis(200), 0).await;
+    let (sender, mut events) = tokio::sync::broadcast::channel(16);
+    let control = PublicationControl::from_commands(rig.maintenance.commands.clone());
+    tokio::time::timeout(BUDGET, control.observe(sender.downgrade()))
+        .await
+        .expect("registration completed before the first PUT acknowledgement")
+        .expect("maintenance installed the observer");
     let first = rig.publishes(seed).await;
     assert_eq!(first.len(), 1, "one loopback endpoint candidate");
+    let next = async |events: &mut tokio::sync::broadcast::Receiver<ServerEvent>| {
+        tokio::time::timeout(BUDGET, events.recv())
+            .await
+            .expect("publication event in time")
+            .expect("no lag or closure")
+    };
+    assert_eq!(
+        next(&mut events).await,
+        ServerEvent::Publication(PublicationOutcome::Published)
+    );
     for owners in [2, 3] {
         rig.set_clock_back().await;
         assert_eq!(rig.publishes(seed).await, first);
         assert_eq!(rig.clocks.lock().expect("clock list").len(), owners);
+        for outcome in [
+            PublicationOutcome::ClockFault,
+            PublicationOutcome::Replaced,
+            PublicationOutcome::Published,
+        ] {
+            assert_eq!(next(&mut events).await, ServerEvent::Publication(outcome));
+        }
     }
     rig.stop().await;
 }

@@ -108,6 +108,7 @@ struct ClientParts {
 /// The run-loop-owned slice of [`ClientParts`]: every field the loop itself
 /// drives, split out so the loop is testable without starting the composition.
 struct LiveParts {
+    path_observer: Option<Box<dyn Fn(Option<PathKind>)>>,
     /// `None` once the joined owner close has run.
     owner: Option<Box<dyn ErasedClientOwner>>,
     /// Owned payload pair; one Arc clone lives in `YggDialer`.
@@ -209,6 +210,12 @@ pub struct ClientRole {
 }
 
 impl ClientRole {
+    pub(crate) fn observe_path(&mut self, observe: impl Fn(Option<PathKind>) + 'static) {
+        if let ClientPhase::Live(parts) = &mut self.phase {
+            parts.live.path_observer = Some(Box::new(observe));
+        }
+    }
+
     /// Builds the retained role. Sync validation only (`RoleOptions::validate`).
     pub fn new(
         config: ClientConfig,
@@ -481,6 +488,7 @@ impl ClientRole {
                 lease: None,
                 workers: JoinSet::new(),
                 openings: None,
+                path_observer: None,
                 pump_finished: false,
                 outcome: seed,
                 #[cfg(test)]

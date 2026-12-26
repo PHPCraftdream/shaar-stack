@@ -143,10 +143,15 @@ pub(super) fn finish_completed(
     flight: &mut Flight,
     outcome: Result<(), RuntimeError>,
     before_deadline: bool,
-    terminal: &mut bool,
-    timer: &mut tokio::time::Interval,
-    publication: &watch::Sender<PublicationStatus>,
+    services: PublicationServices<'_>,
 ) {
+    let PublicationServices {
+        terminal,
+        timer,
+        publication,
+        fault,
+        ..
+    } = services;
     let active = !flight.revoked && state.generation_is_active(flight.generation);
     if !active {
         if state.generation_is_active(flight.generation) {
@@ -158,6 +163,12 @@ pub(super) fn finish_completed(
         }
         return;
     }
+    fault.report_refresh(
+        state,
+        flight.initial,
+        flight.generation,
+        before_deadline && outcome.is_ok(),
+    );
     if !before_deadline {
         if let Some(reply) = flight.reply.take() {
             let _ = reply.send(Err(RuntimeError::DeadlineExceeded));
@@ -398,6 +409,8 @@ pub(super) fn make_refresh(
             ) {
                 *terminal = true;
             }
+            let generation = state.generation();
+            fault.report_refresh(state, initial, generation, false);
             if initial || *terminal {
                 revoke(state, terminal);
             }
@@ -436,6 +449,7 @@ pub(super) fn make_refresh(
         state.mirror(),
     );
     if flight.is_none() {
+        fault.report_refresh(state, initial, generation, false);
         if initial || *terminal {
             revoke(state, terminal);
         }

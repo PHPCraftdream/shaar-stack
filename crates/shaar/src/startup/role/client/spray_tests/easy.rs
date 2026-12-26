@@ -572,6 +572,7 @@ mod pause_tests {
             lease: None,
             workers: JoinSet::new(),
             openings: None,
+            path_observer: None,
             pump_finished: false,
             outcome: None,
             events: None,

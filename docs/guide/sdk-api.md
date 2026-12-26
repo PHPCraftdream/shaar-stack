@@ -533,7 +533,7 @@ let mut stream = running_client.connect().await?;      // AsyncRead + AsyncWrite
 | `SdkError::Peer(PeerError)` | The facade variant that carries a `PeerError`, so a Peer precondition refusal or a Direct destination that went away is told apart from a failed open. Its Display is `peer: ...`, and the typed error is available as `source()`. |
 | `MAX_PEERS` / `HARD_PEER_LIMIT` | The destination limit of a `Peer`: `MAX_PEERS = 16` is what `Peer::start` uses, and `Peer::start_with_limit(server, destinations)` takes `1..=HARD_PEER_LIMIT` (32). A value outside that range is `SdkError::Setup` before anything is bound or leased. The chosen value is the `limit` reported by `PeerError::LimitReached { limit }`. Key-only destinations take session slots of the Peer's Server, a pool of 32 shared with inbound sessions, so a high limit can leave no slot for inbound clients. |
 | `Client::builder(identity, server)` | `server_address` (required for `Network::Direct`), `network`, `fallback`, `listen` (the only way a built Client opens a local port; any local process that reaches it uses the Client's identity), `address_key_file`, `address_key` (in-memory; see below), and `log_sink(impl LogSink)`; `build()` validates like a config file (a Direct builder rejects a missing server address at build, whereas parsed config text can retain no address until start; an in-memory `address_key` is not subject to the file-path Direct-mode rejection). `Client::from_config_file(path)`, `from_config_file_with_password(path, password)`, `from_config(config, identity)` and `with_log_sink(impl LogSink)` are also available. |
-| `Client::start()` / `RunningClient` | `start()` returns a running handle; `connect().await -> Result<ServiceStream, SdkError>` and `connect_with_path().await -> Result<OpenedStream, SdkError>` are methods on `RunningClient` (the latter additionally reports which payload path opened that stream (`StreamPath`), resolving only after the Server acknowledges setup); `local_addr()` (the loopback listener: `Some` only when `ClientConfig::listen()` is `Some`, including the default address supplied by file parsing; `None` otherwise, in both shapes, and then no local port is open); `request_stop`, `shutdown`, `wait`. `wait()` is cancel-safe to resume: the outcome is returned exactly once (`Closed` afterwards), after the role is joined through the shared generation. `shutdown().await` consumes the handle, so a cancelled `shutdown` cannot resume; prefer `request_stop()` followed by `wait()`. After such a joined stop, a further `connect()` on the retained handle returns `Closed`, or `AccessDenied` when the Server refused this key. `connect()` and `connect_with_path()` never use the listener: in both shapes the role opens the stream itself and they resolve after the Server acknowledged it. A composed `start()` does not wait for a path, so an open waits for one; give it a timeout. |
+| `Client::start()` / `RunningClient` | `start()` returns a running handle; `connect().await -> Result<ServiceStream, SdkError>` and `connect_with_path().await -> Result<OpenedStream, SdkError>` are methods on `RunningClient` (the latter additionally reports which payload path opened that stream (`StreamPath`), resolving only after the Server acknowledges setup); `local_addr()` (the loopback listener: `Some` only when `ClientConfig::listen()` is `Some`, including the default address supplied by file parsing; `None` otherwise, in both shapes, and then no local port is open); `request_stop(&self)`, `shutdown`, `wait`. Calling `request_stop()` through an `Arc<RunningClient>` wakes a pending `connect()` waiting for a path with `SdkError::Closed`. Join the sharing tasks and recover the handle with `Arc::try_unwrap` before calling `wait(&mut self)`. `wait()` is cancel-safe to resume: the outcome is returned exactly once (`Closed` afterwards), after the role is joined through the shared generation. `shutdown().await` consumes the handle, so a cancelled `shutdown` cannot resume; prefer `request_stop()` followed by `wait()`. After such a joined stop, a further `connect()` on the retained handle returns `Closed`, or `AccessDenied` when the Server refused this key. `connect()` and `connect_with_path()` never use the listener: in both shapes the role opens the stream itself and they resolve after the Server acknowledged it. `status()` watches `ClientStatus::Running { path }` and `Ended`; a Direct Client ends permanently on session loss. A composed Client reports route changes without another open (`path: None` while searching). Copy the status and drop the guard from `borrow`, `borrow_and_update` or `wait_for` before any `.await` or blocking work. A held guard can block publication and stall other roles on the shared host. A composed `start()` does not wait for a path, so an open waits for one; give it a timeout. |
 | `Network` | `Direct` (one QUIC socket, no discovery), `Public` (the defaults `init` writes) or `Custom(NetworkSpec)`, built with `NetworkSpec::new(bootstrap, ygg_peers)` and `.with_relay(peer_id, address)`, or `NetworkSpec::default()` with its public fields set. Both types are `#[non_exhaustive]`. |
 | `ServiceStream` | One bidirectional byte stream. `shutdown()` finishes the sending side. Dropping an unfinished QUIC stream resets it. A composed Client open uses a bounded in-memory duplex stream pumped to QUIC, not a local TCP socket. `ServiceStream::pair(buffer)` creates two connected in-memory ends without networking; each direction buffers `buffer` bytes (minimum one) before writes wait for reads. |
 | `SdkError` | `#[non_exhaustive]`. A refusal of this key is `SdkError::AccessDenied`, from the Server, Client, `Peer` and lanes alike. Otherwise it wraps the config, identity, allowlist, startup, network, stream and local I/O errors (`From` for each); forwarding failures wrap as `SdkError::Forward(ForwardError)`, including `LimitReached` for the peer's stream-budget refusal (see the `shaar::network` wire protocol below). `SdkError::Rotation(RotationFailure)` is a rotation that was not offered or accepted (see [Rotating the contacts of an address](#rotating-the-contacts-of-an-address)). `SdkError::Peer(PeerError)` carries the messenger preconditions, lookup outcomes and Direct peer-down (the destination limit reached, a Direct Peer asked to resolve or given a key-only target, a key with no record, a lookup without an answer, `PeerDown` for a Direct destination that went away). `SdkError::Address(AddressError)` refuses a second live Server with one key (below), and `SdkError::Budget(BudgetError)` a [program budget](#program-wide-stream-budget) that could not be installed, registered or activated. Plus `Setup(&'static str)` for builder misuse and `Closed`; `RolePanicked` is returned by `wait()` when the role panicked; the Server or Client has then been closed, and its remaining handles answer closed. Display names fields and stages only; exceptions: identity I/O errors forward the OS error's text, which may include a path, and `SdkError::Io` retains its `std::io::Error` as `source()`. |
@@ -774,11 +774,20 @@ is final and later calls change nothing.
 - `status()` returns a `tokio::sync::watch::Receiver<ServingState>`; a new
   receiver sees the current value immediately.
 - `events()` returns a bounded `tokio::sync::broadcast::Receiver<ServerEvent>`
-  (capacity 16; today the only variant is `ServerEvent::State(ServingState)`,
-  and more variants may be added, so match with a wildcard arm). A receiver
-  that falls further behind observes `RecvError::Lagged`; `state()` always
-  carries the current value, and a receiver created after start does not
-  replay the `Serving` event.
+  (capacity 16, no replay). Match `ServerEvent::State(ServingState)` and
+  `ServerEvent::Publication(PublicationOutcome)` with wildcard arms for future
+  variants. Composed Servers report `Published` for a successful nonempty
+  address list. An empty list writes no record and emits no success event;
+  a resume with no newer list waiting returns `Publication(NoAddress)`.
+  Non-clock failures emit `Failing { retry_step }`. Maintenance reports zero
+  on its first attempt and increments the step on consecutive retries.
+  Independent periodic refreshes always report step zero on non-clock failure
+  and do not advance maintenance backoff. Each successful refresh emits
+  `Published`, including recovery after a failure. Servers report `ClockFault`
+  once per faulted owner and `Replaced`
+  when a successor is adopted, not when it publishes. These events do not
+  change serving state. Direct Servers emit only state changes. After
+  `RecvError::Lagged`, `state()` recovers lifecycle state, not lost outcomes.
 - `pause().await` closes admission of NEW sessions and withdraws the published
   record while every already admitted session keeps running; a repeat in
   `Paused` still waits for the withdraw, so a failed withdraw is retried.
@@ -1914,6 +1923,7 @@ export startup::facade::AllowListError
 export startup::facade::BudgetError
 export startup::facade::Client
 export startup::facade::ClientBuilder
+export startup::facade::ClientStatus
 export startup::facade::Contact
 export startup::facade::ContactProgress
 export startup::facade::ContactState
@@ -1943,6 +1953,7 @@ export startup::facade::PlanError
 export startup::facade::ProgramBudget
 export startup::facade::ProgramTotals
 export startup::facade::PublicationFailure
+export startup::facade::PublicationOutcome
 export startup::facade::RotationBounds
 export startup::facade::RotationConfirm
 export startup::facade::RotationError

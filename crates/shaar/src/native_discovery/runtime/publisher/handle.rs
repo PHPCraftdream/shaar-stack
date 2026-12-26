@@ -27,6 +27,10 @@ impl super::RuntimeOwner {
 }
 
 impl PublicationHandle {
+    pub(crate) fn observe(&self, events: super::super::publisher::fault::PublicationEvents) {
+        self.clock_fault.observe(events);
+    }
+
     /// Wait for any current signature, then release the watch before touching sinks.
     pub(crate) fn network_changed(&self, reflexive: &super::resolver::ReflexiveControl) {
         self.desired.send_replace(Desired::Ineligible);

@@ -295,7 +295,11 @@ pub(super) async fn run_parts(
                 if paused {
                     owner.wait_for_ready().await.transpose()
                 } else {
-                    Some(owner.follow(&mut parts.lease, client_idle.as_ref()).await)
+                    Some(owner.follow_with_path(
+                        &mut parts.lease,
+                        client_idle.as_ref(),
+                        parts.path_observer.as_deref(),
+                    ).await)
                 }
             } => match advanced {
                 None => {
