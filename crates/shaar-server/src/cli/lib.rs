@@ -9,11 +9,8 @@ use std::{
 use shaar::identity::PeerKey;
 use shaar::{
     AllowList,
-    config::{ConfigError, Fallback, ServerOverrides, ValidationKind, load_server},
-    identity::{
-        Identity,
-        provision::{Role, first_run_summary_lines, provision},
-    },
+    config::{Fallback, ServerOverrides, load_server},
+    identity::Identity,
     network::{
         Allowlist, Endpoint, ForwardError, Limits, MAX_SESSIONS_PER_KEY, RefusalLines, ServeReport,
         observe,
@@ -26,6 +23,12 @@ use tokio::{
 
 #[path = "mod.rs"]
 mod cli;
+
+#[path = "../first_run.rs"]
+mod first_run;
+#[cfg(test)]
+use first_run::{FirstRunState, first_run_state};
+use first_run::{run_first_run, run_first_run_in};
 
 #[cfg(test)]
 #[path = "../first_run_tests.rs"]
@@ -154,91 +157,6 @@ async fn run_from_config(
     run_configured(config, identity, keys, None, program).await
 }
 
-enum FirstRunState {
-    Ready {
-        config: Box<shaar::config::ServerConfig>,
-        identity: Box<Identity>,
-        keys: AllowList,
-        block: Vec<String>,
-    },
-    MissingTarget {
-        block: Vec<String>,
-        error: String,
-    },
-}
-
-async fn first_run_state(
-    base: &Path,
-    target: Option<String>,
-    program: &'static str,
-) -> Result<FirstRunState, String> {
-    let provisioned = provision(Role::Server, base, None, None)
-        .await
-        .map_err(|error| format!("first run: {error}"))?;
-    let report = &provisioned.report;
-    let identity = provisioned.identity;
-    let overrides = ServerOverrides {
-        target: target.clone(),
-        ..ServerOverrides::default()
-    };
-    let config = match load_server(&report.paths.config, &overrides).await {
-        Err(ConfigError::Validation {
-            field: "target",
-            kind: ValidationKind::MissingRequired,
-        }) => {
-            let mut block = first_run_summary_lines(Role::Server, report, &identity);
-            block.push("no forward target configured".to_owned());
-            block.push(format!(
-                "next step: run {program} <target:port> or set target: in {}",
-                report.paths.config.display()
-            ));
-            return Ok(FirstRunState::MissingTarget {
-                block,
-                error: ConfigError::Validation {
-                    field: "target",
-                    kind: ValidationKind::MissingRequired,
-                }
-                .to_string(),
-            });
-        }
-        Err(other) => return Err(format!("configuration: {other}")),
-        Ok(config) => config,
-    };
-    let path = config.allowlist_file().ok_or("missing allowlist_path")?;
-    let keys = load_allowlist(path).await?;
-    let mut block = first_run_summary_lines(Role::Server, report, &identity);
-    block.push(
-        "clients connect direct: give each client this public key and this machine's address with the bound port"
-            .to_owned(),
-    );
-    block.push(if keys.is_empty() {
-        format!(
-            "allowlist {}: empty - append each client's public key as one line, then restart the server to admit it",
-            path.display()
-        )
-    } else {
-        format!(
-            "allowlist {}: {} client key(s) loaded; edits apply after a restart",
-            path.display(),
-            keys.len()
-        )
-    });
-    let target = config.forward_target().ok_or("missing target")?;
-    block.push(format!("forward target: {target}"));
-    Ok(FirstRunState::Ready {
-        config: Box::new(config),
-        identity: Box::new(identity),
-        keys,
-        block,
-    })
-}
-
-async fn run_first_run(target: Option<String>, program: &'static str) -> Result<(), String> {
-    let base =
-        shaar::identity::default_data_dir().map_err(|error| format!("first run: {error}"))?;
-    run_first_run_in(base, target, program).await
-}
-
 /// The `run` subcommand: the same three starts as the legacy forms, in the chosen place.
 async fn run_command(place: cli::Place, target: Option<String>, program: &'static str) -> ExitCode {
     let result = match (place.config, place.dir) {
@@ -252,27 +170,6 @@ async fn run_command(place: cli::Place, target: Option<String>, program: &'stati
             eprintln!("{program}: {error}");
             ExitCode::FAILURE
         }
-    }
-}
-
-async fn run_first_run_in(
-    base: PathBuf,
-    target: Option<String>,
-    program: &'static str,
-) -> Result<(), String> {
-    match first_run_state(&base, target, program).await? {
-        FirstRunState::MissingTarget { block, error } => {
-            for line in &block {
-                println!("{line}");
-            }
-            Err(error)
-        }
-        FirstRunState::Ready {
-            config,
-            identity,
-            keys,
-            block,
-        } => run_configured(*config, *identity, keys, Some(block), program).await,
     }
 }
 
