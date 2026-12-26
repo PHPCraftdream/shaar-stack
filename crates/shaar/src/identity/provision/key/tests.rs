@@ -36,6 +36,20 @@ async fn key_in(dir: &Fixture) -> (PathBuf, Identity) {
     (path, identity)
 }
 
+#[test]
+fn terminal_key_text_accepts_the_limit_and_reports_errors() {
+    let read = || Ok("identity key".to_owned());
+    let bytes = read_terminal_key_text(read).unwrap();
+    assert_eq!(&*bytes, b"identity key");
+
+    let boundary = read_terminal_key_text(|| Ok("x".repeat(MAX_INPUT as usize))).unwrap();
+    assert_eq!(boundary.len(), MAX_INPUT as usize);
+    let oversized = read_terminal_key_text(|| Ok("x".repeat(MAX_INPUT as usize + 1))).unwrap_err();
+    assert!(oversized.contains("too long"), "{oversized}");
+    let error = read_terminal_key_text(|| Err(std::io::Error::other("injected"))).unwrap_err();
+    assert!(error.contains("injected"), "{error}");
+}
+
 #[tokio::test]
 async fn the_plain_text_is_made_only_when_asked_for_by_name() {
     let dir = Fixture::new();
@@ -164,6 +178,72 @@ async fn a_key_text_is_read_from_a_file_within_the_size_bound() {
 }
 
 #[test]
+fn read_dispatch_routes_terminal_file_and_bounded_pipe_inputs() {
+    use std::cell::Cell;
+    use std::io::Cursor;
+
+    let prompted = Cell::new(false);
+    let hidden = read_dispatch(
+        None,
+        true,
+        false,
+        || {
+            prompted.set(true);
+            Ok("x".repeat(MAX_INPUT as usize))
+        },
+        std::io::empty,
+    )
+    .unwrap();
+    assert!(prompted.get());
+    assert_eq!(hidden.len(), MAX_INPUT as usize);
+
+    let prompt_error = read_dispatch(
+        None,
+        true,
+        false,
+        || Err(std::io::Error::other("prompt failure")),
+        std::io::empty,
+    )
+    .unwrap_err();
+    assert!(prompt_error.contains("prompt failure"), "{prompt_error}");
+
+    let path = std::path::Path::new("missing-key-input");
+    let file_error = read_dispatch(
+        Some(path),
+        true,
+        false,
+        || panic!("file input must not prompt"),
+        || -> std::io::Empty { panic!("file input must not open pipe") },
+    )
+    .unwrap_err();
+    assert!(file_error.starts_with("input: "), "{file_error}");
+
+    let mut cursor = Cursor::new(vec![b'x'; 4096]);
+    let oversized = read_dispatch(
+        None,
+        false,
+        false,
+        || panic!("pipe must not prompt"),
+        || &mut cursor,
+    )
+    .unwrap_err();
+    assert!(oversized.contains("too long"), "{oversized}");
+    assert_eq!(cursor.position(), MAX_INPUT + 1);
+
+    let mut cursor = Cursor::new(vec![b'x'; MAX_INPUT as usize]);
+    let boundary = read_dispatch(
+        None,
+        false,
+        false,
+        || panic!("pipe must not prompt"),
+        || &mut cursor,
+    )
+    .unwrap();
+    assert_eq!(boundary.len(), MAX_INPUT as usize);
+    assert_eq!(cursor.position(), MAX_INPUT);
+}
+
+#[test]
 fn a_terminal_reads_one_line_and_a_pipe_reads_to_the_end() {
     let mut line = Vec::new();
     read_from(&b"first\nsecond\n"[..], true, &mut line).unwrap();
@@ -174,8 +254,8 @@ fn a_terminal_reads_one_line_and_a_pipe_reads_to_the_end() {
 }
 /// Cheap enough to derive keys many times in a debug build.
 const FAST: KeyCost = KeyCost {
-    memory_kib: 8,
-    passes: 1,
+    memory_kib: 19456,
+    passes: 2,
     lanes: 1,
 };
 
@@ -433,6 +513,38 @@ async fn import(
 }
 
 #[tokio::test]
+async fn a_legacy_sealed_key_is_resealed_on_export_and_import() {
+    let dir = Fixture::new();
+    let (key, _) = key_in(&dir).await;
+    let seed = store::load_blocking(&key).unwrap();
+    let password = format!(" {} ", "p".repeat(1023));
+    let password = password.as_str();
+    assert!(matches!(
+        seal::seal(&seed, password, DEFAULT_KEY_COST),
+        Err(IdentityError::PasswordTooLong)
+    ));
+    let legacy = seal::legacy_seal(&seed, password).unwrap();
+    let legacy_path = dir.join("legacy");
+    store::create_private_new_blocking(&legacy_path, &legacy).unwrap();
+
+    let out = dir.join("export");
+    export_key(&legacy_path, Some(&out), false, sources(password))
+        .await
+        .unwrap();
+    let imported = dir.join("imported");
+    import(&imported, &legacy, ImportForm::AsExported, password)
+        .await
+        .unwrap();
+
+    for path in [&out, &imported] {
+        let bytes = std::fs::read(path).unwrap();
+        assert_eq!(seal::cost_of(&bytes).unwrap(), DEFAULT_KEY_COST);
+        assert_ne!(bytes[18..34], legacy[18..34]);
+        assert_eq!(&seal::open(&bytes, password).unwrap()[..], seed.as_slice());
+    }
+}
+
+#[tokio::test]
 async fn a_plain_key_is_exported_sealed_and_imported_in_each_form() {
     let dir = Fixture::new();
     let (key, identity) = key_in(&dir).await;
@@ -465,12 +577,14 @@ async fn a_plain_key_is_exported_sealed_and_imported_in_each_form() {
         .await
         .unwrap();
     assert_eq!(std::fs::read(&plain).unwrap(), seed);
-    // An encrypted key file is exported as it is.
     let again = dir.join("again");
     export_key(&kept, Some(&again), false, sources("pw"))
         .await
         .unwrap();
-    assert_eq!(std::fs::read(&again).unwrap(), export);
+    let again = std::fs::read(&again).unwrap();
+    assert_ne!(again[18..34], export[18..34]);
+    assert_eq!(seal::cost_of(&again).unwrap(), DEFAULT_KEY_COST);
+    assert_eq!(&seal::open(&again, "pw").unwrap()[..], seed.as_slice());
     let never = dir.join("never");
     let wrong = export_key(&kept, Some(&never), false, sources("nope"))
         .await

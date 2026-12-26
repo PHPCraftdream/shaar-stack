@@ -236,7 +236,7 @@ fn encryption_commands_parse_with_their_costs_and_passwords() {
 /// The arguments with the data directory and a tiny cost, so that a debug build stays fast.
 fn with_cost<'a>(dir: &'a str, parts: &[&'a str]) -> Vec<&'a str> {
     let mut all = parts.to_vec();
-    all.extend(["--dir", dir, "--memory-kib", "8", "--passes", "1"]);
+    all.extend(["--dir", dir, "--memory-kib", "19456", "--passes", "2"]);
     all
 }
 

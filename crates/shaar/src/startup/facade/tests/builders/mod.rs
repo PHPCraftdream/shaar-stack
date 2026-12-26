@@ -324,8 +324,8 @@ async fn an_encrypted_key_opens_through_the_password_variant_of_from_config_file
     )
     .await;
     let cost = crate::identity::KeyCost {
-        memory_kib: 8,
-        passes: 1,
+        memory_kib: 19456,
+        passes: 2,
         lanes: 1,
     };
     crate::identity::encrypt_key(&dir.0.join("server.key"), "pw", cost)
