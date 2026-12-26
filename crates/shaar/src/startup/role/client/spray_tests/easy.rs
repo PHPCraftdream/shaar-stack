@@ -460,7 +460,6 @@ mod pause_tests {
     use crate::startup::role::client::*;
 
     use crate::path::{DialError, Dialer, PolicyConfig};
-    use crate::startup::role::{RoleEvent, RoleEventLog};
 
     use std::future::Future;
     use std::pin::Pin;

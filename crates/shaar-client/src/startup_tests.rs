@@ -103,9 +103,15 @@ async fn check_real_role(exit_without_path: bool, expected: bool) {
         &shaar::config::ClientOverrides::default(),
     )
     .expect("the real client configuration must parse");
-    let mut seed = [0_u8; 32];
-    seed[0] = 0xDA;
-    seed[1] = if exit_without_path { 2 } else { 1 };
+    let seed = std::array::from_fn(|index| {
+        if index < 16 {
+            0xDA
+        } else if exit_without_path {
+            2
+        } else {
+            1
+        }
+    });
     let identity = shaar::identity::Identity::from_seed(seed);
     let real_role = shaar::startup::ClientRole::new(
         config,

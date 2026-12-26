@@ -108,12 +108,18 @@ async fn resume_callers_that_gave_up_do_not_stall_the_loop() {
         .send(MaintenanceCommand::Supersede)
         .await
         .unwrap();
-    let (retried, seq) =
-        tokio::time::timeout(Duration::from_secs(1), acknowledge_next_put(&mut rig, seed))
+    let (source, transaction, retried) =
+        tokio::time::timeout(Duration::from_secs(1), hold_next_put(&mut rig))
             .await
             .unwrap();
-    assert_eq!(retried, original);
-    assert!(seq > held_sequence);
-    tokio::time::timeout(BUDGET, resume).await.unwrap().unwrap();
+    assert_eq!(decode(seed, &retried), original);
+    let retried_sequence = sequence_of(&retried);
+    assert!(retried_sequence > held_sequence);
+    queue(&mut resume).await;
+    rig.peer.acknowledge(source, &transaction).await;
+    tokio::time::timeout(BUDGET, resume)
+        .await
+        .expect("the retained waiter resumes once the flight is ACKed")
+        .expect("the retained waiter reports success");
     teardown(rig).await;
 }

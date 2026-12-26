@@ -56,7 +56,6 @@ async fn start_until_shutdown<T>(
     }
 }
 
-/// The production repeated start, raced against the shutdown, with the repeat fixed on.
 #[cfg(test)]
 tokio::task_local! {
     static START_ATTEMPTS: std::cell::Cell<u32>;
@@ -84,6 +83,7 @@ impl<R: shaar::startup::RepeatableStart> shaar::startup::RepeatableStart for Sco
     }
 }
 
+/// The production repeated start, raced against the shutdown, with the repeat fixed on.
 async fn start_role_until_shutdown<R: shaar::startup::RepeatableStart>(
     role: &mut R,
     report: impl FnMut(String),

@@ -18,6 +18,7 @@ use crate::path::{Mode, PolicyConfig, StandbyOwner};
 use crate::startup::resources::{TrialWorld, lookup_outcome};
 use crate::startup::role::RoleEventLog;
 use crate::startup::role::client::route_link::ScriptedLink;
+use crate::startup::tests::resources::{Seed, Wide};
 
 const BUDGET: Duration = Duration::from_secs(3);
 
@@ -58,9 +59,19 @@ async fn dialer_with_hints(
     link: Link,
     hints: Vec<SocketAddr>,
 ) -> NativeDialer {
+    dialer_with_keys(events, link, hints, [0xE4; 32], key(0xE5)).await
+}
+
+async fn dialer_with_keys(
+    events: &RoleEventLog,
+    link: Link,
+    hints: Vec<SocketAddr>,
+    local: [u8; 32],
+    peer: PublicKey,
+) -> NativeDialer {
     let endpoint = Arc::new(
         SignaledEndpoint::bind(
-            &Identity::from_seed([0xE4; 32]),
+            &Identity::from_seed(local),
             SocketAddr::from(([0, 0, 0, 0], 0)),
             SocketAddr::from(([127, 0, 0, 1], 0)),
             &[],
@@ -71,11 +82,11 @@ async fn dialer_with_hints(
     );
     let carrier = (link == Link::Carrier).then(|| {
         let port = endpoint.punch_port().expect("a punch port");
-        punch::CarrierPunch::new(port, &key(0xE5)).expect("a punch link")
+        punch::CarrierPunch::new(port, &peer).expect("a punch link")
     });
     let mut dialer = NativeDialer::new(
         endpoint,
-        key(0xE5),
+        peer,
         SharedResources::detached_for_tests(),
         hints,
         None,
@@ -225,7 +236,10 @@ async fn newer_pending_record_for_a_failed_address_gets_a_real_dial_attempt() {
     let silent = std::net::UdpSocket::bind("127.0.0.1:0").expect("loopback bind");
     let address = silent.local_addr().expect("local address");
     let events = RoleEventLog::new();
-    let mut dialer = dialer(&events, Link::Silent).await;
+    let local = Wide(0xE4, 0x71).bytes();
+    let peer_seed = Wide(0xE5, 0x71).bytes();
+    let peer = Identity::from_seed(peer_seed).transport_key().public();
+    let mut dialer = dialer_with_keys(&events, Link::Silent, Vec::new(), local, peer).await;
     dialer.failed = vec![address];
     dialer.failed_sequence = Some(1);
     let (release, gate) = oneshot::channel::<Result<ResolvedAddresses, RuntimeError>>();

@@ -34,16 +34,6 @@ impl ReflexiveControl {
         (control, receiver)
     }
 
-    #[cfg(test)]
-    pub(crate) fn idle_for_tests(&self) -> bool {
-        self.state.borrow().1
-    }
-
-    #[cfg(test)]
-    pub(crate) fn epoch_for_tests(&self) -> u64 {
-        self.state.borrow().0
-    }
-
     pub(crate) fn network_changed(&self) {
         // Serialize invalidation with the loop's epoch check and both writes.
         self.state.send_modify(|(epoch, _, _, since)| {
@@ -65,6 +55,13 @@ impl ReflexiveControl {
             }
             changed
         });
+    }
+
+    /// Test-only seam: a receiver of the control state whose second tuple
+    /// field is the idle flag the maintenance loop forwards from the client.
+    #[cfg(test)]
+    pub(crate) fn idle_watch_for_tests(&self) -> watch::Receiver<ControlState> {
+        self.state.subscribe()
     }
 }
 

@@ -247,6 +247,11 @@ async fn retained_roles_cancel_and_resume_borrowed_waiters() {
             .expect("resumed client start completes before its run begins");
 
             let mut record = Box::pin(client_peer.serve_record(&server_item));
+            let mut idle_waiter = std::pin::pin!(
+                client_role
+                    .resolver_idle_for_tests()
+                    .expect("resolver watch")
+            );
             let mut client_shutdown = std::pin::pin!(async move {
                 let _ = client_stop_rx.await;
             });
@@ -287,6 +292,19 @@ async fn retained_roles_cancel_and_resume_borrowed_waiters() {
                 })
                 .await
                 .expect("the client resolves and activates its native route");
+                tokio::time::timeout(CANCEL_BUDGET, async {
+                    tokio::select! {
+                        result = &mut server_run => panic!(
+                            "server run ended before resolver idle: {result:?}"),
+                        result = &mut client_run => panic!(
+                            "client run ended before resolver idle: {result:?}"),
+                        _ = &mut record => panic!(
+                            "record responder terminated before resolver idle"),
+                        () = &mut idle_waiter => {},
+                    }
+                })
+                .await
+                .expect("the resolver idles while the client run stays driven");
             }
             // The borrowed run waiter ended while the role remained Live.
             // Reborrow that same role for the real echo and joined shutdown.

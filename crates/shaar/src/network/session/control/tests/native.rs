@@ -138,6 +138,11 @@ async fn full_data_pool_refuses_data_before_the_client_has_a_session() {
                 "the client never gets a session"
             );
             assert!(matches!(outcome, Err(NetworkError::Capacity)));
+            // The refused attempt keeps the only place until the engine lets it go.
+            assert_eq!(server.parked_places(), 1, "the place is still held");
+            while server.parked_places() > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
         }
         drop((held, accepted));
         tokio::join!(client_a.close(), client_b.close(), server.close());

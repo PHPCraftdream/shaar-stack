@@ -163,3 +163,60 @@ async fn an_exhausted_renewed_round_closes_eligible_parked_tcp_before_the_next_p
     assert_eq!(counters.dials.load(Ordering::SeqCst), 1);
     assert_eq!(counters.forwards.load(Ordering::SeqCst), 0);
 }
+
+#[tokio::test(start_paused = true)]
+async fn tracked_open_during_a_pause_is_refused_without_renewing_the_round() {
+    let counters = Arc::new(Counters::default());
+    let owner = scripted_owner(false, true, &counters);
+    let (requests, openings) = tokio::sync::mpsc::channel(1);
+    let (reply, mut answered) = tokio::sync::oneshot::channel();
+    assert!(requests.try_send(reply).is_ok());
+    let mut parts = LiveParts {
+        owner: Some(Box::new(owner)),
+        payload: None,
+        listener: None,
+        waiting: None,
+        lease: None,
+        workers: JoinSet::new(),
+        openings: Some(openings),
+        pump_finished: false,
+        outcome: None,
+        events: None,
+    };
+    let mut rounds = Rounds::new(PolicyConfig::default());
+    for _ in 0..4 {
+        rounds.pause();
+        rounds.resumed();
+    }
+    rounds.pause();
+    advance(Duration::from_secs(10)).await;
+    let deadline = rounds.resume_at();
+    let now = Instant::now();
+    let (listening, _bound) = tokio::sync::watch::channel(None);
+    let mut shutdown = std::pin::pin!(std::future::pending::<()>());
+    {
+        let run = std::pin::pin!(run_parts(
+            &mut parts,
+            None,
+            &listening,
+            Some(&mut rounds),
+            None,
+            &mut shutdown
+        ));
+        tokio::select! {
+            biased;
+            result = run => panic!("unexpected {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+    }
+    assert!(matches!(
+        answered.try_recv(),
+        Ok(Err(ForwardError::PathUnavailable))
+    ));
+    assert_eq!(Instant::now(), now);
+    assert_eq!(rounds.resume_at(), deadline);
+    assert_eq!(counters.new_rounds.load(Ordering::SeqCst), 0);
+    assert_eq!(counters.dials.load(Ordering::SeqCst), 0);
+    assert!(parts.waiting.is_none());
+    assert!(parts.workers.is_empty());
+}

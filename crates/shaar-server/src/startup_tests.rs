@@ -149,7 +149,7 @@ impl shaar::startup::RepeatableStart for Unnamed {
 #[tokio::test]
 async fn configured_inner_uses_shared_repeated_start_and_returns_terminal_error() {
     let config = shaar::config::ServerConfig::from_text(
-        "network: {\n    mainline: {\n        bootstrap: [\n            127.0.0.1:6881\n        ]\n    }\n    signaling: {}\n    ygg: {\n        peers: [\n            tcp://127.0.0.1:9001\n        ]\n    }\n}\n",
+        "target: 127.0.0.1:8080\nnetwork: {\n    mainline: {\n        bootstrap: [\n            127.0.0.1:6881\n        ]\n    }\n    signaling: {}\n    ygg: {\n        peers: [\n            tcp://127.0.0.1:9001\n        ]\n    }\n}\n",
         &ServerOverrides::default(),
     )
     .expect("composed test configuration");
@@ -158,7 +158,7 @@ async fn configured_inner_uses_shared_repeated_start_and_returns_terminal_error(
             let result = super::run_configured_inner(
                 config,
                 shaar::identity::Identity::from_seed(std::array::from_fn(|byte| {
-                    if byte % 2 == 0 { 0xD7 } else { 0x41 }
+                    if byte < 16 { 0xD7 } else { 0x41 }
                 })),
                 shaar::AllowList::empty(),
                 None,

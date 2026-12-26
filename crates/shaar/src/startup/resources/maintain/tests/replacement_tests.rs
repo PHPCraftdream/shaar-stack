@@ -9,14 +9,18 @@ use crate::native_discovery::runtime::owner::TestClock;
 const WALL: i64 = 1_700_000_000_000_000;
 const HOUR: Duration = Duration::from_secs(3600);
 
+type ClockIdle = (
+    TestClock,
+    watch::Receiver<(u64, bool, u64, Option<Instant>)>,
+);
+
 struct Replacing {
     peer: LoopbackPeer,
     native: SignaledEndpoint,
     maintenance: Maintenance,
     /// The clock of each owner started so far; a refused start leaves none.
-    clocks: Arc<Mutex<Vec<TestClock>>>,
+    clocks: Arc<Mutex<Vec<ClockIdle>>>,
     attempts: Arc<AtomicUsize>,
-    controls: watch::Receiver<Option<Arc<dyn Fn() -> bool + Send + Sync>>>,
     first_fault: watch::Receiver<bool>,
 }
 
@@ -39,25 +43,22 @@ async fn replacing(seed: u8, first_pause: Duration, refused: usize) -> Replacing
     .expect("native endpoint for the endpoint watcher");
     let clocks = Arc::new(Mutex::new(Vec::new()));
     let attempts = Arc::new(AtomicUsize::new(0));
-    let (controls, controls_receiver) = watch::channel(None::<Arc<dyn Fn() -> bool + Send + Sync>>);
     let start = {
         let (clocks, attempts) = (Arc::clone(&clocks), Arc::clone(&attempts));
         move || {
-            let (identity, clocks, controls) =
-                (identity.clone(), Arc::clone(&clocks), controls.clone());
+            let (identity, clocks) = (identity.clone(), Arc::clone(&clocks));
             let attempt = attempts.fetch_add(1, Ordering::SeqCst);
             async move {
                 if (1..=refused).contains(&attempt) {
                     return Err(std::io::ErrorKind::AddrInUse.into());
                 }
                 let clock = TestClock::new(WALL);
-                clocks.lock().expect("clock list").push(clock.clone());
                 let bind = "127.0.0.1:0".parse().expect("Mainline bind");
                 let owner =
-                    RuntimeOwner::start_controlled(identity, bind, &[bootstrap], clock).await?;
-                let control = owner.reflexive_control();
-                controls.send_replace(Some(Arc::new(move || control.idle_for_tests())
-                    as Arc<dyn Fn() -> bool + Send + Sync>));
+                    RuntimeOwner::start_controlled(identity, bind, &[bootstrap], clock.clone())
+                        .await?;
+                let idle = owner.reflexive_control().idle_watch_for_tests();
+                clocks.lock().expect("clock list").push((clock, idle));
                 Ok(owner)
             }
         }
@@ -85,7 +86,6 @@ async fn replacing(seed: u8, first_pause: Duration, refused: usize) -> Replacing
         maintenance,
         clocks,
         attempts,
-        controls: controls_receiver,
         first_fault,
     }
 }
@@ -114,7 +114,7 @@ impl Replacing {
     /// Sets the clock of the newest owner back and lets its periodic refresh find that.
     async fn set_clock_back(&self) {
         let newest = self.clocks.lock().expect("clock list").last().cloned();
-        newest.expect("an owner").set_wall(WALL - 1);
+        newest.expect("an owner").0.set_wall(WALL - 1);
         tokio::time::pause();
         tokio::time::advance(Duration::from_secs(61)).await;
         tokio::time::resume();
@@ -140,46 +140,41 @@ async fn each_clock_fault_gets_a_new_owner_that_publishes_the_same_list() {
     let mut rig = replacing(seed, Duration::from_millis(200), 0).await;
     let first = rig.publishes(seed).await;
     assert_eq!(first.len(), 1, "one loopback endpoint candidate");
-    let first_control = rig
-        .controls
-        .borrow_and_update()
-        .clone()
-        .expect("the first control");
-    rig.maintenance
-        .client_idle
-        .send(true)
-        .expect("the client idle route stands");
+    let mut first_idle = {
+        let clocks = rig.clocks.lock().expect("clock list");
+        clocks.first().expect("the first owner").1.clone()
+    };
+    rig.maintenance.client_idle.send_replace(true);
+    drop(
+        tokio::time::timeout(BUDGET, first_idle.wait_for(|state| state.1))
+            .await
+            .expect("the initial owner learns the idle flag")
+            .expect("the initial resolver lives"),
+    );
     assert!(
         Maintenance::resolve_idle_for_tests(&rig.maintenance.commands).await,
         "the first owner rests"
     );
-    assert!(first_control(), "the first control rests");
+    drop(first_idle);
     for owners in [2, 3] {
         rig.set_clock_back().await;
         assert_eq!(rig.publishes(seed).await, first);
-        assert_eq!(rig.clocks.lock().expect("clock list").len(), owners);
-        let control = rig
-            .controls
-            .borrow_and_update()
-            .clone()
-            .expect("a replacement control");
-        assert!(control(), "the replacement rests before updates");
-        rig.maintenance
-            .client_idle
-            .send(false)
-            .expect("the client idle route stands");
+        let idle = {
+            let clocks = rig.clocks.lock().expect("clock list");
+            assert_eq!(clocks.len(), owners);
+            clocks[owners - 1].1.clone()
+        };
+        assert!(idle.borrow().1, "the replacement rests before updates");
+        rig.maintenance.client_idle.send_replace(false);
         let applied = Maintenance::resolve_idle_for_tests(&rig.maintenance.commands).await;
         assert!(applied, "the idle barrier answers");
-        assert!(!control(), "the replacement control reports");
-        rig.maintenance
-            .client_idle
-            .send(true)
-            .expect("the client idle route stands");
+        assert!(!idle.borrow().1, "the replacement control reports");
+        rig.maintenance.client_idle.send_replace(true);
         assert!(
             Maintenance::resolve_idle_for_tests(&rig.maintenance.commands).await,
             "the replacement rests"
         );
-        assert!(control(), "the replacement control rests");
+        assert!(idle.borrow().1, "the replacement control rests");
     }
     rig.stop().await;
 }
