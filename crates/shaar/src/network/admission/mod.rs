@@ -1,7 +1,8 @@
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use iroh::endpoint::{
-    BindOpts, NetReportConfig, PortmapperConfig, QuicTransportConfig, VarInt, presets,
+    BindOpts, NetReportConfig, PortmapperConfig, QuicTransportConfig, QuicTransportConfigBuilder,
+    VarInt, presets,
 };
 use iroh::{EndpointAddr, TransportAddr, endpoint::IncomingAddr};
 use iroh_base::PublicKey;
@@ -73,6 +74,18 @@ pub(crate) mod negotiation_frames;
 mod negotiation_tests;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+fn udp_transport() -> QuicTransportConfigBuilder {
+    QuicTransportConfig::builder()
+        .initial_rtt(Duration::from_millis(100))
+        .max_idle_timeout(Some(VarInt::from_u32(NATIVE_IDLE_TIMEOUT_MS).into()))
+        .default_path_max_idle_timeout(NATIVE_PATH_IDLE_TIMEOUT)
+        .default_path_keep_alive_interval(NATIVE_PATH_KEEPALIVE)
+}
+
+fn native_transport() -> QuicTransportConfigBuilder {
+    udp_transport().application_data_filter(|path| policy::native_ip(path.remote().ip()))
+}
+
 /// Receive window of one stream on every data endpoint. The connection window stays 1 MiB, so
 /// one stream with a stopped reader leaves 256 KiB to the others and two leave nothing.
 const STREAM_RECEIVE_WINDOW: u32 = 768 * 1024;
@@ -196,11 +209,7 @@ impl Endpoint {
         custom: Option<&Arc<SignalingTransport>>,
         dual_stack: bool,
     ) -> Result<iroh::Endpoint, NetworkError> {
-        let transport = QuicTransportConfig::builder()
-            .application_data_filter(|path| policy::native_ip(path.remote().ip()))
-            .max_idle_timeout(Some(VarInt::from_u32(NATIVE_IDLE_TIMEOUT_MS).into()))
-            .default_path_max_idle_timeout(NATIVE_PATH_IDLE_TIMEOUT)
-            .default_path_keep_alive_interval(NATIVE_PATH_KEEPALIVE)
+        let transport = native_transport()
             .max_concurrent_bidi_streams(VarInt::from_u32(u32::from(STREAM_TRANSPORT_LIMIT)))
             .max_concurrent_uni_streams(VarInt::from_u32(0))
             .stream_receive_window(VarInt::from_u32(STREAM_RECEIVE_WINDOW))

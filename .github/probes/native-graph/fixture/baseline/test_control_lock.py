@@ -18,7 +18,6 @@ from baseline import ygg_closure as y
 from features import AuditError
 from precise import updates
 
-
 class ControlLockTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -69,7 +68,6 @@ class ControlLockTests(unittest.TestCase):
             with self.subTest(kind=type(raw).__name__), self.assertRaisesRegex(ValueError, "lock identity mismatch"):
                 baseline.projection_lock("approved_route", ROOT, ROOT, lambda argv: raw)
 
-
 class MultibasePruneLockTests(unittest.TestCase):
     """The adopted prepared multibase may drop exactly the base45 edge and package."""
 
@@ -93,9 +91,7 @@ class MultibasePruneLockTests(unittest.TestCase):
             with self.subTest(label), self.assertRaises(ValueError):
                 graph.audit_lock_delta(self.lock(), after)
 
-
 _U1_REG = graph.REGISTRY
-
 
 def _graph(edges):
     packages, nodes = {}, {}
@@ -107,28 +103,23 @@ def _graph(edges):
         nodes[source]["deps"].append({"pkg": target, "dep_kinds": [{"kind": None}]})
     return packages, nodes
 
-
 def _parsed(edges, feats):
     packages, nodes = _graph([(("root", "0.0.0"), ("shaar", "0.1.0"))] + list(edges))
     return (None, packages, nodes, {"id": ("root", "0.0.0")}, feats, {}, {}, "")
-
 
 def _form(name, version="1.0.0", feats=(), deps=(), context="target", owner="o"):
     return {"package": (name, version, _U1_REG + ":" + "0" * 64), "target": name, "kind": ["lib"],
             "crate_types": ["lib"], "context": context, "triple": "x86_64-unknown-linux-gnu",
             "features": list(feats), "dependencies": list(deps), "owner": owner}
 
-
 def _dep(alias, form):
     fields = ("package", "target", "kind", "crate_types", "context", "triple", "features")
     return {"alias": alias, "kind": ["normal"], "unit": {key: form[key] for key in fields}}
-
 
 def _u1_key(name, version, checksum):
     if checksum:
         return (name, version, _U1_REG + ":" + checksum)
     return (name, version, "path:u1:" + name)
-
 
 def _closure_feats():
     """The declared Yggdrasil closure with its approved sources."""
@@ -138,7 +129,6 @@ def _closure_feats():
                              f":tree={'t' * 64}:recipe={y.PREPARED_RECIPE}")] = ()
     keys[(*y.WORKSPACE, "path:workspace:shaar-ygg-core@0.1.0")] = ()
     return keys
-
 
 def _u1_feats(side):
     """Retained changed U1 identities plus the exact removed (control) or added (candidate) set.
@@ -156,7 +146,6 @@ def _u1_feats(side):
     if side == "candidate":
         feats.update(_closure_feats())
     return feats
-
 
 _U1_BASE_EDGES = (
     (("shaar", "0.1.0"), ("noq-proto", "1.3.0")),
@@ -189,7 +178,6 @@ _U1_NEW_CURVE_CHILDREN = (
     ("zeroize", "1.9.1"),
 )
 
-
 def _u1_parsed(side, extra=()):
     """Synthetic metadata graph whose edge deltas use only U1 table-backed edges."""
     old = side == "control"
@@ -211,7 +199,6 @@ def _u1_parsed(side, extra=()):
         edges.append((("ctutils", "0.4.8"), ("cmov", "1.0.0")))
         edges.append((("aes", "0.9.4"), ("cipher", "0.5.2")))
     return _parsed(edges + list(extra), _u1_feats(side))
-
 
 def _u1_units():
     """Control units plus the exact candidate replacements for removed identities."""
@@ -259,7 +246,6 @@ def _u1_units():
     # cpubits 0.1.1 has no lock dependencies: its unit carries no dependency targets.
     candidate.append(owned("cpubits", "0.1.1", candidate_feats))
     return control, candidate
-
 
 class U1TransitionTests(unittest.TestCase):
     """Task #530 U1 lane: only the exact checksum-bound table transition is admitted."""
@@ -587,7 +573,6 @@ class U1TransitionTests(unittest.TestCase):
                                     "replacement unit is missing: snow"):
             y.bind_u1(parsed, unitsets)
 
-
 def _ktav_growth_parsed(side):
     """The U1 graph plus the checksum-bound ktav transition and, on the candidate only, the
     SDK-growth lane. argon2 is stripped on both sides like in the pinned control, so bind_u1
@@ -619,7 +604,6 @@ def _ktav_growth_parsed(side):
         nodes.setdefault(target, {"deps": []})
     return (parsed[0], packages, nodes, parsed[3], feats,
             parsed[5], parsed[6], parsed[7])
-
 
 class KtavGrowthU1Tests(unittest.TestCase):
     """The ktav transition plus SDK growth must still be bound on the raw
@@ -677,6 +661,32 @@ class KtavGrowthU1Tests(unittest.TestCase):
         with self.assertRaisesRegex(AuditError,
                                     "U1 retained identity missing or duplicated: argon2"):
             y.bind_u1(bound, bound_units)
+
+
+class WiringTests(unittest.TestCase):
+    def run_case(self, candidate_units, closure=True):
+        from baseline.test_ygg_closure import _candidate, _control
+        control_feats = _control()
+        candidate_feats = _candidate() if closure else _control()
+        edges = [(("shaar", "0.1.0"), ("tokio", "1.54.1"))]
+        extra = [(("shaar", "0.1.0"), ("shaar-ygg-core", "0.1.0"))] if closure else []
+        parsed = {"approved_route": _parsed(edges, control_feats),
+                  "candidate": _parsed(edges + extra, candidate_feats)}
+        tokio = _form("tokio", "1.54.1", ("rt",))
+        units = {"approved_route": [tokio], "candidate": candidate_units(tokio)}
+        features._candidate_matches_control(parsed, units)
+
+    def test_declared_closure_passes_through_the_control_comparison(self):
+        self.run_case(lambda tokio: [_form("tokio", "1.54.1", ("full", "rt")), _form("rand_core", "0.6.4")])
+
+    def test_absent_closure_keeps_the_strict_unit_equality(self):
+        self.run_case(lambda tokio: [dict(tokio)], closure=False)
+        with self.assertRaisesRegex(AuditError, "compiler units differ"):
+            self.run_case(lambda tokio: [dict(tokio, features=["rt", "full"])], closure=False)
+
+    def test_undeclared_unit_fails_with_the_closure_present(self):
+        with self.assertRaisesRegex(AuditError, "unapproved candidate unit"):
+            self.run_case(lambda tokio: [tokio, _form("evil")])
 
 
 if __name__ == "__main__":

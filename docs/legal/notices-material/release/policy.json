@@ -1,6 +1,6 @@
 {
  "schema": 2,
- "note": "Reviewed release scope. Products are ordered records: name is the displayed binary, package the Cargo root, features the extra Cargo features of its graph, and graph groups the roots that share one locked resolution (legacy-pair, unified). Targets are the CI hosts; cfg lists are `rustc --print cfg --target <triple>` output. Gaps must equal the corpus identities without complete authentic text; each is a release blocker only where it is linked. No distributed blocker remains; the elected-canonical-text rows record an engineering election made on the owner's 2026-11-14 delegation, not legal clearance.",
+ "note": "Reviewed release scope. Products are ordered records: name is the displayed binary, package the Cargo root, features the extra Cargo features of its graph, and graph groups the roots that share one locked resolution (legacy-pair, unified). Targets are the CI hosts; cfg lists are `rustc --print cfg --target <triple>` output. Gaps must equal the corpus identities without complete authentic text; each is a release blocker only where it is linked. Linked gaps block release; the elected-canonical-text rows record an engineering election made on the owner's 2026-11-14 delegation, not legal clearance.",
  "products": [
   {"name": "shaar-client", "package": "shaar-client", "features": [], "graph": "legacy-pair"},
   {"name": "shaar-server", "package": "shaar-server", "features": [], "graph": "legacy-pair"},
@@ -12,6 +12,18 @@
   "x86_64-unknown-linux-gnu": {"cfg": ["debug_assertions", "panic=\"unwind\"", "target_abi=\"\"", "target_arch=\"x86_64\"", "target_endian=\"little\"", "target_env=\"gnu\"", "target_family=\"unix\"", "target_feature=\"fxsr\"", "target_feature=\"sse\"", "target_feature=\"sse2\"", "target_has_atomic=\"16\"", "target_has_atomic=\"32\"", "target_has_atomic=\"64\"", "target_has_atomic=\"8\"", "target_has_atomic=\"ptr\"", "target_has_atomic_primitive_alignment=\"16\"", "target_has_atomic_primitive_alignment=\"32\"", "target_has_atomic_primitive_alignment=\"64\"", "target_has_atomic_primitive_alignment=\"8\"", "target_has_atomic_primitive_alignment=\"ptr\"", "target_os=\"linux\"", "target_pointer_width=\"64\"", "target_vendor=\"unknown\"", "unix"]}
  },
  "gaps": [
+  {"name": "iroh", "version": "1.7.0", "reason": "Only component-scoped BSD terms are retained; package-level MIT and Apache-2.0 texts are missing for this revision."},
+  {"name": "iroh-base", "version": "1.7.0", "reason": "The locked crate source and its license texts are unavailable."},
+  {"name": "iroh-dns", "version": "1.7.0", "reason": "The prepared crate lacks package-level MIT and Apache-2.0 texts for this revision."},
+  {"name": "iroh-relay", "version": "1.7.0", "reason": "The locked crate source and its license texts are unavailable."},
+  {"name": "lru", "version": "0.19.2", "reason": "The locked crate source and its license texts are unavailable."},
+  {"name": "n0-dns-resolver", "version": "0.1.2", "reason": "The locked crate source and its license texts are unavailable."},
+  {"name": "n0-watcher", "version": "1.0.1", "reason": "The locked crate source and its license texts are unavailable."},
+  {"name": "netdev", "version": "0.48.1", "reason": "The locked crate source and its license texts are unavailable."},
+  {"name": "netlink-proto", "version": "0.13.0", "reason": "The locked crate source and its license texts are unavailable."},
+  {"name": "netwatch", "version": "0.20.3", "reason": "The locked crate source and its license texts are unavailable."},
+  {"name": "noq-udp", "version": "1.7.0", "reason": "The locked crate source and its license texts are unavailable."},
+  {"name": "slotmap", "version": "1.1.1", "reason": "The locked crate source and its license texts are unavailable."},
   {"name": "block2", "version": "0.6.2", "reason": "pinned repository root holds only LICENSE.md, a licensing statement with an Apple SDK caveat, not the operative license texts"},
   {"name": "dispatch2", "version": "0.3.1", "reason": "pinned repository root holds only LICENSE.md, a licensing statement with an Apple SDK caveat, not the operative license texts"},
   {"name": "objc2", "version": "0.6.5", "reason": "pinned repository root holds only LICENSE.md, a licensing statement with an Apple SDK caveat, not the operative license texts"},

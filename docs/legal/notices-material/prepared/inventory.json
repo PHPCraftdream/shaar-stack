@@ -2,12 +2,154 @@
   "criterion_record": "docs/legal/notices-source-status.md#current-corpus-pass-2026-11-09",
   "finite_gaps": [
     "iroh 1.3.0 and iroh-dns 1.3.0: pinned repository-root MIT and Apache-2.0 texts are bound through registry/raw-sources (see raw_materials and raw_source_binding); the iroh LICENSE-BSD3 remains component-scoped. No legal clearance or license election.",
-    "Current prepared-tree per-file equality remains unproven for libp2p-dns embedded header, libp2p-relay embedded header, libp2p-swarm embedded header, simple-dns LICENSE, iroh LICENSE-BSD3, noq-proto two license files, and noq two license files. Prior saved receipts for n0-future, n0-mainline, serde_bencode, and multibase show equal original/prepared hashes for the same archive digest, but do not attest current green-prepared bytes.",
+    "Current prepared-tree per-file equality remains unproven for libp2p-dns embedded header, libp2p-relay embedded header, libp2p-swarm embedded header, simple-dns 0.12.0 LICENSE, iroh LICENSE-BSD3, noq-proto two license files, and noq two license files. Prior saved receipts for n0-future, n0-mainline, serde_bencode, and multibase show equal original/prepared hashes for the same archive digest, but do not attest current green-prepared bytes.",
     "For most registry archive identities, reviewed receipts do not record an official acquisition URL. Locally verified archive hash equality does not establish source acquisition origin. URLs/revisions are stated only when recorded in cited receipts.",
     "Historical crates.io requests for registry ironwood 0.2.1 and yggdrasil 0.3.1 returned 403 and are not the actual pinned path package identities. Pinned Ygg evidence here is specifically the Yggdrasil-ng revision/archive and shared root LICENSE.",
-    "This finite 17-path identity corpus is not a full root/nested dependency-license inventory, legal determination, artifact-inclusion proof, or distribution authorization."
+    "This finite 22-path identity corpus is not a full root/nested dependency-license inventory, legal determination, artifact-inclusion proof, or distribution authorization."
   ],
   "identities": [
+    {
+      "cargo_identity": {
+        "name": "simple-dns",
+        "version": "0.13.1",
+        "source_kind": "root-lock path patch",
+        "prepared_path": "target/p2p/simple-dns/simple-dns-0.13.1"
+      },
+      "classification": "package-complete",
+      "material_group": "network-protocols",
+      "materials": [
+        {
+          "bytes": 1086,
+          "preserved_path": "docs/legal/notices-material/prepared/network-protocols/simple-dns/LICENSE",
+          "sha256": "c6550232507f928b83ef50f4be1e64c434da5ac2f434cdf9a2d89344af33e8fd",
+          "source_member": "simple-dns-0.13.1/LICENSE"
+        }
+      ],
+      "package_manifest": {
+        "package_name": "simple-dns",
+        "version": "0.13.1",
+        "declared_license": "MIT",
+        "member": "simple-dns-0.13.1/Cargo.toml",
+        "bytes": 1248,
+        "sha256": "fd1a5f706a60f7f1bbaf9080d4a8266876ec6592ed2efcdd2872291796e2695a"
+      },
+      "preparation_evidence": {
+        "status": "original_and_prepared_license_hashes_equal",
+        "evidence": "The original and prepared LICENSE digests in the preparation receipt match the prepared and retained files.",
+        "archive_sha256_from_receipt": "8aea2b78df6bbe38fb98d2c8140ada65fb63a314246a0c38626140dd21c69ff7"
+      }
+    },
+    {
+      "cargo_identity": {
+        "name": "iroh", "version": "1.7.0", "source_kind": "root-lock path patch",
+        "prepared_path": "target/backend/iroh/iroh-1.7.0"
+      },
+      "classification": "component-only",
+      "material_group": "backend-and-discovery",
+      "materials": [
+        {
+          "bytes": 1669,
+          "preserved_path": "docs/legal/notices-material/prepared/backend-and-discovery/iroh/LICENSE-BSD3",
+          "scope": "component_notice",
+          "scope_note": "Tailscale-derived portions only. Package-level terms are missing for this revision.",
+          "sha256": "7c6c032bf8c84fb4cd99784965a39be9e836fb7f244b3cf40c42faf4b211c10a",
+          "source_member": "iroh-1.7.0/LICENSE-BSD3"
+        }
+      ],
+      "package_manifest": {
+        "package_name": "iroh", "version": "1.7.0", "declared_license": "MIT OR Apache-2.0",
+        "member": "iroh-1.7.0/Cargo.toml", "bytes": 11027,
+        "sha256": "760857b0c69a2156978a2d8388ff9a228bb7f40e3c813ac728d3df8dc7bde300"
+      },
+      "preparation_evidence": {
+        "status": "prepared_files_only",
+        "revision": "21eba9a79aacee3542db5ca2e820c8414e36f26f",
+        "archive_sha256_from_receipt": "1a77268a1eee8cc08d4379f5ec1fb141ed801e8d3b002cd2eaa339505dcb0359"
+      }
+    },
+    {
+      "cargo_identity": {
+        "name": "iroh-dns", "version": "1.7.0", "source_kind": "root-lock path patch",
+        "prepared_path": "target/native-graph/iroh-dns-1.7.0"
+      },
+      "classification": "missing-package-text",
+      "material_group": "backend-and-discovery",
+      "materials": [],
+      "package_manifest": {
+        "package_name": "iroh-dns", "version": "1.7.0", "declared_license": "MIT OR Apache-2.0",
+        "member": "iroh-dns-1.7.0/Cargo.toml", "bytes": 2854,
+        "sha256": "83e25fbef7d5f0d3af5dae5a4904cffcf1b9cde89696728fd8873ede14e7db36"
+      },
+      "preparation_evidence": {
+        "status": "prepared_files_only",
+        "revision": "21eba9a79aacee3542db5ca2e820c8414e36f26f",
+        "archive_sha256_from_receipt": "1659d8230cca099eab268c83c681249f7c7d982574c4c8dbc8745ef02c9f858a"
+      }
+    },
+    {
+      "cargo_identity": {
+        "name": "noq", "version": "1.7.0", "source_kind": "root-lock path patch",
+        "prepared_path": "target/backend/noq/noq-1.7.0"
+      },
+      "classification": "package-complete",
+      "material_group": "native-mainline",
+      "materials": [
+        {
+          "bytes": 11384,
+          "preserved_path": "docs/legal/notices-material/prepared/native-mainline/noq/LICENSE-APACHE",
+          "sha256": "a237a9d796dd30eebc8def7ee282c691be4c884454444510d702644f20669c15",
+          "source_member": "noq-1.7.0/LICENSE-APACHE"
+        },
+        {
+          "bytes": 1097,
+          "preserved_path": "docs/legal/notices-material/prepared/native-mainline/noq/LICENSE-MIT",
+          "sha256": "9e654cd17a17880f43a84c9c024f9ca7a320ed906d521072c15aa2e8daff8df0",
+          "source_member": "noq-1.7.0/LICENSE-MIT"
+        }
+      ],
+      "package_manifest": {
+        "package_name": "noq", "version": "1.7.0", "declared_license": "MIT OR Apache-2.0",
+        "member": "noq-1.7.0/Cargo.toml", "bytes": 6659,
+        "sha256": "48603798eec59fd01333f9c9169a25217a6d06a7ab6fc51edf847eea6100745d"
+      },
+      "preparation_evidence": {
+        "status": "prepared_files_only",
+        "revision": "192aa482b8f4cdbf39f97b757cebb6b4a787f023",
+        "archive_sha256_from_receipt": "89e91d0e85b20fd0d66cada5764e57c072812060005b731d4aa9513a11027753"
+      }
+    },
+    {
+      "cargo_identity": {
+        "name": "noq-proto", "version": "1.7.0", "source_kind": "root-lock path patch",
+        "prepared_path": "target/backend/noq-proto/noq-proto-1.7.0"
+      },
+      "classification": "package-complete",
+      "material_group": "native-mainline",
+      "materials": [
+        {
+          "bytes": 11384,
+          "preserved_path": "docs/legal/notices-material/prepared/native-mainline/noq-proto/LICENSE-APACHE",
+          "sha256": "a237a9d796dd30eebc8def7ee282c691be4c884454444510d702644f20669c15",
+          "source_member": "noq-proto-1.7.0/LICENSE-APACHE"
+        },
+        {
+          "bytes": 1097,
+          "preserved_path": "docs/legal/notices-material/prepared/native-mainline/noq-proto/LICENSE-MIT",
+          "sha256": "9e654cd17a17880f43a84c9c024f9ca7a320ed906d521072c15aa2e8daff8df0",
+          "source_member": "noq-proto-1.7.0/LICENSE-MIT"
+        }
+      ],
+      "package_manifest": {
+        "package_name": "noq-proto", "version": "1.7.0", "declared_license": "MIT OR Apache-2.0",
+        "member": "noq-proto-1.7.0/Cargo.toml", "bytes": 5566,
+        "sha256": "f242f2171eec84e3021b03693669b2ba8314e0caa125b6d33a2bcece8882315e"
+      },
+      "preparation_evidence": {
+        "status": "prepared_files_only",
+        "revision": "192aa482b8f4cdbf39f97b757cebb6b4a787f023",
+        "archive_sha256_from_receipt": "554fa94a7dd9ef63d7b2dbf7d851466945d4ee6a0f76f512dba1f3a406d2a872"
+      }
+    },
     {
       "cargo_identity": {
         "name": "hickory-resolver",

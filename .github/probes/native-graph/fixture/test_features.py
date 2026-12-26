@@ -5,6 +5,7 @@ import hashlib
 import json
 import sys
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -15,10 +16,17 @@ _HEX = "a" * 64
 _REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
 _CONTROL = {"root_manifest_sha256": _HEX, "route_recipe_id": "fixture-route-v1"}
 
-
 def _compare(proofs):
-    return compare_proofs(proofs, "base-revision", "candidate-revision", _CONTROL)
-
+    from baseline import backend_sources as backend
+    original = backend.comparison_mapping
+    def mapping(control, candidate, *bindings):
+        # Only the synthetic registry pair stands in for the full prepared backend transition.
+        old, new = (("iroh", v, _REGISTRY + ":" + "d" * 64) for v in ("1.3.0", "1.7.0"))
+        if old in control and new in candidate:
+            return {new: old, **original(control, {old if k == new else k: v for k, v in candidate.items()}, *bindings)}
+        return original(control, candidate, *bindings)
+    with patch.object(backend, "comparison_mapping", mapping):
+        return compare_proofs(proofs, "base-revision", "candidate-revision", _CONTROL)
 
 def _proof(role, revision, relay=False):
     cwd = str(Path('/tmp/native-graph-' + role).resolve())
@@ -68,12 +76,8 @@ def _proof(role, revision, relay=False):
     import verify_once
     return verify_once.attach_unit_proof(proof)
 
-
 def _proofs():
-    return [_proof("baseline", "base-revision"),
-            _proof("approved_route", "base-revision", relay=True),
-            _proof("candidate", "candidate-revision", relay=True)]
-
+    return [_proof("baseline", "base-revision"), _proof("approved_route", "base-revision", relay=True), _proof("candidate", "candidate-revision", relay=True)]
 
 def _refresh_metadata(proof, change):
     record = next(r for r in proof["records"] if r["kind"] == "metadata")
@@ -82,7 +86,6 @@ def _refresh_metadata(proof, change):
     encoded = json.dumps(data).encode()
     proof["artifacts"][record["stdout"]] = encoded
     record["stdout_sha256"] = hashlib.sha256(encoded).hexdigest()
-
 
 def _add_serde_bencode(proof):
     package_id = "path+file:///prepared/serde_bencode-0.2.4#serde_bencode@0.2.4"
@@ -99,7 +102,6 @@ def _add_serde_bencode(proof):
         shaar["deps"].append({"pkg": package_id, "dep_kinds": [{"kind": "normal"}]})
     _refresh_metadata(proof, add)
     proof["source_bindings"][package_id] = dict(binding)
-
 
 def _add_route(proof):
     packages = [
@@ -134,31 +136,24 @@ def _add_route(proof):
     proof["source_bindings"][n0_id] = binding
     proof["lock_checksums"].update({f"{_REGISTRY}#{name}@{version}": checksum for name, version, checksum in packages})
 
-
 def _approve_actual_control_delta(proofs):
-    baseline = _metadata(proofs[0])[4]
-    control = _metadata(proofs[1])[4]
-    proofs[1]["approved_feature_deltas"] = [
-        {"package": list(key), "baseline": list(baseline.get(key, ())),
-         "approved_route": list(control.get(key, ()))}
-        for key in sorted(set(baseline) | set(control))
-        if baseline.get(key) != control.get(key)
-    ]
+    baseline, control = (_metadata(p)[4] for p in proofs[:2])
+    proofs[1]["approved_feature_deltas"] = [dict(package=list(k), baseline=list(baseline.get(k, ())), approved_route=list(control.get(k, ())))
+                                            for k in sorted(set(baseline) | set(control)) if baseline.get(k) != control.get(k)]
 
-
-def _add_n0future(proof, baseline=False):
+def _add_n0future(proof, baseline=False, variant=None):
     exactnative = 'cfg(not(all(target_family = "wasm", target_os = "unknown")))'
     tokio = _REGISTRY + "#tokio@1.54.1"
     n0future = _REGISTRY + "#n0-future@0.3.2" if baseline else "path+file:///prepared/n0-future-0.3.2#n0-future@0.3.2"
     shaar = next(p["id"] for p in json.loads(proof["artifacts"][next(r for r in proof["records"] if r["kind"] == "metadata")["stdout"]])["packages"] if p["name"] == "shaar")
-    iroh = _REGISTRY + "#iroh@1.3.0"
+    expected, extra = ("1.7.0", "1.3.0") if proof["role"] == "candidate" else ("1.3.0", "1.7.0")
+    iroh = _REGISTRY + "#iroh@" + (extra if variant == "wrong" else expected)
+    extra = _REGISTRY + "#iroh@" + extra
     def add(doc):
-        for name, pid in (("iroh", iroh), ("n0-future", n0future), ("tokio", tokio)):
-            package = {"id": pid, "name": name, "version": "1.3.0" if name == "iroh" else "0.3.2" if name == "n0-future" else "1.54.1"}
-            if name != 'n0-future' or baseline:
-                package['source'] = _REGISTRY
-            else:
-                package['manifest_path'] = '/prepared/n0-future-0.3.2/Cargo.toml'
+        for pid in [iroh, n0future, tokio] + ([extra] if variant == "mixed" else []):
+            name = pid.split("#")[1].split("@")[0]
+            package = {"id": pid, "name": name, "version": pid.rsplit("@", 1)[1]}
+            package.update({"source": _REGISTRY} if name != 'n0-future' or baseline else {"manifest_path": '/prepared/n0-future-0.3.2/Cargo.toml'})
             if name == "n0-future":
                 package["dependencies"] = [{"name": "tokio", "req": "^1.28", "kind": None, "target": exactnative, "features": ["rt", "time", "macros"] + (["test-util"] if baseline else []), "source": _REGISTRY}]
                 if not baseline:
@@ -170,9 +165,9 @@ def _add_n0future(proof, baseline=False):
             features = ["rt", "time", "macros"] + (["test-util"] if baseline else []) if name == "tokio" else []
             doc["resolve"]["nodes"].append({"id": pid, "deps": [], "features": features})
         nodes = {n["id"]: n for n in doc["resolve"]["nodes"]}
-        nodes[shaar]["deps"].append({"pkg": iroh, "dep_kinds": [{"kind": "normal"}]})
-        nodes[iroh]["deps"].append({"pkg": n0future, "dep_kinds": [{"kind": "normal"}]})
-        nodes[n0future]["deps"].append({"pkg": tokio, "dep_kinds": [{"kind": "normal"}]})
+        for source, dest in [(shaar, iroh), (iroh, n0future), (n0future, tokio)] + ([(shaar, extra)] if variant == "mixed" else []):
+            nodes[source]["deps"].append({"pkg": dest, "dep_kinds": [{"kind": "normal"}]})
+        if variant == "mixed": proof["lock_checksums"][extra] = _HEX
     _refresh_metadata(proof, add)
     if baseline:
         proof["lock_checksums"][n0future] = "e2ab99dfb861450e68853d34ae665243a88b8c493d01ba957321a1e9b2312bbe"
@@ -180,15 +175,12 @@ def _add_n0future(proof, baseline=False):
         proof["source_bindings"][n0future] = {"package": "n0-future", "version": "0.3.2", "identity": "prepared", "archive_sha256": "e2ab99dfb861450e68853d34ae665243a88b8c493d01ba957321a1e9b2312bbe", "tree_sha256": "b" * 64, "recipe_sha256": "c" * 64}
     proof["lock_checksums"].update({tokio: "b52fd3255258d26fac7264ab5a76b53c13367136dc011d3d6ad4f8ed070396a3", iroh: "d" * 64})
 
-
 def _n0future_proofs():
     proofs = _proofs()
-    _add_n0future(proofs[0], baseline=True)
-    for proof in proofs[1:]:
-        _add_n0future(proof)
+    for proof in proofs:
+        _add_n0future(proof, baseline=proof["role"] == "baseline")
     _approve_actual_control_delta(proofs)
     return proofs
-
 
 class CompareProofsTests(unittest.TestCase):
     def test_n0future_three_role_tokio_feature_comparison(self):
@@ -198,6 +190,15 @@ class CompareProofsTests(unittest.TestCase):
         result = _compare(proofs)
         self.assertEqual(result["roles"], ["baseline", "approved_route", "candidate"])
         self.assertTrue(any(d["package"][0] == "tokio" and d["baseline"] == ["macros", "rt", "test-util", "time"] and d["approved_route"] == ["macros", "rt", "time"] for d in result["feature_deltas"]))
+
+    def test_n0future_iroh_role_and_uniqueness(self):
+        for index in range(3):
+            for variant in ("wrong", "mixed"):
+                proofs = _proofs()
+                for i, proof in enumerate(proofs):
+                    _add_n0future(proof, i == 0, variant if i == index else None)
+                with self.subTest(index=index, variant=variant), self.assertRaisesRegex(AuditError, proofs[index]["role"] + ": expected unique iroh"):
+                    _compare(proofs)
 
     def test_n0future_rejects_nonbaseline_testutil_and_graph_or_archive_drift(self):
         mutations = ("control-testutil", "candidate-testutil", "other-testutil", "source", "checksum", "native-target", "owner", "tokio-feature", "archive")

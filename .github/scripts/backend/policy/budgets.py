@@ -31,6 +31,10 @@ def listener_limits(root: Path):
             inner.incoming_buffer_size_total(total);
         }""")
     shared = replace(shared, "            transport_config: QuicTransportConfig::default(),", "            transport_config: QuicTransportConfig::default(),\n            incoming_limits: None,", count=2)
+    text = replace(text, "use pin_project::pin_project;", """#[cfg(any(unix, windows))]
+#[doc(hidden)]
+pub use noq::CustomUdpSocketRef;
+use pin_project::pin_project;""")
     # Validate both complete transforms before writing either source file.
     endpoint.write_text(text, encoding="utf-8", newline="\n")
     socket.write_text(shared, encoding="utf-8", newline="\n")

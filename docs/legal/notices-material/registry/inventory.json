@@ -491,16 +491,17 @@
     "historical_pre_n1": true
   },
   "counts": {
-    "registry_identity_count": 552,
-    "root_registry": 530,
+    "registry_identity_count": 562,
+    "root_registry": 540,
     "nested_registry": 215,
     "exact_root_nested_intersection": 193,
-    "root_only": 337,
+    "root_only": 347,
     "nested_only": 22,
     "exact_archive_matched_identities": 552,
     "retired_identity_count": 11,
-    "missing_archive_identities": 0,
+    "missing_archive_identities": 10,
     "current_registry_classification_counts": {
+      "missing-crate-source": 10,
       "missing": 2,
       "package-complete": 524,
       "preserved_complete_text": 15,
@@ -617,6 +618,129 @@
     }
   ],
   "identities": [
+    {
+      "name": "lru",
+      "version": "0.19.2",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "d4e2a1b977b42ee8b53a2a4adbd1183431c493f1d1960b7ccd893e2f0b9407ba",
+      "root_lock": true,
+      "nested_lock": false,
+      "classification": "missing-crate-source",
+      "declared_license": "",
+      "archive_data": [],
+      "materials": []
+    },
+    {
+      "name": "n0-dns-resolver",
+      "version": "0.1.2",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "bab01a5201f728edcdbd7cd33120f0e71367d34025074396b836f8a76080c33a",
+      "root_lock": true,
+      "nested_lock": false,
+      "classification": "missing-crate-source",
+      "declared_license": "",
+      "archive_data": [],
+      "materials": []
+    },
+    {
+      "name": "n0-watcher",
+      "version": "1.0.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "64bf1ecb076a87e0e3f5edcf726e7d29e788c273bb0161ba30666b53f085906c",
+      "root_lock": true,
+      "nested_lock": false,
+      "classification": "missing-crate-source",
+      "declared_license": "",
+      "archive_data": [],
+      "materials": []
+    },
+    {
+      "name": "netdev",
+      "version": "0.48.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "f5d2d03a8549713c9017d647eeb25c7e472c3fdb5ee35da3c2060c1b604b8ae8",
+      "root_lock": true,
+      "nested_lock": false,
+      "classification": "missing-crate-source",
+      "declared_license": "",
+      "archive_data": [],
+      "materials": []
+    },
+    {
+      "name": "netlink-proto",
+      "version": "0.13.0",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "97e03ae6247c6cdb499e8f14e98c72b83954d85822b687056e3a21150b438f2b",
+      "root_lock": true,
+      "nested_lock": false,
+      "classification": "missing-crate-source",
+      "declared_license": "",
+      "archive_data": [],
+      "materials": []
+    },
+    {
+      "name": "netwatch",
+      "version": "0.20.3",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "e3e277344dc7e07c1e91ed254bf5cbc944feb2ab523caa9a7067de21ac6a0c18",
+      "root_lock": true,
+      "nested_lock": false,
+      "classification": "missing-crate-source",
+      "declared_license": "",
+      "archive_data": [],
+      "materials": []
+    },
+    {
+      "name": "slotmap",
+      "version": "1.1.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "bdd58c3c93c3d278ca835519292445cb4b0d4dc59ccfdf7ceadaab3f8aeb4038",
+      "root_lock": true,
+      "nested_lock": false,
+      "classification": "missing-crate-source",
+      "declared_license": "",
+      "archive_data": [],
+      "materials": []
+    },
+    {
+      "name": "iroh-base",
+      "version": "1.7.0",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "ab0fb09314c5b9f360363d7442fd8c0369e77f47bd47e8db9351e2cfd81a079e",
+      "root_lock": true,
+      "nested_lock": false,
+      "classification": "missing-crate-source",
+      "declared_license": "",
+      "archive_data": [],
+      "materials": [],
+      "review_note": "Root lock identity only. No verified crate manifest or license material."
+    },
+    {
+      "name": "iroh-relay",
+      "version": "1.7.0",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "36c6094088fb626a7019c419a4fff6ee53d99aeab06146d3df173ec2c5e962aa",
+      "root_lock": true,
+      "nested_lock": false,
+      "classification": "missing-crate-source",
+      "declared_license": "",
+      "archive_data": [],
+      "materials": [],
+      "review_note": "Root lock identity only. No verified crate manifest or license material."
+    },
+    {
+      "name": "noq-udp",
+      "version": "1.7.0",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "644078bb3d5ba45fcc5319a86bef2edcfbfd513affa0ac0a4d81a0d7a9079684",
+      "root_lock": true,
+      "nested_lock": false,
+      "classification": "missing-crate-source",
+      "declared_license": "",
+      "archive_data": [],
+      "materials": [],
+      "review_note": "Root lock identity only. No verified crate manifest or license material."
+    },
     {
       "archive_data": [
         {

@@ -34,6 +34,16 @@ fn endpoint_stays_send_and_sync() {
 
 #[test]
 fn policy_bounds_and_native_address_denial() {
+    // The pinned Noq backend exposes the configured RTT through Debug, not a getter.
+    for (path, config) in [
+        ("native", native_transport().build()),
+        ("hit", ygg::custom_transport(true)),
+    ] {
+        assert!(
+            format!("{config:?}").contains("initial_rtt: 100ms,"),
+            "{path} must start with a 100 ms QUIC RTT"
+        );
+    }
     for limit in [0, 33, usize::MAX] {
         assert!(matches!(
             Limits::new(limit),

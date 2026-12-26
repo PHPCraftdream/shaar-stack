@@ -138,7 +138,7 @@ enum Answer {
 /// The last answers without a place. A first flight has two datagrams (the hybrid key does not
 /// fit into one), and the second may arrive after the answer to the first: the engine then
 /// reports a new attempt that can never complete and would hold a place for the deadline.
-struct Answered {
+pub(in crate::network::admission) struct Answered {
     last: [Option<(AttemptId, Answer)>; Self::KEPT],
     next: usize,
 }
@@ -147,7 +147,7 @@ impl Answered {
     /// Two full sets of places; an older answer is forgotten, which costs one place at most.
     const KEPT: usize = 64;
 
-    const fn new() -> Self {
+    pub(in crate::network::admission) const fn new() -> Self {
         Self {
             last: [None; Self::KEPT],
             next: 0,
@@ -157,6 +157,26 @@ impl Answered {
     fn note(&mut self, id: AttemptId, answer: Answer) {
         self.last[self.next] = Some((id, answer));
         self.next = (self.next + 1) % Self::KEPT;
+    }
+
+    /// Refuse once and remember the answer for later accepts on this endpoint.
+    pub(in crate::network::admission) fn refuse(&mut self, incoming: Incoming) {
+        self.note(incoming.attempt_id(), Answer::Refused);
+        incoming.refuse();
+    }
+
+    /// Repeat a previous answer without consuming a new handshake place.
+    pub(in crate::network::admission) fn fresh(&self, incoming: Incoming) -> Option<Incoming> {
+        match self.covers(incoming.attempt_id(), incoming.remote_addr_validated()) {
+            None => return Some(incoming),
+            Some(Answer::Refused) => incoming.refuse(),
+            Some(Answer::Retried) => {
+                if let Err(error) = incoming.retry() {
+                    error.into_incoming().refuse();
+                }
+            }
+        }
+        None
     }
 
     /// The answer that covers this attempt. A proven source has followed its Retry, so only a
@@ -210,8 +230,7 @@ impl Pending {
 
     /// Refuses an attempt and what is left of its first flight.
     pub(in crate::network::admission) fn refuse(&mut self, incoming: Incoming) {
-        self.answered.note(incoming.attempt_id(), Answer::Refused);
-        incoming.refuse();
+        self.answered.refuse(incoming);
     }
 
     /// Asks an attempt to prove its source; one that has proven it is refused.
@@ -226,19 +245,7 @@ impl Pending {
     /// `None` for the rest of an attempt that was answered already. It gets the same answer
     /// again, in case the first was lost; a peer that follows a Retry discards a second one.
     pub(in crate::network::admission) fn fresh(&self, incoming: Incoming) -> Option<Incoming> {
-        match self
-            .answered
-            .covers(incoming.attempt_id(), incoming.remote_addr_validated())
-        {
-            None => return Some(incoming),
-            Some(Answer::Refused) => incoming.refuse(),
-            Some(Answer::Retried) => {
-                if let Err(error) = incoming.retry() {
-                    error.into_incoming().refuse();
-                }
-            }
-        }
-        None
+        self.answered.fresh(incoming)
     }
 
     /// Whether `incoming` may take one of `cap` places. One scan of at most `cap` entries.

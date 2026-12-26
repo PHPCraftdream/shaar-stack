@@ -122,6 +122,34 @@ def prepared_entry(row):
     return texts
 
 
+def check_quic_prepared(row, texts):
+    """Keep the prepared-only evidence distinct from earlier upstream terms."""
+    ident = row["cargo_identity"]
+    name = ident["name"]
+    dns = name == "simple-dns"
+    prefix = f"{name}-{ident['version']}/"
+    manifest = row["package_manifest"]
+    directory = {"iroh-dns": "native-graph", "simple-dns": "p2p/simple-dns"}.get(name, "backend/" + name)
+    if (manifest["package_name"] != name or manifest["version"] != ident["version"]
+            or manifest["member"] != prefix + "Cargo.toml"
+            or manifest["declared_license"] != ("MIT" if dns else "MIT OR Apache-2.0")
+            or ident["prepared_path"] != f"target/{directory}/{prefix[:-1]}"):
+        raise CorpusError("prepared manifest identity mismatch for " + name)
+    expected = {
+        "iroh": {("LICENSE-BSD3", "component_terms")},
+        "simple-dns": {("LICENSE", "package_terms")},
+        "iroh-dns": set(),
+        "noq": {("LICENSE-APACHE", "package_terms"), ("LICENSE-MIT", "package_terms")},
+        "noq-proto": {("LICENSE-APACHE", "package_terms"), ("LICENSE-MIT", "package_terms")},
+    }[name]
+    if (len(texts) != len(expected) or len(row["materials"]) != len(expected)
+            or {(text.label, text.role) for text in texts} != expected
+            or any(material["source_member"] != prefix + text.label
+                   or text.path != f"{BASE}/prepared/{row['material_group']}/{name}/{text.label}"
+                   or "slice" in material for material, text in zip(row["materials"], texts))):
+        raise CorpusError("prepared license evidence mismatch for " + name)
+
+
 def build(rows, prepared):
     entries = {}
     for row in rows:
@@ -130,6 +158,9 @@ def build(rows, prepared):
             name, version, source, checksum = ident["name"], ident["version"], None, None
             declared = (row.get("package_manifest") or {}).get("declared_license", "")
             texts = prepared_entry(row)
+            if ((version == "1.7.0" and name in {"iroh", "iroh-dns", "noq", "noq-proto"})
+                    or (name, version) == ("simple-dns", "0.13.1")):
+                check_quic_prepared(row, texts)
             classified = row.get("classification") in (None, *COMPLETE)
             complete = classified and any(t.role != "component_terms" for t in texts)
             reason = "no complete package-level license text is retained"
@@ -137,6 +168,12 @@ def build(rows, prepared):
             name, version, source, checksum = row["name"], row["version"], row["source"], row["checksum"]
             declared = row["declared_license"]
             texts = registry_entry(row)
+            if (row["classification"] == "missing-crate-source"
+                    and (row.get("archive_data") or row.get("materials") or texts or not checksum)):
+                raise CorpusError("inconsistent missing crate evidence for " + name)
+            if ("archive_data" in row and row["classification"] in COMPLETE
+                    and not any(a.get("sha256") == checksum and checksum for a in row["archive_data"])):
+                raise CorpusError("unverified registry license evidence for " + name)
             complete = row["classification"] in COMPLETE and any(t.role != "component_terms" for t in texts)
             reason = row.get("review_note") or "classification " + row["classification"]
         if complete and not alternatives_covered(row, {t.sha256 for t in texts}):

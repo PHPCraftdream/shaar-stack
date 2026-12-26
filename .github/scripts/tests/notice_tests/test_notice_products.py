@@ -27,6 +27,56 @@ RECORDS = [
 ]
 
 
+class QuicNoticeTests(unittest.TestCase):
+    def test_linked_identities_and_scope(self):
+        entries, _ = notices.corpus.load(REPO)
+        paths = {"iroh", "iroh-dns", "noq", "noq-proto"}
+        registry = {"iroh-base", "iroh-relay", "noq-udp"}
+        registry.update({"lru", "n0-dns-resolver", "n0-watcher", "netdev", "netlink-proto", "netwatch", "slotmap"})
+        versions = {"simple-dns": "0.13.1", "lru": "0.19.2", "n0-dns-resolver": "0.1.2", "n0-watcher": "1.0.1",
+                    "netdev": "0.48.1", "netlink-proto": "0.13.0", "netwatch": "0.20.3", "slotmap": "1.1.1"}
+        linked = {(name, versions.get(name, "1.7.0"), SRC if name in registry else None)
+                  for name in paths | registry | {"simple-dns"}}
+        lock = notices.graph.load_lock((REPO / "Cargo.lock").read_bytes())
+        self.assertTrue(linked <= lock.keys())
+        found, excluded = notices.resolve_entries(linked, entries, lock, set())
+        self.assertEqual(excluded, 0)
+        self.assertEqual({e.name for e in found if e.complete}, {"noq", "noq-proto", "simple-dns"})
+        gaps = set(notices.load_policy(REPO)["gap_table"])
+        self.assertEqual(gaps & {(n, v) for n, v, _ in linked}, {(e.name, e.version) for e in found if not e.complete})
+        self.assertEqual({e.name for e in found if not e.texts}, registry | {"iroh-dns"})
+        for entry in found:
+            if entry.name == "iroh":
+                self.assertEqual([(t.label, t.role) for t in entry.texts], [("LICENSE-BSD3", "component_terms")])
+            for text in entry.texts:
+                notices.corpus.read_text(REPO, text)
+        for name in registry:
+            key = (name, versions.get(name, "1.7.0"), SRC)
+            with self.subTest(name), self.assertRaisesRegex(notices.NoticeError, "checksum"):
+                notices.resolve_entries({key}, entries, {key: lock[key] + "0"}, set())
+
+    def test_reject_partial_or_misattributed_terms(self):
+        corpus = notices.corpus
+        raw = corpus.read_bounded(REPO, corpus.PREPARED_INVENTORY, corpus.MAX_JSON)
+        rows = {r["cargo_identity"]["name"]: r for r in json.loads(raw)["identities"]
+                if r["cargo_identity"]["version"] == "1.7.0"
+                or (r["cargo_identity"]["name"], r["cargo_identity"]["version"]) == ("simple-dns", "0.13.1")}
+        rows["simple-dns"]["materials"][0]["source_member"] = "simple-dns-0.12.0/LICENSE"
+        rows["iroh"]["materials"][0].pop("scope")
+        rows["iroh-dns"]["package_manifest"]["version"] = "1.3.0"
+        rows["noq"]["materials"].pop()
+        rows["noq-proto"]["materials"][0]["source_member"] = "noq-proto-1.3.0/LICENSE-APACHE"
+        for name, row in rows.items():
+            with self.subTest(name), self.assertRaises(corpus.CorpusError):
+                corpus.build([row], True)
+        raw = corpus.read_bounded(REPO, corpus.REGISTRY_INVENTORY, corpus.MAX_JSON)
+        for row in json.loads(raw)["identities"]:
+            if row["classification"] == "missing-crate-source":
+                row["classification"] = "package-complete"
+                with self.subTest(row["name"]), self.assertRaises(corpus.CorpusError):
+                    corpus.build([row], False)
+
+
 def sibling(name):
     """Load the neighbouring module in isolation; the action's discovery does the same."""
     path = Path(__file__).resolve().parent / (name + ".py")

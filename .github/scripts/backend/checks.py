@@ -364,12 +364,12 @@ class ProductWorkspaceChecks(unittest.TestCase):
             expected = f"target/backend/{name}/{name}-{prepare.VERSION}"
             self.assertEqual(root["patch"]["crates-io"][name], {"path": expected})
         sdk = tomllib.loads((repo / "crates/shaar/Cargo.toml").read_text(encoding="utf-8"))
-        self.assertEqual(sdk["dependencies"]["iroh"]["version"], "=1.3.0")
+        self.assertEqual(sdk["dependencies"]["iroh"]["version"], f"={prepare.VERSION}")
         self.assertFalse(sdk["dependencies"]["iroh"]["default-features"])
         self.assertNotIn("qlog", sdk["dependencies"]["iroh"]["features"])
         self.assertNotIn(prepare.runtime.NATIVE_GATE_FEATURE, sdk["dependencies"]["iroh"]["features"])
         self.assertIn(prepare.runtime.NATIVE_GATE_FEATURE, sdk["dev-dependencies"]["iroh"]["features"])
-        self.assertEqual(sdk["dev-dependencies"]["iroh"]["version"], "=1.3.0")
+        self.assertEqual(sdk["dev-dependencies"]["iroh"]["version"], f"={prepare.VERSION}")
         self.assertFalse(sdk["dev-dependencies"]["iroh"]["default-features"])
         self.assertTrue((repo / "crates/shaar/tests/backend_gate.rs").is_file())
 

@@ -343,3 +343,344 @@ def prove_dev_projection(owner_identity, target_identity, context, *, target_ret
             "manifest_path": str(manifest_path),
             "manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest(), "alias": alias,
             "target_conditions": sorted(edge_conditions), **patch_proof}
+
+
+# Compiled contracts are independent of the all-platform edge allowances.
+# These pins come from the root locks, not the graph being checked.
+def _pin(name, version, checksum):
+    from graph import REGISTRY
+    return name, version, REGISTRY + ":" + checksum
+
+
+_SYS = _pin("netlink-sys", "0.9.0", "c99d38e00b420df49e940fe0826e667c3dad82ac68eb4c2bbf754c1c14a83a10")
+_HTTP = _pin("reqwest", "0.13.5", "16a1cfa75cc186dd73d5818e510e042e40927bccc9c236b061cea97e1eb08029")
+_TLS = _pin("hyper-rustls", "0.27.10", "dfa8e654703247911e29c23fbeaa261834bd9bb74efba2f9acddc37bfb127f53")
+_CHRONO = _pin("chrono", "0.4.45", "1aa79e62e7697b8e29b513a68abacf485adcd1fe8284a4316c5ae868e6633327")
+# The caller has already checked both resolver checksums and paired the versions.
+_DNS = _pin("n0-dns-resolver", "0.1.0", "535c99c9a786bee714155d2ee4fc2477405c2c43536e1bc6a51de09a0d1448f7")
+_OLD_LINK = _pin("netlink-proto", "0.12.2", "93af8261786086024cd5e96e0a991dd65ced07bbf7c233a487bbc96b971d5539")
+_RTNETLINK = _pin("rtnetlink", "0.20.0", "4b960d5d873a75b5be9761b1e73b146f52dddcd27bac75263f40fba686d4d7b5")
+_CACHE = _pin("lru", "0.18.5", "ef9ac18847474e638e3702b76c65d4eb93428471a74778ef0f1be711717f89b5")
+_RETAINED = {
+    _OLD_LINK: (("default", "tokio_socket"), ("tokio_socket",)),
+    _SYS: (("default",), ("default", "futures-util", "tokio", "tokio_socket")),
+    _HTTP: (("__rustls", "__tls", "rustls-no-provider", "stream"),
+            ("__rustls", "__tls", "http2", "rustls-no-provider", "stream")),
+    _TLS: (("http1", "tls12"), ("http1", "http2", "tls12")),
+    _DNS: (("tls-ring", "transport-https", "transport-tls"),
+           ("tls-ring", "transport-https", "transport-https-http1", "transport-https-http2", "transport-tls")),
+    _CHRONO: (("alloc", "clock", "iana-time-zone", "now", "serde", "std", "winapi", "windows-link"),
+              ("alloc", "clock", "default", "iana-time-zone", "js-sys", "now", "oldtime", "serde", "std",
+               "wasm-bindgen", "wasmbind", "winapi", "windows-link")),
+}
+_SECURITY = _pin("objc2-security", "0.3.2", "709fe137109bd1e8b5a99390f77a7d8b2961dafc1a1c5db8f2e60329ad6d895a")
+_CONFIG = _pin("objc2-system-configuration", "0.3.2", "7216bd11cbda54ccabcab84d523dc93b858ec75ecfb3a7d89513fa22464da396")
+_OBJC = _pin("objc2", "0.6.5", "08849bbd4767dfae9457696856ae1c84fe4e0281bbe4a7abff2d0e06fb7981f8")
+_APPLE = {
+    _SECURITY: (("Authorization", "SecBase", "bitflags", "objc2"), ("Authorization", "bitflags", "objc2")),
+    _OBJC: (("alloc", "default", "std"), ("alloc", "std")),
+}
+_HYPER = _pin("hyper", "1.12.0", "2c3e324da4c95177d6291d4c8730197c0d1822f8a9766814a4a44fa5ab797c9c")
+_HYPER_UTIL = _pin("hyper-util", "0.1.21", "ddc03d96684f9226b8a787cdb71488417b53ab5ea8fdb1dac946cb9431cc8bff")
+_H2 = _pin("h2", "0.4.20", "7d29020232d6aa3fb1daca64c1127cf662cf97f254ae16c18c05b8ab635fc118")
+_H2_METADATA = {
+    _HYPER: (("client", "default", "http1", "http2", "server"),) * 2,
+    _HYPER_UTIL: (("client", "client-legacy", "client-proxy", "default", "http1", "http2", "tokio"),) * 2,
+}
+_H2_UNITS = {
+    _HYPER: (("client", "default", "http1", "server"), _H2_METADATA[_HYPER][1]),
+    _HYPER_UTIL: (("client", "client-legacy", "client-proxy", "default", "http1", "tokio"), _H2_METADATA[_HYPER_UTIL][1]),
+}
+_COMPILER = {**_RETAINED, **_H2_UNITS}
+_RETAINED_KEYS = {k[:2]: k for k in _COMPILER}
+_UTIL = _pin("futures-util", "0.3.34", "0d50a92467f8ba5dd6e3ee5d4bd04d73ab2e4e1c44474a0674821dfce14b79bc")
+_OUTGOING = {
+    ("lru", "0.19.2"): {
+        "hashbrown": _pin("hashbrown", "0.17.1", "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a")},
+    ("slotmap", "1.1.1"): {},
+    ("netlink-proto", "0.13.0"): {
+        "bytes": _pin("bytes", "1.12.1", "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"),
+        "futures_channel": _pin("futures-channel", "0.3.34", "b1f9e3d69d39e4862ffed03ed071a76f9a13ba1d9109d355b0f0aa6b15e393c4"),
+        "futures_util": _UTIL,
+        "log": _pin("log", "0.4.34", "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"),
+        "netlink_packet_core": _pin("netlink-packet-core", "0.9.0", "2d6e2daf9a8c2e21302714706860a0e6be02e03d17294ecc66b354ea7d4059dd"),
+        "netlink_sys": _SYS,
+        "thiserror": _pin("thiserror", "2.0.21", "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e")},
+}
+
+
+def transition_source(owner, pair):
+    shape = ["cdylib", "lib"] if pair in (("iroh-relay", "1.3.0"), ("iroh-relay", "1.7.0")) else ["lib"]
+    return (tuple(owner["package"][:2]) == pair and owner.get("context") == "target"
+            and owner.get("kind") == shape and owner.get("crate_types") == shape
+            and owner.get("target") == pair[0].replace("-", "_"))
+
+
+def _library(owner, key):
+    return (tuple(owner["package"]) == key and owner.get("context") == "target" and owner.get("kind") == ["lib"]
+            and owner.get("crate_types") == ["lib"] and owner.get("target") == key[0].replace("-", "_"))
+
+
+def _bound(dep, key, units):
+    from features import _DEPENDENCY_OWNER_FIELDS
+    owner = dep["unit"]
+    return (dep["kind"] == ["normal"] and _library(owner, key)
+            and any(all(u.get(field) == owner.get(field) for field in _DEPENDENCY_OWNER_FIELDS)
+                    and u.get("sha256") == owner.get("sha256") for u in units))
+
+
+_GCM = _pin("aes-gcm", "0.11.1", "7f2b8006a0c83f52b62ba44a97b58bf76fe2f70a329e588f67f89691d93d498f")
+_GCM_CHILDREN = {k[0]: k for k in (
+    _pin("aead", "0.6.1", "1973cfbc1a2daf9cf550e74e1f088c28e7f7d8c1e1418fb6c9dc5184b7e84c99"),
+    _pin("aes", "0.9.4", "fc0fc36d7440d015b45468ba08a21e80e056ebbd014c611c6298bb7503e04bd1"),
+    _pin("cipher", "0.5.2", "e8cf2a2c93cd704877c0858356ed03480ff301ee950b43f1cbe4573b088bfa6c"),
+    _pin("ctr", "0.10.1", "baaca1c4b237092596f64d571e9db6ce4109c4ef9742e27590f1709594461f21"),
+    _pin("ctutils", "0.4.8", "261af4dc7a06ea8a527a8717d8cbba3417530d6ea14e1edb3de6b67806be474f"),
+    _pin("ghash", "0.6.0", "2eecf2d5dc9b66b732b97707a0210906b1d30523eb773193ab777c0c84b3e8d5"),
+)}
+
+
+_GCM_FEATURES = {key: () for key in _GCM_CHILDREN.values()}
+_GCM_FEATURES[_GCM_CHILDREN["cipher"]] = ("block-buffer", "stream-wrapper")
+_GCM_FEATURES[_GCM] = ("aes",)
+
+
+def _replacement_metadata(fields, proto):
+    from features import AuditError
+    packages, nodes, features, ids = fields[1], fields[2], fields[4], fields[5]
+    for key in (proto, _GCM, *_GCM_CHILDREN.values()):
+        pkg = packages.get(ids.get(key), {})
+        if (key not in features or ids.get(key) not in nodes
+                or (pkg.get("name"), pkg.get("version")) != key[:2]):
+            raise AuditError("U3 replacement metadata edges")
+    gcm = ids[_GCM]
+    for key, enabled in _GCM_FEATURES.items():
+        if features[key] != enabled or nodes[ids[key]].get("features") != list(enabled):
+            raise AuditError("U3 replacement features")
+    expected = {(ids[proto], gcm): "aes_gcm"}
+    expected.update({(gcm, ids[k]): alias for alias, k in _GCM_CHILDREN.items()})
+    for parent in (ids[proto], gcm):
+        for dep in nodes[parent].get("deps", []):
+            child = dep["pkg"]
+            if parent == ids[proto] and child != gcm:
+                continue
+            alias = expected.pop((parent, child), None)
+            kinds = dep["dep_kinds"]
+            if (not alias or dep.get("name") != alias or len(kinds) != 1
+                    or kinds[0]["kind"] not in (None, "normal") or kinds[0].get("target") is not None):
+                raise AuditError("U3 replacement metadata edges")
+    if expected:
+        raise AuditError("U3 replacement metadata edges")
+
+
+def check_replacement(fields, units, proto):
+    """Prove the candidate retarget without projecting any U1 dependencies."""
+    from features import AuditError
+    _replacement_metadata(fields, proto)
+    libraries = [u for u in units if tuple(u["package"][:2]) == _GCM[:2]]
+    if len(libraries) != 1 or not _library(libraries[0], _GCM):
+        raise AuditError("U3 replacement compiler edges")
+    library = libraries[0]
+    if library.get("features") != ["aes"]:
+        raise AuditError("U3 replacement features")
+    incoming = [(u, d) for u in units if tuple(u["package"]) == proto
+                for d in u.get("dependencies", []) if tuple(d["unit"]["package"][:2]) == _GCM[:2]]
+    if not incoming:
+        raise AuditError("incomplete U3 compiler transitions: noq-proto -> aes-gcm")
+    if len(incoming) != 1:
+        raise AuditError("U3 replacement compiler edges")
+    parent, dep = incoming[0]
+    if (not _library(parent, proto) or dep.get("alias") != "aes_gcm"
+            or not _bound(dep, _GCM, libraries)):
+        raise AuditError("U3 replacement compiler edges")
+    remaining = _GCM_CHILDREN.copy()
+    for dep in library.get("dependencies", []):
+        key = remaining.pop(dep.get("alias"), None)
+        if not key or not _bound(dep, key, units):
+            raise AuditError("U3 replacement compiler edges")
+        if dep["unit"].get("features") != list(_GCM_FEATURES[key]):
+            raise AuditError("U3 replacement features")
+    if remaining:
+        raise AuditError("U3 replacement compiler edges")
+    _check_downstream(fields, units, library)
+
+
+def _check_downstream(fields, units, library):
+    from baseline import GCM_CPU_TARGETS, GCM_DOWNSTREAM, GCM_DOWNSTREAM_PINS
+    from features import AuditError
+    packages, nodes, features, ids = fields[1], fields[2], fields[4], fields[5]
+    keys = _GCM_CHILDREN.copy()
+    for name, version, checksum in GCM_DOWNSTREAM_PINS:
+        alias = "common" if name == "crypto-common" else name.replace("-", "_")
+        keys[alias] = _pin(name, version, checksum)
+    owners = {}
+    for alias, key in keys.items():
+        pid = ids.get(key)
+        pkg = packages.get(pid, {})
+        if (pid not in nodes or key not in features or (pkg.get("name"), pkg.get("version")) != key[:2]
+                or any({k for k in table if k[:2] == key[:2]} != {key} for table in (features, ids))):
+            raise AuditError("U3 downstream metadata edges: " + alias)
+        enabled = {"common": ("rand_core",), "polyval": ("hazmat",)}.get(alias, _GCM_FEATURES.get(key, ()))
+        if features[key] != enabled or nodes[pid].get("features") != list(enabled):
+            raise AuditError("U3 downstream features: " + alias)
+        matches = [u for u in units if tuple(u["package"][:2]) == key[:2] and u.get("context") == "target"]
+        if (len(matches) != 1 or not _library(matches[0], key)
+                or matches[0].get("triple") != library.get("triple")):
+            raise AuditError("U3 downstream compiler edges: " + alias)
+        owners[alias] = matches[0]
+        if matches[0].get("features") != list(enabled):
+            raise AuditError("U3 downstream features: " + alias)
+
+    for parent, aliases in GCM_DOWNSTREAM.items():
+        expected = set(aliases)
+        deps = nodes[ids[keys[parent]]].get("deps")
+        if deps is None or len(deps) != len(expected):
+            raise AuditError("U3 downstream metadata edges: " + parent)
+        for dep in deps:
+            alias = dep.get("name")
+            kinds = dep.get("dep_kinds")
+            target = GCM_CPU_TARGETS.get(parent) if alias == "cpufeatures" else None
+            if (alias not in expected or dep.get("pkg") != ids[keys[alias]] or not kinds or len(kinds) != 1
+                    or kinds[0].get("kind", "") not in (None, "normal") or kinds[0].get("target") != target):
+                raise AuditError("U3 downstream metadata edges: " + parent)
+            expected.remove(alias)
+        deps = owners[parent].get("dependencies")
+        if (deps is None or len(deps) != len(aliases) or {d.get("alias") for d in deps} != set(aliases)
+                or any(not _bound(d, keys[d["alias"]], [owners[d["alias"]]]) for d in deps)):
+            raise AuditError("U3 downstream compiler edges: " + parent)
+
+
+def check_u3_children(unit, units):
+    from features import AuditError
+    expected = _OUTGOING[tuple(unit["package"][:2])]
+    deps = unit.get("dependencies")
+    if (deps is None or len(deps) != len(expected) or {d["alias"] for d in deps} != expected.keys()
+            or not all(_bound(d, expected[d["alias"]], units) for d in deps)):
+        raise AuditError("unapproved U3 outgoing compiler edges: " + unit["package"][0])
+
+
+def _metadata_edge(fields, parent, child, family):
+    from features import AuditError
+    for key in (parent, child):
+        pkg = fields[1].get(fields[5].get(key), {})
+        if key not in fields[4] or (pkg.get("name"), pkg.get("version")) != key[:2]:
+            raise AuditError("unbound U3 " + family + " metadata edge")
+    deps = fields[2][fields[5][parent]]["deps"]
+    if sum(d["pkg"] == fields[5][child] and any(k["kind"] in (None, "normal") for k in d["dep_kinds"])
+           for d in deps) != 1:
+        raise AuditError("unbound U3 " + family + " metadata edge")
+
+
+def _separate_contracts(fields, units, candidate):
+    from baseline.backend_sources import U3_OLD, _NETDEV_WIN
+    from features import AuditError
+    for family, contract in (("Apple", _APPLE), ("HTTP", _H2_METADATA)):
+        for key, pair in contract.items():
+            if (fields[4].get(key) != pair[candidate] or any(
+                    {k for k in table if k[:2] == key[:2]} != {key} for table in fields[4:6])):
+                raise AuditError("unapproved U3 " + family + " metadata features")
+    _metadata_edge(fields, _CONFIG, _SECURITY, "Apple")
+    if not candidate:
+        wlan = next(k for k in U3_OLD if k[0] == "objc2-core-wlan")
+        _metadata_edge(fields, wlan, _SECURITY, "Apple")
+        _metadata_edge(fields, _NETDEV_WIN, _OBJC, "Apple")
+
+    # These metadata edges already exist on both sides. Only the target
+    # compiler gains hyper's two externs; keep the shared child units intact.
+    channel = _OUTGOING["netlink-proto", "0.13.0"]["futures_channel"]
+    for parent, child in ((_HYPER_UTIL, _HYPER), (_HYPER, _H2), (_HYPER, channel)):
+        _metadata_edge(fields, parent, child, "HTTP")
+        alias = child[0].replace("-", "_")
+        matches = [(u, d) for u in units if tuple(u["package"][:2]) == parent[:2]
+                   for d in u.get("dependencies", [])
+                   if d["alias"] == alias or d["unit"]["package"][0] == child[0]]
+        if (len(matches) != int(candidate or parent == _HYPER_UTIL)
+                or any(not _library(u, parent) or d["alias"] != alias or not _bound(d, child, units)
+                       for u, d in matches)):
+            raise AuditError("unbound U3 HTTP compiler edge")
+    return {"h2", "futures_channel"} if candidate else set()
+
+
+def retained_u3(fields, units, candidate, windows, edges):
+    """Validate raw feature evidence independently; normalize only comparison copies."""
+    from features import AuditError
+    features = fields[4]
+    strip = _separate_contracts(fields, units, candidate)
+    retained_pairs = {p[:2] for p in _RETAINED}
+    selected = {k for k in features if k[:2] in retained_pairs}
+    if selected != _RETAINED.keys() or any(features[k] != pair[candidate] or k not in fields[5]
+                                          for k, pair in _RETAINED.items()):
+        raise AuditError("unapproved U3 retained metadata features")
+    for key in _RETAINED:
+        pid = fields[5][key]
+        pkg = fields[1].get(pid, {})
+        if (pkg.get("name"), pkg.get("version")) != key[:2]:
+            raise AuditError("unbound U3 retained metadata identity: " + key[0])
+    active = set(_COMPILER) - ({_SYS, _OLD_LINK} if windows else {_CHRONO})
+    libraries, builds = {}, []
+    for unit in units:
+        key = _RETAINED_KEYS.get(tuple(unit["package"][:2]))
+        if key is None:
+            continue
+        if key == _DNS and unit["kind"] == ["custom-build"]:
+            if (tuple(unit["package"]) != _DNS or unit.get("target") != "build-script-build"
+                    or unit.get("context") != "host" or unit.get("crate_types") != ["bin"]
+                    or unit.get("dependencies") != [] or tuple(unit["features"]) != _RETAINED[_DNS][candidate]):
+                raise AuditError("unapproved U3 resolver build")
+            builds.append(unit)
+            continue
+        if (key not in active or key in libraries or not _library(unit, key)
+                or tuple(unit["features"]) != _COMPILER[key][candidate]):
+            raise AuditError("unapproved U3 retained compiler features: " + key[0])
+        libraries[key] = unit
+    if libraries.keys() != active or len(builds) != 1:
+        raise AuditError("missing U3 retained compiler identity")
+    # These shared owners must remain reachable independently of the
+    # netwatch and relay edges being retargeted by this transition.
+    for parent, alias, child in ((_RTNETLINK, "netlink_proto", _OLD_LINK), (_DNS, "lru", _CACHE)):
+        if ((parent[:2], child[:2]) not in edges or parent not in features or child not in features
+                or parent not in fields[5] or child not in fields[5]):
+            raise AuditError("unbound U3 retained metadata edge: " + child[0])
+        if windows and child == _OLD_LINK:
+            continue
+        incoming = [d for u in units if _library(u, parent) for d in u["dependencies"] if d["alias"] == alias]
+        if len(incoming) != 1 or not _bound(incoming[0], child, units):
+            raise AuditError("unbound U3 retained dependency owner: " + child[0])
+    if candidate:
+        required = {(_DNS[:2], _HTTP[:2]), (_HTTP[:2], _TLS[:2]), (_HTTP[:2], ("h2", "0.4.20")),
+                    (("netlink-proto", "0.13.0"), _SYS[:2]), (_SYS[:2], _UTIL[:2]), (_SYS[:2], ("tokio", "1.54.1")),
+                    (("netwatch", "0.19.3"), _CHRONO[:2]), (_CHRONO[:2], ("js-sys", "0.3.106")),
+                    (_CHRONO[:2], ("wasm-bindgen", "0.2.129"))}
+        if not required <= edges:
+            raise AuditError("missing U3 retained feature metadata edge")
+        drivers = [(_DNS[:2], _HTTP), (_HTTP[:2], _TLS),
+                   (_HTTP[:2], _H2)]
+        if windows:
+            drivers.append((("netwatch", "0.19.3"), _CHRONO))
+        else:
+            drivers.extend([(_SYS[:2], _UTIL), (_SYS[:2], _pin("tokio", "1.54.1",
+                            "b52fd3255258d26fac7264ab5a76b53c13367136dc011d3d6ad4f8ed070396a3"))])
+        for parent, child in drivers:
+            deps = [d for u in units if tuple(u["package"][:2]) == parent and u["kind"] == ["lib"]
+                    for d in u["dependencies"] if d["alias"] == child[0].replace("-", "_")]
+            if len(deps) != 1 or not _bound(deps[0], child, units):
+                raise AuditError("missing U3 retained feature compiler edge: " + child[0])
+
+    def normalize(owner):
+        key = _RETAINED_KEYS.get(tuple(owner["package"][:2]))
+        if key is None:
+            return owner
+        if (key not in active or not _library(owner, key) or owner.get("triple") != libraries[key]["triple"]
+                or tuple(owner["features"]) != _COMPILER[key][candidate]
+                or owner.get("sha256") != libraries[key].get("sha256")):
+            raise AuditError("unapproved U3 retained dependency owner: " + key[0])
+        return dict(owner, features=list(_COMPILER[key][0]))
+
+    result = []
+    for unit in units:
+        form = dict(unit, features=list(_RETAINED[_DNS][0])) if unit is builds[0] else normalize(unit)
+        deps = [dict(d, unit=normalize(d["unit"])) for d in unit.get("dependencies", [])
+                if tuple(unit["package"]) != _HYPER or d["alias"] not in strip]
+        result.append(dict(form, dependencies=deps))
+    fields[4] = {**features, **{k: pair[0] for k, pair in {**_RETAINED, **_APPLE}.items()}}
+    return result

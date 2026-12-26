@@ -12,6 +12,10 @@ def apply(root: Path):
     if module.exists():
         raise ValueError("unexpected existing ingress budget module")
     lib = replace(library.read_text(encoding="utf-8"), "mod incoming;", "mod incoming;\nmod ingress_budget;")
+    lib = replace(lib, "pub use udp;", """#[cfg(any(unix, windows))]
+#[doc(hidden)]
+pub use socket2::SockRef as CustomUdpSocketRef;
+pub use udp;""")
     lib = replace(lib, "    Proto(proto::ConnectionEvent),", "    Proto(proto::ConnectionEvent),\n    Datagram(ingress_budget::Queued<proto::ConnectionEvent>),")
     conn = replace(connection.read_text(encoding="utf-8"), """                Poll::Ready(Some(ConnectionEvent::Proto(event))) => {
                     self.inner.handle_event(event);

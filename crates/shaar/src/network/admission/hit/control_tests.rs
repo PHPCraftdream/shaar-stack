@@ -38,6 +38,151 @@ async fn socket() -> (UdpSocket, SocketAddrV4) {
     (socket, address)
 }
 
+struct Wide(u8, u8);
+
+impl Wide {
+    fn identity(self) -> Identity {
+        let mut bytes = [0; 32];
+        bytes[..2].copy_from_slice(&[self.0, self.1]);
+        Identity::from_seed(bytes)
+    }
+}
+
+#[cfg(any(unix, windows))]
+#[tokio::test]
+async fn only_the_attached_hit_gets_both_socket_buffers() {
+    use iroh::endpoint::CustomUdpSocketRef;
+
+    fn sizes(socket: &UdpSocket) -> (usize, usize) {
+        let socket = CustomUdpSocketRef::from(socket);
+        (
+            socket.recv_buffer_size().unwrap(),
+            socket.send_buffer_size().unwrap(),
+        )
+    }
+
+    let mut endpoint = HitEndpoint::bind(
+        &Wide(0xF6, 0xB1).identity(),
+        Allowlist::new(&[]).unwrap(),
+        Limits::new(2).unwrap(),
+        AdmissionSlots::of(2),
+    )
+    .await
+    .unwrap();
+    let (winner, _) = socket().await;
+    let (other, peer) = socket().await;
+    let (reference, _) = socket().await;
+    // Compare with the same request on this OS, including any kernel cap or doubling.
+    for socket in [&winner, &other, &reference] {
+        let buffers = CustomUdpSocketRef::from(socket);
+        buffers.set_recv_buffer_size(8192).unwrap();
+        buffers.set_send_buffer_size(8192).unwrap();
+    }
+    let before = sizes(&other);
+    let buffers = CustomUdpSocketRef::from(&reference);
+    buffers.set_recv_buffer_size(1 << 20).unwrap();
+    buffers.set_send_buffer_size(1 << 20).unwrap();
+    let expected = sizes(&reference);
+    assert!(expected.0 > before.0 && expected.1 > before.1);
+    let (winner, other) = (Arc::new(winner), Arc::new(other));
+    endpoint.attach_shared(winner.clone(), peer, never).unwrap();
+    assert_eq!(sizes(&winner), expected);
+    assert!(endpoint.attach_shared(other.clone(), peer, never).is_err());
+    assert_eq!(sizes(&other), before);
+    endpoint.close().await;
+}
+
+#[tokio::test]
+async fn hit_refusal_survives_the_next_accept_when_capacity_returns() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let client_id = Wide(0xF6, 0xB2).identity();
+        let server_id = Wide(0xF6, 0xB3).identity();
+        let client_key = PeerKey::from_iroh(client_id.transport_key().public());
+        let server_key = PeerKey::from_iroh(server_id.transport_key().public());
+        let slots = AdmissionSlots::of(1);
+        let mut server = HitEndpoint::bind(
+            &server_id,
+            Allowlist::new(&[client_key]).unwrap(),
+            Limits::new(1).unwrap(),
+            slots.clone(),
+        )
+        .await
+        .unwrap();
+        let mut client = HitEndpoint::bind(
+            &client_id,
+            Allowlist::new(&[server_key]).unwrap(),
+            Limits::new(1).unwrap(),
+            AdmissionSlots::of(1),
+        )
+        .await
+        .unwrap();
+        let (relay, relay_addr) = socket().await;
+        let (local, server_addr) = socket().await;
+        server.attach(local, relay_addr, never).unwrap();
+        let (local, client_addr) = socket().await;
+        client.attach(local, relay_addr, never).unwrap();
+
+        use iroh::endpoint::{ConnectingError, ConnectionError, TransportErrorCode};
+
+        let remote = EndpointAddr::from_parts(
+            server_key.to_iroh(),
+            [TransportAddr::Custom(hit_custom_addr(relay_addr))],
+        );
+        let mut packet = [0; 2048];
+        let mut flight = [Vec::new(), Vec::new()];
+        let dial = client
+            .inner
+            .connect_with_opts(remote, ALPN, Default::default())
+            .await
+            .unwrap();
+        tokio::pin!(dial);
+        for part in &mut flight {
+            tokio::select! {
+                _ = &mut dial => panic!("no reply yet"),
+                received = relay.recv_from(&mut packet) => {
+                    let (len, from) = received.unwrap();
+                    assert_eq!(from, SocketAddr::V4(client_addr));
+                    *part = packet[..len].to_vec();
+                }
+            }
+        }
+        assert_ne!(flight[0], flight[1]);
+        let held = slots.try_admit().unwrap();
+        relay.send_to(&flight[0], server_addr).await.unwrap();
+        assert!(matches!(server.accept().await, Err(NetworkError::Capacity)));
+        // Discard the first reply before releasing capacity. Only the second
+        // reply can now close the dial; an ACK cannot satisfy the assertion.
+        while relay.recv_from(&mut packet).await.unwrap().1 != SocketAddr::V4(server_addr) {}
+        drop(held);
+        relay.send_to(&flight[1], server_addr).await.unwrap();
+        let repeated = async {
+            loop {
+                let (len, from) = relay.recv_from(&mut packet).await.unwrap();
+                if from == SocketAddr::V4(server_addr) {
+                    relay.send_to(&packet[..len], client_addr).await.unwrap();
+                    break;
+                }
+            }
+            assert!(matches!(
+                dial.await,
+                Err(ConnectingError::ConnectionError {
+                    source: ConnectionError::ConnectionClosed(close),
+                    ..
+                }) if close.error_code == TransportErrorCode::CONNECTION_REFUSED
+            ));
+        };
+        tokio::select! {
+            biased;
+            _ = server.accept_any_expected(client_key) => panic!("no fresh dial"),
+            () = repeated => {}
+        }
+        assert_eq!(slots.available_permits(), 1);
+        tokio::join!(client.close(), server.close());
+    })
+    .await
+    .expect("hit refusal deadline");
+}
+
 /// Dials the hit peer's control ALPN straight over the endpoint's attached
 /// hit transport: the same path [`crate::network::exchange`] takes on a
 /// native endpoint, built here by hand because the hit endpoint has no

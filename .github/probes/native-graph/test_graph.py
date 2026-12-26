@@ -4,10 +4,14 @@
 from __future__ import annotations
 
 import copy
+import hashlib
+import json
 import sys
+import tempfile
 import tomllib
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import graph
@@ -15,9 +19,6 @@ import graph
 
 class GraphTests(unittest.TestCase):
     def test_kad_binding_retains_preparer_digest_and_rejects_missing_recipe(self):
-        import hashlib
-        import json
-        import tempfile
         import ci
 
         with tempfile.TemporaryDirectory() as temporary:
@@ -39,9 +40,6 @@ class GraphTests(unittest.TestCase):
                 ci.evidence._binding(root, source, package, "baseline")
 
     def test_verify_future_dev_preserves_source(self):
-        import json
-        import tempfile
-        from unittest import mock
         import ci
         import prepare
 
@@ -166,10 +164,6 @@ class GraphTests(unittest.TestCase):
             self.assertEqual(lock_path.read_bytes(), original_lock)
 
     def test_ci_projection_validates_recorded_metadata_receipts(self):
-        import hashlib
-        import json
-        import tempfile
-        from unittest import mock
         import ci, precise.updates as updates
 
         with tempfile.TemporaryDirectory() as temporary:
@@ -250,11 +244,7 @@ class GraphTests(unittest.TestCase):
                     ci.normal_projection_lock()
 
     def test_evidence_run_preserves_and_audits_projection_receipts(self):
-        import hashlib
-        import json
-        import tempfile
         from types import SimpleNamespace
-        from unittest import mock
         sys.path.insert(0, str(Path(__file__).resolve().parent / "fixture"))
         import baseline as base
         import evidence
@@ -286,20 +276,18 @@ class GraphTests(unittest.TestCase):
                 route_path = str((root / "route/Cargo.toml").resolve())
                 trace_path = "/registry/tracing/Cargo.toml"
                 dependency = {"name": "tracing", "source": registry, "req": "=0.1.44", "kind": "dev", "rename": None, "target": None}
+                packages = [
+                    {"id": "shaar", "name": "shaar", "version": "0.1.0", "source": None, "manifest_path": shaar_path, "dependencies": [dependency]},
+                    {"id": "route", "name": "route", "version": "1.0.0", "source": registry, "manifest_path": route_path},
+                    {"id": "tracing", "name": "tracing", "version": "0.1.44", "source": registry, "manifest_path": trace_path}]
                 if consumer:
                     root_path = str((consumer_root / "Cargo.toml").resolve())
-                    packages = [
-                        {"id": "consumer", "name": "native-graph-normal-consumer", "version": "0.0.0", "source": None, "manifest_path": root_path},
-                        {"id": "shaar", "name": "shaar", "version": "0.1.0", "source": None, "manifest_path": shaar_path, "dependencies": [dependency]},
-                        {"id": "route", "name": "route", "version": "1.0.0", "source": registry, "manifest_path": route_path},
-                        {"id": "tracing", "name": "tracing", "version": "0.1.44", "source": registry, "manifest_path": trace_path}]
+                    packages.insert(0, {
+                        "id": "consumer", "name": "native-graph-normal-consumer",
+                        "version": "0.0.0", "source": None, "manifest_path": root_path})
                     edges = {"consumer": ["shaar"], "shaar": ["route"], "route": ["tracing"], "tracing": []}
                     members, workspace_root = ["consumer"], str(consumer_root)
                 else:
-                    packages = [
-                        {"id": "shaar", "name": "shaar", "version": "0.1.0", "source": None, "manifest_path": shaar_path, "dependencies": [dependency]},
-                        {"id": "route", "name": "route", "version": "1.0.0", "source": registry, "manifest_path": route_path},
-                        {"id": "tracing", "name": "tracing", "version": "0.1.44", "source": registry, "manifest_path": trace_path}]
                     edges = {"shaar": ["route", "tracing"], "route": ["tracing"], "tracing": []}
                     members, workspace_root = ["shaar"], str(root)
                 nodes = []
@@ -325,6 +313,8 @@ class GraphTests(unittest.TestCase):
             prepared = SimpleNamespace(prepare_all=lambda *_: {}, verify_all=lambda *_: {})
             expected = {"roles": ["baseline", "approved_route", "candidate"]}
             with mock.patch.object(base, "materialize", side_effect=materialize), \
+                 mock.patch.object(base, "historical_inputs", return_value={}) as historical, \
+                 mock.patch.object(base, "prepare_control", return_value=None) as control, \
                  mock.patch.object(base, "prepare_sources"), \
                  mock.patch.object(base, "collect_output_aliases", return_value=[]), \
                  mock.patch.object(base, "apply_route", return_value={"before": "d" * 64, "after": "e" * 64}), \
@@ -334,6 +324,14 @@ class GraphTests(unittest.TestCase):
                 self.assertEqual([call.args[0] for call in seeds.call_args_list], expected["roles"])
 
             report_path = Path(result["evidence"])
+            self.assertEqual(historical.call_args_list, [
+                mock.call(repo.resolve(), "baseline"),
+                mock.call(repo.resolve(), "approved_route"),
+            ])
+            control.assert_called_once_with(
+                repo.resolve(), {}, report_path.parent / "approved_route/target/native-graph",
+                prepared, mock.ANY)
+            self.assertTrue(callable(control.call_args.args[-1]))
             self.assertTrue(report_path.is_file())
             self.assertTrue(report_path.stat().st_size)
             report = json.loads(report_path.read_text(encoding="utf-8"))

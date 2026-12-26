@@ -1,6 +1,6 @@
 # Copyright 2026 PHPCraftdream
 # SPDX-License-Identifier: MIT OR Apache-2.0
-"""Precise update routing, handoff, and evidence tests (synthetic, offline)."""
+"""Precise update routing, handoff, evidence and pinned root lock tests."""
 from __future__ import annotations
 
 import contextlib
@@ -9,6 +9,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import tomllib
@@ -613,6 +614,60 @@ class IsolatedLoaderTests(unittest.TestCase):
                 sys.modules.pop(name, None)
             sys.modules.update(saved_modules)
             sys.path[:] = saved_path
+
+
+class U3RootLockTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.before = subprocess.check_output(
+            ["git", "show", f"{lock_audit.U3_BASE}:Cargo.lock"], cwd=REPOSITORY_ROOT)
+        cls.after = graph.read_lock(REPOSITORY_ROOT / "Cargo.lock")
+
+    def test_pinned_root_transition(self):
+        self.assertEqual(hashlib.sha256(self.before).hexdigest(), lock_audit.U3_BEFORE)
+        self.assertEqual(hashlib.sha256(self.after).hexdigest(), lock_audit.U3_AFTER)
+        result = graph.audit_lock_delta(self.before, self.after)
+        self.assertEqual((len(result["added"]), len(result["removed"]),
+                          result["source_changed"]), (15, 22, []))
+        self.assertIn(("noq-proto", "1.7.0", "path"), result["added"])
+        self.assertIn(("iroh-base", "1.3.0", graph.REGISTRY), result["removed"])
+        old = graph.lock_packages(tomllib.loads(self.before.decode()))
+        new = graph.lock_packages(tomllib.loads(self.after.decode()))
+        self.assertEqual(result["added"], sorted(new.keys() - old.keys()))
+        self.assertEqual(result["removed"], sorted(old.keys() - new.keys()))
+        self.assertEqual(sum(old[k] != new[k] for k in old.keys() & new.keys()), 11)
+
+    def test_rejects_unpinned_snapshots_and_reverse_transition(self):
+        for before, after in ((self.before + b"\n", self.after),
+                              (self.before, self.after + b"\n"),
+                              (self.after, self.before)):
+            with self.subTest(digest=hashlib.sha256(before).hexdigest()):
+                with self.assertRaisesRegex(ValueError, "U3"):
+                    graph.audit_lock_delta(before, after)
+
+    def test_rejects_record_and_edge_drift(self):
+        for historical, name, old, new in (
+                (True, "aes", b'checksum = "', b'checksum = "0'),
+                (False, "slotmap", b'checksum = "', b'checksum = "0'),
+                (False, "netdev", b'source = "', b'source = "other-'),
+                (False, "iroh", b'"backon",', b'"backon", "backon",'),
+                (False, "iroh-base", b'"tracing",', b''),
+                (False, "snow", b'"aes-gcm"', b'"aes-gcm 0.11.1"'),
+                (False, "n0-mainline", b'"lru 0.18.5"', b'"lru 0.19.2"'),
+                (False, "data-encoding-macro-internal", b'"syn 3.0.9"', b'"syn 2.0.119"'),
+                (False, "chrono", b'"js-sys",', b'"js-sys", "js-sys",'),
+                (False, "reqwest", b'"h2",\n "http",', b'"http",\n "h2",'),
+                (False, "rustls", b'checksum = "', b'checksum = "0')):
+            with self.subTest(package=name):
+                snapshot = self.before if historical else self.after
+                marker = f'[[package]]\nname = "{name}"\n'.encode()
+                prefix, rest = snapshot.split(marker, 1)
+                body, suffix = rest.split(b'[[package]]', 1)
+                self.assertIn(old, body)
+                changed = prefix + marker + body.replace(old, new, 1) + b'[[package]]' + suffix
+                with self.assertRaisesRegex(ValueError, "U3"):
+                    graph.audit_lock_delta(changed if historical else self.before,
+                                           self.after if historical else changed)
 
 
 if __name__ == "__main__":

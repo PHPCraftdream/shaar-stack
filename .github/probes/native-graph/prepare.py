@@ -311,7 +311,7 @@ def recipe_map(module, extras: tuple[Path, ...] = ()) -> dict[str, str]:
     return dict(sorted(result.items()))
 
 
-def build_expected(archives: dict[str, Path], modules: dict[str, object]):
+def build_expected(archives: dict[str, Path], modules: dict[str, object], *, dns_version="1.7.0"):
     adapter = adapter_archive(archives["adapter"])
     adapter_changed = adapter_transform(adapter)
     if adapter_reverse(adapter, adapter_changed) != adapter:
@@ -345,20 +345,30 @@ def build_expected(archives: dict[str, Path], modules: dict[str, object]):
             "future": ("n0-future-0.3.2", future, future_prepared, FUTURE_SHA),
             "mainline": ("n0-mainline-0.7.0", mainline, mainline_prepared, modules["mainline"].ARCHIVE_SHA256),
             "bencode": ("serde_bencode-0.2.4", bencode, bencode_prepared, modules["bencode"].ARCHIVE_SHA256),
-            "dns": ("iroh-dns-1.7.0", dns, dns_prepared, modules["dns"].ARCHIVE_SHA256),
+            "dns": (f"iroh-dns-{dns_version}", dns, dns_prepared, modules["dns"].ARCHIVE_SHA256),
             "multibase": (MULTIBASE_TOP, multibase, multibase_prepared, MULTIBASE_SHA)}
 
 
-def verify_all(archives: dict[str, Path], destination: Path) -> dict[str, Path]:
-    mainline_path = REPO / ".github/scripts/p2p/discovery/mainline/prepare.py"
-    bencode_path = REPO / ".github/scripts/p2p/discovery/mainline/ci/bencode/prepare.py"
+def _recipes(destination, control_dns):
     dns_path = REPO / ".github/scripts/p2p/discovery/mainline/ci/publication/prepare.py"
-    multibase_path = REPO / ".github/probes/native-graph-multibase/prepare.py"
-    modules = {"mainline": fixed_module("mainline", mainline_path),
-               "bencode": fixed_module("bencode", bencode_path),
-               "dns": fixed_module("dns", dns_path),
-               "multibase": fixed_module("multibase", multibase_path)}
-    expected = build_expected(archives, modules)
+    version = "1.7.0"
+    if control_dns is not None:
+        if (control_dns != destination.parent / "control-publication/prepare.py"
+                or control_dns.resolve() != control_dns or not control_dns.is_file()
+                or sha(control_dns.read_bytes()) != "346e4f5cb4065f29564adb0b1c25be94965e2e2d938b6b8d8c10cd6f2b8f35b6"):
+            raise ValueError("control DNS generator identity mismatch")
+        dns_path, version = control_dns, "1.3.0"
+    paths = {"mainline": REPO / ".github/scripts/p2p/discovery/mainline/prepare.py",
+             "bencode": REPO / ".github/scripts/p2p/discovery/mainline/ci/bencode/prepare.py",
+             "dns": dns_path,
+             "multibase": REPO / ".github/probes/native-graph-multibase/prepare.py"}
+    modules = {name: fixed_module(name, path) for name, path in paths.items()}
+    return modules, version
+
+
+def verify_all(archives: dict[str, Path], destination: Path, *, control_dns=None) -> dict[str, Path]:
+    modules, dns_version = _recipes(destination, control_dns)
+    expected = build_expected(archives, modules, dns_version=dns_version)
     roots: dict[str, Path] = {}
     for name, (relative, original, prepared, archive_sha) in expected.items():
         root = destination / relative
@@ -383,7 +393,7 @@ def verify_all(archives: dict[str, Path], destination: Path) -> dict[str, Path]:
             package = "serde_bencode"; version = "0.2.4"
         elif name == "dns":
             recipe = recipe_map(modules[name]); source = {"kind": "registry-archive", "archive_sha256": archive_sha}
-            package = "iroh-dns"; version = "1.7.0"
+            package = "iroh-dns"; version = dns_version
         elif name == "multibase":
             recipe = recipe_map(modules[name]); source = {"kind": "registry-archive", "archive_sha256": archive_sha}
             package = "multibase"; version = "0.9.3"
@@ -401,15 +411,11 @@ def verify_all(archives: dict[str, Path], destination: Path) -> dict[str, Path]:
     return roots
 
 
-def prepare_all(archives: dict[str, Path], destination: Path) -> dict[str, Path]:
+def prepare_all(archives: dict[str, Path], destination: Path, *, control_dns=None) -> dict[str, Path]:
     if destination.exists() or destination.is_symlink() or not destination.parent.is_dir():
         raise ValueError("output root must be new and parent must exist")
-    paths = {"mainline": REPO / ".github/scripts/p2p/discovery/mainline/prepare.py",
-             "bencode": REPO / ".github/scripts/p2p/discovery/mainline/ci/bencode/prepare.py",
-             "dns": REPO / ".github/scripts/p2p/discovery/mainline/ci/publication/prepare.py",
-             "multibase": REPO / ".github/probes/native-graph-multibase/prepare.py"}
-    modules = {name: fixed_module(name, path) for name, path in paths.items()}
-    expected = build_expected(archives, modules)
+    modules, dns_version = _recipes(destination, control_dns)
+    expected = build_expected(archives, modules, dns_version=dns_version)
     destination.mkdir()
     try:
         for name, (relative, original, prepared, archive_sha) in expected.items():
@@ -427,13 +433,13 @@ def prepare_all(archives: dict[str, Path], destination: Path) -> dict[str, Path]
                 version = "0.3.2"
             else:
                 recipe = recipe_map(modules[name]); source = {"kind": "registry-archive", "archive_sha256": archive_sha}
-                package, version = {"mainline": ("n0-mainline", "0.7.0"), "bencode": ("serde_bencode", "0.2.4"), "dns": ("iroh-dns", "1.7.0"), "multibase": ("multibase", "0.9.3")}[name]
+                package, version = {"mainline": ("n0-mainline", "0.7.0"), "bencode": ("serde_bencode", "0.2.4"), "dns": ("iroh-dns", dns_version), "multibase": ("multibase", "0.9.3")}[name]
             receipt = {"package": package, "version": version, "source": source,
                        "archive_sha256": archive_sha, "recipe_files": recipe,
                        "original_files": hashes(original), "prepared_files": hashes(prepared),
                        "changed_files": sorted(item for item in prepared if original.get(item) != prepared[item])}
             (root.parent / (root.name + ".provenance.json")).write_text(json.dumps(receipt, sort_keys=True, indent=2) + "\n", encoding="utf-8")
-        return verify_all(archives, destination)
+        return verify_all(archives, destination, control_dns=control_dns)
     except BaseException:
         import shutil
         shutil.rmtree(destination)

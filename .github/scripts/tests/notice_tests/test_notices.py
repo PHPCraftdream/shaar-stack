@@ -639,11 +639,10 @@ class RepositoryContractTests(unittest.TestCase):
         return json.loads(raw)
 
     def test_corpus_counts_and_reviewed_gaps(self):
-        # serde 1.0.230 beside 1.0.229, which the separate lock of the Yggdrasil core keeps.
-        self.assertEqual(len(self.entries), 569)
-        self.assertEqual(sum(1 for e in self.entries.values() if e.complete), 556)
+        self.assertEqual(len(self.entries), 584)
+        self.assertEqual(sum(1 for e in self.entries.values() if e.complete), 559)
         notices.check_gap_policy(self.policy, self.entries)
-        self.assertEqual(len(self.policy["gap_table"]), 13)
+        self.assertEqual(len(self.policy["gap_table"]), 25)
         self.assertEqual(sorted(self.policy["targets"]), [WINDOWS, LINUX])
         self.assertEqual(self.policy["schema"], 2)
         self.assertEqual(self.policy["products"], RECORDS)
@@ -671,9 +670,16 @@ class RepositoryContractTests(unittest.TestCase):
                 self.assertEqual(gaps | outside, set(self.policy["gap_table"]))
                 self.assertFalse(gaps & outside)
                 self.assertEqual(manifest["linked_source"], "cargo-tree")
+                empty_boundaries = set()
                 for item in manifest["not_distributed"]:
-                    self.assertTrue(item["boundary"], item["name"])
+                    if not item["boundary"]:
+                        empty_boundaries.add((item["name"], item["version"]))
                     self.assertFalse(any(row[6] for row in item["boundary"]), item["name"])
+                self.assertEqual(empty_boundaries, {
+                    ("objc2-core-wlan", "0.3.2"),
+                    ("objc2-foundation", "0.3.2"),
+                    ("objc2-security-foundation", "0.3.2"),
+                })
 
     def test_committed_notices_hash_is_reproduced_from_the_manifest_identities(self):
         for target in self.policy["targets"]:

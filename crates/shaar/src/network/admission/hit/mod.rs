@@ -21,6 +21,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::Notify;
 use tokio::sync::Semaphore;
 
+use super::policy::pending::Answered;
 use super::ygg::custom_only_builder;
 use crate::identity::{Identity, PeerKey};
 use crate::network::{
@@ -96,6 +97,8 @@ pub(crate) struct HitEndpoint {
     peer: Option<SocketAddrV4>,
     allowlist: Allowlist,
     slots: AdmissionSlots,
+    // Only the policy's bounded answer history is used; hit handshakes never park.
+    answers: std::sync::Mutex<Box<Answered>>,
     control: Option<ControlPort>,
     #[cfg(test)]
     gate: Option<AcceptGate>,
@@ -129,6 +132,7 @@ impl HitEndpoint {
             peer: None,
             allowlist,
             slots,
+            answers: std::sync::Mutex::new(Box::new(Answered::new())),
             control: None,
             #[cfg(test)]
             gate: None,
@@ -197,12 +201,21 @@ impl HitEndpoint {
             return Err(NetworkError::InvalidAddress);
         }
         self.handle
-            .attach_shared(socket, peer, reject)
+            .attach_shared(socket.clone(), peer, reject)
             .map_err(|error| match error.kind() {
                 io::ErrorKind::InvalidInput => NetworkError::InvalidAddress,
                 io::ErrorKind::BrokenPipe => NetworkError::Closed,
                 _ => NetworkError::native_path(error),
             })?;
+        // Only the winning socket, after successful attachment. Either request may be
+        // capped or refused by the OS without invalidating the path.
+        #[cfg(any(unix, windows))]
+        {
+            const BYTES: usize = 1024 * 1024;
+            let buffers = iroh::endpoint::CustomUdpSocketRef::from(socket.as_ref());
+            let _ = buffers.set_recv_buffer_size(BYTES);
+            let _ = buffers.set_send_buffer_size(BYTES);
+        }
         self.peer = Some(peer);
         Ok(())
     }
@@ -290,14 +303,26 @@ impl HitEndpoint {
     /// and the optional expected key are verified — and only then is a session permit taken, so a
     /// parked handshake holds none.
     async fn accept_inner(&self, expected: Option<PeerKey>) -> Result<Accepted, NetworkError> {
-        let incoming = self.inner.accept().await.ok_or(NetworkError::Closed)?;
-        if !self.is_peer(&incoming.remote_addr()) {
-            incoming.refuse();
-            return Err(NetworkError::PeerMismatch);
-        }
-        let Some(offer) = self.offer() else {
-            incoming.refuse();
-            return Err(NetworkError::Capacity);
+        let (incoming, offer) = loop {
+            let incoming = self.inner.accept().await.ok_or(NetworkError::Closed)?;
+            // Check and record under one lock across concurrent accepts. Neither the
+            // next accept nor the handshake runs with the lock held.
+            let mut answers = self
+                .answers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(incoming) = answers.fresh(incoming) else {
+                continue;
+            };
+            if !self.is_peer(&incoming.remote_addr()) {
+                answers.refuse(incoming);
+                return Err(NetworkError::PeerMismatch);
+            }
+            let Some(offer) = self.offer() else {
+                answers.refuse(incoming);
+                return Err(NetworkError::Capacity);
+            };
+            break (incoming, offer);
         };
         let connection = tokio::time::timeout(HANDSHAKE_TIMEOUT, offer.handshake(incoming))
             .await

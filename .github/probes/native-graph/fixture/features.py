@@ -225,9 +225,8 @@ def _build(proof, packages, nodes):
     _need(any(unit["package"][0] == "shaar" and "lib" in unit["kind"] for unit in normalized), "missing normal shaar library artifact")
     return emitted, normalized
 
-
 def _validate_n0future(proof, parsed, require_route=False):
-    raw, packages, nodes = parsed[:3]
+    packages, nodes = parsed[1:3]
     role = proof["role"]
     if len(parsed) > 5 and parsed[5] is not None:
         reachable = set(parsed[5].values())
@@ -260,9 +259,10 @@ def _validate_n0future(proof, parsed, require_route=False):
     tokio = toks[0]
     def edges(source, target, kind="normal"):
         return sum(1 for dep in nodes[source].get("deps", []) if dep.get("pkg") == target and any(k.get("kind") in (None, kind) for k in dep.get("dep_kinds", [])))
-    iroh = [pid for pid, pkg in packages.items() if pid in reachable and pkg.get("name") == "iroh" and pkg.get("version") == "1.3.0"]
-    _need(len(iroh) == 1, role + ": expected unique iroh 1.3.0")
-    iroh = iroh[0]
+    version = "1.7.0" if role == "candidate" else "1.3.0"
+    matches = [pid for pid in reachable if packages[pid].get("name") == "iroh"]
+    _need(len(matches) == 1 and packages[matches[0]].get("version") == version, role + ": expected unique iroh " + version)
+    iroh = matches[0]
     shaar = [pid for pid, pkg in packages.items() if pid in reachable and pkg.get("name") == "shaar"]
     _need(len(shaar) == 1 and edges(shaar[0], iroh) == 1 and edges(iroh, future) == 1 and edges(future, tokio) == 1, role + ": invalid n0future normal route")
     target = "cfg(not(all(target_family = \"wasm\", target_os = \"unknown\")))"

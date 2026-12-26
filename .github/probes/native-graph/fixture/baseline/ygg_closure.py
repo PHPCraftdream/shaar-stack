@@ -5,7 +5,7 @@ Historical identities and edges were read from the Linux and Windows graph jobs 
 The four direct shaar-ygg declarations are reviewed additions awaiting CI evidence. The closure is all or nothing.
 """
 import json
-
+from baseline import backend_sources
 from precise.u1_edges import (PQ_S1_FEATURE_ADDS, PQ_S1_SHARED_UNITS, PQ_S1_UNIT_EDGES, U1_ADDED_KEYS, U1_NOISE_EDGE_NEW,
                               U1_NOISE_EDGE_OLD, index_units, variant_suffix, U1_REMOVED_KEYS, _U1_ADDED_BY_KEY, _u1_edge_added,
                               _u1_edge_removed, _u1_name_edge_added, _u1_spec_matches,
@@ -382,7 +382,8 @@ def check_edges(control, candidate):
     before, after = _normal_edges(control), _normal_edges(candidate)
     ktav = (_KTAV_OLD_EDGES <= before - after and _KTAV_NEW_EDGES <= after - before
             and KTAV_OLD in control[4] and KTAV_NEW in candidate[4])
-    added, removed = after - before, before - after
+    drops, adds = backend_sources.u3_edges(control, candidate)
+    added, removed = (after - before) - adds, (before - after) - drops
     u2_old = {(U2_EDGE_RETARGET[0], U2_EDGE_RETARGET[1])}
     u2_new = {(U2_EDGE_RETARGET[0], U2_EDGE_RETARGET[2])}
     u2_active = all(key in candidate[4] for key in U2_NEW_KEYS.values())
@@ -405,14 +406,12 @@ def check_edges(control, candidate):
     _need_all(problems)
 
 def comparison_inputs(parsed, unitsets):
-    """Comparison-only ktav and SDK growth normalization; proof untouched.
+    """Project verified U3, U2, ktav and SDK changes without rewriting proof data.
 
-    Maps the checksum-bound candidate ktav identity onto the control one in the
-    feature map and in candidate unit identities/dependency targets, and strips
-    only the three exact SDK-growth registry keys. An already-matching ktav
-    identity with no growth leaves the inputs untouched. ktav feature deltas
-    stay visible to the strict comparison.
+    Keep paired features visible to the strict comparison and check raw edges
+    before accepting the projection.
     """
+    parsed, unitsets = backend_sources.u3_forms(parsed, unitsets)
     parsed, unitsets = _u2_forms(parsed, unitsets)
     control, candidate = parsed["approved_route"], parsed["candidate"]
     ktav_old = [k for k in control[4] if k[0] == "ktav"]

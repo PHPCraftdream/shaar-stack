@@ -335,12 +335,18 @@ class RegistryGapBindingTests(unittest.TestCase):
         registry_rows = inventory["identities"]
         path_rows = prepared["identities"]
         available = sum(r["classification"] in complete for r in registry_rows)
-        self.assertEqual((available, len(registry_rows)), (539, 552))
+        self.assertEqual((available, len(registry_rows)), (539, 562))
+        self.assertEqual(inventory["counts"]["registry_identity_count"], len(registry_rows))
+        self.assertEqual(inventory["counts"]["missing_archive_identities"], 10)
         self.assertEqual(inventory["counts"]["registry_text_available_identities"], 539)
-        self.assertEqual(len(path_rows), 17)
-        self.assertTrue(all(r.get("classification", "package-complete") == "package-complete" for r in path_rows))
+        self.assertEqual(len(path_rows), 22)
+        self.assertEqual(sorted((r["cargo_identity"]["name"], r["cargo_identity"]["version"], r["classification"])
+                                for r in path_rows if r.get("classification", "package-complete") != "package-complete"),
+                         [("iroh", "1.7.0", "component-only"), ("iroh-dns", "1.7.0", "missing-package-text")])
         remaining = sorted(r["name"] + "@" + r["version"] for r in registry_rows if r["classification"] not in complete)
         self.assertEqual(remaining, sorted([
+            "iroh-base@1.7.0", "iroh-relay@1.7.0", "noq-udp@1.7.0", "lru@0.19.2", "n0-dns-resolver@0.1.2",
+            "n0-watcher@1.0.1", "netdev@0.48.1", "netlink-proto@0.13.0", "netwatch@0.20.3", "slotmap@1.1.1",
             "block2@0.6.2", "dispatch2@0.3.1", "objc2@0.6.5", "objc2-core-foundation@0.3.2",
             "objc2-core-wlan@0.3.2", "objc2-encode@4.1.0", "objc2-foundation@0.3.2", "objc2-security@0.3.2",
             "objc2-security-foundation@0.3.2", "objc2-system-configuration@0.3.2", "pharos@0.5.3",

@@ -1,10 +1,109 @@
 # Copyright 2026 PHPCraftdream
 # SPDX-License-Identifier: MIT OR Apache-2.0
-"""Reviewed U1/U2 root lock transitions: the composed retained, added and removed audit.
+"""Reviewed U1/U2 and U3 root lock transitions.
 
 Split out of graph.audit_lock_delta to keep that file under the line limit; the
 caller passes the parsed lock snapshots and the loaded precise-update tables."""
 from __future__ import annotations
+
+import hashlib
+
+# U3 is a separate, complete transition from the parent of the 1.7 lock change.
+# Commit both raw files, including ordered arrays, checksums and non-package fields.
+# Do not derive either commitment from the inputs being audited.
+U3_BASE = "5795cc8b5173e0dd7c75bd6a06f5a1575dab73a4"
+U3_BEFORE = "1ae36b50bf95dfd4f65415dd5020604d48bb1be4dedf7c507d7fe635c68fabbf"
+U3_AFTER = "85e9bdf69d26cbdc9d47570c811726f66efe173569d4a6a2864a7a52844fb39b"
+U3_PATHS = {"iroh", "iroh-dns", "noq", "noq-proto", "simple-dns", "n0-mainline"}
+U3_FAMILY = {"iroh", "iroh-base", "iroh-dns", "iroh-relay", "noq", "noq-proto", "noq-udp"}
+U3_REMOVED = {(name, "1.3.0") for name in U3_FAMILY} | {
+    ("aes", "0.8.4"), ("aes-gcm", "0.10.3"), ("ctr", "0.9.2"), ("ghash", "0.5.1"),
+    ("n0-dns-resolver", "0.1.0"), ("n0-watcher", "1.0.0"), ("netdev", "0.45.1"),
+    ("netdev", "0.46.3"), ("netlink-packet-route", "0.31.0"), ("netwatch", "0.19.3"),
+    ("objc2-core-wlan", "0.3.2"), ("objc2-security-foundation", "0.3.2"),
+    ("polyval", "0.6.2"), ("simple-dns", "0.12.0"), ("sorted-index-buffer", "0.2.1"),
+}
+U3_ADDED = {(name, "1.7.0") for name in U3_FAMILY} | {
+    ("lru", "0.19.2"), ("n0-dns-resolver", "0.1.2"), ("n0-watcher", "1.0.1"),
+    ("netdev", "0.48.1"), ("netlink-proto", "0.13.0"), ("netwatch", "0.20.3"),
+    ("simple-dns", "0.13.1"), ("slotmap", "1.1.1"),
+}
+# Each old entry must occur exactly once. Replace in place, never sort or
+# deduplicate dependencies. The syn retarget reverses the root U2 change.
+U3_EDITS = {
+    ("aes-gcm", "0.11.1"): {"aes 0.9.4": ("aes",), "ctr 0.10.1": ("ctr",),
+                            "ghash 0.6.0": ("ghash",)},
+    ("chrono", "0.4.45"): {"iana-time-zone": ("iana-time-zone", "js-sys"),
+                           "serde": ("serde", "wasm-bindgen")},
+    ("data-encoding-macro-internal", "0.1.19"): {"syn 2.0.119": ("syn 3.0.9",)},
+    ("ghash", "0.6.0"): {"polyval 0.7.3": ("polyval",)},
+    ("if-watch", "3.2.2"): {"netlink-proto": ("netlink-proto 0.12.2",)},
+    ("n0-mainline", "0.7.0"): {"lru": ("lru 0.18.5",)},
+    ("netlink-sys", "0.9.0"): {"bytes": ("bytes", "futures-util"), "log": ("log", "tokio")},
+    ("objc2-foundation", "0.3.2"): {"libc": ()},
+    ("reqwest", "0.13.5"): {"futures-util": ("futures-util", "h2")},
+    ("rtnetlink", "0.20.0"): {"netlink-proto": ("netlink-proto 0.12.2",)},
+    ("snow", "0.10.2"): {"aes-gcm 0.11.1": ("aes-gcm",)},
+}
+
+
+def is_u3_delta(added, removed):
+    # A same-version DNS registry-to-path switch belongs to the legacy audit.
+    return any(name in U3_FAMILY - {"iroh-dns"} for name, _, _ in added | removed)
+
+
+def audit_u3_root(before_bytes, after_bytes, before, after, registry):
+    def key(name, version):
+        return name, version, "path" if name in U3_PATHS else registry
+
+    if hashlib.sha256(before_bytes).hexdigest() != U3_BEFORE:
+        raise ValueError("U3 historical root lock mismatch")
+    added, removed = after.keys() - before.keys(), before.keys() - after.keys()
+    if (added != {key(*pair) for pair in U3_ADDED}
+            or removed != {key(*pair) for pair in U3_REMOVED}):
+        raise ValueError("U3 root lock identity delta mismatch")
+    changed = {k for k in before.keys() & after.keys() if before[k] != after[k]}
+    if changed != {key(*pair) for pair in U3_EDITS}:
+        raise ValueError("U3 retained root lock changes mismatch")
+    for pair, edits in U3_EDITS.items():
+        owner = key(*pair)
+        deps = before[owner]["dependencies"]
+        if any(deps.count(dep) != 1 for dep in edits):
+            raise ValueError(f"U3 historical edge mismatch: {owner}")
+        expected = [target for dep in deps for target in edits.get(dep, (dep,))]
+        if after[owner] != dict(before[owner], dependencies=expected):
+            raise ValueError(f"U3 retained record mismatch: {owner}")
+    for owner, record in pq_s1_lock_records(registry).items():
+        if after.get(owner) != record:
+            raise ValueError(f"U3 retained PQ-S1 record mismatch: {owner}")
+    if hashlib.sha256(after_bytes).hexdigest() != U3_AFTER:
+        raise ValueError("U3 candidate root lock mismatch")
+    # Resolve each spelling against its own complete snapshot only after both
+    # commitments hold. A spelling-only change must not silently retarget.
+    edges = []
+    for packages in (before, after):
+        names = {}
+        for identity in packages:
+            names.setdefault(identity[0], []).append(identity)
+        edges.append({owner: lock_edges(owner, packages[owner]["dependencies"], names)
+                      for owner in changed})
+    # All other edited owners must preserve every resolved target.
+    target_changes = {
+        "chrono": (set(), {("js-sys", "0.3.106"), ("wasm-bindgen", "0.2.129")}),
+        "data-encoding-macro-internal": ({("syn", "2.0.119")}, {("syn", "3.0.9")}),
+        "n0-mainline": ({("noq-udp", "1.3.0")}, {("noq-udp", "1.7.0")}),
+        "netlink-sys": (set(), {("futures-util", "0.3.34"), ("tokio", "1.54.1")}),
+        "objc2-foundation": ({("libc", "0.2.191")}, set()),
+        "reqwest": (set(), {("h2", "0.4.20")}),
+    }
+    for owner in changed:
+        old, new = edges[0][owner].keys(), edges[1][owner].keys()
+        drops, gains = target_changes.get(owner[0], ((), ()))
+        if (old - new != {key(*pair) for pair in drops}
+                or new - old != {key(*pair) for pair in gains}):
+            raise ValueError(f"U3 normalized edge mismatch: {owner}")
+    return {"added": sorted(added), "removed": sorted(removed), "source_changed": []}
+
 
 # PQ-S1 (task #548) retained pin table: the hybrid-exchange route
 # shaar -> rustls -> aws-lc-rs -> aws-lc-sys is bound to the exact reviewed root

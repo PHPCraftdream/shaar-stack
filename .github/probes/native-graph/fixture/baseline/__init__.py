@@ -20,6 +20,36 @@ MAX_ARCHIVE = 256 * 1024 * 1024
 MAX_ENTRIES = 20_000
 INPUTS = ("Cargo.toml", "crates/shaar/Cargo.toml", "Cargo.lock")
 
+# Only U1 owners have outgoing contracts here. Shared libraries retain
+# their strict comparison beyond these target externs.
+GCM_DOWNSTREAM = {
+    "aead": ("common", "inout"),
+    "aes": ("cipher", "cpubits", "cpufeatures"),
+    "cipher": ("block_buffer", "common", "inout"),
+    "ctr": ("cipher",),
+    "ctutils": ("cmov",),
+    "ghash": ("polyval",),
+    "inout": ("hybrid_array",),
+    "cpubits": (),
+    "polyval": ("cpubits", "cpufeatures", "universal_hash"),
+    "universal_hash": ("common", "ctutils"),
+}
+GCM_CPU_TARGETS = {
+    "aes": 'cfg(any(target_arch = "aarch64", target_arch = "x86_64", target_arch = "x86"))',
+    "polyval": 'cfg(any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64"))',
+}
+GCM_DOWNSTREAM_PINS = (
+    ("inout", "0.2.6", "3a580c13f0ffc335ef42dd3f6b1a41b726051c5e1656d9a3aa6fddb3c5dfbbf9"),
+    ("cpubits", "0.1.1", "15b85f9c39137c3a891689859392b1bd49812121d0d61c9caf00d46ed5ce06ae"),
+    ("polyval", "0.7.3", "f0fa31d631f2b2cb2a544d0aa321ce847a94764d701ca2becc411138b93d49cd"),
+    ("universal-hash", "0.6.1", "f4987bdc12753382e0bec4a65c50738ffaabc998b9cdd1f952fb5f39b0048a96"),
+    ("crypto-common", "0.2.2", "ce6e4c961d6cd6c9a86db418387425e8bdeaf05b3c8bc1411e6dca4c252f1453"),
+    ("block-buffer", "0.12.1", "d2f6c7dbe95a6ed67ad9f18e57daf93a2f034c524b99fd2b76d18fdfeb6660aa"),
+    ("cmov", "0.5.4", "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"),
+    ("cpufeatures", "0.3.1", "5ca28b0ae3115b884660db4118d803791fd6756b6e88f39c0f3f7859060d7566"),
+    ("hybrid-array", "0.4.15", "27f864f10dfb56725ce5ce5472bc52252c8f93a4ab86327122cebf62c5f59a17"),
+)
+
 
 def projection_lock(role, baseline_root, candidate_root, run):
     """Keep the accepted control lock independent of the evolving candidate."""
@@ -112,6 +142,142 @@ def materialize(repo, destination, run):
     }
 
 
+CONTROL_DNS_FILES = {
+    "prepare.py": "346e4f5cb4065f29564adb0b1c25be94965e2e2d938b6b8d8c10cd6f2b8f35b6",
+    "runner.py": "2b48aaa57ce3e5d544b47a03ecbac83c8107e84465bd6b10a2cd496961401323",
+    "test_source.py": "1e2a29470b72fe03df154d3ec38a836048904ad10ff192b5191afe555262bdb9",
+    "graph.py": "ee39f89728a223d2513d76ac6766a13ecb046609e218b0e833dc09c1c4afcb29",
+    "execution/ci.py": "2396248e89c49fe7f177291f8d49b968cbf06222e7bf60bdd4c41bb90d30ae5f",
+    "execution/verify.sh": "2a54ae14a3d5c4945cce619039c8a734cb6ce9dc0eba84da871ead0a590f2722",
+    "tests/publication_tests.rs": "8c77b1a4caa6f910631fd7645353400673f6834fd2a07454adafaacece7b765a",
+}
+
+
+def historical_archive(repo, name):
+    version = "0.12.0" if name == "simple-dns" else "1.3.0"
+    return Path(repo) / "target/native-graph-control-archives" / f"{name}-{version}" / f"{name}.crate"
+
+
+def historical_inputs(repo, role):
+    """Check before either materialization runs its own pinned archive validators."""
+    from . import backend_sources
+    pins = {name: backend_sources.archive(name, "old") for name in ("iroh", "noq", "noq-proto")}
+    pins["simple-dns"] = "2b6f884fa9a8d48101774bfbd3aeb81e968dd22cffd19a372da69f183db22c1a"
+    if role == "approved_route":
+        pins["iroh-dns"] = "80276761b56e904e26ea71d0863beef0bb8d5ab6b639cbd1338e4b615209e3a1"
+    elif role != "baseline":
+        raise ValueError("unexpected historical role")
+    for name, digest in pins.items():
+        path = historical_archive(repo, name)
+        limit = 16 if name == "iroh-dns" else 2
+        if (path.resolve() != path or not path.is_file() or path.stat().st_size > limit * 1024 * 1024
+                or hashlib.sha256(path.read_bytes()).hexdigest() != digest):
+            raise ValueError("historical archive identity mismatch: " + name)
+    return pins
+
+
+_PUBLICATION = ".github/scripts/p2p/discovery/mainline/ci/publication"
+_SIMPLE = ".github/scripts/p2p/discovery/simple_dns"
+_GRAPH_PREPARE = ".github/probes/native-graph/prepare.py"
+_GRAPH_DIGEST = "dc28f10a110816637da2773319c68e11fbf517babb67bdf1983052a31d091622"
+_CANDIDATE_DNS_FILES = {
+    **CONTROL_DNS_FILES,
+    "prepare.py": "42f3c939fb9468d015ad552dd36e5ba17f1c427b4f899001ace778d802a47fae",
+    "test_source.py": "2fa08a613b5e8f7ed4246cc59dd3be31677d0e6a0fbfdb688930757b07400ba9",
+    "graph.py": "5ef53717a99138d2a1bdd5a800bb3c1556c8c8665652bbcabba1d9d11ed8b72d",
+    "execution/verify.sh": "adea0df0602eb742a427d84b63194a9b52f551d8ea3cd5052473931c51e17d8d",
+}
+_SIMPLE_FILES = {
+    "prepare.py": "831e8ac070fe065be3175d5d797acdbc94243e5cd7ae9a31e9ce648527aeb1c4",
+    "checks.py": "994bf000fc8b15279d4c5a05d39dfd43ce34ae0a76fe3bff3582bb483e016292",
+}
+_DNS_RECIPES = {
+    ("simple-dns", "old"): (BASE, _SIMPLE, _SIMPLE_FILES, "0.12.0"),
+    ("simple-dns", "new"): (None, _SIMPLE, {**_SIMPLE_FILES,
+        "prepare.py": "6b6d102efcb8a636a3c1565b12a63ec6892906944be0cc977885b786c8337181"}, "0.13.1"),
+    ("iroh-dns", "old"): (APPROVED_LOCK_REVISION, _PUBLICATION, CONTROL_DNS_FILES, "1.3.0"),
+    ("iroh-dns", "new"): (None, _PUBLICATION, _CANDIDATE_DNS_FILES, "1.7.0"),
+}
+_DNS_CANDIDATE_ARCHIVES = {
+    "simple-dns": ("target/p2p/simple-dns-archive/simple-dns.crate",
+                   "8aea2b78df6bbe38fb98d2c8140ada65fb63a314246a0c38626140dd21c69ff7"),
+    "iroh-dns": ("target/native-graph-archives/iroh-dns-1.7.0.crate",
+                 "1659d8230cca099eab268c83c681249f7c7d982574c4c8dbc8745ef02c9f858a"),
+}
+
+
+def _dns_recipe_bytes(repo, revision, relative, expected):
+    import subprocess
+    if revision is None:
+        path = repo / relative
+        if path.resolve() != path or not path.is_file():
+            raise ValueError("linked or missing DNS recipe input")
+        raw = path.read_bytes()
+    else:
+        raw = subprocess.check_output(["git", "show", revision + ":" + relative], cwd=repo)
+    if hashlib.sha256(raw).hexdigest() != expected:
+        raise ValueError("DNS recipe input digest mismatch: " + relative)
+    return raw
+
+
+def dns_binding(name, side):
+    """Replay verified archive transforms, independent of the prepared roots and receipts."""
+    from types import ModuleType
+    repo = Path(__file__).resolve().parents[5]
+    revision, directory, pins, version = _DNS_RECIPES[name, side]
+    sources = {filename: _dns_recipe_bytes(repo, revision, directory + "/" + filename, digest)
+               for filename, digest in pins.items()}
+    recipe = dict(pins)
+    if name == "iroh-dns":
+        # Both publication preparations use the candidate graph wrapper.
+        _dns_recipe_bytes(repo, None, _GRAPH_PREPARE, _GRAPH_DIGEST)
+        recipe[_GRAPH_PREPARE] = _GRAPH_DIGEST
+    if side == "old":
+        archive = historical_archive(repo, name)
+        digest = historical_inputs(repo, "approved_route")[name]
+    else:
+        relative, digest = _DNS_CANDIDATE_ARCHIVES[name]
+        archive = repo / relative
+    if archive.resolve() != archive or not archive.is_file():
+        raise ValueError("linked or missing DNS archive: " + name)
+    # Load only the exact verified bytes, never cached bytecode or a receipt-selected path.
+    module = ModuleType("_verified_dns_recipe")
+    module.__file__ = str(repo / directory / "prepare.py")
+    exec(compile(sources["prepare.py"], module.__file__, "exec", dont_inherit=True), module.__dict__)
+    if module.ARCHIVE_SHA256 != digest or module.PACKAGE != name + "-" + version:
+        raise ValueError("DNS archive pin differs from verified recipe: " + name)
+    original = module.archive_files(archive)
+    changed = module.transform(original)  # simple-dns also checks its inverse here
+    if name == "iroh-dns":
+        module.reverse(original, changed)
+    files = {**original, **changed}
+    inventory = {path: hashlib.sha256(data).hexdigest() for path, data in files.items()}
+
+    def commitment(values):
+        return hashlib.sha256(json.dumps(values, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+    return {"identity": "prepared", "package": name, "version": version,
+            "archive_sha256": digest, "manifest_sha256": inventory["Cargo.toml"],
+            "tree_sha256": commitment(inventory), "recipe_sha256": commitment(recipe)}
+
+
+def prepare_control(repo, archives, destination, prepare_module, run):
+    """Materialize only the approved publication recipe; never import the checkout's DNS code."""
+    directory = destination.parent / "control-publication"
+    directory.mkdir()
+    for name, digest in CONTROL_DNS_FILES.items():
+        spec = APPROVED_LOCK_REVISION + ":.github/scripts/p2p/discovery/mainline/ci/publication/" + name
+        raw = run(["git", "show", spec])
+        if not isinstance(raw, bytes) or hashlib.sha256(raw).hexdigest() != digest:
+            raise ValueError("control DNS recipe mismatch: " + name)
+        path = directory / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("xb") as output:
+            output.write(raw)
+    control = dict(archives, dns=historical_archive(repo, "iroh-dns"))
+    return prepare_module.prepare_all(control, destination, control_dns=directory / "prepare.py")
+
+
 def prepare_sources(repo, root, run):
     """Prepare six fixed source archives using the supplied command runner."""
     repo = Path(repo)
@@ -125,11 +291,11 @@ def prepare_sources(repo, root, run):
             "-I",
             str(scripts / "backend" / "prepare.py"),
             "--noq-archive",
-            str(repo / "target/backend-archives/noq/noq-proto.crate"),
+            str(historical_archive(repo, "noq-proto")),
             "--iroh-archive",
-            str(repo / "target/backend-archives/iroh/iroh.crate"),
+            str(historical_archive(repo, "iroh")),
             "--runtime-archive",
-            str(repo / "target/backend-archives/runtime/noq.crate"),
+            str(historical_archive(repo, "noq")),
             "--lock",
             str(root / ".github/probes/iroh-paths/Cargo.lock"),
             "--destination",
@@ -154,7 +320,7 @@ def prepare_sources(repo, root, run):
             str(scripts / "p2p/discovery/simple_dns/prepare.py"),
             "prepare",
             "--archive",
-            str(repo / "target/p2p/simple-dns-archive/simple-dns.crate"),
+            str(historical_archive(repo, "simple-dns")),
             "--destination",
             str(root / "target/p2p/simple-dns"),
         ],

@@ -233,19 +233,19 @@ def run(repo, archives, prepare_module, graph_module, runner):
         wrapper = prepare_capture_wrapper(repo, out, lambda argv, **kw: command(argv, kw.get("cwd", repo), kw.get("label", "capture-wrapper"), kw.get("env")))
         wrapper['records']=[dict(r) for r in records[-5:]]
         roots = {"baseline": base_roots["baseline"][0], "approved_route": base_roots["approved_route"][0], "candidate": candidate}
-        prepared = {"baseline": {}}
-        for role in ("baseline", "approved_route"):
+        for materialization in materializations:
+            role = materialization["role"]
             root = roots[role]
+            materialization["archives"] = base.historical_inputs(repo, role)
             base.prepare_sources(repo, root, lambda argv: command(argv, repo, role + "-sources"))
-            destination = root / "target" / "native-graph"
             if role == "approved_route":
+                materialization["dns_recipe_revision"] = base.APPROVED_LOCK_REVISION
                 route = base.apply_route(root)
                 graph_module.audit_product_workspace(tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8")))
-                prepared[role] = prepare_module.prepare_all(archives, destination)
-            else:
-                prepared[role] = {}
+                base.prepare_control(repo, archives, root / "target/native-graph", prepare_module,
+                                     lambda argv: command(argv, repo, "control-dns-recipe"))
         graph_module.audit_product_workspace(tomllib.loads((repo / "Cargo.toml").read_text(encoding="utf-8")))
-        prepared["candidate"] = prepare_module.verify_all(archives, repo / "target" / "native-graph")
+        prepare_module.verify_all(archives, repo / "target" / "native-graph")
 
         proofs, metadata_values = [], {}
         for role, root in roots.items():
