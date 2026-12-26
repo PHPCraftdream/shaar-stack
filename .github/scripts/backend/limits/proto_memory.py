@@ -37,6 +37,9 @@ mod memory_limits {
             assert_eq!(pending.len(), limit);
         }
     }
+
+mod initial_cases {
+""" + Path(__file__).with_name("initial_cases.rs").read_text(encoding="utf-8") + """}
 }
 
 """
@@ -396,6 +399,110 @@ const COMPACT_THRESHOLD: usize = 2 * MAX_CHUNKS;
         ("#[cfg(test)]\nmod test {\n", CHUNK_TESTS + "#[cfg(test)]\nmod test {\n"),
     ),
 }
+
+# Close-path ACK call: reserve exactly one CONNECTION_CLOSE frame of space.
+CLOSE_CALL_TAIL = """                        &mut self.path_stats.get_mut(path_id).frame_tx,
+                        self.crypto_state.has_keys(space_id.encryption_level()),
+                    );"""
+CLOSE_CALL_RESERVED = """                        &mut self.path_stats.get_mut(path_id).frame_tx,
+                        self.crypto_state.has_keys(space_id.encryption_level()),
+                        frame::ConnectionClose::SIZE_BOUND,
+                    );"""
+# Plain ACK call (Data-space regular path) reserves nothing.
+PLAIN_CALL_TAIL = """                    stats,
+                    space_has_keys,
+                );"""
+PLAIN_CALL_RESERVED = """                    stats,
+                    space_has_keys,
+                    0,
+                );"""
+HELPER_ANCHOR = "    fn close_common(&mut self) {"
+WRITE_ACKED = """    /// Writes the ACK only if its exact encoded size fits, keeping `reserve` bytes
+    /// free for a frame that must not be crowded out (such as CONNECTION_CLOSE).
+    /// The temporary buffer is bounded by the encoder: at most 64 ranges.
+    fn write_acked(
+        builder: &mut PacketBuilder<'_, '_>,
+        stats: &mut FrameStats,
+        frame: frame::EncodableFrame<'_>,
+        reserve: usize,
+    ) {
+        if reserve == 0 {
+            builder.write_frame(frame, stats);
+            return;
+        }
+        let mut encoded = Vec::new();
+        crate::coding::Encodable::encode(&frame, &mut encoded);
+        if builder.frame_space_remaining() >= encoded.len() + reserve {
+            builder.write_frame(frame, stats);
+        }
+    }
+
+"""
+PACKACK_LINE = "                let frame = frame::PathAck::encoder(path_id, delay, ranges, ecn);"
+ACKCALL_LINE = "            builder.write_frame(frame::Ack::encoder(delay, ranges, ecn), stats);"
+SIG_TAIL = """        stats: &mut FrameStats,
+        space_has_keys: bool,
+    ) {"""
+SIG_RESERVED = """        stats: &mut FrameStats,
+        space_has_keys: bool,
+        reserve: usize,
+    ) {"""
+ASSERT_ROOM = 'builder.frame_space_remaining() > frame::ConnectionClose::SIZE_BOUND'
+CLOSE_ROOM = 'frame::ConnectionClose::SIZE_BOUND < builder.frame_space_remaining()'
+PROTO_LIMIT_SWAPS['src/connection/mod.rs'] += (
+    (CLOSE_CALL_TAIL, CLOSE_CALL_RESERVED),
+    (PLAIN_CALL_TAIL, PLAIN_CALL_RESERVED),
+    (SIG_TAIL, SIG_RESERVED),
+    (PACKACK_LINE, PACKACK_LINE[:-1] + ".into();"),
+    (PACKACK_LINE[:-1] + ".into();\n                builder.write_frame(frame, stats);",
+     PACKACK_LINE[:-1] + ".into();\n                Self::write_acked(builder, stats, frame, reserve);"),
+    (ACKCALL_LINE,
+     "            let frame = frame::Ack::encoder(delay, ranges, ecn).into();\n"
+     "            Self::write_acked(builder, stats, frame, reserve);"),
+    (HELPER_ANCHOR, WRITE_ACKED + HELPER_ANCHOR),
+    (ASSERT_ROOM, ASSERT_ROOM.replace(' > ', ' >= ')),
+    (CLOSE_ROOM, CLOSE_ROOM.replace(' < ', ' <= ')),
+)
+
+PACKET_BUILDER_SWAPS = (
+    # The preflight names frame constants, so the module and its sizing trait
+    # must be in scope for `ConnectionClose::SIZE_BOUND`.
+    ("    frame::EncodableFrame,", "    frame::{self, EncodableFrame, FrameStruct},"),
+    ("        let partial_encode = header.encode(buffer);", '''        if space_id == SpaceId::Initial {
+            let token = match &conn.side {
+                ConnectionSide::Client { token, .. } => token.len(),
+                ConnectionSide::Server { .. } => 0,
+            };
+            let token_width = match token {
+                0..=63 => 1,
+                64..=16383 => 2,
+                16384..=1073741823 => 4,
+                _ => 8,
+            };
+            let tag_len = packet_crypto.tag_len();
+            let max_size = buffer.datagram_max_offset().saturating_sub(tag_len);
+            let encoded = buffer
+                .len()
+                .saturating_add(9 + dst_cid.len() + conn.handshake_cid.len() + token_width)
+                .saturating_add(token)
+                .saturating_add(number.len());
+            let min_size = Ord::max(
+                encoded.saturating_add(
+                    (header_crypto.sample_size() + 4).saturating_sub(number.len() + tag_len),
+                ),
+                buffer.len().saturating_add(dst_cid.len() + 6),
+            );
+            if max_size < min_size
+                || max_size.saturating_sub(encoded)
+                    < (frame::Crypto::SIZE_BOUND + 1).max(frame::ConnectionClose::SIZE_BOUND)
+            {
+                conn.kill(TransportError::PROTOCOL_VIOLATION("Initial token too large").into());
+                return None;
+            }
+        }
+        let partial_encode = header.encode(buffer);'''),
+)
+PROTO_LIMIT_SWAPS['src/connection/packet_builder.rs'] = PACKET_BUILDER_SWAPS
 
 
 def apply(root: Path):
