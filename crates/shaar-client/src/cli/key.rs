@@ -128,14 +128,14 @@ fn cost_args(command: Command) -> Command {
                 .long("memory-kib")
                 .value_name("KIB")
                 .value_parser(value_parser!(u32))
-                .help("Argon2id memory in KiB (default 65536, at most 262144)"),
+                .help("Argon2id memory in KiB (default 65536, minimum 19456, at most 262144)"),
         )
         .arg(
             Arg::new("passes")
                 .long("passes")
                 .value_name("N")
                 .value_parser(value_parser!(u32))
-                .help("Argon2id passes (default 3, at most 10)"),
+                .help("Argon2id passes (default 3, minimum 2, at most 10)"),
         )
 }
 
@@ -251,9 +251,6 @@ pub(super) fn parse(sub: &ArgMatches) -> Result<KeyCommand, String> {
 /// The key text from `from` or the standard input, prompting on a terminal.
 async fn read_text(from: Option<PathBuf>) -> Result<impl std::ops::Deref<Target = String>, String> {
     let terminal = from.is_none() && std::io::stdin().is_terminal();
-    if terminal {
-        eprintln!("paste the key text and press Enter:");
-    }
     read_key_text(from, terminal).await
 }
 
@@ -302,9 +299,6 @@ pub(super) async fn run(key_file: &Path, command: KeyCommand) -> Result<Vec<Stri
             passwords,
         } => {
             let terminal = from.is_none() && std::io::stdin().is_terminal();
-            if terminal {
-                eprintln!("paste the key text and press Enter:");
-            }
             let export = read_key_export(from, terminal).await?;
             import_key_export(key_file, &export, form, passwords.sources()).await
         }
