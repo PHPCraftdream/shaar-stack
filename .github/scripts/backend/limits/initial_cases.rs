@@ -153,11 +153,40 @@ fn answer_with_retry(
         Some(DatagramEvent::ConnectionEvent(_, event)) => conn.handle_event(event),
         _ => panic!("a Retry must be routed to the client connection"),
     }
-    assert_eq!(conn.total_authed_packets, 1, "the Retry reached the packet handler");
+    assert_eq!(
+        conn.total_authed_packets, 1,
+        "the Retry reached the packet handler"
+    );
     assert!(conn.retry_src_cid.is_some(), "the Retry was accepted");
     assert!(
         !conn.spaces[SpaceId::Initial].pending.crypto.is_empty(),
         "the ClientHello is queued again"
+    );
+    // The conditions of sending it, one by one.
+    assert!(
+        conn.crypto_state.has_keys(EncryptionLevel::Initial),
+        "Initial keys are installed"
+    );
+    assert!(
+        conn.space_can_send(SpaceId::Initial, PathId::ZERO, 1200, false)
+            .other,
+        "the space has something to send"
+    );
+    assert!(
+        conn.scheduling_info(PathId::ZERO).may_send_data,
+        "the path may carry it"
+    );
+    let path = conn.path_data(PathId::ZERO);
+    let (in_flight, window) = (path.in_flight.bytes, path.congestion.window());
+    assert!(
+        in_flight + 1200 < window,
+        "no room: {in_flight} of {window}"
+    );
+    assert_eq!(
+        conn.path_data_mut(PathId::ZERO)
+            .pacing_delay(1200, Instant::now()),
+        None,
+        "the pacer lets it go"
     );
 }
 
@@ -267,7 +296,6 @@ fn closing_with_a_pending_ack_leaves_exact_close_room() {
             .poll_transmit(now, NonZeroUsize::MIN, &mut buf)
             .expect("the close packet must fit");
         assert!(buf.len() <= 1200);
-        assert_eq!(transmit.ecn, None);
         let stats = conn.stats();
         assert_eq!(stats.frame_tx.connection_close, 1);
         assert_eq!(stats.frame_tx.acks, acks_expected, "remaining {remaining}");

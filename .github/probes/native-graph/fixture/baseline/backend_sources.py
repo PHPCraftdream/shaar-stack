@@ -10,7 +10,7 @@ platform build leaf; its digests are read from the proofs of full CI run
 43672795289 and keep their own version and recipe digests.
 """
 OLD_RECIPE = "331d95d85eb52c0f6262e755a89e00f85fd4dc0f53c0b88938a7588b1e6b73a3"
-NEW_RECIPE = "d67c58b3a16b0a6da367cb91b643b3d2ff93fbd7fa2180b98e389ec0c5494c6b"
+NEW_RECIPE = "ac774e570ce8aa0c019d580374c9be1ca33c13443933a7db19e9ce9fea1ab26d"
 DEFAULT_VERSION = "1.3.0"
 SOURCES = {
     "iroh": {
@@ -30,7 +30,7 @@ SOURCES = {
     "noq-proto": {
         "archive": "7c1e5b6fe668491eca022f745a0a9402585626c73a7b839b3424ace15d6a9c8f",
         "old_tree": "0e7da31c77c716cd0a40386650d2fd8ba4fb86191fc00626e00d961bfebd263f",
-        "new_tree": "902a34e71e3b8557f540fc8b851930867be800a3676259505f75cac2d772e676",
+        "new_tree": "7d7f1075885fd43f1d8f3f74620f70f8e99d7b17900cdfa5ecf04cc5b45f21d9",
         "old_manifest": "eb3d46d3486b825d9671b410de97613da59ef6c98365c89d83363e5569307dcb",
         "new_manifest": "eb3d46d3486b825d9671b410de97613da59ef6c98365c89d83363e5569307dcb",
     },

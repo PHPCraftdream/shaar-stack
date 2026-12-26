@@ -279,6 +279,8 @@ async fn the_total_cap_refuses_a_proven_source_below_its_own_share() {
     tokio::time::timeout(Duration::from_secs(60), async {
         // A distinct wide-tag server so this case shares no identity with the others.
         let mut server = bind(0x6150, &[key(0x6104)], 3).await;
+        // Below the floor of a bound endpoint: the total cap is the subject here.
+        server.pending_cap = 3;
         let address = server.local_addr();
         let server_key = key(0x6150);
         let mut held = Vec::new();
@@ -484,8 +486,8 @@ async fn real_first_datagrams_fill_the_parked_set_and_the_allowed_peer_still_con
         let server_seed = 0x6151;
         let allowed_seed = 0x6152;
         let burst_seed = 0x6160u64;
-        let mut server = bind(server_seed, &[key(allowed_seed)], 4).await;
-        let cap = 4;
+        let mut server = bind(server_seed, &[key(allowed_seed)], 8).await;
+        let cap = 8;
         let server_key = key(server_seed);
         let address = server.local_addr();
         // The transport's inbound headroom over one endpoint: the burst exceeds it.
