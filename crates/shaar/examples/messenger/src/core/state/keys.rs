@@ -189,7 +189,7 @@ mod tests {
     use super::*;
     use crate::core::DisplayName;
     use crate::core::contacts::{ContactId, ConversationId, KeyLabel};
-    use crate::core::state::{Command, Model, ModelError};
+    use crate::core::state::{Change, Command, Model, ModelError};
 
     fn key(number: u8) -> PeerKey {
         PeerKey::of(&Identity::from_seed([number; 32]))
@@ -283,6 +283,102 @@ mod tests {
         let held = model.contact(contact).unwrap().keys();
         assert_eq!(held.keys(), [key(1), key(2)]);
         assert_eq!(model.cuts().count(), marks);
+        assert_eq!(Model::from_snapshot(model.snapshot()), Ok(model));
+    }
+
+    #[test]
+    fn removing_the_asking_address_repoints_the_offer_to_the_own_address() {
+        // Two-byte Wide seeds, each pair distinct, so every key is distinct.
+        let key = |pair: u8| {
+            let mut seed = [0xD7; 32];
+            seed[1] = pair;
+            PeerKey::of(&Identity::from_seed(seed))
+        };
+        let mut model = Model::empty();
+        let contact = ContactId::new(1);
+        let first = AddressId::new(1);
+        let second = AddressId::new(2);
+        for command in [
+            Command::AddAddress {
+                id: first,
+                label: DisplayName::new("First").unwrap(),
+                key: key(41),
+                key_label: KeyLabel::new("own-one").unwrap(),
+            },
+            Command::AddAddress {
+                id: second,
+                label: DisplayName::new("Second").unwrap(),
+                key: key(42),
+                key_label: KeyLabel::new("own-two").unwrap(),
+            },
+            Command::AddContact {
+                id: contact,
+                address: first,
+                conversation: ConversationId::new(1),
+                name: DisplayName::new("Name").unwrap(),
+                key: key(43),
+            },
+            Command::SetOffered {
+                contact,
+                offered: Some(Offered {
+                    target: key(44),
+                    asker: second,
+                }),
+            },
+        ] {
+            model.apply(command).unwrap();
+        }
+
+        let changes = model
+            .apply(Command::RemoveAddress { address: second })
+            .unwrap();
+        assert_eq!(
+            changes,
+            [
+                Change::ContactOffered { contact },
+                Change::AddressRemoved { address: second },
+            ]
+        );
+        assert_eq!(
+            model.contact(contact).unwrap().offered(),
+            Some(Offered {
+                target: key(44),
+                asker: first,
+            })
+        );
+        let restored = Model::from_snapshot(model.snapshot()).unwrap();
+        assert_eq!(restored, model);
+        let mut model = restored;
+
+        // A snapshot saved before the repair may name an address that is gone; loading it
+        // asks from the contact's own address instead.
+        let mut legacy = model.snapshot();
+        legacy.contacts[0].offered = Some(Offered {
+            target: key(44),
+            asker: second,
+        });
+        let repaired = Model::from_snapshot(legacy).unwrap();
+        assert_eq!(
+            repaired.contact(contact).unwrap().offered(),
+            Some(Offered {
+                target: key(44),
+                asker: first,
+            })
+        );
+
+        // An unrelated address that reuses the id does not become the asker again.
+        model
+            .apply(Command::AddAddress {
+                id: second,
+                label: DisplayName::new("Third").unwrap(),
+                key: key(45),
+                key_label: KeyLabel::new("own-three").unwrap(),
+            })
+            .unwrap();
+        assert_eq!(
+            model.contact(contact).unwrap().offered().unwrap().asker,
+            first
+        );
         assert_eq!(Model::from_snapshot(model.snapshot()), Ok(model));
     }
 }

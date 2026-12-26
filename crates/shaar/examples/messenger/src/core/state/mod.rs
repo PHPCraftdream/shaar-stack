@@ -213,8 +213,11 @@ impl Model {
     ///
     /// Pure: the same command on the same model always yields the same changes, and a
     /// refused command leaves the model unchanged. A command that changes nothing yields no
-    /// changes. [`Command::RemoveAddress`] emits one [`Change::ContactRemoved`] per removed
-    /// contact in ascending [`ContactId`] order and then [`Change::AddressRemoved`]; every
+    /// changes. [`Command::RemoveAddress`] repoints the saved offer of every surviving
+    /// contact that named the removed address as the one that asked to the contact's own
+    /// address, emitting one [`Change::ContactOffered`] per repointed contact in ascending
+    /// [`ContactId`] order, then one [`Change::ContactRemoved`] per removed contact in
+    /// ascending [`ContactId`] order and then [`Change::AddressRemoved`]; every
     /// other command emits at most one change. Each command checks its rules in a fixed order
     /// and returns the first failure.
     pub fn apply(&mut self, command: Command) -> Result<Vec<Change>, ModelError> {
@@ -282,7 +285,21 @@ impl Model {
                     return Err(ModelError::AddressLive);
                 }
                 let removed: Vec<ContactId> = self.contacts_of(address).map(Contact::id).collect();
-                let mut changes = Vec::with_capacity(removed.len() + 1);
+                let mut changes = Vec::new();
+                for (&contact, held) in &mut self.contacts {
+                    if held.address() == address {
+                        continue;
+                    }
+                    if let Some(offered) = held.offered().filter(|offered| offered.asker == address)
+                    {
+                        held.set_offered(Some(Offered {
+                            asker: held.address(),
+                            ..offered
+                        }));
+                        changes.push(Change::ContactOffered { contact });
+                    }
+                }
+                changes.reserve(removed.len() + 1);
                 for contact in removed {
                     self.contacts.remove(&contact);
                     changes.push(Change::ContactRemoved { contact });
@@ -387,11 +404,23 @@ impl Model {
                 Ok(changed.then_some(change).into_iter().collect())
             }
             Command::SetOffered { contact, offered } => {
+                let own = self.contact_ref(contact)?.address();
+                // Older snapshots may name an asker that is no longer present.
+                let offered = offered.map(|offered| {
+                    if self.addresses.contains_key(&offered.asker) {
+                        offered
+                    } else {
+                        Offered {
+                            asker: own,
+                            ..offered
+                        }
+                    }
+                });
                 if self.contact_ref(contact)?.offered() == offered {
                     return Ok(Vec::new());
                 }
-                let own = offered.is_some_and(|offered| self.is_own_key(offered.target));
-                ensure(!own, ModelError::OwnKey)?;
+                let own_key = offered.is_some_and(|offered| self.is_own_key(offered.target));
+                ensure(!own_key, ModelError::OwnKey)?;
                 self.contact_mut(contact)?.set_offered(offered);
                 Ok(vec![Change::ContactOffered { contact }])
             }

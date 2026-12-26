@@ -194,10 +194,12 @@ Paths below are relative to `crates/`. "Messenger" means `shaar/examples/messeng
   into the web view.
 - **Controls:** messenger `src/window/` and `assets/`. One embedded page under a strict
   content policy; navigation and new windows are refused; messages are checked for source,
-  size and prefix, and password messages do not reach the command parser.
+  size and prefix, and password messages do not reach the command parser. In every build
+  the messenger refuses environment names that begin with `WEBVIEW2_`.
 - **Remaining risk:** the password passes through the web view, whose copies cannot be
-  wiped. The web view runtime is trusted. The window is verified only by the smoke test
-  and tests of the parts that need no window.
+  wiped. The web view runtime is trusted. Registry policy for the web view runtime,
+  including user and machine scope, is also trusted and is not checked. The window is
+  verified only by the smoke test and tests of the parts that need no window.
 
 ### 3.8. Several addresses of one device
 
