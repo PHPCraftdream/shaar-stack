@@ -58,6 +58,44 @@ fn a_server_needs_a_service() {
 }
 
 #[test]
+fn server_rejects_its_own_key_in_the_allowlist_before_start() {
+    for (network, owner_tag, peer_tag) in [
+        (Network::Direct, 1, 2),
+        (Network::Public, 3, 4),
+        (Network::Custom(spec()), 5, 6),
+    ] {
+        let owner = super::wide(owner_tag);
+        let own = PeerKey::of(&owner);
+        let peer = PeerKey::of(&super::wide(peer_tag));
+        let error = Server::builder(owner)
+            .network(network)
+            .allow(AllowList::new([peer, own]).unwrap())
+            .forward_to(target())
+            .build()
+            .unwrap_err();
+        assert!(matches!(error, SdkError::Setup(_)));
+        assert_eq!(
+            error.to_string(),
+            "the allowlist must not contain the Server's own key"
+        );
+    }
+}
+
+#[test]
+fn replacing_a_self_allowlist_with_another_key_is_valid() {
+    let owner = super::wide(7);
+    let own = PeerKey::of(&owner);
+    let peer = PeerKey::of(&super::wide(8));
+    let server = Server::builder(owner)
+        .allow(AllowList::new([own]).unwrap())
+        .allow(AllowList::new([peer]).unwrap())
+        .forward_to(target())
+        .build()
+        .unwrap();
+    assert_eq!(server.key(), own);
+}
+
+#[test]
 fn a_direct_server_takes_a_target_a_bind_and_a_handler_without_a_target() {
     let server = Server::builder(identity(1))
         .forward_to(target())
@@ -65,8 +103,8 @@ fn a_direct_server_takes_a_target_a_bind_and_a_handler_without_a_target() {
         .fallback(Fallback::Signal)
         .build()
         .unwrap();
-    assert_eq!(server.address(), key(1));
-    assert_eq!(server.config().target(), target());
+    assert_eq!(server.key(), key(1));
+    assert_eq!(server.config().forward_target(), Some(target()));
     assert_eq!(server.config().bind().to_string(), "127.0.0.1:7000");
     assert_eq!(server.config().fallback(), Fallback::Signal);
     assert!(server.config().network().is_none());
@@ -81,6 +119,32 @@ fn a_direct_server_takes_a_target_a_bind_and_a_handler_without_a_target() {
         .unwrap();
     assert!(handled.config().network().is_none());
     assert_eq!(handled.config().forward_target(), None);
+    assert_eq!(
+        config_error(Server::from_config(
+            handled.config().clone(),
+            super::wide(9),
+            AllowList::default(),
+        )),
+        ("target", ValidationKind::MissingRequired)
+    );
+}
+
+#[tokio::test]
+async fn a_role_cannot_recover_a_handler_from_config_alone() {
+    let owner = super::wide(10);
+    let handled = Server::builder(owner.clone())
+        .handler(|_peer: PeerKey, _stream: ServiceStream| async {})
+        .build()
+        .unwrap();
+    let mut role = crate::startup::ServerRole::new(
+        handled.config().clone(),
+        &owner,
+        crate::network::Allowlist::new(&[]).unwrap(),
+        crate::network::Limits::new(1).unwrap(),
+        crate::startup::RoleOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(role.start().await, Err(StartupError::ServiceRequired));
 }
 
 #[test]
@@ -192,6 +256,8 @@ fn a_custom_network_is_validated_and_a_relay_needs_a_valid_peer_id() {
 
 #[test]
 fn a_client_builder_checks_the_shape_and_the_listen_address() {
+    use futures::FutureExt;
+
     let server = key(1);
     let direct = Client::builder(identity(2), server).build().unwrap_err();
     assert!(matches!(direct, SdkError::Setup(_)), "{direct}");
@@ -201,7 +267,24 @@ fn a_client_builder_checks_the_shape_and_the_listen_address() {
         .unwrap();
     assert_eq!(client.server(), server);
     assert_eq!(client.key(), key(2));
-    assert_eq!(client.config().listen().to_string(), "127.0.0.1:0");
+    assert_eq!(client.config().listen(), None);
+    let rebuilt = Client::from_config(client.config().clone(), super::wide(11));
+    assert_eq!(rebuilt.config().listen(), None);
+    let role = crate::startup::ClientRole::new(
+        rebuilt.config().clone(),
+        &super::wide(20),
+        crate::network::Limits::new(1).unwrap(),
+        crate::startup::RoleOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(role.listening().now_or_never(), Some(None));
+    let ephemeral = "127.0.0.1:0".parse().unwrap();
+    let listening = Client::builder(super::wide(12), PeerKey::of(&super::wide(13)))
+        .server_address("198.51.100.8:49152".parse().unwrap())
+        .listen(ephemeral)
+        .build()
+        .unwrap();
+    assert_eq!(listening.config().listen(), Some(ephemeral));
     assert_eq!(
         config_error(
             Client::builder(identity(2), server)
@@ -217,6 +300,7 @@ fn a_client_builder_checks_the_shape_and_the_listen_address() {
         .fallback(Fallback::Signal)
         .build()
         .unwrap();
+    assert_eq!(composed.config().listen(), None);
     assert!(composed.config().server_address().is_none());
     assert_eq!(composed.config().fallback(), Fallback::Signal);
     assert!(composed.config().network().is_some());
@@ -257,12 +341,12 @@ async fn a_server_and_a_client_load_from_configuration_files_and_exchange_bytes(
     let server = Server::from_config_file(dir.0.join("server.ktav"))
         .await
         .unwrap();
-    assert_eq!(server.address(), PeerKey::of(&server_identity));
+    assert_eq!(server.key(), PeerKey::of(&server_identity));
     let running = server.start().await.unwrap();
 
     let text = format!(
         "server:: {}\nserver_address:: {}\nlisten:: 127.0.0.1:0\nkey_file:: {}\n",
-        running.address(),
+        running.key(),
         running.local_addr().unwrap(),
         dir.0.join("client.key").display()
     );
@@ -353,7 +437,7 @@ async fn an_encrypted_key_opens_through_the_password_variant_of_from_config_file
     let server = Server::from_config_file_with_password(&path, "pw")
         .await
         .unwrap();
-    assert_eq!(server.address(), PeerKey::of(&server_identity));
+    assert_eq!(server.key(), PeerKey::of(&server_identity));
 }
 
 #[test]

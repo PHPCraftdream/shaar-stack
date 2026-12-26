@@ -129,6 +129,8 @@ pub enum StartupError {
     /// Composed startup was given a legacy config without the shared
     /// network object. No silent direct-only fallback is applied.
     NetworkRequired,
+    /// The Server has neither a fixed forward target nor a stream handler.
+    ServiceRequired,
     /// Raw application-peer input length exceeds the composed bound.
     /// Duplicates are counted; never deduplicated or truncated to evade it.
     TooManyAppPeers { count: usize },
@@ -191,6 +193,7 @@ pub enum StartupError {
 impl fmt::Display for StartupError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::ServiceRequired => f.write_str("server requires a target or handler"),
             Self::NetworkRequired => write!(
                 f,
                 "composed startup requires the shared network settings; direct-only fallback is not applied"

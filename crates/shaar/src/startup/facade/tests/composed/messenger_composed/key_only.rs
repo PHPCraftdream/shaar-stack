@@ -81,7 +81,7 @@ async fn composed_peer_boots_without_destinations_or_attach_guards() {
     let (transit, transit_port) = super::super::local_transit_listener_seed(transit_seed(6)).await;
     let (a_probe, _a_signal) = Probe::new(None);
     let mut a = start_composed_peer(A, Vec::new(), a_probe, bootstrap_address, transit_port).await;
-    assert_eq!(a.address(), key(A));
+    assert_eq!(a.key(), key(A));
     assert!(
         a.local_addr().is_some(),
         "the composed Server has a bound address"

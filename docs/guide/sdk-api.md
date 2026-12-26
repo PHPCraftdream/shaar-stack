@@ -90,7 +90,9 @@ CI runs these steps on Ubuntu and Windows on the fixture [`existing/`](../../.gi
 
 ## A program with its own key and contacts
 
-[`examples/contacts.rs`](../../crates/shaar/examples/contacts.rs) is a whole program on the public API: an owner with the contacts Bob and Carol moves Bob, and only Bob, to a new key, then every program stops and comes back from its state directory. It uses the Direct shape on loopback. The snippets below are excerpts of it; the small helpers they call (`blocking`, `save`, `load`, `check`, `lock` and the `Directory` table) are in the same file. CI has run it on Linux and Windows, both as a library test and with `cargo run --example contacts -- contacts-state` (a directory that does not exist yet) from the detached consumer workspace.
+[`examples/contacts.rs`](../../crates/shaar/examples/contacts.rs) is a whole program on the public API: an owner with the contacts Bob and Carol moves Bob, and only Bob, to a new key, then every program stops and comes back from its state directory. It uses the Direct shape on loopback. The snippets below are excerpts of it; the small helpers they call (`blocking`, `save`, `load`, `check`, `lock` and the `Directory` table) are in the same file. CI runs the loopback program as a library test and with `cargo run --example contacts -- contacts-state` (a directory that does not exist yet) from the detached consumer workspace.
+
+The example installs `.log_sink(|line: &str| eprintln!("{line}"))` explicitly: builder SDK telemetry is silent by default. In composed mode Yggdrasil may still write directly to stderr outside the sink.
 
 ### 1. Identity and state directory
 
@@ -143,7 +145,7 @@ A program shows its key as a [share code](#share-codes); the other side decodes 
 ```rust
 /// Adds the key behind `code` to the contact file of `dir`, in the allowlist format.
 async fn add_contact(dir: &Path, code: &str) -> Result<(), Failure> {
-    let key = PeerKey::from_share_code(code)?;
+    let key: PeerKey = code.parse()?;
     let path = dir.join("contacts.txt");
     let read = path.clone();
     let text = blocking(move || match std::fs::read_to_string(read) {
@@ -170,12 +172,13 @@ add_contact(&carol_dir, &owner_code).await?;
 
 ### 3. Start
 
-One builder gives the Server of a program, with the contacts as its allow list and a handler for their streams. Here the handler echoes [framed messages](#framing-messages):
+Keep the Server's own key out of `allow`: `build()` returns `SdkError::Setup` for that mistake, even on loopback. One builder gives the Server of a program, with the contacts as its allow list and a handler for their streams. Here the handler echoes [framed messages](#framing-messages):
 
 ```rust
 /// A Server that admits `allow` and sends every framed message back.
 fn echo(identity: Identity, allow: AllowList) -> ServerBuilder {
     Server::builder(identity)
+        .log_sink(|line: &str| eprintln!("{line}"))
         .allow(allow)
         .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
         .handler(|_: PeerKey, stream: ServiceStream| async move {
@@ -197,7 +200,7 @@ fn echo(identity: Identity, allow: AllowList) -> ServerBuilder {
 ```rust
 async fn start(builder: ServerBuilder, directory: &Directory) -> Result<Peer, Failure> {
     let peer = Peer::start(builder.build()?).await?;
-    directory.enter(peer.address(), peer.local_addr())?;
+    directory.enter(peer.key(), peer.local_addr())?;
     Ok(peer)
 }
 ```
@@ -206,7 +209,7 @@ async fn start(builder: ServerBuilder, directory: &Directory) -> Result<Peer, Fa
 
 The Direct shape has no lookup: the application keeps the address of each key, and the ports of a loopback run change at every start.
 
-`Peer::connect` does not return a stream: it returns an `OpenedStream`, which holds the stream and the path that opened it. Take the stream with `into_stream()` (or borrow it with `stream_mut()`) before any I/O.
+`Peer::connect` returns an `OpenedStream`. It implements Tokio `AsyncRead + AsyncWrite`, so pass it straight to `Framed::new`. Inspect `path()` before moving it if you need the route.
 
 ```rust
 fn target(&self, key: PeerKey) -> Result<PeerTarget, Failure> {
@@ -219,7 +222,7 @@ fn target(&self, key: PeerKey) -> Result<PeerTarget, Failure> {
 ```rust
 /// One message to the Server at `to`, which sends it back.
 async fn greet(from: &Peer, to: PeerTarget) -> Result<(), Failure> {
-    let mut framed = Framed::new(from.connect(to).await?.into_stream());
+    let mut framed = Framed::new(from.connect(to).await?);
     framed.send(b"hello").await?;
     let mut reply = Vec::new();
     let answered = framed.recv_into(&mut reply).await?;
@@ -305,7 +308,7 @@ async fn offer_move(
         state: ContactState::Active,
     });
     let plan = plan_rotation(&RotationRequest {
-        source: owner.home.address(),
+        source: owner.home.key(),
         contacts: &contacts,
         chosen: &[bob],
         grouping: Grouping::PerContact,
@@ -347,7 +350,7 @@ The program, not the SDK, judges the target: it refuses a key it knows as anothe
 The owner's view follows the acceptance:
 
 ```rust
-let moved = [(bob.address(), ContactProgress::Moved)];
+let moved = [(bob.key(), ContactProgress::Moved)];
 let mut view = owner.rotator.watch();
 view.wait_for(|view| {
     view.rotations.iter().any(|rotation| {
@@ -396,7 +399,7 @@ async fn start(dir: PathBuf, directory: &Directory) -> Result<Self, Failure> {
     // `attach` right before every start: it installs the journal's confirmation hook.
     let builder = rotator.attach(echo(identity, contacts)).await?;
     let home = start(builder, directory).await?;
-    lock(&owner.running).insert(home.address(), home.server_control());
+    lock(&owner.running).insert(home.key(), home.server_control());
     for &id in &pending {
         rotator.advance(id).await?;
     }
@@ -424,6 +427,8 @@ fn pending(rotator: &Rotator) -> Vec<[u8; 16]> {
         .collect()
 }
 ```
+
+The `stop(peer)` helper calls `peer.shutdown().await?`. `Peer::shutdown` consumes the handle and joins the lanes and Server. For a resumable stop, use `request_stop()` and `wait()` instead.
 
 It stops the source first, then ends the journal, then stops the Servers the `Rotator` was given:
 
@@ -471,86 +476,15 @@ Three things differ from the Direct shape:
 - **`publish_address` is `Off` by default.** The record then lacks the NAT-observed public address, so a Client on another network has no public address to dial directly. `Plain` adds it, readable by anyone who knows the Server's key; `Encrypted` seals the record with an [address key](#encrypted-address-publication-with-an-in-memory-key).
 - **The record is not published yet when `start()` returns.** On a serving Server `control().resume()` returns `Ok` once it is. The first publication may still lack the public address if the DHT has not voted it yet; it is added by the next one.
 
-CI does not compile these two programs, and no CI run executes them on the public network. They need the `tokio` features `macros`, `rt-multi-thread`, `time` and `io-util`, which the [consumer manifest](#appendix-detached-direct-consumer-checkout) enables; the Server program also needs `signal`, which that manifest does not enable, so add it to the `tokio` line. Put the programs in `src/bin/server.rs` and `src/bin/client.rs` and start each with `cargo run --bin server` or `cargo run --bin client`. Run the Client once without an argument to get its key, start the Server with that key, then run the Client with the Server's key.
+The complete programs are [key_only_server.rs](../../crates/shaar/examples/key_only_server.rs) and [key_only_client.rs](../../crates/shaar/examples/key_only_client.rs). Detached consumer CI compiles both examples but does not run them. They use `Network::Public` and the Server publishes in plain text. Only run them if you intend to use that network and disclose the address.
 
-```rust
-use std::error::Error;
+Both builders opt in to SDK diagnostics with `.log_sink(|line: &str| eprintln!("{line}"))`. Without it, builder telemetry is silent. Yggdrasil can still write directly to stderr outside the sink.
 
-use shaar::config::PublishAddress;
-use shaar::{AllowList, Identity, Network, PeerKey, Server, ServiceStream};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+From the prepared workspace, use separate terminals and keep each program's working directory stable:
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn Error>> {
-    // Argument: the Client's public key, 64 hex digits.
-    let client_key: PeerKey = std::env::args().nth(1).ok_or("pass the Client's key")?.parse()?;
-    let identity = Identity::load_or_create("server.key").await?;
-    let server = Server::builder(identity)
-        .allow(AllowList::new([client_key])?)
-        .network(Network::Public)
-        .publish_address(PublishAddress::Plain)
-        .handler(|_: PeerKey, mut stream: ServiceStream| async move {
-            let mut request = Vec::new();
-            let read = (&mut stream).take(4096).read_to_end(&mut request).await;
-            if read.is_ok() && stream.write_all(&request).await.is_ok() {
-                // A stream dropped without a shutdown is reset.
-                let _ = stream.shutdown().await;
-            }
-        })
-        .build()?;
-    println!("server key: {}", server.address());
-    let mut server = server.start().await?;
-    server.control().resume().await?; // waits for the record
-    println!("published");
-    tokio::signal::ctrl_c().await?; // the `tokio` feature `signal`
-    server.request_stop();
-    server.wait().await?;
-    Ok(())
-}
-```
-
-```rust
-use std::error::Error;
-use std::time::Duration;
-
-use shaar::{Client, Identity, Network, PeerKey};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn Error>> {
-    let identity = Identity::load_or_create("client.key").await?;
-    println!("client key: {}", PeerKey::of(&identity));
-    // Argument: the Server's public key.
-    let Some(server) = std::env::args().nth(1) else {
-        return Ok(());
-    };
-    let client = Client::builder(identity, server.parse()?)
-        .network(Network::Public)
-        .build()?
-        .start()
-        .await?; // no local port, and nothing known about the Server yet
-
-    let exchange = async {
-        let limit = Duration::from_secs(60);
-        let opened = tokio::time::timeout(limit, client.connect_with_path()).await??;
-        println!("path: {}", opened.path().as_str());
-        let mut stream = opened.into_stream();
-        stream.write_all(b"ping").await?;
-        stream.shutdown().await?;
-        let mut reply = Vec::new();
-        stream.read_to_end(&mut reply).await?;
-        if reply != b"ping" {
-            return Err("the reply differs".into());
-        }
-        Ok::<(), Box<dyn Error>>(())
-    }
-    .await;
-
-    // First the Client's own outcome: it says why a Client that ended did so.
-    client.shutdown().await?;
-    exchange
-}
-```
+1. `cargo run -p shaar --example key_only_client` prints the Client key and exits without connecting.
+2. `cargo run -p shaar --example key_only_server -- CLIENT_KEY` admits that Client. Wait for `published` and take the printed Server key.
+3. `cargo run -p shaar --example key_only_client -- SERVER_KEY` opens a stream, reports its path and checks the four-byte echo. Press Enter in the Server terminal to stop it.
 
 ## SDK shutdown and thread footprint
 
@@ -571,7 +505,8 @@ let server = Server::builder(server_identity)
     .build()?
     .start()
     .await?;
-let running_client = Client::builder(client_identity, server.address())
+let running_client = Client::builder(client_identity, server.key())
+    .log_sink(|line: &str| eprintln!("telemetry: {line}"))
     .server_address(server.local_addr().unwrap())
     .build()?
     .start()
@@ -583,31 +518,35 @@ let mut stream = running_client.connect().await?;      // AsyncRead + AsyncWrite
 |---|---|
 | `PeerKey` | A public Ed25519 key: the address of a Server, the name of a Client. Text form 64 hex digits (parsing accepts either case and the key type's other text forms); `of(&Identity)`, `from_bytes`, `as_bytes`, `peer_id()` (libp2p text), `ygg_ip()`, `summary_lines()`, `to_share_code() -> String` and `from_share_code(&str) -> Result<PeerKey, ShareCodeError>` (see [Share codes](#share-codes)). Ordered and hashable. |
 | `AllowList` | Distinct client keys, sorted. `new(keys)`, `parse(text)`, `read(path).await` use the allowlist file format and its bounds (at most `AllowList::MAX_ENTRIES` = 256 input keys counted before deduplication, 16,896 bytes) with the messages of the binary. Facade peer lists are deduplicated before composed preflight, which accepts at most 256 application-peer entries; of those keys at most 16 hold a [fallback place](#fallback-places). `text_with` and `text_without` edit allowlist text keeping comments. |
-| `Server::builder(identity)` | `allow`, `forward_to(loopback target)` or `handler(..)` (one is required), `network(Network)`, `fallback`, `publish_address`, `address_key_file`, `address_key` (in-memory; see below), `bind` (direct shape only), `router_mapping()` (composed shape only; see [Router mapping](#router-mapping)), `start_paused()` (the Server binds but neither advertises nor admits until the first `resume`; see [Server control](#server-control)), `rotation_confirm(hook)`, `rotation_proof_validity(Duration)` and `restore_rotation(contact, offer, phase)` (see [Rotating the contacts of an address](#rotating-the-contacts-of-an-address)), `budget(ProgramBudget, weight)` (initial process-budget share weight) to bind this Server identity to a process-wide weighted stream budget, `slow(soft_streams, slow_bytes_per_second)` (the optional slowdown pair, equivalent to the configuration fields of the same names; it needs a process budget at build time) |
+| `Server::builder(identity)` | `log_sink`, `allow`, `forward_to(loopback target)` or `handler(..)` (one is required), `network(Network)`, `fallback`, `publish_address`, `address_key_file`, `address_key` (in-memory; see below), `bind` (direct shape only), `router_mapping()` (composed shape only; see [Router mapping](#router-mapping)), `start_paused()` (the Server binds but neither advertises nor admits until the first `resume`; see [Server control](#server-control)), `rotation_confirm(hook)`, `rotation_proof_validity(Duration)` and `restore_rotation(contact, offer, phase)` (see [Rotating the contacts of an address](#rotating-the-contacts-of-an-address)), `budget(ProgramBudget, weight)` (initial process-budget share weight) to bind this Server identity to a process-wide weighted stream budget, `slow(soft_streams, slow_bytes_per_second)` (the optional slowdown pair, equivalent to the configuration fields of the same names; it needs a process budget at build time) |
 | `Server::from_config_file(path)` / `Server::from_config_file_with_password(path, password)` (for a key file `key encrypt` made) / `Server::from_config(config, identity, allow) -> Result<Server, SdkError>` | Loads or accepts a validated configuration; file form loads identity, clients and TCP target. `from_config` returns a `Result` and attaches the process budget through its own SDK entry, which runs the ONE transaction that also serves the builder (see [Program-wide stream budget](#program-wide-stream-budget)): it accepts configured `program_threads` as the `ProgramTotals.threads` total (minimum four, equal totals share, conflicts fail, and a new total after first role start is refused), reconciles `program_streams`, registers the identity at file `weight` (default 1), and applies the slowdown pair. CLI configurations use the same declaration validation and budget transaction in legacy and unified Server commands, in direct and composed shapes. The public attachment hook and `ServerRole::new` also accept configured `program_threads`. |
 | `Server::run(shutdown)` | A start-paused Server is refused with `SdkError::Setup` before any bind (`run` has no handle to resume it). Without a sink, serves on the caller's runtime when no `ProgramTotals.threads` total is installed (no SDK runtime or thread starts; the caller's runtime is never resized). With one installed, it fails typed with `BudgetError::SinkFreeRunThreadsInstalled` — its Display names `program_threads` — BEFORE anything starts: a sink-free run and the fixed shared-generation sizing are mutually exclusive, so use `Server::start` or configure `log_sink`/`with_log_sink` instead. A sink-free run still claims the generation-start slot, so a NEW thread total afterwards fails with `BudgetError::ProgramThreadsAfterStart`. With `log_sink`/`with_log_sink`, serves through the same shared generation as `Server::start`, awaits startup before polling, then selects caller shutdown against role completion, and joins shutdown on request; dropping the run future is not clean shutdown. |
-| `Server::start()` | Runs the Server through the shared generation (one supervisor, one host thread, one shared runtime; no dedicated per-role thread) and returns a `Send` `RunningServer` once it is up: `address()`, `local_addr()` (the native socket; a wildcard IP means all interfaces), `request_stop()`, `shutdown().await`, `wait().await`. `wait()` is cancel-safe to resume: dropping it keeps the outcome and the joined shutdown, and a later `wait()` returns the original outcome exactly once (`Closed` afterwards). `shutdown().await` consumes the handle, so a cancelled `shutdown` cannot resume; prefer `request_stop()` (synchronous, idempotent) followed by `wait()`. |
+| `Server::start()` | Runs the Server through the shared generation (one supervisor, one host thread, one shared runtime; no dedicated per-role thread) and returns a `Send` `RunningServer` once it is up: `key()`, `local_addr()` (the native socket; a wildcard IP means all interfaces), `request_stop()`, `shutdown().await`, `wait().await`. `wait()` is cancel-safe to resume: dropping it keeps the outcome and the joined shutdown, and a later `wait()` returns the original outcome exactly once (`Closed` afterwards). `shutdown().await` consumes the handle, so a cancelled `shutdown` cannot resume; prefer `request_stop()` (synchronous, idempotent) followed by `wait()`. |
 | `Handler` | Implemented for `Fn(PeerKey, ServiceStream) -> Fut` where the closure is `Send + Sync + 'static` and `Fut: Future<Output = ()> + Send + 'static`; called once per admitted stream with the authenticated client key; at most 16 per client session; a panic ends that stream only. |
 | `ServerControl` | The cloneable handle of a running Server (`RunningServer::control()`, `Peer::server_control()`): state, events, `pause`, `resume`, `request_stop`, the live allowed keys and the rotation offers. See [Server control](#server-control). |
 | `AddressRegistry` | The Servers of one program, one per key, under one budget. It listens only. See [Several addresses in one program](#several-addresses-in-one-program). |
 | `Rotator` / `RotationHost` / `JournalSeal` | Moves chosen contacts of an address to new keys from a journal file, plain or sealed by the program. See [the rotation driver](#the-rotation-driver-rotator). |
 | `ProgramBudget` | Program-wide totals of streams and threads, shared by key weights. See [Program-wide stream budget](#program-wide-stream-budget). |
-| `Peer::start(server)` / `Peer::start_with_limit(server, destinations)` / `Peer` | Starts the supplied `Server` through the shared generation and keeps its identity privately (the second form sets the [destination limit](#bounds)); returns a `Peer` with `address()`, `local_addr()` (same meaning and `Option<SocketAddr>` shape as `RunningServer::local_addr`), `server_control()`, `resolve(&self, PeerKey) -> Result<Vec<PeerTarget>, SdkError>`, `connect(&self, PeerTarget) -> Result<OpenedStream, SdkError>` (take the stream with `into_stream()`), `watch_path(&self, PeerKey)` (see [Messenger](#messenger-peer)), `forget(&self, PeerKey)`, `ask_rotation(&self, PeerTarget)` and `accept_rotation(&self, &VerifiedRotation, old, target)` (see [Rotating the contacts of an address](#rotating-the-contacts-of-an-address)), synchronous idempotent `request_stop()`, and resumable `wait()`. It dials and listens: how it opens, fails and stops is in [Messenger](#messenger-peer). |
+| `Peer::start(server)` / `Peer::start_with_limit(server, destinations)` / `Peer` | Starts the supplied `Server` through the shared generation and keeps its identity privately (the second form sets the [destination limit](#bounds)); returns a `Peer` with `key()`, `local_addr()` (same meaning and `Option<SocketAddr>` shape as `RunningServer::local_addr`), `server_control()`, `resolve(&self, PeerKey) -> Result<Vec<PeerTarget>, SdkError>`, `connect(&self, PeerTarget) -> Result<OpenedStream, SdkError>` (use the returned stream directly), `watch_path(&self, PeerKey)` (see [Messenger](#messenger-peer)), `forget(&self, PeerKey)`, `ask_rotation(&self, PeerTarget)` and `accept_rotation(&self, &VerifiedRotation, old, target)` (see [Rotating the contacts of an address](#rotating-the-contacts-of-an-address)), synchronous idempotent `request_stop()`, resumable `wait()` and consuming `shutdown().await`. It dials and listens: how it opens, fails and stops is in [Messenger](#messenger-peer). |
 | `PeerTarget` | One destination: `PeerTarget::direct(PeerKey, SocketAddr)` or `From<(PeerKey, SocketAddr)>` (a Direct target with a stored address), or `PeerTarget::by_key(PeerKey)` (a key-only target accepted only by a composed Peer), with `key()` and `address() -> Option<SocketAddr>` (`None` for a key-only target). The same key reuses the existing lane; the first registered target wins. |
 | `PeerError` | The one typed carrier for Peer outcomes: `PeerError::LimitReached { limit }`, `PeerError::NotComposed` (a Direct Peer has no Mainline lookup), `PeerError::NotFound` (the key has no published address record), `PeerError::LookupFailed` (the lookup ended without an answer) and `PeerError::PeerDown` (a Direct destination could not be reached; Display `the destination peer could not be reached`; when: [Messenger](#messenger-peer)). The destination limit is produced before a destination Client is built or started. |
 | `SdkError::Peer(PeerError)` | The facade variant that carries a `PeerError`, so a Peer precondition refusal or a Direct destination that went away is told apart from a failed open. Its Display is `peer: ...`, and the typed error is available as `source()`. |
 | `MAX_PEERS` / `HARD_PEER_LIMIT` | The destination limit of a `Peer`: `MAX_PEERS = 16` is what `Peer::start` uses, and `Peer::start_with_limit(server, destinations)` takes `1..=HARD_PEER_LIMIT` (32). A value outside that range is `SdkError::Setup` before anything is bound or leased. The chosen value is the `limit` reported by `PeerError::LimitReached { limit }`. Key-only destinations take session slots of the Peer's Server, a pool of 32 shared with inbound sessions, so a high limit can leave no slot for inbound clients. |
 | `Client::builder(identity, server)` | `server_address` (required for `Network::Direct`), `network`, `fallback`, `listen` (the only way a built Client opens a local port; any local process that reaches it uses the Client's identity), `address_key_file`, `address_key` (in-memory; see below), and `log_sink(impl LogSink)`; `build()` validates like a config file (a Direct builder rejects a missing server address at build, whereas parsed config text can retain no address until start; an in-memory `address_key` is not subject to the file-path Direct-mode rejection). `Client::from_config_file(path)`, `from_config_file_with_password(path, password)`, `from_config(config, identity)` and `with_log_sink(impl LogSink)` are also available. |
-| `Client::start()` / `RunningClient` | `start()` returns a running handle; `connect().await -> Result<ServiceStream, SdkError>` and `connect_with_path().await -> Result<OpenedStream, SdkError>` are methods on `RunningClient` (the latter additionally reports which payload path opened that stream (`StreamPath`), resolving only after the Server acknowledges setup); `local_addr()` (the loopback listener: `Some` only when `listen` was set on the builder or the Client came from `from_config*`, which takes the configured `listen` address; `None` otherwise, in both shapes, and then no local port is open); `request_stop`, `shutdown`, `wait`. `wait()` is cancel-safe to resume: the outcome is returned exactly once (`Closed` afterwards), after the role is joined through the shared generation. `shutdown().await` consumes the handle, so a cancelled `shutdown` cannot resume; prefer `request_stop()` followed by `wait()`. After such a joined stop, a further `connect()` on the retained handle returns `Closed`, or `AccessDenied` when the Server refused this key. `connect()` and `connect_with_path()` never use the listener: in both shapes the role opens the stream itself and they resolve after the Server acknowledged it. A composed `start()` does not wait for a path, so an open waits for one; give it a timeout. |
+| `Client::start()` / `RunningClient` | `start()` returns a running handle; `connect().await -> Result<ServiceStream, SdkError>` and `connect_with_path().await -> Result<OpenedStream, SdkError>` are methods on `RunningClient` (the latter additionally reports which payload path opened that stream (`StreamPath`), resolving only after the Server acknowledges setup); `local_addr()` (the loopback listener: `Some` only when `ClientConfig::listen()` is `Some`, including the default address supplied by file parsing; `None` otherwise, in both shapes, and then no local port is open); `request_stop`, `shutdown`, `wait`. `wait()` is cancel-safe to resume: the outcome is returned exactly once (`Closed` afterwards), after the role is joined through the shared generation. `shutdown().await` consumes the handle, so a cancelled `shutdown` cannot resume; prefer `request_stop()` followed by `wait()`. After such a joined stop, a further `connect()` on the retained handle returns `Closed`, or `AccessDenied` when the Server refused this key. `connect()` and `connect_with_path()` never use the listener: in both shapes the role opens the stream itself and they resolve after the Server acknowledged it. A composed `start()` does not wait for a path, so an open waits for one; give it a timeout. |
 | `Network` | `Direct` (one QUIC socket, no discovery), `Public` (the defaults `init` writes) or `Custom(NetworkSpec)`, built with `NetworkSpec::new(bootstrap, ygg_peers)` and `.with_relay(peer_id, address)`, or `NetworkSpec::default()` with its public fields set. Both types are `#[non_exhaustive]`. |
-| `ServiceStream` | One bidirectional byte stream. `shutdown()` finishes the sending side and keeps written bytes deliverable; dropping an unfinished stream resets it (QUIC-backed streams reset on drop — this includes what the Server's handlers receive, in both shapes; a composed Client's `connect()` returns the ordinary TCP wrapper with normal socket-drop semantics). |
+| `ServiceStream` | One bidirectional byte stream. `shutdown()` finishes the sending side. Dropping an unfinished QUIC stream resets it. A composed Client open uses a bounded in-memory duplex stream pumped to QUIC, not a local TCP socket. `ServiceStream::pair(buffer)` creates two connected in-memory ends without networking; each direction buffers `buffer` bytes (minimum one) before writes wait for reads. |
 | `SdkError` | `#[non_exhaustive]`. A refusal of this key is `SdkError::AccessDenied`, from the Server, Client, `Peer` and lanes alike. Otherwise it wraps the config, identity, allowlist, startup, network, stream and local I/O errors (`From` for each); forwarding failures wrap as `SdkError::Forward(ForwardError)`, including `LimitReached` for the peer's stream-budget refusal (see the `shaar::network` wire protocol below). `SdkError::Rotation(RotationFailure)` is a rotation that was not offered or accepted (see [Rotating the contacts of an address](#rotating-the-contacts-of-an-address)). `SdkError::Peer(PeerError)` carries the messenger preconditions, lookup outcomes and Direct peer-down (the destination limit reached, a Direct Peer asked to resolve or given a key-only target, a key with no record, a lookup without an answer, `PeerDown` for a Direct destination that went away). `SdkError::Address(AddressError)` refuses a second live Server with one key (below), and `SdkError::Budget(BudgetError)` a [program budget](#program-wide-stream-budget) that could not be installed, registered or activated. Plus `Setup(&'static str)` for builder misuse and `Closed`; `RolePanicked` is returned by `wait()` when the role panicked; the Server or Client has then been closed, and its remaining handles answer closed. Display names fields and stages only; exceptions: identity I/O errors forward the OS error's text, which may include a path, and `SdkError::Io` retains its `std::io::Error` as `source()`. |
+
+For a local handler test, `let (client, service) = ServiceStream::pair(4096);` gives you both ends without a role or a socket. Pass `service` to the handler and drive `client` concurrently so a full buffer cannot stall the exchange.
 
 **A denied composed Client is final.** A composed Client that the Server denies (its key removed, refused or moved, or the Server paused) ends with `SdkError::AccessDenied`, and open requests that wait for a route or come later answer the same. It does not dial again, even after the key is allowed again or the Server resumes: start a new Client. A denial of another dial does not end a live session: the Client ends once no session is left to it.
 
+`Server`, `RunningServer` and `Peer` expose the identity as `key()`. The running handles expose `local_addr()` for the bound socket. `PeerTarget::address()` is the optional destination socket, not a key.
+
 **One live Server per key (process-wide lease).** `Server::start`, `Server::run` and `Peer::start` (both Direct and composed shapes) take a process-wide lease on the Server's `PeerKey` before any bind, generation claim or budget activation; a second live Server with the same key in the same process is refused with `SdkError::Address(AddressError::KeyInUse)` (the message carries no key text). The lease is released when the Server's resources are gone: after its joined close and before `wait()`/`shutdown()` returns, so a same-key restart starts directly without a retry loop (the `Stopped` status comes a moment earlier and is not that barrier); a failed start, a dropped start future or handle, and a panicked role release it too. A dropped `run` future without a log sink releases it at once, while its resources may still be closing. Two Clients, or a Client and a Server, may still share one key. The lease does not cover other processes, other devices holding the same seed, or crate-internal roles that bypass the facade.
 
-**What `config()` of a built Server or Client reports.** The builders put their typed values through the same constructors and rules as a configuration file, without writing or parsing a text, and `config()` reports only what was set. A handler Server has no forward target: `forward_target()` is `None` and `target()` returns the unspecified `0.0.0.0:0` (`with_service` updates both). The identity and the allow list are held in memory: `identity_key_file()` and `allowlist_file()` are `None`, and `key_file()` and `allowlist_path()` return an empty path. `budget`, `slow` and `program_totals` appear as `weight`, `soft_streams`, `slow_bytes_per_second`, `program_streams` and `program_threads`. Paths need not be UTF-8. `Server::from_config` on a configuration without a target fails at start with `target` (`MissingRequired`) unless `with_service` supplies a service.
+**What `config()` of a built Server or Client reports.** The builders put their typed values through the same constructors and rules as a configuration file, without writing or parsing a text, and `config()` reports only what was set. `ServerConfig::forward_target()` is `None` for a handler and `Some` for a forwarding target. `identity_key_file()` and `allowlist_file()` are `None` for in-memory inputs. `ClientConfig::listen() -> Option<SocketAddr>` is `None` unless the builder requested a listener. File parsing supplies `Some` even when the field is omitted. `Client::from_config` preserves that option, including `None` on a cloned builder config. `budget`, `slow` and `program_totals` appear as `weight`, `soft_streams`, `slow_bytes_per_second`, `program_streams` and `program_threads`. Paths need not be UTF-8. `Server::from_config` requires a fixed forwarding target and immediately returns a `target` (`MissingRequired`) error if absent. Use the builder for a handler.
 
 ### Several addresses in one program
 
@@ -758,6 +697,8 @@ the text is not otherwise normalized.
 let code = key.to_share_code();
 let imported = PeerKey::from_share_code(&code)?;
 ```
+
+`PeerKey::from_str` (`FromStr`, or `text.parse::<PeerKey>()`) accepts a `shaar-` share code as well as a hex key. Use `from_share_code` for share-only input and detailed errors. Allowlist files still require hex.
 
 The code carries only the public key: no private key, seed, address, name or
 token. Decoding refuses, with its own `ShareCodeError` variant, a missing or
@@ -1011,7 +952,7 @@ DHT; they expire by their TTL. Stopping is still terminal, also from `Paused`.
 
 `ServerBuilder::start_paused()` builds a Server whose first observable state is
 `Paused`, never `Serving`: it binds its native endpoint and claims its identity
-(`local_addr()` is `Some` and `address()` is the identity key), advertises
+(`local_addr()` is `Some` and `key()` is the identity key), advertises
 nothing (no PUT) and admits nothing until the first `resume`. `Server::run` has
 no handle to resume with, so it refuses a start-paused Server with
 `SdkError::Setup` before any bind. `RunningServer::control`, `request_stop`,
@@ -1358,9 +1299,7 @@ framing (see [Framing messages](#framing-messages)).
 
 A messenger connect is admitted by the REMOTE Server, which admits only the keys in its allow
 list: each side must put the other side's key there, at start with `Server::builder(..).allow(..)`
-or at run time with [`allow_key`](#server-control). A composed Server refuses to start when its own key
-appears among its allowed application peers, reporting `identity role conflict:
-application identity collides with a distinct required role`.
+or at run time with [`allow_key`](#server-control). `ServerBuilder::build` rejects the Server's own key in the allowlist with `SdkError::Setup` in both Direct and composed mode. A live `allow_key` rejects it with `AccessError::OwnKey`.
 
 `Peer::connect` takes `&self`, so distinct destinations may be opened concurrently; a destination's
 lane entry is created once per distinct key and reused. `Peer::start` holds at most `MAX_PEERS = 16`
@@ -1624,22 +1563,21 @@ it through `Peer::start`, and dial destinations by key alone:
 // Excerpt: real signatures; not a compiled example.
 // `bob` and `carol` are the `PeerKey`s of the contacts.
 let server = Server::builder(identity)
+    .log_sink(|line: &str| eprintln!("{line}"))
     .allow(AllowList::new([bob, carol])?)
     .network(Network::Public)
     .publish_address(PublishAddress::Plain) // `Off` by default
     .handler(|peer: PeerKey, stream: ServiceStream| async move { /* serve */ })
     .build()?;
-let mut peer = Peer::start(server).await?;
+let peer = Peer::start(server).await?;
 peer.server_control().resume().await?; // waits for the record
 for contact in [bob, carol] {
     let limit = Duration::from_secs(60);
-    let opened = tokio::time::timeout(limit, peer.connect(PeerTarget::by_key(contact))).await??;
-    let stream = opened.into_stream(); // AsyncRead + AsyncWrite
+    let stream = tokio::time::timeout(limit, peer.connect(PeerTarget::by_key(contact))).await??;
     // use the stream
 }
 tokio::signal::ctrl_c().await?; // the `tokio` feature `signal`
-peer.request_stop();
-peer.wait().await?;
+peer.shutdown().await?;
 ```
 
 To share a `Peer` between tasks, put it in an `Arc` (`connect` takes `&self`, `request_stop` and `wait` take `&mut self`): take `peer.server_control()` first, and to stop call `request_stop()` on it, join your tasks, then get the `Peer` back with `Arc::into_inner` and call `wait()`.
@@ -1653,7 +1591,7 @@ a verified agreement, alone retries once through the system resolver under a sep
 (total lookup windows at most 10 s; the cold 1 s cache load and the awaited cache flush are
 outside this bound),
 so each successfully answered system-fallback name emits exactly one redacted line, routed to the
-installed `LogSink` — it reaches stderr only when no sink is installed:
+installed `LogSink`. Without one, file-based roles use stderr and builder roles are silent:
 
 `shaar: bootstrap-dns-downgrade method=system
 reason=<no-agreement|deadline|no-resolver> role=<role>`
@@ -1729,13 +1667,13 @@ The SDK config-file source reaches the SDK account through `Server::from_config*
 
 When a new stream cannot be admitted because the account's stream quota is exhausted, the server returns wire status 3 and `connect()` or `connect_with_path()` reports `SdkError::Forward(ForwardError::LimitReached)`, on a direct and on a composed Client. A local application that uses the listener of a Client sees no typed error: the refusal closes its TCP connection.
 
-Use `client.connect_with_path().await?` when you need to know which payload path opened **this stream**. It returns an `OpenedStream` only after the Server acknowledges stream setup. `opened.path()` is `StreamPath::Native` (`native`) or `StreamPath::YggdrasilStandby` (`ygg-standby`); Direct always reports Native. Use `opened.stream_mut()` for I/O, or `opened.into_stream()` to take the `ServiceStream`. A later route switch can affect a new open without changing the path reported for an earlier stream. Discovery and signaling are not payload paths. Allow a wildcard when matching `StreamPath`, since future versions may add paths.
+Use `client.connect_with_path().await?` when you need to know which payload path opened **this stream**. It returns an `OpenedStream` only after the Server acknowledges stream setup. `opened.path()` is `StreamPath::Native` (`native`) or `StreamPath::YggdrasilStandby` (`ygg-standby`); Direct always reports Native. Use `opened` directly for I/O; `stream_mut()` and `into_stream()` optionally borrow or extract the `ServiceStream`. A later route switch can affect a new open without changing the path reported for an earlier stream. Discovery and signaling are not payload paths. Allow a wildcard when matching `StreamPath`, since future versions may add paths.
 
-`connect()` is the same acknowledged open without the path: both wait for a route, capacity and stream setup, both return the same typed errors (a refused key is `SdkError::AccessDenied`, a spent stream budget `SdkError::Forward(ForwardError::LimitReached)`), and an error returns neither a stream nor a path. Successful setup is not proof that application bytes have arrived or that the stream will stay open. A composed stream behaves like a TCP hop: dropping it without `shutdown` ends it like a closed connection, and a Server reset after partial data reads as end-of-file, so frame your messages when truncation matters. Cancelling a pending `connect()` or `connect_with_path()` abandons the result; the Server may still see the open.
+`connect()` is the same acknowledged open without the path: both wait for a route, capacity and stream setup, both return the same typed errors (a refused key is `SdkError::AccessDenied`, a spent stream budget `SdkError::Forward(ForwardError::LimitReached)`), and an error returns neither a stream nor a path. Successful setup is not proof that application bytes have arrived or that the stream will stay open. On the composed Client's duplex stream, a remote reset after partial data can look like EOF. Frame messages to detect truncation. Cancelling a pending `connect()` or `connect_with_path()` abandons the result; the Server may still see the open.
 
 ## Per-instance telemetry sink
 
-`LogSink` is a public `Send + Sync + 'static` callback trait (`fn line(&self, line: &str)`), blanket-implemented for compatible closures. Set or replace it using `ServerBuilder::log_sink`, `ClientBuilder::log_sink`, `Server::with_log_sink`, or `Client::with_log_sink`. For each line, callback is synchronous and once-only on the SDK thread producing it, preserving per-thread order; separate SDK threads may call concurrently. Callbacks should be quick, nonblocking, nonpanicking, and must not call back into the same instance. Runtime telemetry in scope is routed to the sink instead of stderr; without one, existing stderr output and ordering are retained. CLI/main-thread observations, NAT diagnostics and the lines printed by the two Ygg crates are excluded; DHT tracing is no longer global: the SDK installs no global tracing subscriber and scopes the Mainline DHT actor under its own dispatcher instead, so a host application keeps its own global subscriber untouched. Successful joined `shutdown()` or `wait()` releases the sink and no callback occurs afterwards (`request_stop()` followed by a resumed `wait()` joins the same way). Dropping a running handle requests best-effort shutdown; callbacks can continue until its role ends. A sink-free `Server::run` uses the caller's runtime only and needs no `program_threads` total: with one installed it is refused typed with `BudgetError::SinkFreeRunThreadsInstalled` (its Display names `program_threads`) before anything starts — no SDK runtime, thread or generation begins, and the caller's runtime is never resized; with a sink it serves through the same shared generation as `Server::start`, awaits startup before polling, then races caller shutdown against role completion, and joins on shutdown request.
+`LogSink` is a public `Send + Sync + 'static` callback trait (`fn line(&self, line: &str)`), blanket-implemented for compatible closures. Set or replace it using `ServerBuilder::log_sink`, `ClientBuilder::log_sink`, `Server::with_log_sink`, or `Client::with_log_sink`. For each line, callback is synchronous and once-only on the SDK thread producing it, preserving per-thread order; separate SDK threads may call concurrently. Callbacks should be quick, nonblocking, nonpanicking, and must not call back into the same instance. Without an explicit sink, builder SDK telemetry is silent; `from_config` and file constructors default to stderr. An explicit sink replaces that default. CLI/main-thread observations, NAT diagnostics and the lines printed by the two Ygg crates are excluded; DHT tracing is no longer global: the SDK installs no global tracing subscriber and scopes the Mainline DHT actor under its own dispatcher instead, so a host application keeps its own global subscriber untouched. Successful joined `shutdown()` or `wait()` releases the sink and no callback occurs afterwards (`request_stop()` followed by a resumed `wait()` joins the same way). Dropping a running handle requests best-effort shutdown; callbacks can continue until its role ends. A sink-free `Server::run` uses the caller's runtime only and needs no `program_threads` total: with one installed it is refused typed with `BudgetError::SinkFreeRunThreadsInstalled` (its Display names `program_threads`) before anything starts — no SDK runtime, thread or generation begins, and the caller's runtime is never resized; with a sink it serves through the same shared generation as `Server::start`, awaits startup before polling, then races caller shutdown against role completion, and joins on shutdown request.
 
 ## Encrypted address publication with an in-memory key
 
@@ -1779,7 +1717,7 @@ let server = Server::builder(identity)
 // Client; the Client opens the Server's sealed address record with it.
 let text = AddressKey::load("address.key").await?.export_text()?;
 let key = AddressKey::import_text(text.as_str())?;
-let client = Client::builder(client_identity, server.address())
+let client = Client::builder(client_identity, server.key())
     .network(Network::Public)
     .address_key(key)
     .build()?;
@@ -1835,7 +1773,7 @@ The binaries wire this into their zero-configuration first runs; the stdout cont
 
 ## `shaar::config`
 
-`ServerConfig::from_text(&str, &ServerOverrides)` and `ClientConfig::from_text(&str, &ClientOverrides)` parse and validate ktav text; `ServerConfig::from_text_with_endpoint_overrides` and `ClientConfig::from_text_with_endpoint_overrides` are additional in-memory parsing methods that apply endpoint overrides before validation; `load_server`/`load_client` read a file with a bounded asynchronous read, and the file-reading variants `load_server_with_endpoint_overrides`/`load_client_with_endpoint_overrides` do the same with endpoint overrides. Getters: `ServerConfig::{target, forward_target, bind, key_file, identity_key_file, allowlist_path, allowlist_file, publish_address, address_key_file, fallback, network, program_streams, program_threads, weight, soft_streams, slow_bytes_per_second}`, `ClientConfig::{server_key_bytes, listen, server_address, key_file, identity_key_file, address_key_file, fallback, network}`. `NetworkSettings` exposes `mainline()`, `signaling()` and `ygg()` (`MainlineNetwork`, `SignalingNetwork`, `YggNetwork`). `SignalingNetwork::relay()` returns `Option<&(RelayPeerId, SocketAddr)>`; `RelayPeerId` is an owned wrapper (`FromStr`, `Display`, fixed-text `RelayPeerIdError`) with the same base58 text as the ktav field. `Fallback::{Signal, Standby}` (default `Standby`). `ConfigError::{Loading, Parsing, Validation}` with `ValidationKind`; its `Display` and `Debug` are identical and redacted. `MAX_CONFIG_BYTES` is 1 MiB. Override structs let a caller (for example a CLI) replace file values before validation; a typed override can repair an invalid file value. Fields and messages: [configuration.md](configuration.md).
+`ServerConfig::from_text(&str, &ServerOverrides)` and `ClientConfig::from_text(&str, &ClientOverrides)` parse and validate ktav text; `ServerConfig::from_text_with_endpoint_overrides` and `ClientConfig::from_text_with_endpoint_overrides` are additional in-memory parsing methods that apply endpoint overrides before validation; `load_server`/`load_client` read a file with a bounded asynchronous read, and the file-reading variants `load_server_with_endpoint_overrides`/`load_client_with_endpoint_overrides` do the same with endpoint overrides. Getters: `ServerConfig::{forward_target, bind, identity_key_file, allowlist_file, publish_address, address_key_file, fallback, network, program_streams, program_threads, weight, soft_streams, slow_bytes_per_second}`, `ClientConfig::{server_key_bytes, listen, server_address, key_file, identity_key_file, address_key_file, fallback, network}`. `NetworkSettings` exposes `mainline()`, `signaling()` and `ygg()` (`MainlineNetwork`, `SignalingNetwork`, `YggNetwork`). `SignalingNetwork::relay()` returns `Option<&(RelayPeerId, SocketAddr)>`; `RelayPeerId` is an owned wrapper (`FromStr`, `Display`, fixed-text `RelayPeerIdError`) with the same base58 text as the ktav field. `Fallback::{Signal, Standby}` (default `Standby`). `ConfigError::{Loading, Parsing, Validation}` with `ValidationKind`; its `Display` and `Debug` are identical and redacted. `MAX_CONFIG_BYTES` is 1 MiB. Override structs let a caller (for example a CLI) replace file values before validation; a typed override can repair an invalid file value. Fields and messages: [configuration.md](configuration.md).
 
 ## `shaar::network` (direct native layer)
 

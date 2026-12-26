@@ -102,8 +102,8 @@ outside this bound). An agreed answer is never replaced and never retried, and a
 answer never enters the resolver's cache. Only a system-fallback lookup that ANSWERED emits
 telemetry:
 exactly one redacted line per downgraded name, when the mode is `auto` (the only mode with a
-fallback); an unanswered system lookup emits no line. The line goes to the installed `LogSink`,
-reaching stderr only when no sink is installed.
+fallback); an unanswered system lookup emits no line. The line goes to the installed `LogSink`.
+Without a sink, CLI and file-configured roles use stderr; SDK builder telemetry is silent.
 
 The start does not wait for the slowest name. 500 ms after the first usable address the role goes on
 with what it has: enough for the usual spread of parallel lookups, small against the 3 s first-byte

@@ -422,7 +422,7 @@ async fn file_config_quota_direct_shape_child() {
     let mut refusals_b = shaar::network::RefusalLines::default();
     let loop_a = super::super::server_loop_with_options(
         &mut endpoint_a,
-        config_a.target(),
+        config_a.forward_target().unwrap(),
         &mut shutdown_a,
         super::super::GateLoopOptions {
             session_limit: super::super::MAX_SESSIONS,
@@ -435,7 +435,7 @@ async fn file_config_quota_direct_shape_child() {
     );
     let loop_b = super::super::server_loop_with_options(
         &mut endpoint_b,
-        config_b.target(),
+        config_b.forward_target().unwrap(),
         &mut shutdown_b,
         super::super::GateLoopOptions {
             session_limit: super::super::MAX_SESSIONS,

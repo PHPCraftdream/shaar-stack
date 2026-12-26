@@ -98,6 +98,7 @@ SUITES = {
         "startup::facade::runtime::tests::work::raw_seams::",
         "startup::facade::runtime::generation_tests::threads::config::weight_presence_",
     )),
+    "sdk-guide": ("shaar", ("startup::facade::tests::guide::",)),
     "sdk-startup": ("shaar", ("startup::",)),
     # The encrypted resolver and its cache, with every test outside it that resolves through it or builds its plan.
     "sdk-bootstrap-dns": ("shaar", (
@@ -417,6 +418,14 @@ def select(paths, *, full=False):
         elif path.startswith("crates/shaar/resolver-catalog/"):
             flags["resolver"] = True
             owned = ["resolver"]
+        elif path in {
+            "docs/guide/sdk-api.md",
+            "crates/shaar/examples/key_only_server.rs",
+            "crates/shaar/examples/key_only_client.rs",
+        }:
+            flags["sdk"] = True
+            add(target(*SUITES["sdk-guide"]))
+            owned = ["sdk-guide"]
         elif path.endswith(".md") or path in {".gitignore", ".gitattributes", ".github/.gitattributes"}:
             owned = ["documentation"]
         elif path.startswith("crates/shaar/probes/"):

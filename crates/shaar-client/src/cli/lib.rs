@@ -203,7 +203,7 @@ async fn run_configured(
             "{program}: no composed network settings; running direct-only; configured fallback signal is not active"
         ),
     }
-    let listener = TcpListener::bind(config.listen()).await?;
+    let listener = TcpListener::bind(config.listen().ok_or("missing listen address")?).await?;
     let bind = if address.is_ipv4() {
         "0.0.0.0:0".parse()?
     } else {

@@ -275,7 +275,7 @@ async fn an_open_after_the_drain_of_a_denied_lane_keeps_the_denial() {
         .expect("the Server starts");
     let (_server_stop, server_stopped) = watch::channel(false);
     let at = server.local_addr().expect("a bound address");
-    let client = start_client(&caller, server.address(), at, server_stopped.clone())
+    let client = start_client(&caller, server.key(), at, server_stopped.clone())
         .await
         .expect("the allowed key starts");
     // The Server holds the session before the key is removed.
@@ -285,7 +285,7 @@ async fn an_open_after_the_drain_of_a_denied_lane_keeps_the_denial() {
         .remove_key(caller_key, SessionClose::CloseLive)
         .expect("removed");
 
-    let lane = Lanes::new(1).register(server.address()).expect("a place");
+    let lane = Lanes::new(1).register(server.key()).expect("a place");
     let (opens, commands) = mpsc::channel(4);
     let (stop, stopped) = watch::channel(false);
     let handle = LaneHandle::new(opens, stop, None);

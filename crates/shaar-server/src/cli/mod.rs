@@ -426,10 +426,9 @@ async fn file_paths(place: &Place) -> Result<(PathBuf, PathBuf), String> {
             let config = load_server(path, &over)
                 .await
                 .map_err(|error| format!("configuration: {error}"))?;
-            Ok((
-                config.key_file().to_path_buf(),
-                config.allowlist_path().to_path_buf(),
-            ))
+            let key = config.identity_key_file().ok_or("missing key_file")?;
+            let list = config.allowlist_file().ok_or("missing allowlist_path")?;
+            Ok((key.to_path_buf(), list.to_path_buf()))
         }
         None => {
             let dir = role_dir(&base_dir(&place.dir)?, Role::Server);

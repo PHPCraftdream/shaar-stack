@@ -145,10 +145,12 @@ async fn run_from_config(
     let config = load_server(config_path, &overrides)
         .await
         .map_err(|error| format!("configuration: {error}"))?;
-    let identity = shaar::identity::load_unlocked_default(config.key_file(), "Key password: ")
+    let key = config.identity_key_file().ok_or("missing key_file")?;
+    let identity = shaar::identity::load_unlocked_default(key, "Key password: ")
         .await
         .map_err(|error| shaar::identity::key_load_message(&error))?;
-    let keys = load_allowlist(config.allowlist_path()).await?;
+    let path = config.allowlist_file().ok_or("missing allowlist_path")?;
+    let keys = load_allowlist(path).await?;
     run_configured(config, identity, keys, None, program).await
 }
 
@@ -202,7 +204,8 @@ async fn first_run_state(
         Err(other) => return Err(format!("configuration: {other}")),
         Ok(config) => config,
     };
-    let keys = load_allowlist(config.allowlist_path()).await?;
+    let path = config.allowlist_file().ok_or("missing allowlist_path")?;
+    let keys = load_allowlist(path).await?;
     let mut block = first_run_summary_lines(Role::Server, report, &identity);
     block.push(
         "clients connect direct: give each client this public key and this machine's address with the bound port"
@@ -211,16 +214,17 @@ async fn first_run_state(
     block.push(if keys.is_empty() {
         format!(
             "allowlist {}: empty - append each client's public key as one line, then restart the server to admit it",
-            config.allowlist_path().display()
+            path.display()
         )
     } else {
         format!(
             "allowlist {}: {} client key(s) loaded; edits apply after a restart",
-            config.allowlist_path().display(),
+            path.display(),
             keys.len()
         )
     });
-    block.push(format!("forward target: {}", config.target()));
+    let target = config.forward_target().ok_or("missing target")?;
+    block.push(format!("forward target: {target}"));
     Ok(FirstRunState::Ready {
         config: Box::new(config),
         identity: Box::new(identity),
@@ -389,6 +393,7 @@ async fn run_configured_inner(
     // Legacy direct-only path: no network settings configured.
     let notice = shaar::startup::direct_only_notice(config.fallback());
     eprintln!("{program}: warning: {notice}");
+    let target = config.forward_target().ok_or("missing target")?;
     let bind = config.bind();
     if bind.ip().is_unspecified() {
         eprintln!("{program}: warning: signal negotiation is unsupported; direct connections only");
@@ -433,7 +438,6 @@ async fn run_configured_inner(
                 .map_err(|error| format!("program budget activation failed: {error}"))
         })
         .transpose()?;
-    let target = config.target();
     let mut shutdown = Box::pin(shutdown_signal());
     let mut sessions = JoinSet::new();
     let outcome = server_loop_with_options(

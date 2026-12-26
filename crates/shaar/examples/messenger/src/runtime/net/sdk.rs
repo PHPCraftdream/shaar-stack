@@ -134,14 +134,13 @@ impl Net for SdkNet {
         if let Some(directory) = &self.directory
             && let Some(address) = peer.local_addr()
         {
-            directory.insert(peer.address(), address);
+            directory.insert(peer.key(), address);
         }
         let control = peer.server_control();
-        let listed = self.shelf.as_ref().map(|shelf| {
-            shelf
-                .hosts
-                .list(peer.address(), control.clone(), !start_paused)
-        });
+        let listed = self
+            .shelf
+            .as_ref()
+            .map(|shelf| shelf.hosts.list(peer.key(), control.clone(), !start_paused));
         Ok(SdkHost {
             control,
             peer,

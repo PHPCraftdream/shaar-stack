@@ -38,8 +38,9 @@ const DELIVERY_BOUND: Duration = Duration::from_secs(30);
 ///
 /// Reads end with end-of-file when the other side finishes its direction;
 /// `shutdown` (or `AsyncWriteExt::shutdown`) finishes ours and keeps the
-/// already written bytes deliverable. Dropping a stream that was not shut
-/// down resets it: unsent bytes are discarded and the peer sees a reset.
+/// already written bytes deliverable. Dropping an unfinished QUIC stream
+/// resets it: unsent bytes are discarded and the peer sees a reset.
+/// In-memory pairs instead drain buffered bytes before EOF.
 pub struct ServiceStream {
     inner: Inner,
     /// Present only for a slowed QUIC stream; both directions draw on one bucket.
@@ -74,6 +75,14 @@ impl ServiceStream {
             write_throttle,
             user: None,
         }
+    }
+
+    /// Creates two connected in-memory streams without a network session.
+    /// Each direction buffers up to `buffer` bytes (at least one) before
+    /// writes wait for the other end to read.
+    pub fn pair(buffer: usize) -> (Self, Self) {
+        let (left, right) = tokio::io::duplex(buffer.max(1));
+        (Self::from_duplex(left), Self::from_duplex(right))
     }
 
     pub(crate) fn from_duplex(stream: tokio::io::DuplexStream) -> Self {

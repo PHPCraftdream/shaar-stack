@@ -155,7 +155,10 @@ async fn first_run_with_target_provisions_and_announces() {
     assert!(dir.server_dir().join("server.ktav").exists());
     assert!(dir.server_dir().join("shaar.key").exists());
     assert!(dir.server_dir().join("allowed.txt").exists());
-    assert_eq!(config.target().to_string(), "127.0.0.1:8080");
+    assert_eq!(
+        config.forward_target().unwrap().to_string(),
+        "127.0.0.1:8080"
+    );
     assert!(keys.is_empty(), "template allowlist loads zero keys");
     assert_eq!(
         block[block.len() - 3],
@@ -165,7 +168,7 @@ async fn first_run_with_target_provisions_and_announces() {
         block[block.len() - 2],
         format!(
             "allowlist {}: empty - append each client's public key as one line, then restart the server to admit it",
-            config.allowlist_path().display()
+            config.allowlist_file().unwrap().display()
         )
     );
     assert_eq!(block[block.len() - 1], "forward target: 127.0.0.1:8080");
@@ -182,11 +185,11 @@ async fn first_run_with_target_provisions_and_announces() {
     for line in text.lines() {
         if let Some(value) = line.strip_prefix("key_file:: ") {
             key_line = true;
-            assert_eq!(Path::new(value), config.key_file());
+            assert_eq!(Path::new(value), config.identity_key_file().unwrap());
         }
         if let Some(value) = line.strip_prefix("allowlist_path:: ") {
             allowlist_line = true;
-            assert_eq!(Path::new(value), config.allowlist_path());
+            assert_eq!(Path::new(value), config.allowlist_file().unwrap());
         }
         assert!(
             !line.starts_with("target:") && !line.starts_with("target:: "),
@@ -304,7 +307,10 @@ async fn first_run_never_overwrites_a_pre_existing_config() {
         "pre-existing config bytes must not change"
     );
     // The positional target overrides the file's own target.
-    assert_eq!(config.target().to_string(), "127.0.0.1:8080");
+    assert_eq!(
+        config.forward_target().unwrap().to_string(),
+        "127.0.0.1:8080"
+    );
 }
 
 #[tokio::test]
@@ -335,7 +341,7 @@ async fn positional_target_overrides_a_configured_target_line() {
         panic!("expected Ready");
     };
     assert_eq!(
-        config.target().to_string(),
+        config.forward_target().unwrap().to_string(),
         "127.0.0.1:8080",
         "positional target must override the file target"
     );

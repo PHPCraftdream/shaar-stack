@@ -8,6 +8,14 @@ use crate::startup::resources::{SharedResourcesStart, StageControls};
 use crate::startup::role::{RoleEventLog, RoleOptions};
 use iroh_base::PublicKey;
 
+#[test]
+fn live_role_requires_ingress() {
+    assert!(matches!(
+        super::require_live_ingress(None, false),
+        Err(super::StartupError::InvalidPolicy)
+    ));
+}
+
 impl ClientRole {
     /// Real retained composition with only the controlled IPv6 native socket.
     pub(crate) fn with_events_ipv6_only_for_tests(

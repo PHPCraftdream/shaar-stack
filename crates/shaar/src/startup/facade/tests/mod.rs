@@ -40,6 +40,173 @@ pub(super) fn identity(seed: u8) -> Identity {
     Identity::from_seed([seed; 32])
 }
 
+/// A direct Server emits on admission. A direct Client has no route diagnostic,
+/// so dial the same endpoint through a composed Client with loopback-only peers.
+async fn exercise_logging(mode: &str) {
+    use super::{AllowList, Client, Network, NetworkSpec, PeerKey, Server};
+    use std::fs::write;
+
+    let (server_tag, client_tag, transit_tag) = match mode {
+        "builder" => (14, 15, 21),
+        "builder-clone" => (26, 27, 28),
+        "file" => (16, 17, 22),
+        "file-clone" => (29, 30, 31),
+        "explicit" => (23, 24, 25),
+        _ => panic!("unknown logging case"),
+    };
+    let dir = FixtureDir::new();
+    let server_id = wide(server_tag);
+    let caller = wide(client_tag);
+    let allowed = PeerKey::of(&caller);
+    let (target, _) = direct::echo_target().await;
+    let server = if mode == "file" || mode == "file-clone" {
+        let key = dir.0.join("server.key");
+        let allow = dir.0.join("allowed.txt");
+        let path = dir.0.join("server.ktav");
+        Identity::import_text(&key, &server_id.export_text().unwrap())
+            .await
+            .unwrap();
+        write(&allow, format!("{allowed}\n")).unwrap();
+        write(
+            &path,
+            format!(
+                "target:: {target}\nbind:: 127.0.0.1:0\nkey_file:: {}\nallowlist_path:: {}\n",
+                key.display(),
+                allow.display()
+            ),
+        )
+        .unwrap();
+        Server::from_config_file(path).await.unwrap()
+    } else {
+        Server::builder(server_id.clone())
+            .allow(AllowList::new([allowed]).unwrap())
+            .bind(direct::loopback())
+            .forward_to(target)
+            .build()
+            .unwrap()
+    };
+    let server_lines = sink::Lines::default();
+    let server = if mode == "explicit" {
+        server.with_log_sink(sink::capture(&server_lines))
+    } else if mode.ends_with("-clone") {
+        let config = server.config().clone();
+        drop(server);
+        Server::from_config(config, server_id, AllowList::new([allowed]).unwrap()).unwrap()
+    } else {
+        server
+    };
+    let server = server.start().await.unwrap();
+    let address = server.local_addr().unwrap();
+    let socket = tokio::net::UdpSocket::bind(direct::loopback())
+        .await
+        .unwrap();
+    let bootstrap = socket.local_addr().unwrap();
+    let seed = wide(transit_tag).transport_key().to_bytes();
+    let (transit, port) = composed::local_transit_listener_seed(seed).await;
+    let peer = format!("tcp://127.0.0.1:{port}");
+    let client = if mode == "file" || mode == "file-clone" {
+        let key = dir.0.join("client.key");
+        let path = dir.0.join("client.ktav");
+        Identity::import_text(&key, &caller.export_text().unwrap())
+            .await
+            .unwrap();
+        let text = format!(
+            "server:: {}\nserver_address:: {address}\nlisten:: 127.0.0.1:0\nkey_file:: {}\n\
+             network: {{\n    mainline: {{\n        bootstrap: [\n            :: {bootstrap}\n        ]\n    }}\n    \
+             signaling: {{\n        bind: 0.0.0.0:0\n    }}\n    ygg: {{\n        peers: [\n            :: {peer}\n        ]\n    }}\n}}\n",
+            server.key(),
+            key.display()
+        );
+        write(&path, text).unwrap();
+        Client::from_config_file(path).await.unwrap()
+    } else {
+        Client::builder(caller.clone(), server.key())
+            .server_address(address)
+            .listen(direct::loopback())
+            .network(Network::Custom(NetworkSpec::new(
+                vec![bootstrap.to_string()],
+                vec![peer],
+            )))
+            .build()
+            .unwrap()
+    };
+    let client_lines = sink::Lines::default();
+    let client = if mode == "explicit" {
+        client.with_log_sink(sink::capture(&client_lines))
+    } else if mode.ends_with("-clone") {
+        let config = client.config().clone();
+        drop(client);
+        Client::from_config(config, caller)
+    } else {
+        client
+    };
+    let client = client.start().await.unwrap();
+    assert_eq!(direct::exchange(&client, b"logging").await, b"logging");
+    client.shutdown().await.unwrap();
+    server.shutdown().await.unwrap();
+    transit.close().await.unwrap();
+    if mode == "explicit" {
+        for (lines, prefix) in [(server_lines, sink::SERVER), (client_lines, sink::CLIENT)] {
+            assert!(lines.lock().unwrap().iter().any(|s| s.starts_with(prefix)));
+        }
+    }
+}
+
+/// Two-byte seeds: 0xE7 marks this suite, and each actor gets a distinct tag.
+fn wide(tag: u8) -> Identity {
+    let mut seed = [0; 32];
+    seed[..2].copy_from_slice(&[0xE7, tag]);
+    Identity::from_seed(seed)
+}
+
+#[tokio::test]
+async fn opened_stream_keeps_its_path_across_half_close() {
+    use super::{OpenedStream, ServiceStream, StreamPath};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (stream, mut other) = ServiceStream::pair(2);
+    let mut opened = OpenedStream {
+        stream,
+        path: StreamPath::YggdrasilStandby,
+    };
+    tokio::time::timeout(direct::WAIT, async {
+        opened.write_all(b"ab").await.unwrap();
+        opened.flush().await.unwrap();
+        opened.shutdown().await.unwrap();
+        assert_eq!(other.read_u16().await.unwrap(), u16::from_be_bytes(*b"ab"));
+        assert_eq!(other.read(&mut [0]).await.unwrap(), 0);
+        other.write_u8(42).await.unwrap();
+        other.shutdown().await.unwrap();
+        assert_eq!(opened.read_u8().await.unwrap(), 42);
+        assert_eq!(opened.read(&mut [0]).await.unwrap(), 0);
+        assert_eq!(opened.path(), StreamPath::YggdrasilStandby);
+    })
+    .await
+    .expect("the exchange completes");
+}
+
+#[tokio::test]
+async fn service_pair_bounds_writes_and_drains_on_drop() {
+    use super::ServiceStream;
+    use futures::FutureExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (mut left, mut right) = ServiceStream::pair(0);
+    tokio::time::timeout(direct::WAIT, async {
+        left.write_u8(1).await.unwrap();
+        assert!(left.write_u8(2).now_or_never().is_none());
+        assert_eq!(right.read_u8().await.unwrap(), 1);
+        left.write_u8(3).await.unwrap();
+        drop(left);
+        assert_eq!(right.read_u8().await.unwrap(), 3);
+        assert_eq!(right.read(&mut [0]).await.unwrap(), 0);
+        let error = right.write_u8(4).await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+    })
+    .await
+    .expect("a read releases capacity");
+}
+
 /// Stop-then-connect: a joined stopped composed Client must answer `connect`
 /// with `Closed` without dialing its stale loopback listener address.
 mod stopped_connect {
@@ -149,7 +316,7 @@ mod stopped_connect {
         };
         let client = timeout(
             WAIT,
-            Client::builder(identity(CLIENT_SEED), server.address())
+            Client::builder(identity(CLIENT_SEED), server.key())
                 .server_address(address)
                 .listen(loopback())
                 .network(Network::Custom(NetworkSpec {

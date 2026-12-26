@@ -105,9 +105,9 @@ async fn load_server_fixture_applies_all_overrides() {
     };
     let p = temp_file("srv-over", SERVER_FIXTURE.as_bytes());
     let cfg = load_server(&p, &over).await.unwrap();
-    assert_eq!(cfg.target().to_string(), "127.0.0.1:9100");
-    assert_eq!(cfg.key_file(), Path::new("over.key"));
-    assert_eq!(cfg.allowlist_path(), Path::new("over.txt"));
+    assert_eq!(cfg.forward_target().unwrap().to_string(), "127.0.0.1:9100");
+    assert_eq!(cfg.identity_key_file(), Some(Path::new("over.key")));
+    assert_eq!(cfg.allowlist_file(), Some(Path::new("over.txt")));
     assert_eq!(cfg.fallback(), Fallback::Standby);
     std::fs::remove_file(&p).ok();
 }
@@ -129,7 +129,7 @@ async fn load_client_fixture_applies_all_overrides() {
             .unwrap()
             .as_bytes()
     );
-    assert_eq!(cfg.listen().port(), 2400);
+    assert_eq!(cfg.listen().unwrap().port(), 2400);
     assert_eq!(cfg.key_file(), Path::new("over.key"));
     assert_eq!(cfg.fallback(), Fallback::Signal);
     std::fs::remove_file(&p).ok();
@@ -144,7 +144,7 @@ async fn load_required_fields_solely_from_overrides() {
     };
     let p = temp_file("srv-empty", b"");
     let cfg = load_server(&p, &over).await.unwrap();
-    assert_eq!(cfg.target().to_string(), "127.0.0.1:80");
+    assert_eq!(cfg.forward_target().unwrap().to_string(), "127.0.0.1:80");
     assert_eq!(cfg.fallback(), Fallback::Standby);
     std::fs::remove_file(&p).ok();
 
@@ -155,7 +155,7 @@ async fn load_required_fields_solely_from_overrides() {
     };
     let p = temp_file("cli-empty", b"");
     let cfg = load_client(&p, &over).await.unwrap();
-    assert_eq!(cfg.listen().to_string(), "127.0.0.1:2222");
+    assert_eq!(cfg.listen().unwrap().to_string(), "127.0.0.1:2222");
     std::fs::remove_file(&p).ok();
 }
 

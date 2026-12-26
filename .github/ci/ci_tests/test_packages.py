@@ -60,6 +60,20 @@ class MessengerPackageTests(unittest.TestCase):
 
 class SdkExampleTests(unittest.TestCase):
 
+    def test_key_only_walkthroughs_select_guide_and_detached_build(self):
+        for path in (
+            "docs/guide/sdk-api.md",
+            "crates/shaar/examples/key_only_server.rs",
+            "crates/shaar/examples/key_only_client.rs",
+        ):
+            with self.subTest(path=path):
+                result = POLICY.select([path])
+                guide = POLICY.target("shaar", ("startup::facade::tests::guide::",))
+                self.assertEqual(result["targets"], [guide])
+                self.assertTrue(result["selection"]["sdk"])
+                self.assertFalse(result["selection"]["full"])
+                RUN.validate(result["targets"])
+
     def test_the_contacts_example_selects_the_sdk_cases_and_the_detached_consumer(self):
         result = POLICY.select(["crates/shaar/examples/contacts.rs"])
         self.assertEqual(result["targets"], [POLICY.target("shaar", POLICY.SUITES["sdk-startup"][1])])
