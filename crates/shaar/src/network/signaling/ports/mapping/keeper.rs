@@ -1,9 +1,6 @@
-//! Keeping one mapping alive for the life of a socket (leaf PORT-1, step 3): the keeper asks the
-//! gateway for the mapping, renews it at half its granted lifetime with the same nonce, tries
-//! again when the gateway failed or was silent, and deletes the mapping when it is stopped. While
-//! a home router's mapping is held it looks the router up again, and maps anew when the router or
-//! the local address changed. A change of the outcome class is reported on stderr in one line
-//! without any address or port.
+//! Keeps a socket's mapping alive (leaf PORT-1, step 3) and releases it on stop.
+//! PCP and NAT-PMP renew at least once per recheck, independently of gateway lookup.
+//! A reset epoch or a change of gateway or local address triggers a new mapping.
 
 use std::{future::Future, net::SocketAddr, time::Duration};
 
@@ -13,7 +10,10 @@ use tokio::{
     time::{Instant, sleep, sleep_until, timeout},
 };
 
-use super::{Gateway, MapError, Mapping, Protocol, home_gateway, map_any_noting, release, renew};
+use super::pcp::{EpochObservation, PcpEpoch};
+use super::{
+    Gateway, MapError, Mapping, Protocol, home_gateway, map_any_noting, release, renew_noting,
+};
 use crate::network::observe::SinkContext;
 
 /// How the keeper paces itself.
@@ -265,14 +265,13 @@ async fn wait_until_due(
     sleep_until(due).await;
 }
 
-/// Looks the home router up at `next` and then `every` so often, until it names a gateway or a
-/// local address other than `granted`. A lookup that names none (a reconnect) keeps the grant.
-/// Never resolves without a grant to compare with.
+/// Returns a changed gateway or local address, retaining a pending lookup across renewals.
 async fn relocation<F, Fut>(
     granted: Option<Gateway>,
     every: Duration,
     next: &mut Instant,
     lookup: &mut F,
+    checking: &mut Option<std::pin::Pin<Box<Fut>>>,
 ) -> Gateway
 where
     F: FnMut() -> Fut,
@@ -282,8 +281,11 @@ where
         return std::future::pending().await;
     };
     loop {
-        sleep_until(*next).await;
-        let found = lookup().await;
+        if checking.is_none() {
+            sleep_until(*next).await;
+        }
+        let found = checking.get_or_insert_with(|| Box::pin(lookup())).await;
+        *checking = None;
         *next = Instant::now() + every;
         if let Some(found) = found.filter(|found| *found != granted) {
             return found;
@@ -323,6 +325,13 @@ async fn keep<F, Fut>(
     let mut pending = true;
     // When a home router with a held mapping is looked up next.
     let mut check_at = Instant::now() + timing.recheck;
+    // The PCP epoch of the held grant and when its last response arrived: reset at every fresh
+    // grant, so that the next answer is accepted as a new baseline.
+    let mut epoch = PcpEpoch::new();
+    let mut responded: Option<Instant> = None;
+    // One outstanding periodic lookup at a time: a failed attempt leaves the job so that no
+    // repeated blocking lookup is started while one is still in flight.
+    let mut checking: Option<std::pin::Pin<Box<Fut>>> = None;
     'keeping: loop {
         // A home router is looked up until one is named; the mapping starts after that.
         let gateway = if let Some(found) = known {
@@ -333,7 +342,10 @@ async fn keep<F, Fut>(
                 Source::Home => tokio::select! {
                     biased;
                     _ = &mut stopped => break,
-                    found = lookup() => found,
+                    found = checking.get_or_insert_with(|| Box::pin(lookup())) => {
+                        checking = None;
+                        found
+                    },
                 },
             };
             check_at = Instant::now() + timing.recheck;
@@ -344,7 +356,6 @@ async fn keep<F, Fut>(
                 tokio::select! {
                     biased;
                     _ = &mut stopped => break,
-                    // A held mapping is not left unchecked for longer than `recheck`.
                     () = sleep(if held.is_some() {
                         timing.silent_retry.min(timing.recheck)
                     } else {
@@ -370,7 +381,7 @@ async fn keep<F, Fut>(
             }
         }
         let result = if let Some(mapping) = held.as_ref() {
-            let request = renew(
+            let request = renew_noting(
                 gateway.address,
                 gateway.local,
                 mapping,
@@ -417,15 +428,49 @@ async fn keep<F, Fut>(
                 }
             };
             match answered {
-                Ok(result) => result,
+                Ok(result) => result.map_err(super::MapFailure::from),
                 // Stopped: what the gateway granted is released below.
                 Err(late) => {
-                    held = late.ok().and_then(Result::ok).or(made);
+                    // `map_any_noting` reports the grant with its PCP epoch.
+                    held = late
+                        .ok()
+                        .and_then(|granted| granted.ok())
+                        .map(|(mapping, _)| mapping)
+                        .or(made);
                     granted_at = Some(gateway);
                     break;
                 }
             }
         };
+        let (result, observation) = match result {
+            Ok((mapping, latest)) => {
+                if held.as_ref().map(|old| old.protocol) != Some(mapping.protocol) {
+                    epoch = PcpEpoch::new();
+                }
+                (Ok(mapping), latest)
+            }
+            Err(failure) => {
+                let latest = failure.refusal.and_then(|(protocol, latest)| {
+                    held.as_ref()
+                        .filter(|m| m.protocol == protocol)
+                        .map(|_| latest)
+                });
+                (Err(failure.error), latest)
+            }
+        };
+        if let Some(latest) = observation {
+            let now = Instant::now();
+            let elapsed = now - responded.replace(now).unwrap_or(now);
+            if epoch.observe(latest, elapsed) == EpochObservation::GrantInvalidated {
+                publish_pending(&mut pending, &state);
+                held = result.ok().map(|mut mapping| {
+                    mapping.external_port = port;
+                    mapping
+                });
+                epoch = PcpEpoch::new();
+                continue;
+            }
+        }
         announce(&mut reported, &result);
         let (deadline, wait) = match result {
             Ok(mapping) => {
@@ -453,7 +498,11 @@ async fn keep<F, Fut>(
                 if matches!(source, Source::Home)
                     && matches!(error, MapError::Silent | MapError::Io)
                 {
-                    known = None;
+                    if held.as_ref().is_some_and(|m| m.protocol != Protocol::Upnp) {
+                        check_at = Instant::now();
+                    } else {
+                        known = None;
+                    }
                 }
                 state.send_replace(State::Unavailable(error));
                 pending = false;
@@ -469,13 +518,23 @@ async fn keep<F, Fut>(
             }
         };
         let watched = granted_at.filter(|_| matches!(source, Source::Home) && held.is_some());
+        let udp = held.as_ref().is_some_and(|m| m.protocol != Protocol::Upnp);
+        let wait = if udp { wait.min(timing.recheck) } else { wait };
         let due = Instant::now() + wait;
         tokio::select! {
             biased;
             _ = &mut stopped => break,
-            found = relocation(watched, timing.recheck, &mut check_at, &mut lookup) => {
-                known = Some(found);
-                seen.send_replace(Some(found));
+            found = relocation(
+                watched,
+                timing.recheck,
+                &mut check_at,
+                &mut lookup,
+                &mut checking,
+            ) => {
+                if known != Some(found) {
+                    known = Some(found);
+                    seen.send_replace(Some(found));
+                }
             }
             () = wait_until_due(deadline, due, &state, &mut pending) => {}
         }

@@ -22,6 +22,7 @@ pub(crate) struct Granted {
     pub external_ip: IpAddr,
     pub external_port: u16,
     pub lifetime: u32,
+    pub epoch: u32,
 }
 
 /// What a datagram from the gateway says about a MAP request.
@@ -115,13 +116,15 @@ pub(crate) fn decode(reply: &[u8], nonce: &Nonce, internal: u16) -> Option<Reply
     if version != VERSION || reply.len() < HEADER_LEN || reply[1] != RESPONSE | OPCODE_MAP {
         return None;
     }
+    if reply.len() >= MAP_LEN && reply[24..36] != nonce[..] {
+        return None;
+    }
     match reply[3] {
         0 => {}
         UNSUPPORTED_VERSION => return Some(Reply::NatPmpOnly),
         code => return Some(Reply::Refused(code)),
     }
     if reply.len() < MAP_LEN
-        || reply[24..36] != nonce[..]
         || reply[36] != PROTOCOL_UDP
         || u16::from_be_bytes([reply[40], reply[41]]) != internal
     {
@@ -133,6 +136,7 @@ pub(crate) fn decode(reply: &[u8], nonce: &Nonce, internal: u16) -> Option<Reply
         external_ip: Ipv6Addr::from(external).to_canonical(),
         external_port: u16::from_be_bytes([reply[42], reply[43]]),
         lifetime: u32::from_be_bytes([reply[4], reply[5], reply[6], reply[7]]),
+        epoch: u32::from_be_bytes([reply[8], reply[9], reply[10], reply[11]]),
     }))
 }
 
@@ -194,6 +198,7 @@ mod tests {
         let mut reply = map_request(CLIENT, &NONCE, internal, external, 7200);
         reply[1] = RESPONSE | OPCODE_MAP;
         reply[3] = code;
+        reply[8..12].copy_from_slice(&7_u32.to_be_bytes());
         reply[44..60].copy_from_slice(&Ipv4Addr::new(203, 0, 113, 7).to_ipv6_mapped().octets());
         reply
     }
@@ -220,6 +225,7 @@ mod tests {
                 external_ip: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)),
                 external_port: 50_001,
                 lifetime: 7200,
+                epoch: 7,
             }))
         );
     }
@@ -240,6 +246,21 @@ mod tests {
             Some(Reply::NatPmpOnly)
         );
         assert_eq!(decode(&[0, 129, 0, 0, 0, 0, 0, 0], &NONCE, 48_896), None);
+    }
+
+    #[test]
+    fn refusals_follow_nonce_rules_by_length() {
+        let mut error = [0_u8; 68];
+        error[..MAP_LEN].copy_from_slice(&reply(7, 48_896, 0));
+        for len in [MAP_LEN, 68] {
+            let packet = &error[..len];
+            assert_eq!(decode(packet, &NONCE, 48_896), Some(Reply::Refused(7)));
+            assert_eq!(decode(packet, &[7_u8; 12], 48_896), None);
+        }
+        assert_eq!(
+            decode(&reply(9, 48_896, 0)[..HEADER_LEN], &NONCE, 48_896),
+            Some(Reply::Refused(9))
+        );
     }
 
     #[test]
