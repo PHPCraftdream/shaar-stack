@@ -343,7 +343,10 @@ pub async fn map_udp(
 ) -> Result<Mapping, MapError> {
     let ports = (internal_port, external_port);
     let nonce = fresh_nonce();
-    map_with(nonce, gateway, local, ports, lifetime, budget, &mut None).await
+    map_with(nonce, gateway, local, ports, lifetime, budget, &mut None)
+        .await
+        .map(|(mapping, _)| mapping)
+        .map_err(|failure| failure.error)
 }
 
 /// Maps `port` to the same external port at `gateway` by PCP or NAT-PMP, and when both failed by
@@ -355,7 +358,9 @@ pub async fn map_any(
     lifetime: Duration,
     budget: Duration,
 ) -> Result<Mapping, MapError> {
-    map_any_noting(gateway, port, lifetime, budget, &mut None).await
+    map_any_noting(gateway, port, lifetime, budget, &mut None)
+        .await
+        .map(|(mapping, _)| mapping)
 }
 
 /// [`map_any`] that notes in `made` a grant as soon as the gateway gave it, before the follow-up
@@ -367,7 +372,7 @@ async fn map_any_noting(
     lifetime: Duration,
     budget: Duration,
     made: &mut Option<Mapping>,
-) -> Result<Mapping, MapError> {
+) -> Result<(Mapping, Option<u32>), MapError> {
     let nonce = fresh_nonce();
     let ports = (port, port);
     let udp = map_with(
@@ -380,11 +385,11 @@ async fn map_any_noting(
         made,
     );
     let first = match udp.await {
-        Ok(mapping) => return Ok(mapping),
-        Err(error) => error,
+        Ok(grant) => return Ok(grant),
+        Err(failure) => failure.error,
     };
     match map_upnp_noting(gateway, port, lifetime, budget, made).await {
-        Ok(mapping) => Ok(mapping),
+        Ok(mapping) => Ok((mapping, None)),
         Err(second) if second.weight() > first.weight() => Err(second),
         Err(_) => Err(first),
     }
@@ -462,11 +467,24 @@ pub async fn renew(
     lifetime: Duration,
     budget: Duration,
 ) -> Result<Mapping, MapError> {
+    renew_noting(gateway, local, mapping, lifetime, budget)
+        .await
+        .map(|(mapping, _)| mapping)
+        .map_err(|failure| failure.error)
+}
+
+async fn renew_noting(
+    gateway: SocketAddr,
+    local: IpAddr,
+    mapping: &Mapping,
+    lifetime: Duration,
+    budget: Duration,
+) -> Result<(Mapping, Option<u32>), MapFailure> {
     let ports = (mapping.internal_port, mapping.external_port);
     if let Some(igd) = &mapping.details.igd {
         let (external_port, lease_deadline) =
             upnp::renew(igd, local, ports, lifetime, budget).await?;
-        return Ok(Mapping {
+        let renewed = Mapping {
             external_port,
             lifetime,
             details: MappingDetails {
@@ -474,7 +492,8 @@ pub async fn renew(
                 ..mapping.details.clone()
             },
             ..mapping.clone()
-        });
+        };
+        return Ok((renewed, None));
     }
     map_with(
         mapping.details.nonce,
@@ -488,6 +507,22 @@ pub async fn renew(
     .await
 }
 
+/// A mapping failure with the refusal epoch of the protocol that refused, when it gave one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MapFailure {
+    error: MapError,
+    refusal: Option<(Protocol, u32)>,
+}
+
+impl From<MapError> for MapFailure {
+    fn from(error: MapError) -> Self {
+        Self {
+            error,
+            refusal: None,
+        }
+    }
+}
+
 async fn map_with(
     nonce: pcp::Nonce,
     gateway: SocketAddr,
@@ -496,7 +531,7 @@ async fn map_with(
     lifetime: Duration,
     budget: Duration,
     made: &mut Option<Mapping>,
-) -> Result<Mapping, MapError> {
+) -> Result<(Mapping, Option<u32>), MapFailure> {
     let socket = socket_for(gateway).await?;
     let seconds = u32::try_from(lifetime.as_secs()).unwrap_or(u32::MAX);
     let started = Instant::now();
@@ -504,12 +539,17 @@ async fn map_with(
     let pcp_deadline = started + budget * 2 / 5;
     let sent = Instant::now();
     match exchange(&socket, &request, pcp_deadline, |reply| {
-        pcp::decode(reply, &nonce, internal_port)
+        let decoded = pcp::decode(reply, &nonce, internal_port)?;
+        let epoch = reply
+            .get(8..12)
+            .and_then(|bytes| bytes.try_into().ok())
+            .map(u32::from_be_bytes);
+        Some((decoded, epoch))
     })
     .await
     {
-        Ok(pcp::Reply::Granted(granted)) => {
-            return Ok(Mapping {
+        Ok((pcp::Reply::Granted(granted), _)) => {
+            let mapping = Mapping {
                 protocol: Protocol::Pcp,
                 internal_port,
                 external_port: granted.external_port,
@@ -520,19 +560,29 @@ async fn map_with(
                     nonce,
                     igd: None,
                 },
+            };
+            return Ok((mapping, Some(granted.epoch)));
+        }
+        Ok((pcp::Reply::Refused(code), epoch)) => {
+            return Err(MapFailure {
+                error: MapError::Refused(code.into()),
+                refusal: epoch.map(|epoch| (Protocol::Pcp, epoch)),
             });
         }
-        Ok(pcp::Reply::Refused(code)) => return Err(MapError::Refused(code.into())),
-        Ok(pcp::Reply::NatPmpOnly) | Err(MapError::Silent) => {}
-        Err(error) => return Err(error),
+        Ok((pcp::Reply::NatPmpOnly, _)) | Err(MapError::Silent) => {}
+        Err(error) => return Err(error.into()),
     }
     let request = natpmp::map_request(internal_port, external_port, seconds);
     let sent = Instant::now();
     let granted = exchange(&socket, &request, started + budget, |reply| {
-        natpmp::decode_map(reply, internal_port)
+        let decoded = natpmp::decode_map(reply, internal_port)?;
+        let epoch = u32::from_be_bytes([reply[4], reply[5], reply[6], reply[7]]);
+        Some(decoded.map_err(|code| MapFailure {
+            error: MapError::Refused(code),
+            refusal: Some((Protocol::NatPmp, epoch)),
+        }))
     })
-    .await?
-    .map_err(MapError::Refused)?;
+    .await??;
     let lease_deadline = Some(sent + Duration::from_secs(granted.lifetime.into()));
     let mut mapping = Mapping {
         protocol: Protocol::NatPmp,
@@ -546,6 +596,7 @@ async fn map_with(
             igd: None,
         },
     };
+    let epoch = Some(granted.epoch);
     // Noted before the query of the external address, which a caller may not wait for.
     *made = Some(mapping.clone());
     mapping.external_ip = exchange(
@@ -558,7 +609,7 @@ async fn map_with(
     .ok()
     .and_then(Result::ok)
     .map(IpAddr::V4);
-    Ok(mapping)
+    Ok((mapping, epoch))
 }
 
 /// Deletes `mapping` at `gateway`, once, within a short bound; a gateway that does not answer
