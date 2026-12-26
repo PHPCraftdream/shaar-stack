@@ -456,10 +456,9 @@ async fn an_early_open_that_learned_no_endpoint_is_not_repeated_after_the_round(
 }
 
 mod pause_tests {
+    use crate::path::{DialError, Dialer, PolicyConfig};
     use crate::startup::role::client::run_loop::run_parts;
     use crate::startup::role::client::*;
-
-    use crate::path::{DialError, Dialer, PolicyConfig};
 
     use std::future::Future;
     use std::pin::Pin;
