@@ -296,6 +296,10 @@ mod tests {
         };
         let mut model = Model::empty();
         let contact = ContactId::new(1);
+        let doomed = ContactId::new(2);
+        let survivor = ContactId::new(3);
+        let unaffected = ContactId::new(4);
+        let third = AddressId::new(3);
         let first = AddressId::new(1);
         let second = AddressId::new(2);
         for command in [
@@ -318,15 +322,57 @@ mod tests {
                 name: DisplayName::new("Name").unwrap(),
                 key: key(43),
             },
-            Command::SetOffered {
-                contact,
-                offered: Some(Offered {
-                    target: key(44),
-                    asker: second,
-                }),
+            Command::AddContact {
+                id: survivor,
+                address: first,
+                conversation: ConversationId::new(3),
+                name: DisplayName::new("Survivor").unwrap(),
+                key: key(46),
+            },
+            Command::AddContact {
+                id: doomed,
+                address: second,
+                conversation: ConversationId::new(2),
+                name: DisplayName::new("Doomed").unwrap(),
+                key: key(48),
+            },
+            Command::AddAddress {
+                id: third,
+                label: DisplayName::new("Retained").unwrap(),
+                key: key(50),
+                key_label: KeyLabel::new("retained").unwrap(),
+            },
+            Command::AddContact {
+                id: unaffected,
+                address: first,
+                conversation: ConversationId::new(4),
+                name: DisplayName::new("Unaffected").unwrap(),
+                key: key(51),
             },
         ] {
             model.apply(command).unwrap();
+        }
+        let offers = [
+            (contact, key(44), second),
+            (survivor, key(47), second),
+            (doomed, key(49), second),
+            (unaffected, key(52), third),
+        ];
+        for (contact, target, asker) in offers {
+            model
+                .apply(Command::SetOffered {
+                    contact,
+                    offered: Some(Offered { target, asker }),
+                })
+                .unwrap();
+        }
+        let before = Model::from_snapshot(model.snapshot()).unwrap();
+        assert_eq!(before, model);
+        for (id, target, asker) in offers {
+            assert_eq!(
+                before.contact(id).unwrap().offered(),
+                Some(Offered { target, asker })
+            );
         }
 
         let changes = model
@@ -336,6 +382,8 @@ mod tests {
             changes,
             [
                 Change::ContactOffered { contact },
+                Change::ContactOffered { contact: survivor },
+                Change::ContactRemoved { contact: doomed },
                 Change::AddressRemoved { address: second },
             ]
         );
@@ -344,6 +392,21 @@ mod tests {
             Some(Offered {
                 target: key(44),
                 asker: first,
+            })
+        );
+        assert!(model.contact(doomed).is_none());
+        assert_eq!(
+            model.contact(survivor).unwrap().offered(),
+            Some(Offered {
+                target: key(47),
+                asker: first,
+            })
+        );
+        assert_eq!(
+            model.contact(unaffected).unwrap().offered(),
+            Some(Offered {
+                target: key(52),
+                asker: third,
             })
         );
         let restored = Model::from_snapshot(model.snapshot()).unwrap();

@@ -397,6 +397,19 @@ mod cases {
     }
 
     #[test]
+    fn key_load_message_explains_invalid_new_passwords_but_hides_other_key_details() {
+        assert_eq!(
+            crate::identity::key_load_message(&IdentityError::InvalidNewPassword),
+            "could not load configured identity key: new password must not start with a BOM, \
+             contain line breaks, or have leading or trailing whitespace"
+        );
+        assert_eq!(
+            crate::identity::key_load_message(&IdentityError::InvalidKeyText),
+            "could not load configured identity key"
+        );
+    }
+
+    #[test]
     fn the_debug_form_does_not_show_the_parameter() {
         let shown = format!("{:?}", sources(Some("hunter2")));
         assert!(!shown.contains("hunter2"), "{shown}");

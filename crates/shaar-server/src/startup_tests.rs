@@ -12,6 +12,30 @@ use tokio::{
     sync::oneshot,
 };
 
+#[tokio::test]
+async fn direct_server_cli_requires_a_forward_target_before_serving() {
+    let server = shaar::Server::builder(shaar::Identity::generate())
+        .handler(|_: shaar::PeerKey, _: shaar::ServiceStream| async {})
+        .build()
+        .unwrap();
+    let config = server.config().clone();
+    assert!(config.network().is_none());
+    assert_eq!(config.forward_target(), None);
+
+    let startup = super::run_configured(
+        config,
+        shaar::Identity::generate(),
+        shaar::AllowList::empty(),
+        None,
+        "shaar-server",
+    );
+    let error = tokio::time::timeout(Duration::from_secs(5), startup)
+        .await
+        .expect("a missing target must stop startup before serving")
+        .unwrap_err();
+    assert_eq!(error, "missing target");
+}
+
 struct WaiterDrop<'a>(&'a Cell<usize>);
 impl Drop for WaiterDrop<'_> {
     fn drop(&mut self) {

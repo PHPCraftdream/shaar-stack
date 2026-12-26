@@ -1,6 +1,9 @@
 //! The record lookups of one Peer: they take turns instead of failing on the one
 //! resolver of the Server's composition, and a stop ends them.
 
+use std::future::poll_fn;
+use std::task::Poll;
+
 use tokio::time::timeout;
 
 use super::super::messenger::{
@@ -24,7 +27,8 @@ async fn two_key_only_lanes_that_look_up_at_once_both_connect() {
     let c_server = composed_peer_server(C, vec![key(A)], c_probe, bootstrap_address, transit_port);
     let (mut peer_c, item_c, _) = start_recording(c_server, &mut bootstrap).await;
     let (a_probe, _a_signal) = Probe::new(None);
-    let a_server = composed_peer_server(A, Vec::new(), a_probe, bootstrap_address, transit_port);
+    let a_server = composed_peer_server(A, Vec::new(), a_probe, bootstrap_address, transit_port)
+        .with_log_sink(|_: &str| {});
     let mut a = timeout(WAIT, Peer::start(a_server))
         .await
         .expect("the composed Peer A starts in time")
@@ -56,7 +60,31 @@ async fn two_key_only_lanes_that_look_up_at_once_both_connect() {
         .expect("the second lane waited its turn");
         assert_eq!(opened_c.path(), StreamPath::Native);
     }
-    stop(&mut a).await;
+    let held = a.hold_close().expect("a composed Peer has the gate");
+    assert!(a.stack.as_ref().expect("the composed stack").sink.is_some());
+    // A cancelled wait retains the lane join and its waker. Only after every
+    // lane joins does wait clear the sink and poll the Server's join.
+    timeout(
+        WAIT,
+        poll_fn(|cx| {
+            assert!(std::pin::pin!(a.wait()).as_mut().poll(cx).is_pending());
+            if a.stack.as_ref().expect("the composed stack").sink.is_none() {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        }),
+    )
+    .await
+    .expect("both lanes join while the Server close is held");
+    assert_eq!(a.attach_count(), Some(1));
+    let mut shutdown = std::pin::pin!(a.shutdown());
+    assert!(futures::poll!(shutdown.as_mut()).is_pending());
+    drop(held);
+    timeout(WAIT, shutdown)
+        .await
+        .expect("Peer A joins in time after close is released")
+        .expect("Peer A shuts down successfully");
     stop(&mut peer_b).await;
     stop(&mut peer_c).await;
     timeout(WAIT, transit.close())

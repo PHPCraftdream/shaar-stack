@@ -79,3 +79,57 @@ async fn an_import_is_sealed_and_a_refused_one_creates_nothing() {
     assert!(again.contains("not overwritten"), "{again}");
     assert_eq!(std::fs::read(&key).unwrap(), sealed);
 }
+
+mod direct_key_passwords {
+    use super::FixtureDir;
+    use crate::identity::{Identity, IdentityError, KeyCost, change_key_password, encrypt_key};
+
+    #[tokio::test]
+    async fn ambiguous_new_passwords_leave_plain_and_encrypted_keys_unchanged() {
+        let dir = FixtureDir::new();
+        let key = dir.0.join("identity.key");
+        let identity = Identity::create_new(&key).await.unwrap();
+        let cost = KeyCost {
+            memory_kib: 19_456,
+            passes: 2,
+            lanes: 1,
+        };
+        let ambiguous = [
+            "\u{feff}pw",
+            "a\rb",
+            "a\nb",
+            " pw",
+            "pw ",
+            "\u{00a0}pw",
+            "pw\u{2003}",
+        ];
+        let expected = format!("password: {}", IdentityError::InvalidNewPassword);
+        let plain = std::fs::read(&key).unwrap();
+        for new in ambiguous {
+            let error = encrypt_key(&key, new, cost).await.unwrap_err();
+            assert_eq!(error, expected, "encrypt with {new:?}");
+            assert!(
+                std::fs::read(&key).unwrap() == plain,
+                "encrypt with {new:?}"
+            );
+        }
+
+        let old = "two words";
+        encrypt_key(&key, old, cost).await.unwrap();
+        let encrypted = std::fs::read(&key).unwrap();
+        assert!(encrypted != plain);
+        for new in ambiguous {
+            let error = change_key_password(&key, old, new, cost).await.unwrap_err();
+            assert_eq!(error, expected, "change to {new:?}");
+            assert!(
+                std::fs::read(&key).unwrap() == encrypted,
+                "change to {new:?}"
+            );
+        }
+
+        let new = "inside\u{2003}space";
+        change_key_password(&key, old, new, cost).await.unwrap();
+        let opened = Identity::load_with_password(&key, new).await.unwrap();
+        assert_eq!(opened.public_key_bytes(), identity.public_key_bytes());
+    }
+}

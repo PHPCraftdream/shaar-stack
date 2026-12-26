@@ -121,6 +121,11 @@ impl Server {
         self
     }
 
+    #[cfg(test)]
+    pub(super) fn test_live_allowlist(&self) -> Result<Allowlist, SdkError> {
+        self.live_allowlist()
+    }
+
     /// The one live allowed-key table of this Server: the start list, the
     /// Server's own key and, on a composed Server, the pinned relay's peer
     /// identity refused by later mutations, within `MAX_ENTRIES` entries.

@@ -282,17 +282,19 @@ async function kill() {
 const REFUSAL_MESSAGE = 'shaar-messenger: unset WEBVIEW2_ environment variables before starting';
 
 async function refusal(local) {
-  const env = {
-    ...cleanEnv(local),
-    WebView2_ADDITIONAL_BROWSER_ARGUMENTS: '--disable-background-networking',
-  };
-  try {
-    await run(BINARY, [], { env, timeout: STEP_MS, windowsHide: true });
-  } catch (error) {
-    if (error.code === 1 && error.stderr?.trim() === REFUSAL_MESSAGE) return;
-    throw error;
+  for (const variable of [
+    { WebView2_ADDITIONAL_BROWSER_ARGUMENTS: '--disable-background-networking' },
+    { WEBVIEW2_SHAAR_TEST: '1' },
+  ]) {
+    const env = { ...cleanEnv(local), ...variable };
+    try {
+      await run(BINARY, [], { env, timeout: STEP_MS, windowsHide: true });
+    } catch (error) {
+      if (error.code === 1 && error.stderr?.trim() === REFUSAL_MESSAGE) continue;
+      throw error;
+    }
+    throw new Error('the application started despite the WEBVIEW2_ variable');
   }
-  throw new Error('the application started despite the WEBVIEW2_ variable');
 }
 
 async function main() {
