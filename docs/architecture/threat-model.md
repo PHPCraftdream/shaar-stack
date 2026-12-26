@@ -424,13 +424,14 @@ controls SEC-* are defined with their own status in
 - **Threat:** a slow or malicious client/peer exhausts memory/threads/fds (A5).
 - **Oracle:** resource metrics (task, descriptor, RSS counters) before/after negative
   runs; no unclosed tasks after shutdown.
-- **Status: partly shown.** `pending_handshake_cap_bounds_silent_initials`,
+- **Status: partly shown.** `the_verdict_follows_the_places_and_the_proof_of_the_source` (total cap verdict),
   `inbound_handshake_deadline_returns_slot_without_a_completed_peer`,
   `one_key_holds_at_most_its_session_cap_and_every_release_frees_one_place`,
   `setup_deadline_resets_stream_and_returns_client_slot`,
   `tcp_request_eof_preserves_response_direction_and_exact_bytes`.
-  Allowed clients get in while silent handshakes press (§3.10):
-  `silent_initials_hold_half_of_the_places_and_an_allowed_client_connects`. An oversize
+  The endpoint test `silent_initials_hold_half_of_the_places_and_an_allowed_client_connects`
+  shows silent handshakes hold half the pending capacity while no session slots are taken
+  and an allowed client still connects (§3.10). An oversize
   datagram leaves the endpoint open:
   `oversize_datagrams_of_one_peer_do_not_end_the_endpoint_for_another`. Not shown: memory and
   descriptor counters under load.
