@@ -98,11 +98,13 @@ kind = "fork-parent"
 reason = "noq-proto src/config/transport.rs:585 defaults ACK frequency to None and connection/mod.rs:1091 guards its use. iroh 1.3.0 endpoint/quic.rs:155-163 preserves that default and lines 354-355 only forward the setter. No code under crates/ calls it."
 expires = 2027-03-31
 
-[[blocked]]
+[[accepted]]
 id = "RUSTSEC-2026-0524"
 package = "quinn-proto"
+kind = "fork-parent"
 fork = "noq-proto@1.3.0"
-reason = "PacketBuilder::new relies on a debug assertion for Initial size. Require runtime checks that both Retry and cached tokens leave enough space for a valid Initial packet. Reserve space for CONNECTION_CLOSE before writing ACKs."
+reason = "Repaired here: the noq-proto patch recipe closes with PROTOCOL_VIOLATION when a Retry or cached token leaves no room in an Initial and keeps room for CONNECTION_CLOSE before ACKs; its engine cases run in the proto-limits step."
+expires = 2027-03-31
 
 [[accepted]]
 id = "RUSTSEC-2026-0538"

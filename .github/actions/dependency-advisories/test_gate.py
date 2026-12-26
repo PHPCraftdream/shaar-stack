@@ -170,8 +170,7 @@ class GateTests(unittest.TestCase):
             ("quinn-proto", "noq-proto@1.3.0"): {
                 "accepted": ("2023-0063", "2024-0373", "2026-0037", "2026-0185", "2026-0338",
                              "2026-0339", "2026-0340", "2026-0341", "2026-0342", "2026-0343",
-                             "2026-0523"),
-                "blocked": ("2026-0524",),
+                             "2026-0523", "2026-0524"),
             },
             ("quinn-udp", "noq-udp@1.3.0"): {"accepted": ("2026-0538",)},
         }
@@ -200,9 +199,9 @@ class GateTests(unittest.TestCase):
         text = Path(__file__).with_name("accepted.toml").read_text(encoding="utf-8")
         entries = GATE.load_accepted(text)
         initial = entries["RUSTSEC-2026-0524", "quinn-proto", "fork-parent", "noq-proto@1.3.0"]
-        self.assertIn("runtime checks that both Retry and cached tokens leave enough space "
-                      "for a valid Initial packet", initial["reason"])
-        self.assertIn("Reserve space for CONNECTION_CLOSE before writing ACKs", initial["reason"])
+        for requirement in ("Repaired here", "a Retry or cached token leaves no room",
+                            "keeps room for CONNECTION_CLOSE before ACKs", "proto-limits"):
+            self.assertIn(requirement, initial["reason"])
 
         udp = entries["RUSTSEC-2026-0538", "quinn-udp", "fork-parent", "noq-udp@1.3.0"]
         for requirement in ("Windows, Linux and Android only", "Both QUIC and Mainline DHT",
