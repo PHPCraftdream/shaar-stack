@@ -32,9 +32,29 @@ pub const HIT_TRANSPORT_ID: u64 = 0x5348_4141_5200_0002;
 const ADDR_LEN: usize = 6;
 /// Datagrams one `poll_recv` call may read before it yields.
 const READ_BUDGET: usize = 64;
-/// Windows fails a receive with this for a datagram longer than the buffer. Unix reports no error:
-/// it cuts the datagram, and QUIC then discards it.
-const WSAEMSGSIZE: i32 = 10040;
+
+/// Whether a receive error reads as one more datagram lost (`true`) or as a socket that is closed
+/// (`false`): only a broken connection ends the loop, everything else counts a lost datagram.
+fn receive_lost(error: &io::Error, dropped: &AtomicU64) -> bool {
+    const BROKEN: &[i32] = if cfg!(windows) {
+        &[10038, 10058, 6]
+    } else if cfg!(unix) {
+        &[9]
+    } else {
+        &[]
+    };
+    if matches!(
+        error.kind(),
+        io::ErrorKind::NotConnected | io::ErrorKind::BrokenPipe
+    ) || error
+        .raw_os_error()
+        .is_some_and(|code| BROKEN.contains(&code))
+    {
+        return false;
+    }
+    dropped.fetch_add(1, Ordering::Relaxed);
+    true
+}
 
 /// Whether a received datagram must never reach QUIC (the caller names its own control traffic).
 pub type Reject = fn(&[u8]) -> bool;
@@ -163,8 +183,8 @@ pub struct HitCounts {
     pub sent: u64,
     /// Datagrams from the hit peer that were handed to QUIC.
     pub received: u64,
-    /// Datagrams that arrived and were kept from QUIC: another source, the caller's `reject`, or
-    /// too long for the buffer (seen on Windows only).
+    /// Datagrams that arrived and were kept from QUIC: another source, the caller's `reject`, a
+    /// datagram too long for the buffer (seen on Windows only), or one lost to a receive error.
     pub dropped: u64,
     /// The dropped datagrams that came from another source than the hit peer and are not the
     /// caller's own: what QUIC would have been given with the right source.
@@ -461,19 +481,15 @@ impl CustomEndpoint for Bound {
                     drained = true;
                     break;
                 }
-                // An ICMP error for an earlier datagram of ours is no news for QUIC.
-                Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::ConnectionReset => {
+                Poll::Ready(Err(error)) if receive_lost(&error, &self.shared.dropped) => {
                     continue;
                 }
-                // One lost datagram of an unknown source, so never counted as foreign.
-                Poll::Ready(Err(error))
-                    if cfg!(windows) && error.raw_os_error() == Some(WSAEMSGSIZE) =>
-                {
-                    self.shared.dropped.fetch_add(1, Ordering::Relaxed);
-                    continue;
+                Poll::Ready(Err(error)) => {
+                    if count == 0 {
+                        return Poll::Ready(Err(error));
+                    }
+                    break;
                 }
-                Poll::Ready(Err(error)) if count == 0 => return Poll::Ready(Err(error)),
-                Poll::Ready(Err(_)) => break,
                 Poll::Ready(Ok(from)) => from,
             };
             let length = read.filled().len();
@@ -566,5 +582,39 @@ impl CustomSender for Sender {
                     self.0.sent.fetch_add(1, Ordering::Relaxed);
                 })
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::ErrorKind;
+
+    #[test]
+    fn receive_lost_counts_losses_not_closes() {
+        let dropped = AtomicU64::new(0);
+        for _ in 0..=READ_BUDGET {
+            let error = io::Error::from_raw_os_error(10052);
+            assert!(receive_lost(&error, &dropped));
+        }
+        assert_eq!(dropped.load(Ordering::Relaxed), READ_BUDGET as u64 + 1);
+        for kind in [ErrorKind::ConnectionReset, ErrorKind::ConnectionRefused] {
+            let error = io::Error::from(kind);
+            assert!(receive_lost(&error, &dropped));
+        }
+        assert_eq!(dropped.load(Ordering::Relaxed), READ_BUDGET as u64 + 3);
+        let closed: [io::Error; 3] = [
+            io::Error::new(ErrorKind::NotConnected, "not connected"),
+            io::Error::new(ErrorKind::BrokenPipe, "broken pipe"),
+            if cfg!(windows) {
+                io::Error::from_raw_os_error(10038)
+            } else {
+                io::Error::from_raw_os_error(9)
+            },
+        ];
+        for error in &closed {
+            assert!(!receive_lost(error, &dropped));
+        }
+        assert_eq!(dropped.load(Ordering::Relaxed), READ_BUDGET as u64 + 3);
     }
 }
