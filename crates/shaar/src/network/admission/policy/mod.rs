@@ -545,7 +545,7 @@ impl Endpoint {
     /// Accepts one fully handshaken, allowlisted peer.
     ///
     /// Inbound handshakes are driven concurrently and bounded by their own cap
-    /// (`pending_cap`, the configured session limit kept separate from the slot
+    /// (`pending_cap`, the session limit but at least 8, kept separate from the slot
     /// pool): a silent or unauthenticated Initial parks without a session slot,
     /// so it never delays or displaces another peer's admission and cannot
     /// exhaust the authenticated session pool. From half of the cap upward an

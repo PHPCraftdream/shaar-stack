@@ -38,6 +38,7 @@ async fn endpoint(seed: u8, allowed: &[PeerKey]) -> Endpoint {
         &identity(seed),
         "127.0.0.1:0".parse().unwrap(),
         Allowlist::new(allowed).unwrap(),
+        // One session: a refused stranger must still leave room for the allowed peer.
         Limits::new(1).unwrap(),
     )
     .await

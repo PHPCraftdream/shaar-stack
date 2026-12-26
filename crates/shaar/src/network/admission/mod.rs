@@ -120,6 +120,15 @@ mod preflight_oracle;
 #[cfg(test)]
 use preflight_oracle::count_admit_for_tests;
 
+/// The fewest pending places of a native endpoint. A failed attempt keeps its place until the
+/// engine lets its connection go, so a smaller set would let one refused stranger shut every
+/// other peer out for that time.
+const MIN_PENDING: usize = 8;
+
+fn pending_places(limits: Limits) -> usize {
+    limits.sessions.max(MIN_PENDING)
+}
+
 impl Endpoint {
     /// Narrow crate-private view of the already-bound admission pool, so
     /// other components can share it instead of building a second pool. The
@@ -228,7 +237,7 @@ impl Endpoint {
             .portmapper_config(PortmapperConfig::Disabled)
             .net_report_config(NetReportConfig::minimal())
             .incoming_limits(limits.sessions, 16 * 1024, 512 * 1024)
-            .connection_limit(limits.sessions * 2 + CONTROL_CONNECTIONS)
+            .connection_limit(limits.sessions + pending_places(limits) + CONTROL_CONNECTIONS)
             .transport_config(transport);
         let builder = match custom {
             Some(factory) => builder.add_custom_transport(factory.clone()),
@@ -294,7 +303,7 @@ impl Endpoint {
             slots,
             custom,
             control: None,
-            pending_cap: limits.sessions,
+            pending_cap: pending_places(limits),
             pending: Pending::new(),
         })
     }
@@ -305,6 +314,12 @@ impl Endpoint {
 
     pub fn local_addr(&self) -> SocketAddr {
         self.address
+    }
+
+    /// The pending places still held, those of drained attempts included.
+    #[cfg(test)]
+    pub(crate) fn parked_places(&mut self) -> usize {
+        self.pending.len()
     }
 
     #[cfg(test)]

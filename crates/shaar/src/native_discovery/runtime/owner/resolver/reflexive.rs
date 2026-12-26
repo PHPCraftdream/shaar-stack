@@ -56,6 +56,13 @@ impl ReflexiveControl {
             changed
         });
     }
+
+    /// Test-only seam: a receiver of the control state whose second tuple
+    /// field is the idle flag the maintenance loop forwards from the client.
+    #[cfg(test)]
+    pub(crate) fn idle_watch_for_tests(&self) -> watch::Receiver<ControlState> {
+        self.state.subscribe()
+    }
 }
 
 pub(in super::super) async fn reflexive_loop(

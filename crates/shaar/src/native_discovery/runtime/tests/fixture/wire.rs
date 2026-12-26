@@ -17,6 +17,17 @@ const NODE_ID: [u8; 20] = [0x41; 20];
 const TOKEN: &[u8] = b"ok";
 type Value = serde_bencode::value::Value;
 
+/// The next bencoded dictionary. Another test may have held this loopback port and still
+/// be sending to it: anything else is not for this stand-in.
+async fn recv_krpc(socket: &UdpSocket, packet: &mut [u8]) -> std::io::Result<(SocketAddr, Value)> {
+    loop {
+        let (length, source) = recv_past_reset(socket, packet).await?;
+        if let Ok(value @ Value::Dict(_)) = serde_bencode::from_bytes(&packet[..length]) {
+            return Ok((source, value));
+        }
+    }
+}
+
 fn dict(entries: impl IntoIterator<Item = (&'static [u8], Value)>) -> Value {
     Value::Dict(
         entries
@@ -80,14 +91,13 @@ impl LoopbackPeer {
     ) {
         loop {
             let mut packet = [0; MAX_PACKET];
-            let (length, source) = recv_past_reset(&self.socket, &mut packet)
+            let (source, parsed) = recv_krpc(&self.socket, &mut packet)
                 .await
                 .expect("owned KRPC receive");
             assert!(
                 source_allowed(source.ip(), self.namespace_sources),
                 "owned fixture query source"
             );
-            let parsed: Value = serde_bencode::from_bytes(&packet[..length]).expect("bounded KRPC");
             assert_eq!(bytes_field(&parsed, b"y"), Some(b"q".as_slice()));
             let transaction = bytes_field(&parsed, b"t").expect("transaction");
             let arguments = field(&parsed, b"a").expect("query arguments");
@@ -197,10 +207,9 @@ impl LoopbackPeer {
     pub(crate) async fn capture_get(&mut self, target: n0_mainline::Id) -> (SocketAddr, Vec<u8>) {
         loop {
             let mut packet = [0; MAX_PACKET];
-            let (length, source) = recv_past_reset(&self.socket, &mut packet)
+            let (source, parsed) = recv_krpc(&self.socket, &mut packet)
                 .await
                 .expect("receive query");
-            let parsed: Value = serde_bencode::from_bytes(&packet[..length]).expect("bounded KRPC");
             assert_eq!(bytes_field(&parsed, b"y"), Some(b"q".as_slice()));
             let transaction = bytes_field(&parsed, b"t").expect("transaction id");
             let query = bytes_field(&parsed, b"q").expect("method");
@@ -330,10 +339,7 @@ impl LoopbackPeer {
         context: &'static str,
     ) -> (SocketAddr, Vec<u8>, Vec<u8>, Option<n0_mainline::Id>) {
         let mut packet = [0; MAX_PACKET];
-        let (length, source) = recv_past_reset(&self.socket, &mut packet)
-            .await
-            .expect(context);
-        let parsed: Value = serde_bencode::from_bytes(&packet[..length]).expect("bounded KRPC");
+        let (source, parsed) = recv_krpc(&self.socket, &mut packet).await.expect(context);
         assert_eq!(bytes_field(&parsed, b"y"), Some(b"q".as_slice()));
         let transaction = bytes_field(&parsed, b"t").expect("transaction id").to_vec();
         let method = bytes_field(&parsed, b"q").expect("KRPC method").to_vec();
@@ -464,14 +470,10 @@ impl LoopbackPeer {
         let deadline = tokio::time::Instant::now() + duration;
         loop {
             let mut packet = [0; MAX_PACKET];
-            match tokio::time::timeout_at(deadline, recv_past_reset(&self.socket, &mut packet))
-                .await
-            {
+            match tokio::time::timeout_at(deadline, recv_krpc(&self.socket, &mut packet)).await {
                 Err(_) => return,
                 Ok(Err(error)) => panic!("loopback no-PUT observation failed: {error}"),
-                Ok(Ok((length, source))) => {
-                    let parsed: Value = serde_bencode::from_bytes(&packet[..length])
-                        .expect("bounded KRPC during no-PUT observation");
+                Ok(Ok((source, parsed))) => {
                     assert_eq!(bytes_field(&parsed, b"y"), Some(b"q".as_slice()));
                     let transaction = bytes_field(&parsed, b"t").expect("transaction id");
                     let query = bytes_field(&parsed, b"q").expect("KRPC method");
@@ -495,13 +497,11 @@ impl LoopbackPeer {
     pub(crate) async fn discard_queued(&mut self, quiet: std::time::Duration) {
         loop {
             let mut packet = [0; MAX_PACKET];
-            let Ok(Ok((length, source))) =
-                tokio::time::timeout(quiet, recv_past_reset(&self.socket, &mut packet)).await
+            let Ok(Ok((source, parsed))) =
+                tokio::time::timeout(quiet, recv_krpc(&self.socket, &mut packet)).await
             else {
                 return;
             };
-            let parsed: Value = serde_bencode::from_bytes(&packet[..length])
-                .expect("bounded KRPC while discarding");
             assert_eq!(bytes_field(&parsed, b"y"), Some(b"q".as_slice()));
             let transaction = bytes_field(&parsed, b"t").expect("transaction id");
             let kind = match bytes_field(&parsed, b"q").expect("KRPC method") {
@@ -570,12 +570,9 @@ impl LoopbackPeer {
         let mut captured = Vec::with_capacity(count);
         while captured.len() < count {
             let mut packet = [0; MAX_PACKET];
-            let (length, source) = recv_past_reset(&self.socket, &mut packet)
+            let (source, parsed) = recv_krpc(&self.socket, &mut packet)
                 .await
                 .expect("receive Mainline datagram");
-            assert!(length <= MAX_PACKET);
-            let parsed: Value =
-                serde_bencode::from_bytes(&packet[..length]).expect("bounded KRPC bencode");
             assert_eq!(bytes_field(&parsed, b"y"), Some(b"q".as_slice()));
             let transaction = bytes_field(&parsed, b"t").expect("transaction id");
             assert!(
