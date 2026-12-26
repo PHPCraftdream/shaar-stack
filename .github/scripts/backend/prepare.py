@@ -65,6 +65,7 @@ def prepare(archives, lock_path, destination):
     policy.joined_actor_shutdown(roots["iroh"])
     policy.native_path_bridge(roots["iroh"])
     policy.native_path_retention_bridge(roots["iroh"])
+    runtime.admission_bridge(roots["noq-proto"], roots["iroh"])
     wrapper = roots["iroh"] / "src/endpoint/quic.rs"
     wrapper.write_text(policy.forwarder(wrapper.read_text(encoding="utf-8")), encoding="utf-8", newline="\n")
     for root in roots.values():

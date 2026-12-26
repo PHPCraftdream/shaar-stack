@@ -33,7 +33,7 @@ pub(super) use policy::dial_address;
 pub(super) use policy::native_ip;
 #[cfg(test)]
 use policy::pending::PendingHandshake;
-use policy::pending::{HandshakeOutcome, Pending, park_handshake};
+use policy::pending::{HandshakeOutcome, Pending};
 pub use policy::{Allowlist, KeyAccess, Limits};
 pub(crate) mod budget;
 pub(crate) mod hit;

@@ -601,3 +601,5 @@ async fn parked_lines_of_repeated_attempts_are_bounded_and_counted() {
     );
     assert_eq!(printed + suppressed, 10, "the rest are counted: {logged:?}");
 }
+
+mod fairness;
