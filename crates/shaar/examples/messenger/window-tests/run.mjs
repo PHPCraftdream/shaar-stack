@@ -10,8 +10,9 @@ import { attach, pageTarget } from './devtools.mjs';
 
 const run = promisify(execFile);
 const ROOT = resolve(import.meta.dirname, '../../../../..');
+const RELEASE = process.argv.includes('--release');
 const TARGET = resolve(ROOT, process.env.CARGO_TARGET_DIR || 'target');
-const BINARY = join(TARGET, 'debug', 'shaar-messenger.exe');
+const BINARY = join(TARGET, RELEASE ? 'release' : 'debug', 'shaar-messenger.exe');
 const PAGE = 'http://shaar.localhost/index.html';
 const WEBVIEW_CLIENT = 'Microsoft\\EdgeUpdate\\Clients\\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}';
 const BROWSER_ARGUMENTS = [
@@ -100,15 +101,24 @@ async function webViewVersion() {
   throw new Error('the WebView2 runtime is not installed');
 }
 
-function launch(local) {
+/* The clean environment: no WEBVIEW2_ variable, LOCALAPPDATA pointing to `local`. */
+function cleanEnv(local) {
   const env = { ...process.env };
-  const replaced = ['LOCALAPPDATA', 'SHAAR_WINDOW_TEST_ARGUMENTS',
-    'WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS', 'WEBVIEW2_USER_DATA_FOLDER'];
+  // Any WEBVIEW2_ variable makes the application refuse to start: drop them all, name case aside.
   for (const name of Object.keys(env)) {
-    if (replaced.includes(name.toUpperCase())) delete env[name];
+    const upper = name.toUpperCase();
+    if (upper.startsWith('WEBVIEW2_') || upper === 'LOCALAPPDATA' || upper === 'SHAAR_WINDOW_TEST_ARGUMENTS') {
+      delete env[name];
+    }
   }
   env.LOCALAPPDATA = local;
-  // Read by the debug build: the loader's variable is ignored beside the library's arguments.
+  return env;
+}
+
+function launch(local) {
+  const env = cleanEnv(local);
+  // Read by the debug build to hand the browser the arguments below;
+  // the WebView2 loader's own variable is not set here for that reason.
   env.SHAAR_WINDOW_TEST_ARGUMENTS = BROWSER_ARGUMENTS;
   app = spawn(BINARY, [], { env, stdio: ['ignore', 'inherit', 'pipe'] });
   app.on('error', (error) => {
@@ -165,6 +175,18 @@ async function drive() {
     return Boolean(picture && !picture.hidden && picture.naturalWidth > 0);
   })()`);
   await scanWithCamera({ click, waitFor });
+  // A bubble must clip its own long text: the computed overflow is `clip` in both axes.
+  await waitFor('the bubble clipping', `(() => {
+    const probe = document.createElement('div');
+    probe.className = 'bubble';
+    probe.textContent = 'x'.repeat(4000);
+    document.body.append(probe);
+    const style = getComputedStyle(probe);
+    const clipped = style.overflowX === 'clip' && style.overflowY === 'clip'
+      && probe.scrollWidth <= probe.clientWidth + 1;
+    probe.remove();
+    return clipped;
+  })()`);
 }
 
 /* The TCP and UDP endpoints of `netstat -ano`, each with its owner. */
@@ -257,13 +279,33 @@ async function kill() {
   }
 }
 
+const REFUSAL_MESSAGE = 'shaar-messenger: unset WEBVIEW2_ environment variables before starting';
+
+async function refusal(local) {
+  const env = {
+    ...cleanEnv(local),
+    WebView2_ADDITIONAL_BROWSER_ARGUMENTS: '--disable-background-networking',
+  };
+  try {
+    await run(BINARY, [], { env, timeout: STEP_MS, windowsHide: true });
+  } catch (error) {
+    if (error.code === 1 && error.stderr?.trim() === REFUSAL_MESSAGE) return;
+    throw error;
+  }
+  throw new Error('the application started despite the WEBVIEW2_ variable');
+}
+
 async function main() {
   if (process.platform !== 'win32') throw new Error('the window exists only for Windows');
   if (typeof WebSocket !== 'function') throw new Error('this Node has no global WebSocket: ' + process.version);
-  if (!existsSync(BINARY)) throw new Error('no debug binary: build shaar-messenger first');
+  if (!existsSync(BINARY)) {
+    throw new Error('no ' + (RELEASE ? 'release' : 'debug') + ' binary: build shaar-messenger first');
+  }
   console.log('WebView2 runtime ' + await webViewVersion() + ', Node ' + process.version);
   const local = mkdtempSync(join(realpathSync.native(tmpdir()), 'shaar-window-'));
   try {
+    await refusal(local);
+    if (RELEASE) return;
     launch(local);
     await openPage(local);
     await drive();

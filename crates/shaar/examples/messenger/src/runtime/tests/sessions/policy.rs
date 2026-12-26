@@ -274,7 +274,7 @@ async fn reset_leads_to_the_offered_key(current: Option<PeerKey>) {
     } = side.app;
     within(handle.shutdown()).await;
 
-    // A saved offer, asked for by an address that is gone. The contact is saved by hand:
+    // A saved offer, asked for by a stopped address. The contact is saved by hand:
     // an add from the page would dial it at once.
     let saved = journal.saved().await.model.expect("a model is saved");
     let mut model = Model::from_snapshot(saved).expect("the model is valid");
@@ -299,6 +299,12 @@ async fn reset_leads_to_the_offered_key(current: Option<PeerKey>) {
     };
     for command in [added].into_iter().chain(moved).chain([
         state::Command::SetTrust { contact, trust },
+        state::Command::AddAddress {
+            id: state::AddressId::new(9),
+            label: named("Asker"),
+            key: key(246, u8::from(current.is_some()) + 1),
+            key_label: contacts::KeyLabel::new("asker").expect("valid label"),
+        },
         state::Command::SetOffered { contact, offered },
     ]) {
         model.apply(command).expect("the command applies");

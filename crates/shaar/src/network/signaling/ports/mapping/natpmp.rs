@@ -12,6 +12,7 @@ const REPLY_BIT: u8 = 128;
 pub(crate) struct Granted {
     pub external_port: u16,
     pub lifetime: u32,
+    pub epoch: u32,
 }
 
 /// The request for the external address of the gateway.
@@ -50,6 +51,7 @@ pub(crate) fn decode_map(reply: &[u8], internal: u16) -> Option<Result<Granted, 
     }
     Some(Ok(Granted {
         external_port: u16::from_be_bytes([reply[10], reply[11]]),
+        epoch: u32::from_be_bytes([reply[4], reply[5], reply[6], reply[7]]),
         lifetime: u32::from_be_bytes([reply[12], reply[13], reply[14], reply[15]]),
     }))
 }
@@ -73,6 +75,7 @@ mod tests {
         let mut reply = [0_u8; 16];
         reply[1] = 129;
         reply[2..4].copy_from_slice(&code.to_be_bytes());
+        reply[4..8].copy_from_slice(&9_u32.to_be_bytes());
         reply[8..10].copy_from_slice(&internal.to_be_bytes());
         reply[10..12].copy_from_slice(&external.to_be_bytes());
         reply[12..16].copy_from_slice(&lifetime.to_be_bytes());
@@ -95,7 +98,8 @@ mod tests {
             decode_map(&map_reply(0, 48_896, 50_001, 3600), 48_896),
             Some(Ok(Granted {
                 external_port: 50_001,
-                lifetime: 3600
+                lifetime: 3600,
+                epoch: 9,
             }))
         );
     }

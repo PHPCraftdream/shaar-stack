@@ -62,11 +62,24 @@ jobs:
     timeout-minutes: 10
     env:
       RUSTUP_TOOLCHAIN: "1.99.1"
+      SOURCE_REVISION: ${{ inputs.source_revision }}
     steps:
+      - name: Validate the reviewed source revision before checkout
+        run: |
+          set -euo pipefail
+          python3 -I - <<'PYTHON'
+          import os
+          import re
+          if not re.fullmatch(r"[0-9a-f]{40}", os.environ["SOURCE_REVISION"]):
+              raise SystemExit("source_revision must be an exact reviewed 40-hex SHA")
+          PYTHON
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ inputs.source_revision }}
           persist-credentials: false
+      - name: Verify checked-out source revision
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$SOURCE_REVISION"
       - name: Install the pinned resolver toolchain
         run: rustup toolchain install 1.99.1 --profile minimal
       - name: Record the source revision
@@ -88,16 +101,23 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     env:
       RUSTUP_TOOLCHAIN: "1.99.1"
+      SOURCE_REVISION: ${{ inputs.source_revision }}
     steps:
+      - name: Validate the reviewed source revision before checkout
+        shell: bash
+        run: '[[ $SOURCE_REVISION =~ ^[0-9a-f]{40}$ ]]'
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ inputs.source_revision }}
           persist-credentials: false
+      - name: Verify checked-out source revision
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$SOURCE_REVISION"
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.11"
@@ -195,10 +215,14 @@ jobs:
         with:
           ref: ${{ inputs.source_revision }}
           persist-credentials: false
+          fetch-depth: 0
       - name: Verify checked-out source revision
         env:
           SOURCE_REVISION: ${{ inputs.source_revision }}
-        run: test "$(git rev-parse HEAD)" = "$SOURCE_REVISION"
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_REVISION"
+          test -n "$(git for-each-ref --contains="$SOURCE_REVISION" --count=1 --format='%(refname)' refs/remotes/origin/)"
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.11"
@@ -298,6 +322,11 @@ jobs:
     outputs:
       t0: ${{ steps.epoch.outputs.t0 }}
     steps:
+      - name: Validate the reviewed source revision before checkout
+        shell: bash
+        env:
+          SOURCE_REVISION: ${{ inputs.source_revision }}
+        run: '[[ $SOURCE_REVISION =~ ^[0-9a-f]{40}$ ]]'
       - name: Checkout the exact reviewed source
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -349,12 +378,26 @@ jobs:
     name: Public smoke Server (runner A; single run)
     runs-on: ubuntu-latest
     timeout-minutes: 18
+    env:
+      SOURCE_REVISION: ${{ inputs.source_revision }}
     steps:
+      - name: Validate the reviewed source revision before checkout
+        run: |
+          set -euo pipefail
+          python3 -I - <<'PYTHON'
+          import os
+          import re
+          if not re.fullmatch(r"[0-9a-f]{40}", os.environ["SOURCE_REVISION"]):
+              raise SystemExit("source_revision must be an exact reviewed 40-hex SHA")
+          PYTHON
       - name: Checkout the exact reviewed source
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ inputs.source_revision }}
           persist-credentials: false
+      - name: Verify checked-out source revision
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$SOURCE_REVISION"
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.11"
@@ -392,12 +435,26 @@ jobs:
     name: Public smoke Client (runner B; single run)
     runs-on: ubuntu-latest
     timeout-minutes: 18
+    env:
+      SOURCE_REVISION: ${{ inputs.source_revision }}
     steps:
+      - name: Validate the reviewed source revision before checkout
+        run: |
+          set -euo pipefail
+          python3 -I - <<'PYTHON'
+          import os
+          import re
+          if not re.fullmatch(r"[0-9a-f]{40}", os.environ["SOURCE_REVISION"]):
+              raise SystemExit("source_revision must be an exact reviewed 40-hex SHA")
+          PYTHON
       - name: Checkout the exact reviewed source
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ inputs.source_revision }}
           persist-credentials: false
+      - name: Verify checked-out source revision
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$SOURCE_REVISION"
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.11"

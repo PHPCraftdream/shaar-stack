@@ -165,7 +165,7 @@ class PolicyTests(unittest.TestCase):
         self.assertFalse(probe["selection"]["rust"])
         self.assertFalse(probe["selection"]["full"])
         source = POLICY.select(["crates/shaar-ygg-core/src/lib.rs"])
-        self.assertEqual(source["targets"], [POLICY.target("shaar-ygg-core")])
+        self.assertEqual([t for t in source["targets"] if t["kind"] == "lib"], [POLICY.target("shaar-ygg-core")])
         self.assertEqual(source["suites"], ["package:shaar-ygg-core"])
         self.assertFalse(any(source["selection"][key] for key in POLICY.DOMAINS))
         self.assertTrue(source["selection"]["product"])
@@ -224,7 +224,7 @@ class PolicyTests(unittest.TestCase):
 
     def test_native_discovery_wiring_and_manifest_lock_contracts_are_wide(self):
         module = POLICY.select(["crates/shaar/src/lib.rs", "crates/shaar/src/native_discovery/mod.rs"])
-        self.assertEqual(module["targets"], [POLICY.target("shaar", ("", "native_discovery::"))])
+        self.assertEqual([t for t in module["targets"] if t["kind"] == "lib"], [POLICY.target("shaar", ("", "native_discovery::"))])
         self.assertEqual(module["suites"], ["native-discovery", "package:shaar"])
         self.assertFalse(module["selection"]["full"])
         manifest = POLICY.select(["crates/shaar/Cargo.toml"])
@@ -243,7 +243,7 @@ class PolicyTests(unittest.TestCase):
             with self.subTest(paths=paths):
                 result = POLICY.select(paths)
                 expected = ["", "native_discovery::"] if mixed else [""]
-                self.assertEqual(result["targets"], [POLICY.target("shaar", expected)])
+                self.assertEqual([t for t in result["targets"] if t["kind"] == "lib"], [POLICY.target("shaar", expected)])
                 self.assertEqual(result["selection"]["license"], expected_license)
                 self.assertFalse(result["selection"]["full"])
         with self.assertRaisesRegex(ValueError, "No test impact rule"):
@@ -274,7 +274,7 @@ class PolicyTests(unittest.TestCase):
         for path in ("crates/shaar/src/lib.rs", "crates/shaar/Cargo.toml"):
             with self.subTest(path=path):
                 result = POLICY.select([path])
-                self.assertEqual(result["targets"], [POLICY.target("shaar")])
+                self.assertEqual([t for t in result["targets"] if t["kind"] == "lib"], [POLICY.target("shaar")])
                 self.assertEqual(result["suites"], ["package:shaar"])
                 self.assertFalse(result["selection"]["full"])
                 expected_domains = ["license"] if path.endswith("Cargo.toml") else []
@@ -287,7 +287,7 @@ class PolicyTests(unittest.TestCase):
                  "crates/shaar-p2p/src/carrier/driver/runtime/infrastructure_tests/identification.rs"]
         result = POLICY.select(paths)
         self.assertEqual(result["suites"], ["carrier-core", "protocols"])
-        self.assertEqual(len(result["targets"]), 1)
+        self.assertEqual(len(result["targets"]), 4)
         self.assertEqual(result["targets"][0]["package"], "shaar-p2p")
         self.assertIn("carrier::driver::protocols::", result["targets"][0]["filters"])
         self.assertIn("infrastructure::tests::identification::", result["targets"][0]["filters"])
@@ -328,7 +328,7 @@ class PolicyTests(unittest.TestCase):
             with self.subTest(suffix=suffix):
                 result = POLICY.select(["crates/shaar-p2p/src/carrier/relay/" + suffix])
                 self.assertEqual(result["suites"], ["carrier-relay", "relay-gate"])
-                self.assertEqual(len(result["targets"]), 1)
+                self.assertEqual(len(result["targets"]), 4)
                 target = result["targets"][0]
                 self.assertEqual(target["package"], "shaar-p2p")
                 self.assertIn("carrier::driver::roles_gate_tests::", target["filters"])

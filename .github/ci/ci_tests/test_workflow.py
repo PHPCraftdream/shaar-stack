@@ -10,6 +10,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import textwrap
 import time
 import unittest
 
@@ -155,59 +156,30 @@ def validate_plan_control_transport(text):
         raise AssertionError("bounded plan metadata must be available before checkout")
 
 
-def validate_privileged_nat_routing(text, job_name):
-    """Check the two fixed legacy workflow layouts, not arbitrary YAML."""
-    header = text.split("\njobs:\n", 1)[0]
-    if "on:\n  workflow_dispatch:\n    inputs:\n" not in header:
-        raise AssertionError("privileged NAT workflows must declare typed dispatch inputs")
-    events = header.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
-    if (re.findall(r"^  ([A-Za-z_][A-Za-z0-9_-]*):", events, re.MULTILINE) != ["workflow_dispatch"]
-            or "permissions:\n  contents: read\n" not in header):
-        raise AssertionError("privileged NAT workflows must be dispatch-only and read-only")
-    revision = re.search(r"^      source_revision:\n((?:        [^\n]*\n)+)", header, re.MULTILINE)
-    opt_in = re.search(r"^      allow_legacy_calibration:\n((?:        [^\n]*\n)+)", header, re.MULTILINE)
-    if (not revision or "        type: string\n" not in revision[1]
-            or "        required: true\n" not in revision[1] or "default:" in revision[1]
-            or not opt_in or "        type: boolean\n" not in opt_in[1]
-            or "        default: false\n" not in opt_in[1]):
-        raise AssertionError("exact revision and default-off calibration inputs are required")
-    job = job_blocks(text).get(job_name, "")
-    if not re.search(r"^    runs-on: ubuntu-latest$", job, re.MULTILINE):
-        raise AssertionError("privileged calibration must stay on a disposable Ubuntu runner")
-    gate = next((line for line in job.splitlines() if line.startswith("    if:")), "")
-    if gate != "    if: github.event_name == 'workflow_dispatch'" or "continue-on-error:" in job:
-        raise AssertionError("manual preflight must run fail-closed, not skip to an empty green")
-    steps = named_steps(job)
-    names = ("Validate reviewed source revision", "Checkout", "Verify checked-out source revision")
-    if any(name not in steps or job.count("- name: " + name) != 1 for name in names):
-        raise AssertionError("source validation/checkout/verification steps must be unique")
-    validation, checkout, verification = (steps[name] for name in names)
-    source_env = "SOURCE_REVISION: ${{ inputs.source_revision }}"
-    if (source_env not in validation or "python3 -I -" not in validation
-            or "ALLOW_LEGACY_CALIBRATION: ${{ inputs.allow_legacy_calibration }}" not in validation
-            or 'if os.environ["ALLOW_LEGACY_CALIBRATION"] != "true":' not in validation
-            or 'revision = os.environ["SOURCE_REVISION"]' not in validation
-            or 'if not re.fullmatch(r"[0-9a-f]{40}", revision):' not in validation
-            or "raise SystemExit(" not in validation):
-        raise AssertionError("revision validation must fail closed before checkout")
-    if ("ref: ${{ inputs.source_revision }}" not in checkout
-            or "persist-credentials: false" not in checkout):
-        raise AssertionError("checkout must use the exact input without retained credentials")
-    run = next((line.strip() for line in verification.splitlines() if line.startswith("        run:")), "")
-    if source_env not in verification or run != 'run: test "$(git rev-parse HEAD)" = "$SOURCE_REVISION"':
-        raise AssertionError("checked-out revision must equal the validated source input")
-    positions = [job.index("- name: " + name) for name in names]
-    privilege = job.find("sudo")
-    if positions != sorted(positions) or privilege < positions[-1]:
-        raise AssertionError("all source checks must precede every legacy privileged step")
-
-
 def network_tool_probe():
     path = ROOT / ".github/probes/nat-topology/quic/product/preflight.py"
     spec = importlib.util.spec_from_file_location("controlled_network_tool_probe", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+LOCK = ROOT / ".github/workflows/sdk-lock.yml"
+
+
+def step_script(job, name):
+    """The exact run: body (heredoc, single-quoted, or plain) of a named step."""
+    step = named_steps(job)[name]
+    block = re.search(r"^ {8}run: \|\n((?:          .*(?:\n|$))+)", step, re.MULTILINE)
+    if block:
+        return textwrap.dedent(block[1])
+    quoted = re.search(r"^ {8}run: '(.*)'\s*$", step, re.MULTILINE)
+    if quoted:
+        return quoted[1] + "\n"
+    plain = re.search(r"^ {8}run: (.*)$", step, re.MULTILINE)
+    if not plain:
+        raise AssertionError("step is missing a run line: " + name)
+    return plain[1] + "\n"
 
 
 class WorkflowTests(unittest.TestCase):
@@ -331,68 +303,48 @@ class WorkflowTests(unittest.TestCase):
         expired = probe.bounded_command([system_python, "-I", "-c", "import time; time.sleep(60)"], time.monotonic() + 0.05)
         self.assertIsNone(expired["exit_code"])
 
-    def test_privileged_nat_workflows_are_manual_source_bound_and_owned(self):
-        spec = importlib.util.spec_from_file_location("nat_workflow_policy", ROOT / ".github/ci/policy.py")
-        policy = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(policy)
-        for filename, job in (("nat-topology.yml", "fixture"), ("quic-nat.yml", "proof")):
-            with self.subTest(workflow=filename):
-                validate_privileged_nat_routing((ROOT / ".github/workflows" / filename).read_text(encoding="utf-8"), job)
-                selected = policy.select([".github/workflows/" + filename])
-                self.assertEqual(selected["suites"], ["ci_policy"])
-                self.assertEqual(selected["targets"], [])
-                self.assertTrue(selected["selection"]["ci_policy"])
-                self.assertFalse(selected["selection"]["full"])
-                self.assertFalse(selected["selection"]["rust"])
-
-    def test_privileged_nat_routing_rejects_automatic_and_unreviewed_changes(self):
-        gate = "    if: github.event_name == 'workflow_dispatch'"
-        for filename, job in (("nat-topology.yml", "fixture"), ("quic-nat.yml", "proof")):
-            text = (ROOT / ".github/workflows" / filename).read_text(encoding="utf-8")
-            mutations = (
-                text.replace("on:\n  workflow_dispatch:", "on:\n  push:\n  workflow_dispatch:", 1),
-                text.replace("default: false", "default: true", 1),
-                text.replace(gate, "    if: true", 1),
-                text.replace("ref: ${{ inputs.source_revision }}", "ref: develop", 1),
-                text.replace("persist-credentials: false", "persist-credentials: true", 1),
-                text.replace("python3 -I -", "python3 -", 1),
-                text.replace("if not re.fullmatch", "if re.fullmatch", 1),
-                text.replace('run: test "$(git rev-parse HEAD)" = "$SOURCE_REVISION"',
-                             'run: test "$(git rev-parse HEAD)" = "$SOURCE_REVISION" || true', 1),
-                text.replace("  contents: read", "  contents: write", 1),
-                text.replace("runs-on: ubuntu-latest", "runs-on: self-hosted", 1),
-                text.replace('if os.environ["ALLOW_LEGACY_CALIBRATION"] != "true":', 'if False:', 1),
-                text.replace("- name: Validate reviewed source revision\n",
-                             "- name: Validate reviewed source revision\n        continue-on-error: true\n", 1),
-            )
-            for index, changed in enumerate(mutations):
-                with self.subTest(workflow=filename, mutation=index):
-                    self.assertNotEqual(changed, text)
-                    with self.assertRaises(AssertionError):
-                        validate_privileged_nat_routing(changed, job)
-
-    def test_privileged_nat_revision_preflight_executes_without_privilege(self):
+    def test_retired_nat_workflows_are_absent_and_p13_probes_remain(self):
         for filename in ("nat-topology.yml", "quic-nat.yml"):
+            self.assertFalse((ROOT / ".github/workflows" / filename).exists(),
+                             filename + " is retired and must stay removed")
+            self.assertTrue(RUN.POLICY.select([".github/workflows/" + filename])["selection"]["ci_policy"],
+                            filename + " must stay selectable for cumulative integration-base diffs")
+        probes = ROOT / ".github/probes/nat-topology/quic/product"
+        self.assertTrue((probes / "runtime/phase.py").is_file())
+        self.assertTrue((probes / "preflight.py").is_file())
+        lock = (ROOT / ".github/workflows/sdk-lock.yml").read_text(encoding="utf-8")
+        self.assertIn("runtime/phase.py", lock)
+
+    def test_sdk_lock_and_platform_build_declare_no_macos_runner(self):
+        for filename in ("sdk-lock.yml", "platform-build.yml"):
             text = (ROOT / ".github/workflows" / filename).read_text(encoding="utf-8")
-            validation = named_steps(text)["Validate reviewed source revision"]
-            body = validation.split("          python3 -I - <<'PYTHON'\n", 1)[1].split("          PYTHON\n", 1)[0]
-            code = "\n".join(line[10:] for line in body.splitlines()) + "\n"
-            for revision in ("a" * 40, "", "develop", "A" * 40, "a" * 39, "a" * 41,
-                             "a" * 39 + "g", "a" * 40 + "\n", "a" * 40 + "; printf injected"):
-                with self.subTest(workflow=filename, revision=repr(revision)):
-                    result = subprocess.run([sys.executable, "-I", "-c", code],
-                                            env={**os.environ, "SOURCE_REVISION": revision,
-                                                 "ALLOW_LEGACY_CALIBRATION": "true"},
-                                            capture_output=True, text=True, timeout=5)
-                    self.assertEqual(result.returncode, 0 if revision == "a" * 40 else 1, result.stderr)
-            for opt_in in ("false", "", "TRUE", "1"):
-                with self.subTest(workflow=filename, opt_in=opt_in):
-                    result = subprocess.run([sys.executable, "-I", "-c", code],
-                                            env={**os.environ, "SOURCE_REVISION": "a" * 40,
-                                                 "ALLOW_LEGACY_CALIBRATION": opt_in},
-                                            capture_output=True, text=True, timeout=5)
-                    self.assertEqual(result.returncode, 1, result.stderr)
-                    self.assertIn("explicit separate authorization", result.stderr)
+            self.assertNotIn("macos", text.lower())
+
+    def test_backend_archive_downloads_are_capped_at_two_mib(self):
+        bounded = "curl --fail --location --max-time 120 --max-filesize 2097152 \\\n"
+        prepare = (ROOT / ".github/actions/prepare-sources/action.yml").read_text(encoding="utf-8")
+        gate = (ROOT / ".github/workflows/iroh-gate.yml").read_text(encoding="utf-8")
+        self.assertEqual(prepare.count(bounded), 3)
+        self.assertEqual(gate.count(bounded), 4)
+
+    def test_sdk_lock_jobs_validate_the_40_hex_revision_before_checkout(self):
+        text = (ROOT / ".github/workflows/sdk-lock.yml").read_text(encoding="utf-8")
+        for name in ("resolve", "direct-feedback", "public-smoke-server", "public-smoke-client"):
+            with self.subTest(job=name):
+                job = job_blocks(text).get(name, "")
+                self.assertTrue(job)
+                checkout = job.index("uses: actions/checkout@")
+                guard = '[[ $SOURCE_REVISION =~ ^[0-9a-f]{40}$ ]]'
+                self.assertTrue('re.fullmatch(r"[0-9a-f]{40}"' in job[:checkout] or guard in job[:checkout])
+                self.assertIn('test "$(git rev-parse HEAD)" = "$SOURCE_REVISION"', job[checkout:])
+
+    def test_controlled_network_matrix_fetches_full_history_and_confirms_origin_before_build(self):
+        job = job_blocks((ROOT / ".github/workflows/sdk-lock.yml").read_text(encoding="utf-8"))["controlled-network-matrix"]
+        self.assertIn("fetch-depth: 0", job)
+        build = job.index("Compile normal products")
+        self.assertIn('git for-each-ref --contains="$SOURCE_REVISION"', job[:build])
+        self.assertIn("refs/remotes/origin/", job[:build])
+        self.assertIn('test "$(git rev-parse HEAD)" = "$SOURCE_REVISION"', job[:build])
 
     def test_sdk_publisher_dev_codec_resolution_changes_only_one_existing_edge(self):
         sdk = tomllib.loads((ROOT / "crates/shaar/Cargo.toml").read_text(encoding="utf-8"))
@@ -669,6 +621,54 @@ class WorkflowTests(unittest.TestCase):
         text = WORKFLOW.read_text(encoding="utf-8")
         self.assertIn("workflow_dispatch:", text)
         self.assertIn("options: [targeted, full]", text)
+
+
+class SdkLockRevisionGateTests(unittest.TestCase):
+    JOBS = ("resolve", "direct-feedback", "public-smoke-server", "public-smoke-client")
+
+    def setUp(self):
+        self.isolated = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.repository = Path(self.temporary.name)
+        for arguments in (["init", "-q"], ["config", "user.name", "ci-fixture"],
+                          ["config", "user.email", "ci-fixture@example.invalid"],
+                          ["commit", "--allow-empty", "-m", "ci fixture"],
+                          ["update-ref", "refs/remotes/origin/main", "HEAD"]):
+            subprocess.run(["git", *arguments], cwd=self.repository, check=True, env=self.isolated,
+                           capture_output=True, text=True, timeout=30)
+        self.head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.repository, check=True,
+                                   env=self.isolated, capture_output=True, text=True, timeout=30).stdout.strip()
+        self.other = "f" * 40 if self.head != "f" * 40 else "0" * 40
+
+    def script(self, job, name):
+        return step_script(job_blocks(LOCK.read_text(encoding="utf-8"))[job], name)
+
+    def run_gate(self, script, revision):
+        environment = {**self.isolated, "HOME": str(self.repository), "SOURCE_REVISION": revision}
+        return subprocess.run(["bash", "-e", "-c", script], cwd=self.repository,
+                              capture_output=True, text=True, timeout=30, env=environment)
+
+    def test_controlled_network_matrix_verification_tracks_origin_containment(self):
+        script = self.script("controlled-network-matrix", "Verify checked-out source revision")
+        self.assertEqual(self.run_gate(script, self.head).returncode, 0)
+        subprocess.run(["git", "update-ref", "-d", "refs/remotes/origin/main"], cwd=self.repository,
+                       check=True, env=self.isolated, capture_output=True, timeout=30)
+        self.assertEqual(self.run_gate(script, self.head).returncode, 1)
+        self.assertEqual(subprocess.run(["git", "rev-parse", "--verify", "HEAD"], cwd=self.repository,
+                                        capture_output=True, timeout=30).returncode, 0)
+
+    def test_precheckout_validation_and_post_checkout_verification_for_each_job(self):
+        for name in self.JOBS:
+            with self.subTest(job=name):
+                validation = self.script(name, "Validate the reviewed source revision before checkout")
+                verification = self.script(name, "Verify checked-out source revision")
+                self.assertEqual(self.run_gate(validation, self.head).returncode, 0)
+                self.assertEqual(self.run_gate(verification, self.head).returncode, 0)
+                self.assertEqual(self.run_gate(verification, self.other).returncode, 1)
+                for malformed in ("develop", "a" * 39, "b" * 41, "g" * 40):
+                    with self.subTest(revision=malformed):
+                        self.assertEqual(self.run_gate(validation, malformed).returncode, 1)
 
 
 def load_tests(loader, tests, pattern):

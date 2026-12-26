@@ -221,8 +221,9 @@ class Child:
 
 # ---------------------------------------------------------------------------
 # CI-only JSON validators + ROOT interruption supervisor (CLI subcommands
-# used by nat-topology.yml via `python3 -I selftest.py <mode>`, which
-# re-exports them; selftest keeps the tests). Strict json.load + type
+# used by CI via `python3 -I selftest.py <mode>`, which
+# re-exports them; historically through the now-deleted `nat-topology.yml`
+# workflow. selftest keeps the tests). Strict json.load + type
 # checks, never textual grep, so wrong-typed values fail. Not used by the
 # orchestrator runtime; placing them here avoids import cycles.
 # ---------------------------------------------------------------------------

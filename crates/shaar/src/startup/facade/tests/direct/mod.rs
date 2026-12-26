@@ -53,7 +53,7 @@ pub(crate) async fn client_of(seed: u8, server: &RunningServer) -> Result<Runnin
     let address = server
         .local_addr()
         .expect("a started Server has an address");
-    Client::builder(identity(seed), server.address())
+    Client::builder(identity(seed), server.key())
         .server_address(address)
         .build()
         .expect("client builds")

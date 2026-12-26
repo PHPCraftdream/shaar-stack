@@ -187,10 +187,10 @@ impl Peer {
         if !(1..=HARD_PEER_LIMIT).contains(&destinations) {
             return Err(SdkError::Setup("peer destination limit must be 1..=32"));
         }
-        let address = server.address();
+        let address = server.key();
         let identity = server.identity.clone();
         let direct = server.config().network().is_none();
-        let sink = server.log_sink.clone();
+        let sink = server.log_sink.sink();
         let server = server.start().await?;
         // The attached roles print through the Server's sink and look up in the Peer's turn.
         let lookup_turn = Arc::new(Semaphore::new(1));
@@ -218,8 +218,8 @@ impl Peer {
         })
     }
 
-    /// The address clients use to find this Peer's Server.
-    pub fn address(&self) -> PeerKey {
+    /// The public key clients use to find this Peer's Server.
+    pub fn key(&self) -> PeerKey {
         self.address
     }
 
@@ -561,6 +561,12 @@ impl Peer {
             Some(error) => Err(error),
             None => outcome,
         }
+    }
+
+    /// Stops and joins the Server and all destination Clients as in [`Peer::wait`].
+    /// cancel-safe: NO — this consumes the Peer; use `wait` to resume after cancellation.
+    pub async fn shutdown(mut self) -> Result<(), SdkError> {
+        self.wait().await
     }
 
     /// Whether this Peer or its Server was asked to stop.

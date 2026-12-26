@@ -20,7 +20,7 @@ fn composed_client_of(
     } else {
         address
     };
-    Client::builder(identity(client_seed), server.address())
+    Client::builder(identity(client_seed), server.key())
         .server_address(address)
         .network(Network::Custom(NetworkSpec {
             bootstrap: vec![bootstrap.to_string()],
@@ -268,15 +268,7 @@ async fn a_composed_client_listens_only_on_request_and_reports_a_refusal() {
         .unwrap();
     let address = server.local_addr().expect("a bound address");
     let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), address.port());
-    let client = |tag| {
-        hinted_client(
-            tag,
-            server.address(),
-            address,
-            bootstrap_address,
-            transit_port,
-        )
-    };
+    let client = |tag| hinted_client(tag, server.key(), address, bootstrap_address, transit_port);
 
     let quiet = timeout(WAIT, client(ALLOWED).build().unwrap().start())
         .await

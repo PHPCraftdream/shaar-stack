@@ -47,9 +47,12 @@ fn assert_redacted(err: &ConfigError, forbidden: &[&str]) {
 #[test]
 fn server_fixture_parses_with_concrete_values() {
     let cfg = ServerConfig::from_text(SERVER_FIXTURE, &ServerOverrides::default()).unwrap();
-    assert_eq!(cfg.target().to_string(), "127.0.0.1:9000");
-    assert_eq!(cfg.key_file(), Path::new("keys/identity.key"));
-    assert_eq!(cfg.allowlist_path(), Path::new("conf/allowed.txt"));
+    assert_eq!(cfg.forward_target().unwrap().to_string(), "127.0.0.1:9000");
+    assert_eq!(
+        cfg.identity_key_file(),
+        Some(Path::new("keys/identity.key"))
+    );
+    assert_eq!(cfg.allowlist_file().unwrap(), Path::new("conf/allowed.txt"));
     assert_eq!(cfg.fallback(), Fallback::Signal);
 }
 
@@ -209,7 +212,7 @@ fn address_fields_remain_strict_schema_fields() {
 fn client_fixture_parses_with_concrete_values() {
     let cfg = ClientConfig::from_text(CLIENT_FIXTURE, &ClientOverrides::default()).unwrap();
     assert_eq!(cfg.server_key_bytes(), &RFC8032_PUB);
-    assert_eq!(cfg.listen().to_string(), "127.0.0.1:2300");
+    assert_eq!(cfg.listen().unwrap().to_string(), "127.0.0.1:2300");
     assert_eq!(cfg.key_file(), Path::new("shaar.key"));
     assert_eq!(cfg.fallback(), Fallback::Standby);
 }
@@ -226,9 +229,9 @@ fn all_overrides_win_over_file_values() {
         fallback: Some(Fallback::Standby),
     };
     let cfg = ServerConfig::from_text(file, &over).unwrap();
-    assert_eq!(cfg.target().port(), 9100);
-    assert_eq!(cfg.key_file(), Path::new("over.key"));
-    assert_eq!(cfg.allowlist_path(), Path::new("over.txt"));
+    assert_eq!(cfg.forward_target().unwrap().port(), 9100);
+    assert_eq!(cfg.identity_key_file(), Some(Path::new("over.key")));
+    assert_eq!(cfg.allowlist_file().unwrap(), Path::new("over.txt"));
     assert_eq!(cfg.fallback(), Fallback::Standby);
 
     // server / listen / key_file / fallback for the client.
@@ -243,7 +246,7 @@ fn all_overrides_win_over_file_values() {
     };
     let cfg = ClientConfig::from_text(&file, &over).unwrap();
     assert_eq!(cfg.server_key_bytes(), &RFC8032_PUB2);
-    assert_eq!(cfg.listen().port(), 2400);
+    assert_eq!(cfg.listen().unwrap().port(), 2400);
     assert_eq!(cfg.key_file(), Path::new("over.key"));
     assert_eq!(cfg.fallback(), Fallback::Standby);
 }
@@ -256,7 +259,7 @@ fn required_fields_supplied_solely_by_overrides() {
         ..Default::default()
     };
     let cfg = ServerConfig::from_text("## empty\n", &over).unwrap();
-    assert_eq!(cfg.target().to_string(), "127.0.0.1:80");
+    assert_eq!(cfg.forward_target().unwrap().to_string(), "127.0.0.1:80");
 
     let over = ClientOverrides {
         server: Some(RFC8032_PUB_HEX.to_string()),
@@ -396,7 +399,7 @@ fn client_listen_rules() {
     // (the server target port 0 remains rejected).
     let file = format!("server: {RFC8032_PUB_HEX}\nlisten: 127.0.0.1:0\n");
     let cfg = ClientConfig::from_text(&file, &ClientOverrides::default()).unwrap();
-    assert_eq!(cfg.listen().port(), 0);
+    assert_eq!(cfg.listen().unwrap().port(), 0);
 }
 
 #[test]
@@ -659,8 +662,8 @@ fn client_requires_server() {
 fn server_defaults_apply() {
     let cfg =
         ServerConfig::from_text("target: 127.0.0.1:80\n", &ServerOverrides::default()).unwrap();
-    assert_eq!(cfg.key_file(), Path::new("shaar.key"));
-    assert_eq!(cfg.allowlist_path(), Path::new("allowed.txt"));
+    assert_eq!(cfg.identity_key_file(), Some(Path::new("shaar.key")));
+    assert_eq!(cfg.allowlist_file().unwrap(), Path::new("allowed.txt"));
     assert_eq!(cfg.fallback(), Fallback::Standby);
 }
 
@@ -672,7 +675,7 @@ fn client_defaults_apply() {
     )
     .unwrap();
     assert_eq!(cfg.server_key_bytes(), &RFC8032_PUB);
-    assert_eq!(cfg.listen().to_string(), "127.0.0.1:2222");
+    assert_eq!(cfg.listen().unwrap().to_string(), "127.0.0.1:2222");
     assert_eq!(cfg.key_file(), Path::new("shaar.key"));
     assert_eq!(cfg.fallback(), Fallback::Standby);
 }

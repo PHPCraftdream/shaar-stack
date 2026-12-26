@@ -434,7 +434,7 @@ async fn composed_control_serves_and_shutdown_joins_it() {
     let (server, _addresses, _sequence) = start_composed_recording(builder, &mut bootstrap).await;
     let control = server.control();
     let table = control.cell.allowlist();
-    let server_key = server.address();
+    let server_key = server.key();
     let client = control_client(&composed_identity(0x72)).await;
 
     assert_eq!(

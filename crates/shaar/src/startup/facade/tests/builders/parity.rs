@@ -188,11 +188,8 @@ fn a_built_server_reports_no_target_and_no_files_it_never_used() {
         .unwrap();
     let config = handled.config();
     assert_eq!(config.forward_target(), None);
-    assert_eq!(config.target().to_string(), "0.0.0.0:0");
     assert_eq!(config.identity_key_file(), None);
     assert_eq!(config.allowlist_file(), None);
-    assert_eq!(config.key_file(), Path::new(""));
-    assert_eq!(config.allowlist_path(), Path::new(""));
     assert!(!config.weight_named());
 
     let replaced = handled.with_service(Service::Target(target()));

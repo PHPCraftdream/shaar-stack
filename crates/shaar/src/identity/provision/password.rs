@@ -86,7 +86,7 @@ async fn obtain(
             &sources,
             env_name,
             &|name| std::env::var(name).ok(),
-            &mut stdin_line,
+            &mut || stdin_line(confirm),
             confirm.then_some("Repeat the password: "),
             &mut |repeat| terminal_password(repeat.unwrap_or(prompt)),
         )
@@ -107,7 +107,7 @@ fn resolve_asked(
     ask: &mut dyn FnMut(Option<&str>) -> Option<Zeroizing<String>>,
 ) -> Result<Zeroizing<String>, IdentityError> {
     let mut mismatch = false;
-    let answer = resolve(sources, env_name, env, stdin, &mut || {
+    let answer = resolve(sources, env_name, env, stdin, repeat.is_some(), &mut || {
         let first = ask(None)?;
         if let Some(repeat) = repeat
             && *ask(Some(repeat))? != *first
@@ -119,10 +119,25 @@ fn resolve_asked(
     });
     match answer {
         Err(IdentityError::PasswordRequired) if mismatch => Err(IdentityError::PasswordMismatch),
-        Ok(password) if repeat.is_some() && password.len() > seal::MAX_PASSWORD_LEN => {
-            Err(IdentityError::PasswordTooLong)
+        Ok(password) if repeat.is_some() => {
+            validate_new_password(&password)?;
+            Ok(password)
         }
         other => other,
+    }
+}
+
+/// Rejects representations that are ambiguous or unsafe for newly chosen passwords.
+pub(super) fn validate_new_password(password: &str) -> Result<(), IdentityError> {
+    if password.starts_with('\u{feff}')
+        || password.contains(['\r', '\n'])
+        || password.trim() != password
+    {
+        Err(IdentityError::InvalidNewPassword)
+    } else if password.len() > seal::MAX_PASSWORD_LEN {
+        Err(IdentityError::PasswordTooLong)
+    } else {
+        Ok(())
     }
 }
 
@@ -134,7 +149,10 @@ pub fn key_load_message(error: &IdentityError) -> String {
         IdentityError::PasswordRequired
         | IdentityError::WrongPassword
         | IdentityError::PasswordMismatch
-        | IdentityError::PasswordTooLong => {
+        | IdentityError::PasswordTooLong
+        | IdentityError::PasswordFileInsecurePermissions
+        | IdentityError::PasswordFileInvalidUtf8
+        | IdentityError::InvalidNewPassword => {
             format!("could not load configured identity key: {error}")
         }
         _ => "could not load configured identity key".to_owned(),
@@ -188,6 +206,7 @@ fn resolve(
     env_name: &str,
     env: &dyn Fn(&str) -> Option<String>,
     stdin: &mut dyn FnMut() -> StdinAnswer,
+    new_password: bool,
     terminal: &mut dyn FnMut() -> Option<Zeroizing<String>>,
 ) -> Result<Zeroizing<String>, IdentityError> {
     if let Some(parameter) = sources.parameter.as_ref().filter(|text| !text.is_empty()) {
@@ -200,7 +219,7 @@ fn resolve(
         return Ok(text);
     }
     if let Some(path) = &sources.file {
-        let text = read_password_file(path)?;
+        let text = read_password_file(path, new_password)?;
         if !text.is_empty() {
             return Ok(text);
         }
@@ -214,16 +233,27 @@ fn resolve(
 }
 
 /// The password in a file with the rights of a key file, without its line end.
-fn read_password_file(path: &Path) -> Result<Zeroizing<String>, IdentityError> {
+fn read_password_file(path: &Path, new_password: bool) -> Result<Zeroizing<String>, IdentityError> {
     let file = File::open(path).map_err(IdentityError::from)?;
-    store::check_private_file(&file)?;
+    match store::check_private_file(&file) {
+        Ok(()) => {}
+        Err(IdentityError::InsecurePermissions) => {
+            return Err(IdentityError::PasswordFileInsecurePermissions);
+        }
+        Err(error) => return Err(error),
+    }
     let mut bytes = password_buffer();
     file.take(MAX_PASSWORD_READ)
         .read_to_end(&mut bytes)
         .map_err(|_| IdentityError::InvalidFormat)?;
     check_length(&bytes)?;
-    let text = std::str::from_utf8(&bytes).map_err(|_| IdentityError::InvalidFormat)?;
-    Ok(trim_line_end(Zeroizing::new(text.to_owned())))
+    let text = std::str::from_utf8(&bytes).map_err(|_| IdentityError::PasswordFileInvalidUtf8)?;
+    let text = Zeroizing::new(text.to_owned());
+    Ok(if new_password {
+        trim_one_line_end(text)
+    } else {
+        trim_line_end(text)
+    })
 }
 
 /// Sized up front, so that reading leaves no unwiped copy behind a reallocation.
@@ -251,20 +281,30 @@ fn trim_line_end(mut text: Zeroizing<String>) -> Zeroizing<String> {
     text
 }
 
+fn trim_one_line_end(mut text: Zeroizing<String>) -> Zeroizing<String> {
+    if text.ends_with("\r\n") {
+        text.pop();
+        text.pop();
+    } else if text.ends_with(['\r', '\n']) {
+        text.pop();
+    }
+    text
+}
+
 /// What the standard input gave: a line, nothing usable, or a refusal of what it holds.
 type StdinAnswer = Result<Option<Zeroizing<String>>, IdentityError>;
 
 /// One line of the standard input, only when it is not a terminal.
-fn stdin_line() -> StdinAnswer {
+fn stdin_line(confirm: bool) -> StdinAnswer {
     let stdin = std::io::stdin();
     if stdin.is_terminal() {
         return Ok(None);
     }
-    read_password_line(stdin.lock())
+    read_password_line(stdin.lock(), confirm)
 }
 
 /// The first line of `input`; unreadable or non-UTF-8 input is no answer, a long one is refused.
-fn read_password_line(input: impl BufRead) -> StdinAnswer {
+fn read_password_line(input: impl BufRead, confirm: bool) -> StdinAnswer {
     let mut bytes = password_buffer();
     if input
         .take(MAX_PASSWORD_READ)
@@ -274,9 +314,14 @@ fn read_password_line(input: impl BufRead) -> StdinAnswer {
         return Ok(None);
     }
     check_length(&bytes)?;
-    Ok(std::str::from_utf8(&bytes)
-        .ok()
-        .map(|line| trim_line_end(Zeroizing::new(line.to_owned()))))
+    Ok(std::str::from_utf8(&bytes).ok().map(|line| {
+        let line = Zeroizing::new(line.to_owned());
+        if confirm {
+            trim_one_line_end(line)
+        } else {
+            trim_line_end(line)
+        }
+    }))
 }
 
 /// The password typed on the terminal, which does not echo it; `None` without a terminal.
@@ -288,247 +333,5 @@ fn terminal_password(prompt: &str) -> Option<Zeroizing<String>> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn text(value: &str) -> Zeroizing<String> {
-        Zeroizing::new(value.to_owned())
-    }
-
-    fn sources(parameter: Option<&str>) -> PasswordSources {
-        PasswordSources {
-            parameter: parameter.map(text),
-            file: None,
-        }
-    }
-
-    /// Runs `resolve` with the given outside answers and reports which sources were asked.
-    fn run(
-        sources: &PasswordSources,
-        env: Option<&str>,
-        stdin: Option<&str>,
-        terminal: Option<&str>,
-    ) -> (Result<String, IdentityError>, Vec<&'static str>) {
-        let asked = std::cell::RefCell::new(Vec::new());
-        let result = resolve(
-            sources,
-            PASSWORD_ENV,
-            &|name| {
-                assert_eq!(name, PASSWORD_ENV);
-                asked.borrow_mut().push("env");
-                env.map(str::to_owned)
-            },
-            &mut || {
-                asked.borrow_mut().push("stdin");
-                Ok(stdin.map(text))
-            },
-            &mut || {
-                asked.borrow_mut().push("terminal");
-                terminal.map(text)
-            },
-        );
-        (
-            result.map(|password| password.to_string()),
-            asked.into_inner(),
-        )
-    }
-
-    #[test]
-    fn the_parameter_wins_and_nothing_else_is_asked() {
-        let (password, asked) = run(
-            &sources(Some("param")),
-            Some("env"),
-            Some("in"),
-            Some("tty"),
-        );
-        assert_eq!(password.unwrap(), "param");
-        assert!(asked.is_empty(), "{asked:?}");
-    }
-
-    #[test]
-    fn the_sources_are_tried_in_the_fixed_order() {
-        let (password, asked) = run(&sources(None), Some("env"), Some("in"), Some("tty"));
-        assert_eq!((password.unwrap().as_str(), asked), ("env", vec!["env"]));
-        let (password, asked) = run(&sources(None), None, Some("in"), Some("tty"));
-        assert_eq!(
-            (password.unwrap().as_str(), asked),
-            ("in", vec!["env", "stdin"])
-        );
-        let (password, asked) = run(&sources(None), None, None, Some("tty"));
-        assert_eq!(
-            (password.unwrap().as_str(), asked),
-            ("tty", vec!["env", "stdin", "terminal"])
-        );
-    }
-
-    #[test]
-    fn an_empty_answer_is_no_answer_and_with_none_the_password_is_required() {
-        let (password, asked) = run(&sources(Some("")), Some(""), Some(""), Some(""));
-        assert!(matches!(password, Err(IdentityError::PasswordRequired)));
-        assert_eq!(asked, ["env", "stdin", "terminal"]);
-        let (password, _) = run(&sources(None), None, None, None);
-        assert!(matches!(password, Err(IdentityError::PasswordRequired)));
-    }
-
-    #[test]
-    fn a_password_file_comes_between_the_environment_and_the_standard_input() {
-        let dir = std::env::current_dir()
-            .unwrap()
-            .join("target/identity-password-fixtures")
-            .join(std::process::id().to_string());
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("password");
-        crate::identity::store::create_private_new_blocking(&path, b"from file\r\n").unwrap();
-        let with_file = PasswordSources {
-            parameter: None,
-            file: Some(path.clone()),
-        };
-        let (password, asked) = run(&with_file, None, Some("in"), Some("tty"));
-        assert_eq!(
-            (password.unwrap().as_str(), asked),
-            ("from file", vec!["env"])
-        );
-        let (password, asked) = run(&with_file, Some("env"), Some("in"), None);
-        assert_eq!((password.unwrap().as_str(), asked), ("env", vec!["env"]));
-        let missing = PasswordSources {
-            parameter: None,
-            file: Some(dir.join("absent")),
-        };
-        let (password, _) = run(&missing, None, Some("in"), None);
-        assert!(
-            matches!(password, Err(IdentityError::Io(_))),
-            "a named file that is missing is an error"
-        );
-        let limit = MAX_PASSWORD as usize;
-        for end in ["", "\n", "\r\n"] {
-            std::fs::write(&path, format!("{}{end}", "a".repeat(limit))).unwrap();
-            let (password, _) = run(&with_file, None, None, None);
-            assert_eq!(password.unwrap(), "a".repeat(limit), "{end:?}");
-            std::fs::write(&path, format!("{}{end}", "a".repeat(limit + 1))).unwrap();
-            let (password, _) = run(&with_file, None, None, None);
-            assert!(matches!(password, Err(IdentityError::PasswordTooLong)));
-        }
-        std::fs::write(&path, vec![b'a'; 2000]).unwrap();
-        let (password, _) = run(&with_file, None, None, None);
-        assert!(matches!(password, Err(IdentityError::PasswordTooLong)));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_new_password_is_asked_twice_and_two_different_answers_are_refused() {
-        let ask = |repeat: Option<&str>, answers: &[&str]| {
-            let mut answers = answers.iter();
-            let mut asked = 0;
-            let result = resolve_asked(
-                &sources(None),
-                PASSWORD_ENV,
-                &|_| None,
-                &mut || Ok(None),
-                repeat,
-                &mut |_| {
-                    asked += 1;
-                    answers.next().copied().map(text)
-                },
-            );
-            (result.map(|password| password.to_string()), asked)
-        };
-        let (password, asked) = ask(Some("again"), &["one", "one"]);
-        assert_eq!((password.unwrap().as_str(), asked), ("one", 2));
-        let (password, asked) = ask(Some("again"), &["one", "two"]);
-        assert!(matches!(password, Err(IdentityError::PasswordMismatch)));
-        assert_eq!(asked, 2);
-        let (password, asked) = ask(None, &["one"]);
-        assert_eq!((password.unwrap().as_str(), asked), ("one", 1));
-        for answers in [&[][..], &["one"]] {
-            let (password, _) = ask(Some("again"), answers);
-            assert!(matches!(password, Err(IdentityError::PasswordRequired)));
-        }
-    }
-
-    #[test]
-    fn a_new_password_from_every_source_has_the_same_limit() {
-        let limit = seal::MAX_PASSWORD_LEN;
-        for length in [limit, limit + 1] {
-            let long = "a".repeat(length);
-            // Which of the parameter, the environment, the standard input and the terminal answers.
-            for source in 0..4 {
-                let of = |index: usize| (source == index).then(|| long.clone());
-                for confirm in [Some("again"), None] {
-                    let result = resolve_asked(
-                        &sources(of(0).as_deref()),
-                        PASSWORD_ENV,
-                        &|_| of(1),
-                        &mut || Ok(of(2).map(Zeroizing::new)),
-                        confirm,
-                        &mut |_| of(3).map(Zeroizing::new),
-                    );
-                    // An existing password (no confirmation) keeps what it accepted before.
-                    if length > limit && confirm.is_some() {
-                        assert!(
-                            matches!(result, Err(IdentityError::PasswordTooLong)),
-                            "source {source}"
-                        );
-                    } else {
-                        assert_eq!(result.unwrap().len(), length, "source {source}");
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn the_debug_form_does_not_show_the_parameter() {
-        let shown = format!("{:?}", sources(Some("hunter2")));
-        assert!(!shown.contains("hunter2"), "{shown}");
-    }
-
-    #[test]
-    fn a_standard_input_line_at_the_limit_works_and_a_longer_one_is_refused() {
-        let limit = MAX_PASSWORD as usize;
-        for end in ["", "\n", "\r\n"] {
-            let exact = format!("{}{end}", "a".repeat(limit));
-            let line = read_password_line(exact.as_bytes()).unwrap().unwrap();
-            assert_eq!(*line, "a".repeat(limit), "{end:?}");
-            for longer in [limit + 1, limit + 2, limit + 100] {
-                let input = format!("{}{end}", "a".repeat(longer));
-                assert!(
-                    matches!(
-                        read_password_line(input.as_bytes()),
-                        Err(IdentityError::PasswordTooLong)
-                    ),
-                    "{longer} {end:?}"
-                );
-            }
-        }
-        // A cut inside a two-byte character is still "too long", not "no answer".
-        let split = format!("a{}", "\u{e9}".repeat(limit));
-        assert!(matches!(
-            read_password_line(split.as_bytes()),
-            Err(IdentityError::PasswordTooLong)
-        ));
-        // Line ends that fill the read do not hide what follows them.
-        let hidden = format!("{}\r\rmore", "a".repeat(limit));
-        assert!(read_password_line(hidden.as_bytes()).is_err());
-        let first = read_password_line(&b"pw\nrest"[..]).unwrap().unwrap();
-        assert_eq!(*first, "pw");
-    }
-
-    #[test]
-    fn a_too_long_standard_input_stops_before_the_terminal() {
-        let result = resolve(
-            &sources(None),
-            PASSWORD_ENV,
-            &|_| None,
-            &mut || Err(IdentityError::PasswordTooLong),
-            &mut || panic!("the terminal must not be asked"),
-        );
-        assert!(matches!(result, Err(IdentityError::PasswordTooLong)));
-    }
-
-    #[test]
-    fn line_ends_are_trimmed_from_the_end_only() {
-        assert_eq!(*trim_line_end(text("pw\r\n")), "pw");
-        assert_eq!(*trim_line_end(text("p\nw\n")), "p\nw");
-        assert_eq!(*trim_line_end(text(" pw ")), " pw ");
-    }
-}
+#[path = "tests/password.rs"]
+mod tests;

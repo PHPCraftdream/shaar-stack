@@ -164,16 +164,18 @@ failed to run.
 
 `sudo -E env PATH="$PATH" bash run.sh RUN_DIR NONCE` from this directory
 (RUN_DIR strictly inside `out/`, NONCE safe hex). Do not run it on a
-developer machine; the workflow (`.github/workflows/nat-topology.yml`)
-runs `python3 checks/selftest.py -v` first, then the fixture (normal,
-`--fault-inject-setup`, `--fault-inject-fixture`, and interruption cases,
-each in its own per-case directory), validating every case with the strict
-`checks/selftest.py` validators / supervisor, and always uploads `out/` as
-artifacts.
+developer machine. CI historically ran `python3 checks/selftest.py -v` first,
+then the fixture (normal, `--fault-inject-setup`, `--fault-inject-fixture`, and
+interruption cases, each in its own per-case directory), validating every case
+with the strict `checks/selftest.py` validators / supervisor, and always
+uploaded `out/` as artifacts. (The dedicated workflow files
+`nat-topology.yml` and `quic-nat.yml` have since been deleted; these
+historical facts describe how CI ran this probe at that time.)
 
 ## Controlled real-QUIC extension
 
-The separate `.github/workflows/quic-nat.yml` builds the reviewed, detached Rust
+The accepted controlled-QUIC extension (previously exercised by the now-deleted
+`quic-nat.yml` workflow) builds the reviewed, detached Rust
 `nat-peer` helper and opts into `quic/run.py` by setting `FIXTURE_QUIC_BINARY`.
 Without that explicit variable, `run.sh` still runs the accepted UDP calibration.
 `FIXTURE_QUIC_CASE` selects `positive`, `blocked`, `wrong-tuple`, or `recovery`. QUIC cases

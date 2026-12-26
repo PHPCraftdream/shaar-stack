@@ -104,7 +104,7 @@ async fn client_of(seed: u8, server: &RunningServer) -> Result<RunningClient, Sd
     } else {
         address
     };
-    let started = Client::builder(identity(seed), server.address())
+    let started = Client::builder(identity(seed), server.key())
         .server_address(address)
         .build()
         .expect("client builds")

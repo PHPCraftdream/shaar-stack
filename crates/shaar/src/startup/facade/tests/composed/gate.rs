@@ -66,7 +66,7 @@ async fn gate_client(
     } else {
         address
     };
-    Client::builder(identity, server.address())
+    Client::builder(identity, server.key())
         .server_address(address)
         .build()
         .expect("the direct Client builds")

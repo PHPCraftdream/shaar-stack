@@ -533,8 +533,8 @@ async fn password_file_threads_installs_child() {
     let dir = FixtureDir::new();
     let path = write_server_files(&dir.0, "program_threads: 5\n").await;
     let cost = crate::identity::KeyCost {
-        memory_kib: 8,
-        passes: 1,
+        memory_kib: 19456,
+        passes: 2,
         lanes: 1,
     };
     crate::identity::encrypt_key(&dir.0.join("server.key"), "pw", cost)

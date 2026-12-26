@@ -501,7 +501,11 @@ impl ServerRole {
             .admission_slots();
         let plan = match self.handler.clone() {
             Some(handler) => dispatch::ServicePlan::of_handler(handler),
-            None => dispatch::ServicePlan::of_target(self.config.target()),
+            None => dispatch::ServicePlan::of_target(
+                self.config
+                    .forward_target()
+                    .ok_or(StartupError::ServiceRequired)?,
+            ),
         };
         let dispatcher =
             dispatch::Dispatcher::new(&self.identity, &slots, &self.allowlist, plan, budget)

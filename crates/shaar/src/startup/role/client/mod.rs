@@ -63,6 +63,16 @@ pub(super) mod spray;
 mod spray_tests;
 use run_loop::run_parts;
 
+fn require_live_ingress(
+    listen: Option<std::net::SocketAddr>,
+    has_openings: bool,
+) -> Result<(), StartupError> {
+    if listen.is_none() && !has_openings {
+        Err(StartupError::InvalidPolicy)
+    } else {
+        Ok(())
+    }
+}
 use crate::startup::role::dialers::{
     ErasedClientOwner, MissingYggDialer, NativeDialer, RouteLink, YggDialer,
 };
@@ -187,8 +197,6 @@ pub struct ClientRole {
     listening: tokio::sync::watch::Sender<Option<SocketAddr>>,
     /// The facade builder's in-memory address key, if any.
     address_key: Option<AddressKey>,
-    /// Whether the run loop listens for local TCP connections.
-    listener: bool,
     phase: ClientPhase,
 }
 
@@ -246,7 +254,6 @@ impl ClientRole {
             events,
             listening: tokio::sync::watch::channel(None).0,
             address_key: None,
-            listener: true,
             phase: ClientPhase::New,
         })
     }
@@ -470,7 +477,8 @@ impl ClientRole {
     }
 
     /// Resumable role loop (path policy, local listener, bounded forward
-    /// workers, Ygg pump).
+    /// workers, Ygg pump). A live role without a listener or retained SDK
+    /// open receiver returns [`StartupError::InvalidPolicy`] instead of waiting.
     /// cancel-safe: YES — every arm await is a cancel-safe primitive and all
     /// state lives in the retained parts.
     pub async fn run(
@@ -507,7 +515,7 @@ impl ClientRole {
                 return result;
             }
         }
-        let listen = self.listener.then(|| self.config.listen());
+        let listen = self.config.listen();
         let ClientPhase::Live(parts) = &mut self.phase else {
             unreachable!("phase restored to Live above")
         };
@@ -515,6 +523,7 @@ impl ClientRole {
         if parts.openings.is_none() {
             parts.openings = openings;
         }
+        require_live_ingress(listen, parts.openings.is_some())?;
         run_parts(parts, listen, &self.listening, shutdown).await
     }
 

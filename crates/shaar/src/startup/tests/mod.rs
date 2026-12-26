@@ -21,6 +21,14 @@ pub(crate) mod child_support {
     /// on the deadline). The harness exactly-one-passing-test summary is
     /// asserted here so every call site keeps that contract.
     pub(crate) fn run_bounded_child(command: &mut Command, name: &str, deadline: Duration) {
+        run_bounded_child_stderr(command, name, deadline);
+    }
+
+    pub(crate) fn run_bounded_child_stderr(
+        command: &mut Command,
+        name: &str,
+        deadline: Duration,
+    ) -> String {
         let mut child = command.spawn().expect("spawn the child test process");
         let mut stdout_pipe = child.stdout.take().expect("piped stdout");
         let mut stderr_pipe = child.stderr.take().expect("piped stderr");
@@ -31,7 +39,7 @@ pub(crate) mod child_support {
         });
         let stderr_reader = std::thread::spawn(move || {
             let mut buffer = Vec::new();
-            let _ = std::io::Read::read_to_end(&mut stderr_pipe, &mut buffer);
+            std::io::Read::read_to_end(&mut stderr_pipe, &mut buffer).expect("read child stderr");
             buffer
         });
         let started = Instant::now();
@@ -66,6 +74,7 @@ pub(crate) mod child_support {
             "child {name} did not run exactly one passing test (timed_out={timed_out}, \
              status={status}): stdout={stdout}; stderr={stderr}"
         );
+        stderr
     }
 
     /// A harness invocation for exactly one ignored child test.

@@ -60,6 +60,20 @@ class MessengerPackageTests(unittest.TestCase):
 
 class SdkExampleTests(unittest.TestCase):
 
+    def test_key_only_walkthroughs_select_guide_and_detached_build(self):
+        for path in (
+            "docs/guide/sdk-api.md",
+            "crates/shaar/examples/key_only_server.rs",
+            "crates/shaar/examples/key_only_client.rs",
+        ):
+            with self.subTest(path=path):
+                result = POLICY.select([path])
+                guide = POLICY.target("shaar", ("startup::facade::tests::guide::",))
+                self.assertEqual(result["targets"], [guide])
+                self.assertTrue(result["selection"]["sdk"])
+                self.assertFalse(result["selection"]["full"])
+                RUN.validate(result["targets"])
+
     def test_the_contacts_example_selects_the_sdk_cases_and_the_detached_consumer(self):
         result = POLICY.select(["crates/shaar/examples/contacts.rs"])
         self.assertEqual(result["targets"], [POLICY.target("shaar", POLICY.SUITES["sdk-startup"][1])])
@@ -104,6 +118,32 @@ class BackendProtocolCaseTests(unittest.TestCase):
         selection = result["selection"]
         self.assertEqual([key for key in POLICY.DOMAINS if selection[key]], ["backend"])
         self.assertTrue(selection["prepare"])
+
+
+class WindowsOnlySkipTests(unittest.TestCase):
+    WINFILE = POLICY.target("shaar-platform", kind="test", name="winfile")
+    OTHER = POLICY.target("shaar-messenger")
+
+    def setUp(self):
+        RUN.validate([self.WINFILE, self.OTHER])
+
+    def test_the_windows_only_binary_is_skipped_when_other_targets_are_selected(self):
+        with patch.object(RUN.sys, "platform", "linux"):
+            self.assertEqual(RUN.windows_only_skips([self.WINFILE, self.OTHER]), [0])
+            self.assertEqual(RUN.windows_only_skips([self.OTHER, self.WINFILE]), [1])
+            self.assertEqual(RUN.windows_only_skips([self.WINFILE, self.OTHER, self.OTHER]), [0])
+
+    def test_windows_hosts_and_single_target_selections_still_run_the_binary(self):
+        with patch.object(RUN.sys, "platform", "win32"):
+            self.assertEqual(RUN.windows_only_skips([self.WINFILE, self.OTHER]), [])
+        for targets in ([self.WINFILE], [self.WINFILE, self.WINFILE]):
+            with patch.object(RUN.sys, "platform", "linux"):
+                self.assertEqual(RUN.windows_only_skips(targets), [])
+
+    def test_selections_without_the_windows_only_binary_are_untouched(self):
+        with patch.object(RUN.sys, "platform", "linux"):
+            self.assertEqual(RUN.windows_only_skips([self.OTHER]), [])
+            self.assertEqual(RUN.windows_only_skips([self.OTHER, self.OTHER]), [])
 
 
 if __name__ == "__main__":

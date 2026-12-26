@@ -280,7 +280,7 @@ async fn distinct_roles_exchange_and_stop_independently_child() {
     // at the Dispatcher, so it does NOT catch removal of only dispatch's
     // duplicate allowlist check while transport admission still holds.
     let allowed = accepted.load(Ordering::SeqCst);
-    let crossed = Client::builder(Identity::from_seed([0xF5; 32]), server_a.address())
+    let crossed = Client::builder(Identity::from_seed([0xF5; 32]), server_a.key())
         .server_address(server_a.local_addr().expect("the Server A bound loopback"))
         .build()
         .expect("the crossed Client builds")

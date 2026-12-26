@@ -88,7 +88,7 @@ async fn stop_server(server: RunningServer) {
 
 fn at(server: &RunningServer) -> PeerTarget {
     PeerTarget::direct(
-        server.address(),
+        server.key(),
         server.local_addr().expect("a started Server is bound"),
     )
 }

@@ -7,6 +7,7 @@
 //! `cargo run --example contacts -- contacts-state`. The tests of `shaar` run it too
 //! (`startup::facade::tests::guide`).
 //!
+//! Yggdrasil may write directly to stderr outside the SDK sink in composed mode.
 //! The key files here are NOT encrypted. `shaar::identity::provision::encrypt_key`
 //! encrypts one, and `Identity::load_with_password` opens it.
 
@@ -77,12 +78,12 @@ async fn first_run(root: &Path) -> Result<(), Failure> {
     let (carol, carol_knows) = contact_program(&carol_dir, &directory).await?;
     greet(&bob, directory.target(bob_knows)?).await?;
     greet(&carol, directory.target(carol_knows)?).await?;
-    greet(&owner.home, directory.target(bob.address())?).await?;
+    greet(&owner.home, directory.target(bob.key())?).await?;
 
-    let id = offer_move(&owner, bob.address(), carol.address()).await?;
+    let id = offer_move(&owner, bob.key(), carol.key()).await?;
     accept_move(&bob, bob_knows, &bob_dir, &directory).await?;
     // The owner's view follows the acceptance.
-    let moved = [(bob.address(), ContactProgress::Moved)];
+    let moved = [(bob.key(), ContactProgress::Moved)];
     let mut view = owner.rotator.watch();
     view.wait_for(|view| {
         view.rotations.iter().any(|rotation| {
@@ -220,7 +221,7 @@ impl OwnerProgram {
         // `attach` right before every start: it installs the journal's confirmation hook.
         let builder = rotator.attach(echo(identity, contacts)).await?;
         let home = start(builder, directory).await?;
-        lock(&owner.running).insert(home.address(), home.server_control());
+        lock(&owner.running).insert(home.key(), home.server_control());
         for &id in &pending {
             rotator.advance(id).await?;
         }
@@ -270,7 +271,7 @@ async fn offer_move(
         state: ContactState::Active,
     });
     let plan = plan_rotation(&RotationRequest {
-        source: owner.home.address(),
+        source: owner.home.key(),
         contacts: &contacts,
         chosen: &[bob],
         grouping: Grouping::PerContact,
@@ -305,6 +306,7 @@ async fn accept_move(
 /// A Server that admits `allow` and sends every framed message back.
 fn echo(identity: Identity, allow: AllowList) -> ServerBuilder {
     Server::builder(identity)
+        .log_sink(|line: &str| eprintln!("{line}"))
         .allow(allow)
         .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
         .handler(|_: PeerKey, stream: ServiceStream| async move {
@@ -322,13 +324,12 @@ fn echo(identity: Identity, allow: AllowList) -> ServerBuilder {
 
 async fn start(builder: ServerBuilder, directory: &Directory) -> Result<Peer, Failure> {
     let peer = Peer::start(builder.build()?).await?;
-    directory.enter(peer.address(), peer.local_addr())?;
+    directory.enter(peer.key(), peer.local_addr())?;
     Ok(peer)
 }
 
-async fn stop(mut peer: Peer) -> Result<(), Failure> {
-    peer.request_stop();
-    peer.wait().await?;
+async fn stop(peer: Peer) -> Result<(), Failure> {
+    peer.shutdown().await?;
     Ok(())
 }
 
@@ -343,7 +344,7 @@ async fn contact_program(dir: &Path, directory: &Directory) -> Result<(Peer, Pee
 
 /// One message to the Server at `to`, which sends it back.
 async fn greet(from: &Peer, to: PeerTarget) -> Result<(), Failure> {
-    let mut framed = Framed::new(from.connect(to).await?.into_stream());
+    let mut framed = Framed::new(from.connect(to).await?);
     framed.send(b"hello").await?;
     let mut reply = Vec::new();
     let answered = framed.recv_into(&mut reply).await?;
@@ -371,7 +372,7 @@ async fn new_program(dir: PathBuf) -> Result<String, Failure> {
 
 /// Adds the key behind `code` to the contact file of `dir`, in the allowlist format.
 async fn add_contact(dir: &Path, code: &str) -> Result<(), Failure> {
-    let key = PeerKey::from_share_code(code)?;
+    let key: PeerKey = code.parse()?;
     let path = dir.join("contacts.txt");
     let read = path.clone();
     let text = blocking(move || match std::fs::read_to_string(read) {

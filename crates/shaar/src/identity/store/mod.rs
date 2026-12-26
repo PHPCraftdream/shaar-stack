@@ -81,13 +81,10 @@ pub(super) fn load_if_present_blocking(
     load_if_present_with(path, load_opened)
 }
 
-fn load_if_present_with<R>(
+pub(super) fn load_if_present_with<T>(
     path: &Path,
-    read: R,
-) -> Result<Option<zeroize::Zeroizing<[u8; 32]>>, IdentityError>
-where
-    R: FnOnce(File) -> Result<zeroize::Zeroizing<[u8; 32]>, IdentityError>,
-{
+    read: impl FnOnce(File) -> Result<T, IdentityError>,
+) -> Result<Option<T>, IdentityError> {
     match File::open(path) {
         Ok(file) => read(file).map(Some),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -156,7 +153,7 @@ pub(super) fn check_private_file(file: &File) -> Result<(), IdentityError> {
     Ok(())
 }
 
-fn load_stored_opened(mut file: File) -> Result<Stored, IdentityError> {
+pub(super) fn load_stored_opened(mut file: File) -> Result<Stored, IdentityError> {
     check_private_file(&file)?;
     // Fixed-size read: at most one byte more than an encrypted file takes, then the length
     // decides. The buffer never scales with the hostile file size and is zeroized on drop.

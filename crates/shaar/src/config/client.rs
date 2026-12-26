@@ -93,7 +93,7 @@ pub struct ClientEndpointOverrides {
 /// Typed values of one Client configuration after the key and listen address were read.
 pub(crate) struct ClientParts {
     pub server_key: [u8; 32],
-    pub listen: SocketAddr,
+    pub listen: Option<SocketAddr>,
     /// A conversion that failed is reported after the listen rule.
     pub server_address: Result<Option<SocketAddr>, ConfigError>,
     /// `None`: the identity is held in memory.
@@ -113,7 +113,7 @@ pub(crate) struct ClientParts {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientConfig {
     server_key: [u8; 32],
-    listen: SocketAddr,
+    listen: Option<SocketAddr>,
     server_address: Option<SocketAddr>,
     key_file: Option<PathBuf>,
     fallback: Fallback,
@@ -127,8 +127,8 @@ impl ClientConfig {
         &self.server_key
     }
 
-    /// Loopback listen address; port 0 means an OS ephemeral port.
-    pub fn listen(&self) -> SocketAddr {
+    /// Optional loopback listener; port 0 requests an OS-selected port.
+    pub fn listen(&self) -> Option<SocketAddr> {
         self.listen
     }
 
@@ -232,7 +232,7 @@ impl ClientConfig {
         // The defaults of a file; a bad address is reported after the listen rule.
         ClientConfig::from_parts(ClientParts {
             server_key: *key.as_bytes(),
-            listen,
+            listen: Some(listen),
             server_address: server_address_raw
                 .map(|value| parse_numeric_address("server_address", &value))
                 .transpose(),
@@ -246,7 +246,9 @@ impl ClientConfig {
     /// The one typed constructor: the file loader and the SDK builder both
     /// end here, so every rule on typed values lives once.
     pub(crate) fn from_parts(parts: ClientParts) -> Result<ClientConfig, ConfigError> {
-        require_loopback("listen", parts.listen)?;
+        if let Some(listen) = parts.listen {
+            require_loopback("listen", listen)?;
+        }
 
         let server_address = parts.server_address?;
         if let Some(address) = server_address {

@@ -305,7 +305,7 @@ impl<P: NativePort> NativeDialer<P> {
                 && pending
                 && !offered
             {
-                await_record(lookup, &self.failed, deadline).await;
+                await_record(lookup, &self.failed, self.failed_sequence, deadline).await;
             }
             if let Some((observation, session)) = self.late_record(&slot, deadline).await? {
                 #[cfg(test)]
@@ -411,7 +411,7 @@ impl<P: NativePort> Dialer for NativeDialer<P> {
         let lookup = self.pending_resolve.as_ref().filter(|_| !denied);
         tokio::select! {
             () = woken(self.spray.as_mut(), self.lane.as_mut()) => {}
-            () = record_found(lookup, &self.failed) => {}
+            () = record_found(lookup, &self.failed, self.failed_sequence) => {}
         }
         // A denial is read as it wakes the owner: no link of this dialer is held now.
         self.denied();
@@ -453,6 +453,7 @@ impl<P: NativePort> Dialer for NativeDialer<P> {
         // A still-valid record can name the socket of the lost process.
         self.candidates.clear();
         self.failed.clear();
+        self.failed_sequence = None;
         self.punch_cut = false;
         self.refresh_after_loss = true;
         // A lookup asked before the loss can answer with the record of the lost process, and

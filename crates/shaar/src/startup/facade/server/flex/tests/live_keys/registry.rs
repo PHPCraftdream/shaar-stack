@@ -348,14 +348,24 @@ async fn a_stop_or_shutdown_during_a_start_ends_the_new_server() {
 #[tokio::test]
 async fn waiting_twice_and_a_cancelled_wait_both_resolve() {
     let registry = registry(1);
-    start(&registry, 1, 0x61).await;
-    {
+    // The Server ends on the thread of its role, which can finish before the first poll of a
+    // wait returns. Such a round has no pending wait to cancel, so it is repeated.
+    let mut cancelled_while_pending = false;
+    for _ in 0..64 {
+        start(&registry, 1, 0x61).await;
         let mut cancelled = pin!(registry.stop_and_wait(id(1)));
-        let first = cancelled
+        match cancelled
             .as_mut()
-            .poll(&mut Context::from_waker(Waker::noop()));
-        assert!(first.is_pending(), "the end of a Server takes time");
+            .poll(&mut Context::from_waker(Waker::noop()))
+        {
+            Poll::Pending => {
+                cancelled_while_pending = true;
+                break;
+            }
+            Poll::Ready(outcome) => outcome.expect("a wait that ends at once is clean"),
+        }
     }
+    assert!(cancelled_while_pending, "no wait was ever pending");
     assert_eq!(registry.list().len(), 1, "the id waits for a later call");
     let both = async { tokio::join!(registry.stop_and_wait(id(1)), registry.stop_and_wait(id(1))) };
     let (first, second) = timeout(WAIT, both).await.expect("both waits resolve");

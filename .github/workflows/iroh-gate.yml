@@ -45,13 +45,13 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p target/iroh-gate/noq-archive target/iroh-gate/iroh-archive target/iroh-gate/runtime-archive
-          curl --fail --location --max-time 120 \
+          curl --fail --location --max-time 120 --max-filesize 2097152 \
             https://static.crates.io/crates/noq-proto/noq-proto-1.3.0.crate \
             --output target/iroh-gate/noq-archive/noq-proto.crate
-          curl --fail --location --max-time 120 \
+          curl --fail --location --max-time 120 --max-filesize 2097152 \
             https://static.crates.io/crates/iroh/iroh-1.3.0.crate \
             --output target/iroh-gate/iroh-archive/iroh.crate
-          curl --fail --location --max-time 120 \
+          curl --fail --location --max-time 120 --max-filesize 2097152 \
             https://static.crates.io/crates/noq/noq-1.3.0.crate \
             --output target/iroh-gate/runtime-archive/noq.crate
           python3 -I .github/probes/iroh-paths/gate/prepare.py \
@@ -147,7 +147,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p target/noq-gate/archive
-          curl --fail --location --max-time 120 \
+          curl --fail --location --max-time 120 --max-filesize 2097152 \
             https://static.crates.io/crates/noq-proto/noq-proto-1.3.0.crate \
             --output target/noq-gate/archive/noq-proto.crate
           python3 -I .github/probes/iroh-paths/gate/prepare.py \

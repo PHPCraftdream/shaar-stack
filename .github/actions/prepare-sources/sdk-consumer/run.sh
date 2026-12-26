@@ -28,10 +28,12 @@ if grep -En '^(shaar: |shaar-server: |shaar-client: )' "$stderr_file"; then
     exit 1
 fi
 
-# The `contacts` example of the SDK, run from the detached workspace: only this shows that it
-# needs nothing private. It bounds itself; the refusal it provokes prints a product line to
-# stderr, so only its receipt on stdout is checked.
+# Compile the public-network walkthroughs against the detached manifest. Never run them.
 mkdir -p -- "$consumer/examples"
+cp crates/shaar/examples/key_only_{server,client}.rs "$consumer/examples/"
+(cd "$consumer" && cargo build --locked --example key_only_server --example key_only_client)
+
+# Only the loopback contacts walkthrough runs; its explicit sink writes to stderr.
 cp crates/shaar/examples/contacts.rs "$consumer/examples/contacts.rs"
 contacts=$(cd "$consumer" && cargo run --locked --example contacts -- contacts-state)
 if [ "$contacts" != "SDK_CONTACTS_OK" ]; then

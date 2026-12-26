@@ -328,6 +328,9 @@ impl ServerRole {
                 ServerPhase::New => {
                     // Idempotent: already validated at construction.
                     self.options.validate()?;
+                    if self.handler.is_none() && self.config.forward_target().is_none() {
+                        return Err(StartupError::ServiceRequired);
+                    }
                     // Cancel-safe: the phase stays `New` until the lookup completes.
                     if let Some(network) = resolve_for_role("server", self.config.network()).await?
                     {

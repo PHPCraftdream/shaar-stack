@@ -174,18 +174,13 @@ impl ClientRole {
         self
     }
 
-    /// Binds no local listener: tracked opens are the only ingress.
-    pub(crate) fn without_listener(mut self) -> Self {
-        self.listener = false;
-        self
-    }
-
-    /// Resolves with the bound local listener address once the run loop has
-    /// bound it; `None` if the role is dropped first. Owns its state, so it
-    /// can be polled alongside `run`.
+    /// Resolves to `None` on the first poll if no listener is configured.
+    /// Otherwise waits for the bound address, returning `None` if the role
+    /// is dropped first. The future can be polled alongside [`Self::run`].
     pub fn listening(&self) -> impl std::future::Future<Output = Option<SocketAddr>> + use<> {
-        let mut ready = self.listening.subscribe();
+        let ready = self.config.listen().map(|_| self.listening.subscribe());
         async move {
+            let mut ready = ready?;
             let bound = ready.wait_for(Option::is_some).await.ok()?;
             *bound
         }

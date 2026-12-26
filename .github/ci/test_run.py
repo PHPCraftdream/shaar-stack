@@ -640,7 +640,7 @@ class PlatformBuildTests(unittest.TestCase):
 
 
 class WorkflowStructureTests(unittest.TestCase):
-    def test_platform_build_workflow_is_dispatch_only_and_binds_the_five_reviewed_targets(self):
+    def test_platform_build_workflow_is_dispatch_only_and_binds_the_three_reviewed_targets(self):
         workflow = (Path(__file__).resolve().parents[1] / "workflows/platform-build.yml").read_text(encoding="utf-8")
         header = workflow.split("\npermissions:", 1)[0]
         self.assertIn("on:\n  workflow_dispatch:", header)
@@ -648,11 +648,9 @@ class WorkflowStructureTests(unittest.TestCase):
             self.assertNotIn(forbidden, header)
         self.assertIn("permissions:\n  contents: read", workflow)
         self.assertIn("fail-fast: false", workflow)
-        self.assertEqual(workflow.count("- target: "), 5)
+        self.assertEqual(workflow.count("- target: "), 3)
         for target, runner in (("x86_64-unknown-linux-gnu", "ubuntu-latest"),
                                ("x86_64-pc-windows-msvc", "windows-latest"),
-                               ("aarch64-apple-darwin", "macos-latest"),
-                               ("x86_64-apple-darwin", "macos-latest"),
                                ("aarch64-linux-android", "ubuntu-latest")):
             self.assertIn("- target: " + target + "\n            os: " + runner, workflow)
         self.assertIn("RUSTUP_TOOLCHAIN: \"1.99.1\"", workflow)
