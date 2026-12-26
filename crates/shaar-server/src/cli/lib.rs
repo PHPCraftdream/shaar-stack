@@ -56,6 +56,46 @@ async fn start_until_shutdown<T>(
     }
 }
 
+/// The production repeated start, raced against the shutdown, with the repeat fixed on.
+#[cfg(test)]
+tokio::task_local! {
+    static START_ATTEMPTS: std::cell::Cell<u32>;
+}
+
+/// Delegates to the real role. Under a test scope the attempts are scripted
+/// here (first unresolved bootstrap, then terminal) instead of touching the
+/// role, so the production repeat decision above is the one under test.
+struct ScopedStart<'a, R: shaar::startup::RepeatableStart>(&'a mut R);
+
+impl<R: shaar::startup::RepeatableStart> shaar::startup::RepeatableStart for ScopedStart<'_, R> {
+    async fn attempt_start(&mut self) -> Result<(), shaar::startup::StartupError> {
+        #[cfg(test)]
+        if START_ATTEMPTS.try_with(|_| ()).is_ok() {
+            return START_ATTEMPTS.with(|attempts| {
+                let attempt = attempts.get() + 1;
+                attempts.set(attempt);
+                match attempt {
+                    1 => Err(shaar::startup::StartupError::BootstrapUnresolved),
+                    _ => Err(shaar::startup::StartupError::ServiceRequired),
+                }
+            });
+        }
+        self.0.attempt_start().await
+    }
+}
+
+async fn start_role_until_shutdown<R: shaar::startup::RepeatableStart>(
+    role: &mut R,
+    report: impl FnMut(String),
+    shutdown: impl std::future::Future<Output = ()>,
+) -> Option<Result<(), shaar::startup::StartupError>> {
+    start_until_shutdown(
+        shaar::startup::start_repeating(&mut ScopedStart(role), true, report),
+        shutdown,
+    )
+    .await
+}
+
 /// The allowlist through the SDK's one parser, with its operator text.
 async fn load_allowlist(path: &Path) -> Result<AllowList, String> {
     AllowList::read(path)
@@ -249,8 +289,8 @@ async fn run_configured_inner(
         // still drives `role.shutdown()` instead of dropping the role into
         // the runtime-exit drop path.
         // Without internet the start is repeated until the bootstrap names resolve.
-        let start = shaar::startup::start_repeating(&mut role, true, |line| eprintln!("{line}"));
-        let started = start_until_shutdown(start, &mut shutdown).await;
+        let started =
+            start_role_until_shutdown(&mut role, |line| eprintln!("{line}"), &mut shutdown).await;
         let mut primary: Option<shaar::startup::StartupError> = match started {
             Some(Ok(())) => {
                 if let Some(address) = role.native_addr() {

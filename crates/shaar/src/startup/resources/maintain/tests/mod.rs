@@ -31,6 +31,7 @@ struct Rig {
     queued_lines: mpsc::Receiver<String>,
     queue_events: Arc<AtomicUsize>,
     native: SignaledEndpoint,
+    publisher: crate::native_discovery::runtime::owner::PublicationHandle,
 }
 
 async fn rig(seed: u8, publish: PublishAddress, seal: Option<AddressKey>) -> Rig {
@@ -62,6 +63,7 @@ async fn rig(seed: u8, publish: PublishAddress, seal: Option<AddressKey>) -> Rig
     )
     .await
     .expect("owned runtime owner");
+    let publisher = owner.publication_handle();
     let (votes_tx, votes) = watch::channel(None);
     // Capacity 1: each test phase expects at most ONE queue event. The
     // standalone counter counts EVERY matching line, so a dropped (channel
@@ -90,6 +92,7 @@ async fn rig(seed: u8, publish: PublishAddress, seal: Option<AddressKey>) -> Rig
         queued_lines,
         queue_events,
         native,
+        publisher,
     }
 }
 

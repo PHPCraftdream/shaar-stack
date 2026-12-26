@@ -252,6 +252,7 @@ async fn retained_roles_cancel_and_resume_borrowed_waiters() {
             });
             let listener_address;
             {
+                let mut idle = client_role.idle_for_tests();
                 let mut client_run = std::pin::pin!(client_role.run(&mut client_shutdown));
                 let listener_ready =
                     |event: &RoleEvent| matches!(event, RoleEvent::ListenerReady(_));
@@ -278,7 +279,10 @@ async fn retained_roles_cancel_and_resume_borrowed_waiters() {
                         result = &mut server_run => panic!("server run ended early: {result:?}"),
                         result = &mut client_run => panic!("client run ended early: {result:?}"),
                         _ = &mut record => panic!("record responder terminated"),
-                        _ = client_log.wait(&route_active_native) => {}
+                        () = async {
+                            client_log.wait(&route_active_native).await;
+                            idle.wait_for(|resting| *resting).await.unwrap();
+                        } => {}
                     }
                 })
                 .await

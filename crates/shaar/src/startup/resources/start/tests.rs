@@ -1,5 +1,6 @@
 //! A start with bootstrap host names, its resolution held by the case. No real network.
 
+use std::cell::RefCell;
 use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::sync::Arc;
@@ -7,19 +8,20 @@ use std::sync::Arc;
 use shaar_ygg::YggTransport;
 use tokio::sync::oneshot;
 
-use crate::config::{NetworkSettings, ServerConfig};
+use crate::config::{ClientConfig, ClientOverrides, NetworkSettings, ServerConfig};
 use crate::identity::Identity;
 use crate::native_discovery::runtime::owner::LoopbackPeer;
 use crate::native_discovery::runtime::publisher::PublicationStatus;
-use crate::network::Limits;
+use crate::network::{Allowlist, Limits};
 use crate::startup::StartupError;
 use crate::startup::resources::{SharedState, StageControls, Status, slot_lock};
+use crate::startup::role::{ClientRole, RoleOptions, ServerRole};
 use crate::startup::tests::resources::{
     BUDGET, Wide, identity, parse_server_config, plan_for, probe_claim_free, published_on_watch,
     reserve_tcp_port, reserve_udp_port, server_config_text, start_listener, wait_admitted,
 };
 
-use super::SharedResourcesStart;
+use super::{ROLE_INSTALLED, ROLE_RESOLVED, ROLE_START, SharedResourcesStart};
 
 struct Case {
     start: SharedResourcesStart,
@@ -269,4 +271,185 @@ async fn numeric_bootstrap_entries_start_without_a_resolution() {
         .expect("shutdown bound")
         .expect("clean shutdown");
     case.transit.close().await.expect("transit closes");
+}
+
+/// The settings with every bootstrap host name replaced by one numeric node,
+/// like a resolver that answered on its third attempt.
+fn resolved_at(node: SocketAddrV4, network: &NetworkSettings) -> NetworkSettings {
+    let mainline = network.mainline().expect("mainline section");
+    network.with_mainline(mainline.with_resolved(&[node]))
+}
+
+fn public_key_hex(identity: &Identity) -> String {
+    use std::fmt::Write as _;
+    let mut hex = String::new();
+    let mut index = 0;
+    while index < identity.public_key_bytes().len() {
+        write!(hex, "{:02x}", identity.public_key_bytes()[index])
+            .expect("string writes never fail");
+        index += 1;
+    }
+    hex
+}
+
+/// Acceptance of both roles without a resolver: a fresh bootstrap error on
+/// every start, and on the third start a resolution that answers succeeds —
+/// the resolved config is observed installed on BOTH roles, the wait is
+/// cancelled before the role goes live, and the joined shutdown is clean.
+#[tokio::test]
+async fn roles_without_a_resolver_report_a_fresh_bootstrap_error_on_every_start() {
+    let (transit, transit_port) = start_listener(Wide(0xE4, 13)).await;
+    let placeholder = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9);
+    let server_text = server_config_text(
+        SocketAddrV4::new(Ipv4Addr::LOCALHOST, reserve_udp_port()),
+        &[placeholder],
+        SocketAddr::from((Ipv4Addr::LOCALHOST, reserve_tcp_port())),
+        &[format!("tcp://127.0.0.1:{transit_port}")],
+        None,
+    )
+    .replace(&format!(" {placeholder}\n"), " seed.invalid:6881\n");
+    let server_identity: Identity = identity(Wide(0xE4, 11));
+    let client_text = server_text.replace(
+        "target: 127.0.0.1:9000\n",
+        &format!(
+            "server: {}\nlisten: 127.0.0.1:0\n",
+            public_key_hex(&server_identity)
+        ),
+    );
+    let server_config = parse_server_config(&server_text);
+    let client_config = ClientConfig::from_text(&client_text, &ClientOverrides::default())
+        .expect("fixture client config parses");
+    let node = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9);
+    let server_resolved = resolved_at(
+        node,
+        server_config.network().expect("server network section"),
+    );
+    let client_resolved = resolved_at(
+        node,
+        client_config.network().expect("client network section"),
+    );
+    let client_identity: Identity = identity(Wide(0xE4, 12));
+    let mut server_role = ServerRole::new(
+        server_config,
+        &server_identity,
+        Allowlist::new(&[]).expect("the empty allowlist builds"),
+        Limits::default(),
+        RoleOptions::default(),
+    )
+    .expect("the server role builds");
+    let mut client_role = ClientRole::new(
+        client_config,
+        &client_identity,
+        Limits::default(),
+        RoleOptions::default(),
+    )
+    .expect("the client role builds");
+
+    ROLE_START
+        .scope(RefCell::new(None), async {
+            for attempt in 1..=2 {
+                ROLE_START.with(|slot| {
+                    *slot.borrow_mut() = Some(std::sync::Weak::new());
+                });
+                let started = tokio::time::timeout(BUDGET, server_role.start())
+                    .await
+                    .expect("the server start ends without a resolver");
+                assert!(
+                    ROLE_START.with(|slot| slot.borrow().is_none()),
+                    "a fresh resolution consumed the start"
+                );
+                assert_eq!(
+                    started,
+                    Err(StartupError::BootstrapUnresolved),
+                    "server start {attempt} ends without a resolver"
+                );
+            }
+            for attempt in 1..=2 {
+                ROLE_START.with(|slot| {
+                    *slot.borrow_mut() = Some(std::sync::Weak::new());
+                });
+                let started = tokio::time::timeout(BUDGET, client_role.start())
+                    .await
+                    .expect("the client start ends without a resolver");
+                assert!(
+                    ROLE_START.with(|slot| slot.borrow().is_none()),
+                    "a fresh resolution consumed the start"
+                );
+                assert_eq!(
+                    started,
+                    Err(StartupError::BootstrapUnresolved),
+                    "client start {attempt} ends without a resolver"
+                );
+            }
+
+            // The third server start resolves: the resolved config is
+            // installed, then the wait is cancelled before the role goes live.
+            let (answer, resolution) = oneshot::channel::<Outcome>();
+            ROLE_RESOLVED
+                .scope(
+                    RefCell::new(Some(resolution)),
+                    ROLE_INSTALLED.scope(RefCell::new(None), async {
+                        answer
+                            .send(Ok(Some(server_resolved.clone())))
+                            .expect("the third server start awaits the resolution");
+                        tokio::select! {
+                            biased;
+                            result = server_role.start() => {
+                                panic!("the server start ended before cancellation: {result:?}")
+                            }
+                            () = std::future::ready(()) => {}
+                        }
+                        let installed = ROLE_INSTALLED
+                            .with(|slot| slot.borrow_mut().take())
+                            .expect("the resolved server config is installed");
+                        assert_eq!(
+                            installed, server_resolved,
+                            "the server role installed the resolved config"
+                        );
+                    }),
+                )
+                .await;
+            // The server closes before the client's successful start takes the ports.
+            tokio::time::timeout(BUDGET, server_role.shutdown())
+                .await
+                .expect("server shutdown bound")
+                .expect("server shutdown is clean after the cancelled start");
+
+            // The same successful third start for the client role.
+            let (answer, resolution) = oneshot::channel::<Outcome>();
+            ROLE_RESOLVED
+                .scope(
+                    RefCell::new(Some(resolution)),
+                    ROLE_INSTALLED.scope(RefCell::new(None), async {
+                        answer
+                            .send(Ok(Some(client_resolved.clone())))
+                            .expect("the third client start awaits the resolution");
+                        tokio::select! {
+                            biased;
+                            result = client_role.start() => {
+                                panic!("the client start ended before cancellation: {result:?}")
+                            }
+                            () = std::future::ready(()) => {}
+                        }
+                        let installed = ROLE_INSTALLED
+                            .with(|slot| slot.borrow_mut().take())
+                            .expect("the resolved client config is installed");
+                        assert_eq!(
+                            installed, client_resolved,
+                            "the client role installed the resolved config"
+                        );
+                    }),
+                )
+                .await;
+        })
+        .await;
+
+    tokio::time::timeout(BUDGET, client_role.shutdown())
+        .await
+        .expect("client shutdown bound")
+        .expect("client shutdown is clean after the cancelled start");
+    transit.close().await.expect("transit closes");
+    probe_claim_free(Wide(0xE4, 11), "the server identity claim").await;
+    probe_claim_free(Wide(0xE4, 12), "the client identity claim").await;
+    probe_claim_free(Wide(0xE4, 13), "the transit claim").await;
 }
