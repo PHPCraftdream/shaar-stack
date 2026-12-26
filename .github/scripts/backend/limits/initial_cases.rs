@@ -2,6 +2,7 @@ use std::io::Cursor;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::time::Duration;
 
 use assert_matches::assert_matches;
 use bytes::{Bytes, BytesMut};
@@ -109,13 +110,14 @@ fn a_fitting_cached_token_leaves_a_normal_initial() {
 }
 
 /// Answers a client Initial with a hand-built Retry whose token is `token` bytes.
+/// Returns an instant at which the pacer has let the next flight go.
 fn answer_with_retry(
     endpoint: &mut Endpoint,
     conn: &mut Connection,
     server: &ServerConfig,
     now: Instant,
     token: &[u8],
-) {
+) -> Instant {
     let mut buf = Vec::new();
     let transmit = conn
         .poll_transmit(now, NonZeroUsize::MIN, &mut buf)
@@ -182,12 +184,14 @@ fn answer_with_retry(
         in_flight + 1200 < window,
         "no room: {in_flight} of {window}"
     );
+    // The pacer spaces the second flight out: it waits, it does not refuse.
+    let later = now + Duration::from_secs(1);
     assert_eq!(
-        conn.path_data_mut(PathId::ZERO)
-            .pacing_delay(1200, Instant::now()),
+        conn.path_data_mut(PathId::ZERO).pacing_delay(1200, later),
         None,
         "the pacer lets it go"
     );
+    later
 }
 
 fn retry_client(cert: &CertificateDer<'static>) -> (Endpoint, Connection) {
@@ -205,7 +209,7 @@ fn an_oversized_retry_token_stops_the_connection() {
     let (cert, key) = own_cert_key();
     let server = ServerConfig::with_single_cert(vec![cert.clone()], key).unwrap();
     let (mut endpoint, mut conn) = retry_client(&cert);
-    answer_with_retry(
+    let later = answer_with_retry(
         &mut endpoint,
         &mut conn,
         &server,
@@ -214,7 +218,7 @@ fn an_oversized_retry_token_stops_the_connection() {
     );
     let mut buf = Vec::new();
     assert!(
-        conn.poll_transmit(Instant::now(), NonZeroUsize::MIN, &mut buf)
+        conn.poll_transmit(later, NonZeroUsize::MIN, &mut buf)
             .is_none()
     );
     assert!(buf.is_empty());
@@ -232,7 +236,7 @@ fn a_fitting_retry_token_leaves_a_normal_initial() {
     let server = ServerConfig::with_single_cert(vec![cert.clone()], key).unwrap();
     let (mut endpoint, mut conn) = retry_client(&cert);
     let crypto_before = conn.stats().frame_tx.crypto;
-    answer_with_retry(
+    let later = answer_with_retry(
         &mut endpoint,
         &mut conn,
         &server,
@@ -241,7 +245,7 @@ fn a_fitting_retry_token_leaves_a_normal_initial() {
     );
     let mut buf = Vec::new();
     assert!(
-        conn.poll_transmit(Instant::now(), NonZeroUsize::MIN, &mut buf)
+        conn.poll_transmit(later, NonZeroUsize::MIN, &mut buf)
             .is_some()
     );
     assert!(buf.len() <= 1200);
