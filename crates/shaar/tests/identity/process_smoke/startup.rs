@@ -107,6 +107,8 @@ pub(super) async fn startup_scenario(temp: &Temp, processes: &mut Processes) -> 
         ));
     }
     drop((tcp, udp));
+    #[cfg(target_os = "linux")]
+    super::rejection::terminal_imports(temp, &client_exe, &server_exe).await?;
     Ok(())
 }
 
