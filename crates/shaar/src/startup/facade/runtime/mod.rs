@@ -62,6 +62,7 @@ use generation::{Lease, RoleLease, RoleTask};
 #[cfg(test)]
 tokio::task_local! {
     pub(super) static JOINED_SHUTDOWNS: std::cell::Cell<usize>;
+    pub(super) static BEGUN_SHUTDOWNS: std::cell::Cell<usize>;
 }
 
 /// Installs (or re-validates) the shared-runtime thread total before the
@@ -157,6 +158,8 @@ impl<R> Running<R> {
     /// Signals the role to stop and waits for its joined shutdown.
     /// cancel-safe: YES — the signal is sent once; a later call only waits.
     pub(super) async fn shutdown(&mut self) -> Result<(), SdkError> {
+        #[cfg(test)]
+        let _ = BEGUN_SHUTDOWNS.try_with(|count| count.set(count.get() + 1));
         self.request_stop();
         let result = self.wait().await;
         #[cfg(test)]

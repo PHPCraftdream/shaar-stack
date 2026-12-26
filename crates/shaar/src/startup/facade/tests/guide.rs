@@ -4,7 +4,7 @@
 use std::cell::Cell;
 
 use super::FixtureDir;
-use crate::startup::facade::runtime::JOINED_SHUTDOWNS;
+use crate::startup::facade::runtime::{BEGUN_SHUTDOWNS, JOINED_SHUTDOWNS};
 
 #[path = "../../../../examples/contacts.rs"]
 #[allow(dead_code)] // Its `main` is for `cargo run --example contacts`.
@@ -257,7 +257,6 @@ fn walkthroughs_show_explicit_telemetry_and_current_stream_contracts() {
         assert!(section.contains("Yggdrasil") && section.contains("stderr"));
     }
     let contacts_source = include_str!("../../../../examples/contacts.rs");
-    assert!(contacts_source.contains(".log_sink("));
     assert!(contacts_source.contains("peer.shutdown().await"));
     assert!(contacts_source.contains("Framed::new(from.connect(to).await?)"));
     assert!(contacts_source.contains("code.parse()?"));
@@ -355,6 +354,142 @@ async fn the_guide_example_round_trips_one_exchange() {
         .expect("the reply has the documented shape");
     assert_eq!(key.len(), 64);
     assert!(key.parse::<crate::startup::facade::PeerKey>().is_ok());
+}
+
+/// Each guide helper selects an explicit telemetry sink and every role builds offline.
+#[test]
+fn the_guide_helpers_build_with_explicit_telemetry() {
+    use crate::startup::facade::AllowList;
+
+    let messenger = example::messenger_server(super::wide(76), &[])
+        .unwrap()
+        .build()
+        .unwrap();
+    assert!(matches!(
+        &messenger.log_sink,
+        super::super::SdkLog::Explicit(_)
+    ));
+    let server = example::echo_server(super::wide(74), messenger.key())
+        .unwrap()
+        .build()
+        .unwrap();
+    assert!(matches!(
+        &server.log_sink,
+        super::super::SdkLog::Explicit(_)
+    ));
+    let client = example::echo_client(
+        super::wide(75),
+        server.key(),
+        std::net::SocketAddr::from(([127, 0, 0, 1], 9)),
+    )
+    .unwrap()
+    .build()
+    .unwrap();
+    assert!(matches!(
+        &client.log_sink,
+        super::super::SdkLog::Explicit(_)
+    ));
+    let contacts = contacts::echo(super::wide(77), AllowList::empty())
+        .build()
+        .unwrap();
+    assert!(matches!(
+        &contacts.log_sink,
+        super::super::SdkLog::Explicit(_)
+    ));
+}
+
+#[tokio::test]
+async fn key_only_client_exchange_times_out_on_a_stalled_server() {
+    use std::{sync::Arc, time::Duration};
+    use tokio::{io::AsyncReadExt, sync::Notify};
+
+    let identity = super::wide(72);
+    let client_key = crate::PeerKey::of(&identity);
+    let stalled = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let handler = {
+        let stalled = Arc::clone(&stalled);
+        let release = Arc::clone(&release);
+        move |_: crate::PeerKey, mut stream: crate::ServiceStream| {
+            let stalled = Arc::clone(&stalled);
+            let release = Arc::clone(&release);
+            async move {
+                let mut request = [0; 4];
+                stream.read_exact(&mut request).await.unwrap();
+                assert_eq!(&request, b"ping");
+                assert_eq!(stream.read(&mut [0; 1]).await.unwrap(), 0);
+                stalled.notify_one();
+                release.notified().await;
+                drop(stream);
+            }
+        }
+    };
+    let (server, client) = tokio::time::timeout(super::direct::WAIT, async {
+        let server = key_only_server::builder(super::wide(73), client_key)
+            .unwrap()
+            .network(crate::Network::Direct)
+            .publish_address(crate::config::PublishAddress::Off)
+            .bind("127.0.0.1:0".parse().unwrap())
+            .handler(handler)
+            .build()
+            .unwrap()
+            .start()
+            .await
+            .unwrap();
+        let client = key_only_client::builder(identity, &server.key().to_string())
+            .unwrap()
+            .network(crate::Network::Direct)
+            .server_address(server.local_addr().unwrap())
+            .build()
+            .unwrap()
+            .start()
+            .await
+            .unwrap();
+        (server, client)
+    })
+    .await
+    .expect("both roles start");
+
+    // Blocking work prevents Tokio from auto-advancing while the loopback role runs.
+    let (finish, wait) = std::sync::mpsc::sync_channel::<()>(1);
+    let mut watchdog = tokio::task::spawn_blocking(move || wait.recv_timeout(super::direct::WAIT));
+    tokio::time::pause();
+    BEGUN_SHUTDOWNS
+        .scope(
+            Cell::new(0),
+            JOINED_SHUTDOWNS.scope(Cell::new(0), async {
+                let mut exchange = std::pin::pin!(key_only_client::exchange(client));
+                tokio::select! {
+                    _ = stalled.notified() => {},
+                    _ = &mut exchange => panic!("exchange ended before the Server stalled"),
+                    _ = &mut watchdog => panic!("Server did not receive the request"),
+                }
+                tokio::time::advance(Duration::from_secs(59)).await;
+                tokio::select! {
+                    biased;
+                    _ = &mut exchange => panic!("exchange ended before the deadline"),
+                    () = std::future::ready(()) => {},
+                }
+                // A shorter deadline would already have started the shutdown, joined or not.
+                assert_eq!(BEGUN_SHUTDOWNS.with(Cell::get), 0);
+                tokio::time::advance(Duration::from_millis(1001)).await;
+                let result = tokio::select! {
+                    reply = &mut exchange => reply,
+                    _ = &mut watchdog => panic!("exchange did not finish at its deadline"),
+                };
+                assert!(result.unwrap_err().is::<tokio::time::error::Elapsed>());
+                assert_eq!(JOINED_SHUTDOWNS.with(Cell::get), 1);
+            }),
+        )
+        .await;
+    tokio::time::resume();
+    release.notify_one();
+    finish.send(()).unwrap();
+    watchdog.await.unwrap().unwrap();
+    tokio::time::timeout(super::direct::WAIT, server.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
 }
 
 /// The messenger half of the guide runs too: one Peer start with an empty

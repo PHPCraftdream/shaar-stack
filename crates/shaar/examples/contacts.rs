@@ -304,7 +304,7 @@ async fn accept_move(
 }
 
 /// A Server that admits `allow` and sends every framed message back.
-fn echo(identity: Identity, allow: AllowList) -> ServerBuilder {
+pub(crate) fn echo(identity: Identity, allow: AllowList) -> ServerBuilder {
     Server::builder(identity)
         .log_sink(|line: &str| eprintln!("{line}"))
         .allow(allow)

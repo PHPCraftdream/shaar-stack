@@ -41,6 +41,9 @@ pub(super) async fn terminal_imports(
         piped_encryption(temp, role, exe, dir, &identity)
             .await
             .map_err(|error| format!("{dir} piped key encrypt: {error}"))?;
+        piped_decryption(temp, role, exe, dir, &identity)
+            .await
+            .map_err(|error| format!("{dir} piped key decrypt: {error}"))?;
     }
 
     let text = AddressKey::generate()
@@ -141,6 +144,58 @@ async fn piped_encryption(
         .map_err(|_| "cannot unlock with the supplied password")?;
     if opened.public_key_bytes() != identity.public_key_bytes() {
         return Err("encryption changed the identity".into());
+    }
+    Ok(())
+}
+
+/// An existing password piped with an extra CR before the CRLF still decrypts the sealed key.
+#[cfg(target_os = "linux")]
+async fn piped_decryption(
+    temp: &Temp,
+    role: Role,
+    exe: &str,
+    dir: &str,
+    identity: &Identity,
+) -> Result<(), String> {
+    let path = temp.0.join("piped").join(dir).join("shaar.key");
+    let mut command = Command::new("setsid");
+    command.arg("--").arg(exe);
+    role.apply(&mut command)?;
+    let mut child = command
+        .args(["key", "decrypt", "--dir", "piped"])
+        .env_remove(shaar::identity::PASSWORD_ENV)
+        .current_dir(&temp.0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|_| "cannot launch decryption")?;
+    let output = timeout(Duration::from_secs(20), async {
+        let mut stdin = child.stdin.take().ok_or("missing stdin")?;
+        stdin
+            .write_all(b"pw\r\r\n")
+            .await
+            .map_err(|_| "write failed")?;
+        drop(stdin);
+        child.wait_with_output().await.map_err(|_| "wait failed")
+    })
+    .await
+    .map_err(|_| "decryption deadline")??;
+    if !output.status.success() {
+        return Err("existing password with an extra CR was refused".into());
+    }
+    if Identity::is_encrypted(&path)
+        .await
+        .map_err(|_| "invalid key")?
+    {
+        return Err("decrypt left the key sealed".into());
+    }
+    let recovered = Identity::load(&path)
+        .await
+        .map_err(|_| "cannot load the decrypted key")?;
+    if recovered.public_key_bytes() != identity.public_key_bytes() {
+        return Err("decryption changed the identity".into());
     }
     Ok(())
 }
