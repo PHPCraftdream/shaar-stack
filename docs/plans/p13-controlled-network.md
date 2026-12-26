@@ -278,11 +278,14 @@ permission. An unavailable required tool is a concrete blocker to report.
 
 All new privileged execution is explicit `workflow_dispatch` on a recorded exact
 source revision, never a side effect of an ordinary source push or pull request.
-Before implementing probe changes, audit the legacy auto-triggers: both
-`nat-topology.yml` and `quic-nat.yml` match the topology subtree and contain sudo/
-apt steps. They must not accidentally execute their old installation/calibration
-jobs when this leaf is promoted. Keep privileged legacy jobs manual and separately
-scoped; ordinary CI still checks syntax, ownership, bounds and oracle tests.
+Before implementing probe changes, audit the legacy auto-triggers: the
+former `nat-topology.yml` and `quic-nat.yml` matched the topology subtree and
+contained sudo/apt steps; both workflow files have since been deleted, and no
+replacement workflow may accidentally execute their old installation/calibration
+jobs when this leaf is promoted. Keep any privileged legacy jobs manual and
+separately scoped; ordinary CI still checks syntax, ownership, bounds and
+oracle tests. Note that `sdk-lock.yml` still uses probes and must keep doing
+so.
 
 Reuse an existing workflow rather than creating an eighth workflow file. A new
 product helper can live under `.github/probes/nat-topology/quic/product/` without
