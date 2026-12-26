@@ -232,6 +232,56 @@ async fn wake_restarts_held_initial_and_refresh_puts_and_advances_idle_refresh()
 }
 
 #[tokio::test]
+async fn stale_desire_snapshot_is_superseded_before_any_put_and_matching_snapshot_publishes() {
+    let mut peer = LoopbackPeer::bind().await;
+    let clock = super::super::TestClock::new(1_700_000_000_000_000);
+    let mut seed = [0_u8; 32];
+    seed[..2].copy_from_slice(&0xd7eb_u16.to_le_bytes());
+    let identity = Identity::from_seed(seed);
+    let public_bytes = identity.public_key_bytes();
+    let mut owner = RuntimeOwner::start_controlled(
+        identity,
+        "127.0.0.1:0".parse().expect("loopback bind"),
+        &[bootstrap(&peer)],
+        clock,
+    )
+    .await
+    .expect("owned loopback DHT");
+    let publisher = owner.publication_handle();
+    publisher.desire(&[address(9125)]);
+    let (stale_admitted, _stale_receipt) = tokio::sync::oneshot::channel();
+    let stale_result = within("stale refusal", async {
+        tokio::select! {
+            _ = peer.capture_put() => panic!("stale PUT"),
+            result = publisher.replace_with_admission(vec![address(9124)], stale_admitted) => result,
+        }
+    }).await;
+    assert!(
+        matches!(stale_result, Err(RuntimeError::Superseded)),
+        "stale snapshot must be refused at the signing gate: {stale_result:?}"
+    );
+    let (admitted, _admission_receipt) = tokio::sync::oneshot::channel();
+    let (result, receipt) = within("matching publication", async {
+        tokio::join!(
+            publisher.replace_with_admission(vec![address(9125)], admitted),
+            peer.serve_until_put()
+        )
+    })
+    .await;
+    assert!(
+        result.is_ok(),
+        "a matching snapshot publishes through the same admission path: {result:?}"
+    );
+    assert_eq!(receipt.key, public_bytes);
+    assert_eq!(
+        decoded_addresses(&receipt),
+        vec![std::net::SocketAddr::from(([127, 0, 0, 1], 9125))],
+        "the matching PUT publishes the desired snapshot"
+    );
+    owner.close().await.expect("owner and actor joined");
+}
+
+#[tokio::test]
 async fn queued_replace_keeps_original_deadline_through_held_cleanup() {
     let mut peer = LoopbackPeer::bind().await;
     let identity = Identity::from_seed([0xc1; 32]);

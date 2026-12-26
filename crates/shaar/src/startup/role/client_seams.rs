@@ -64,6 +64,23 @@ impl ClientRole {
         Some((endpoint.local_addr(), keeper.watch()))
     }
 
+    #[cfg(test)]
+    pub(crate) fn resolver_idle_for_tests(&self) -> Option<impl Future<Output = ()> + use<>> {
+        let parts = match &self.phase {
+            ClientPhase::Live(parts) => parts,
+            _ => return None,
+        };
+        let mut watch = parts.resources.resolver_idle_for_tests()?;
+        assert!(!watch.borrow().1, "resolver must not be idle at arming");
+        Some(async move {
+            let guard = watch
+                .wait_for(|state| state.1)
+                .await
+                .expect("resolver idle watch stays open");
+            drop(guard);
+        })
+    }
+
     /// Retained bridge handle; the role's caller must keep its run future driven.
     pub(crate) fn ygg_bridge_for_tests(&self) -> Result<std::sync::Arc<shaar_ygg::YggBridge>, ()> {
         match &self.phase {

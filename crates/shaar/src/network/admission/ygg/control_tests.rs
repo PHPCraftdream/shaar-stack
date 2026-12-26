@@ -327,9 +327,18 @@ async fn a_dial_only_key_takes_no_pending_place_until_it_is_admitted() {
                 .allowlist
                 .allow(PeerKey::from_iroh(client))
                 .expect("allowed");
-            let (connected, accepted) =
-                tokio::join!(fix.client.connect(server), fix.server.accept_any());
-            assert!(matches!(accepted, Ok(Accepted::Data(_))));
+            // A retransmission of the refused attempt may arrive first and fail on its own.
+            let served = async {
+                loop {
+                    match fix.server.accept_any().await {
+                        Ok(accepted) => break accepted,
+                        Err(NetworkError::Handshake { .. }) => {}
+                        Err(other) => panic!("the admitted key is served: {other:?}"),
+                    }
+                }
+            };
+            let (connected, accepted) = tokio::join!(fix.client.connect(server), served);
+            assert!(matches!(accepted, Accepted::Data(_)));
             assert!(connected.is_ok());
             assert!(parked.has_changed().expect("the endpoint lives"), "parked");
             drop(claim);

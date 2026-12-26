@@ -121,7 +121,7 @@ async fn fallback_retries_preserve_native_discovery_rest_until_loss() {
     let mut hints = runtime.punch_hint_watch();
     let (sender, mut rest) = watch::channel(false);
     let (loss, observed_loss) = watch::channel(false);
-    let (_ready, allow) = watch::channel(true);
+    let (ready, allow) = watch::channel(true);
     let (attempts, mut retries) = watch::channel(0);
     let (release, gate) = watch::channel(false);
     let mut owner = StandbyOwner::new(
@@ -182,6 +182,8 @@ async fn fallback_retries_preserve_native_discovery_rest_until_loss() {
     assert_eq!(*gets.borrow(), 1, "one self GET at the idle boundary");
 
     assert_eq!(transitions, 0, "no transient rest changes during retries");
+    // A session that stood this long is redialed at once: hold that dial.
+    ready.send(false).unwrap();
     loss.send(true).unwrap();
     assert!(futures::poll!(&mut next).is_pending());
     assert!(!*rest.borrow_and_update());

@@ -1850,7 +1850,7 @@ The bounds an embedding program can meet, in this one table. "Setting" names wha
 | Live key table of a running Server | 256 keys | — | `AccessError::KeyLimit` |
 | [Fallback places](#fallback-places) (punch, Yggdrasil standby, relay carrier) | 16 | `fallback_priority` names who holds them | the other keys: native QUIC and control channel only, no typed refusal |
 | Live data sessions of a Server, inbound and by-key outbound | 32 | — (a lower-level `ServerRole`: 1 to 32) | refused; a by-key dial answers `ForwardError::Capacity` |
-| Pending inbound handshakes; parked hit resumes | the session limit, each; from half of it an unproven IP source gets a QUIC Retry and no place, and one proven IPv4 address or IPv6 /64 holds at most a quarter of it, at least 2 and less than all (8 of 32) | — | refused; dropped |
+| Pending inbound handshakes; parked hit resumes | the session limit, each (at least 8 for the handshakes of the native endpoint: a failed or refused attempt keeps its place until the engine lets the connection go, a few seconds); from half of it an unproven IP source gets a QUIC Retry and no place, and one proven IPv4 address or IPv6 /64 holds at most a quarter of it, at least 2 and less than all (8 of 32) | — | refused; dropped |
 | Live data sessions of one client key | 8 (`MAX_SESSIONS_PER_KEY`), [details](#per-key-session-limit) | — | closed after the handshake, without the denial code |
 | Live sessions of one Client endpoint | 1 | — | a composed Client's native and standby sessions are on two endpoints |
 | Streams per session, and handler calls of a session at once | 16 | — | refused, no queue |
