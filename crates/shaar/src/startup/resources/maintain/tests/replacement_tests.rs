@@ -9,12 +9,17 @@ use crate::native_discovery::runtime::owner::TestClock;
 const WALL: i64 = 1_700_000_000_000_000;
 const HOUR: Duration = Duration::from_secs(3600);
 
+type ClockIdle = (
+    TestClock,
+    watch::Receiver<(u64, bool, u64, Option<Instant>)>,
+);
+
 struct Replacing {
     peer: LoopbackPeer,
     native: SignaledEndpoint,
     maintenance: Maintenance,
     /// The clock of each owner started so far; a refused start leaves none.
-    clocks: Arc<Mutex<Vec<TestClock>>>,
+    clocks: Arc<Mutex<Vec<ClockIdle>>>,
     attempts: Arc<AtomicUsize>,
     first_fault: watch::Receiver<bool>,
 }
@@ -48,9 +53,13 @@ async fn replacing(seed: u8, first_pause: Duration, refused: usize) -> Replacing
                     return Err(std::io::ErrorKind::AddrInUse.into());
                 }
                 let clock = TestClock::new(WALL);
-                clocks.lock().expect("clock list").push(clock.clone());
                 let bind = "127.0.0.1:0".parse().expect("Mainline bind");
-                RuntimeOwner::start_controlled(identity, bind, &[bootstrap], clock).await
+                let owner =
+                    RuntimeOwner::start_controlled(identity, bind, &[bootstrap], clock.clone())
+                        .await?;
+                let idle = owner.reflexive_control().idle_watch_for_tests();
+                clocks.lock().expect("clock list").push((clock, idle));
+                Ok(owner)
             }
         }
     };
@@ -105,7 +114,7 @@ impl Replacing {
     /// Sets the clock of the newest owner back and lets its periodic refresh find that.
     async fn set_clock_back(&self) {
         let newest = self.clocks.lock().expect("clock list").last().cloned();
-        newest.expect("an owner").set_wall(WALL - 1);
+        newest.expect("an owner").0.set_wall(WALL - 1);
         tokio::time::pause();
         tokio::time::advance(Duration::from_secs(61)).await;
         tokio::time::resume();
@@ -131,10 +140,27 @@ async fn each_clock_fault_gets_a_new_owner_that_publishes_the_same_list() {
     let mut rig = replacing(seed, Duration::from_millis(200), 0).await;
     let first = rig.publishes(seed).await;
     assert_eq!(first.len(), 1, "one loopback endpoint candidate");
+    let mut idle = {
+        let clocks = rig.clocks.lock().expect("clock list");
+        clocks.first().expect("the first owner").1.clone()
+    };
+    rig.maintenance.client_idle.send_replace(true);
+    drop(
+        tokio::time::timeout(BUDGET, idle.wait_for(|state| state.1))
+            .await
+            .expect("the initial owner learns the idle flag")
+            .expect("the initial resolver lives"),
+    );
+    drop(idle);
     for owners in [2, 3] {
         rig.set_clock_back().await;
         assert_eq!(rig.publishes(seed).await, first);
-        assert_eq!(rig.clocks.lock().expect("clock list").len(), owners);
+        let clocks = rig.clocks.lock().expect("clock list");
+        assert_eq!(clocks.len(), owners);
+        assert!(
+            clocks[owners - 1].1.borrow().1,
+            "the replacement inherits idle"
+        );
     }
     rig.stop().await;
 }
