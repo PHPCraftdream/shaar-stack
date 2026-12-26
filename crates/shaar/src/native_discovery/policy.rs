@@ -225,19 +225,6 @@ impl PolicyOwner {
         if query.records.len() > MAX_BATCH_RECORDS {
             return Err(RecordError::BatchTooLarge);
         }
-        // Nodes keep older replicas of a record for hours, so a batch usually holds stale
-        // versions next to the fresh one; a stale record is dropped, not fatal, and only a
-        // batch without any fresh record is `TooOld`.
-        let now_wall_us = query.completed_at.wall_us;
-        query.records.retain(|record| {
-            !matches!(
-                check_freshness(now_wall_us, record.signed_at_us),
-                Err(RecordError::TooOld)
-            )
-        });
-        if query.records.is_empty() {
-            return Err(RecordError::TooOld);
-        }
         let mut batch_bytes = 0_usize;
         for record in &query.records {
             if record.verified_key.is_some_and(|verified| verified != key) {
@@ -253,27 +240,28 @@ impl PolicyOwner {
                 return Err(RecordError::BatchTooLarge);
             }
         }
-        for record in &mut query.records {
-            let raw_count = record.addresses.len();
-            if record.signed_bytes.is_empty()
-                || raw_count > MAX_ADDRESSES
-                || record.metadata.len() > MAX_METADATA_ENTRIES
-                || record
-                    .metadata
-                    .iter()
-                    .any(|(name, value)| name != "user-data" || value.len() > MAX_USER_DATA_BYTES)
-            {
-                return Err(RecordError::InvalidObservation);
-            }
-            if sequence_from_signed(record.sequence).is_err()
-                || record.sequence != record.signed_at_us
-            {
-                return Err(RecordError::InvalidSequence);
-            }
-            let normalized = crate::native_discovery::validate_addresses(&record.addresses)
-                .map_err(|_| RecordError::InvalidObservation)?;
-            record.addresses = normalized;
-            check_freshness(query.completed_at.wall_us, record.signed_at_us)?;
+        let now_wall_us = query.completed_at.wall_us;
+        let mut rejected = RecordError::TooOld;
+        query
+            .records
+            .retain_mut(|record| match validate_batch_record(now_wall_us, record) {
+                Ok(()) => true,
+                Err(error) => {
+                    rejected = match (rejected, error) {
+                        (RecordError::TooFarFuture, _) | (_, RecordError::TooFarFuture) => {
+                            RecordError::TooFarFuture
+                        }
+                        (RecordError::InvalidSequence, _) | (_, RecordError::InvalidSequence) => {
+                            RecordError::InvalidSequence
+                        }
+                        (RecordError::InvalidObservation, _) => RecordError::InvalidObservation,
+                        (_, other) => other,
+                    };
+                    false
+                }
+            });
+        if query.records.is_empty() {
+            return Err(rejected);
         }
         let peer = self.peers.get_mut(&key).ok_or(RecordError::Unauthorized)?;
         let mut conflict = false;
@@ -562,6 +550,29 @@ impl PolicyOwner {
         self.previous_clock = Some(now);
         Ok(())
     }
+}
+fn validate_batch_record(
+    now_wall_us: i64,
+    record: &mut RecordObservation,
+) -> Result<(), RecordError> {
+    check_freshness(now_wall_us, record.signed_at_us)?;
+    let raw_count = record.addresses.len();
+    if record.signed_bytes.is_empty()
+        || raw_count > MAX_ADDRESSES
+        || record.metadata.len() > MAX_METADATA_ENTRIES
+        || record
+            .metadata
+            .iter()
+            .any(|(name, value)| name != "user-data" || value.len() > MAX_USER_DATA_BYTES)
+    {
+        return Err(RecordError::InvalidObservation);
+    }
+    if sequence_from_signed(record.sequence).is_err() || record.sequence != record.signed_at_us {
+        return Err(RecordError::InvalidSequence);
+    }
+    record.addresses = crate::native_discovery::validate_addresses(&record.addresses)
+        .map_err(|_| RecordError::InvalidObservation)?;
+    Ok(())
 }
 pub(super) fn check_freshness(now_wall_us: i64, signed_at_us: i64) -> Result<u64, RecordError> {
     if signed_at_us < 0 {

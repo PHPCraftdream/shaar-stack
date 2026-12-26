@@ -404,12 +404,14 @@ async fn fresh_lookup_bypasses_live_address_cache_but_preserves_replay_watermark
         .await
         .expect("first publication");
     assert_eq!(first.addresses(), &[old_address]);
+    assert_eq!(first.sequence(), WALL);
     drop(first);
     let cached = owner
         .resolve_until(key, Instant::now() + Duration::from_secs(10))
         .await
         .expect("ordinary live cache hit");
     assert_eq!(cached.addresses(), &[old_address]);
+    assert_eq!(cached.sequence(), WALL);
     drop(cached);
     assert_eq!(owner.resolver.cache_deadline(key), Some(30_000_000));
     clock.set_wall(WALL + 1_000_000);
@@ -425,6 +427,7 @@ async fn fresh_lookup_bypasses_live_address_cache_but_preserves_replay_watermark
         .await
         .expect("new signed socket before TTL expiry");
     assert_eq!(fresh.addresses(), &[new_address]);
+    assert_eq!(fresh.sequence(), WALL + 1);
     drop(fresh);
     assert_eq!(owner.resolver.winner_sequence(key), Some(WALL + 1));
     assert!(matches!(

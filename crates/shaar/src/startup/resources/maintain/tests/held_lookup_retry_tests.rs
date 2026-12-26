@@ -292,6 +292,25 @@ async fn other_errors_are_not_retried() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn clock_rejections_report_one_lookup_line() {
+    for (reason, class) in [
+        (RecordError::TooFarFuture, "record-ahead"),
+        (RecordError::TooOld, "record-old"),
+    ] {
+        let error = RuntimeError::Resolve(ResolveError::Policy(reason));
+        let mut fix = retry_fixture(vec![Err(error)]);
+        first_dial_gives_up(&mut fix).await;
+        release_gate(&mut fix.gates, 0, "release the walk");
+        tokio::time::timeout(Duration::from_secs(10), fix.lookup.finish())
+            .await
+            .expect("lookup finished");
+        let lines = fix.lookup.taken_lines();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains(&format!("outcome=failed:{class} record=0 ")));
+    }
+}
+
 /// LOOKUP-RETRY-1e: a found record ends the lookup on its first walk, reported by the still
 /// waiting dial, with no retry. The found walk's answer is stored while still uncollected —
 /// proven by the store handshake, so the lookup task is kept alive un-joined — and the

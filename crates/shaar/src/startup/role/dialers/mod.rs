@@ -91,8 +91,9 @@ pub(crate) struct NativeDialer<P: NativePort = Arc<SignaledEndpoint>> {
     resources: SharedResources,
     candidates: Vec<SocketAddr>,
     /// Direct candidates that timed out or were refused for the current record (leaf BDAY-6):
-    /// a fresh record does not list them again until the native link is lost.
+    /// a newer signed sequence or a lost native link makes them eligible again.
     failed: Vec<SocketAddr>,
+    failed_sequence: Option<i64>,
     /// A public candidate was already cut for the punch since the last lost link.
     punch_cut: bool,
     refresh_after_loss: bool,
@@ -228,6 +229,7 @@ impl<P: NativePort> NativeDialer<P> {
             resources,
             candidates: Vec::new(),
             failed: Vec::new(),
+            failed_sequence: None,
             punch_cut: false,
             refresh_after_loss: false,
             resume: None,

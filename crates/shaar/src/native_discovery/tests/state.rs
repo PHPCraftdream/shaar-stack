@@ -388,6 +388,38 @@ fn age_300_is_immediate_only_age_over_300_is_rejected_and_deadline_overflow_safe
 }
 
 #[test]
+fn malformed_or_mismatched_replicas_are_rejected_and_the_fresh_one_wins() {
+    let mut owner = crate::native_discovery::PolicyOwner::new();
+    let key = id(PUB1);
+    owner.admit_expected_key(key).expect("authorized");
+    let now = ClockSample {
+        wall_us: 2_000_000_000,
+        monotonic_us: 10_000_000,
+    };
+    let future = observation(now.wall_us + 31_000_000, &[1]);
+    let mut invalid = observation(now.wall_us, &[2]);
+    invalid.addresses = vec!["127.0.0.1:0".parse().expect("address")];
+    let mut mismatch = observation(now.wall_us, &[3]);
+    mismatch.sequence += 1;
+    owner
+        .complete_query(
+            key,
+            CompletedQuery::new(
+                QuerySource::Network,
+                now,
+                vec![
+                    future,
+                    invalid,
+                    mismatch,
+                    observation(now.wall_us - 1, &[4]),
+                ],
+            ),
+        )
+        .expect("the fresh record wins over the rejected replicas");
+    assert_eq!(owner.winner_sequence(key), Some(now.wall_us - 1));
+}
+
+#[test]
 fn stale_replicas_next_to_a_fresh_record_are_dropped_and_the_fresh_one_wins() {
     // Nodes keep older replicas for hours: a lookup returns them next to the fresh record.
     let mut owner = crate::native_discovery::PolicyOwner::new();
