@@ -35,7 +35,8 @@ for case_name in \
     a_fitting_cached_token_leaves_a_normal_initial \
     an_oversized_retry_token_stops_the_connection \
     a_fitting_retry_token_leaves_a_normal_initial \
-    closing_with_a_pending_ack_leaves_exact_close_room
+    closing_with_a_pending_ack_leaves_exact_close_room \
+    a_close_in_the_first_packet_drains_on_the_close_timer
 do
     if ! grep -Fq "memory_limits::initial_cases::${case_name} ... ok" "$proto_limits_receipt"; then
         echo "FAIL: proto-limits receipt missing passing result for ${case_name}" >&2

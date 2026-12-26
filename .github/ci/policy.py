@@ -72,6 +72,11 @@ SUITES = {
     "sdk-signaling": ("shaar", ("network::signaling::",)),
     "sdk-admission": ("shaar", ("network::admission::",)),
     "sdk-forwarding": ("shaar", ("network::forwarding::",)),
+    # The one admission case that the backend recipes own.
+    "backend-parked-set": ("shaar", (
+        "network::admission::policy::pending::tests::"
+        "real_first_datagrams_fill_the_parked_set_and_the_allowed_peer_still_connects",
+    )),
     "native-discovery": ("shaar", ("native_discovery::",)),
     "sdk-path": ("shaar", ("path::",)),
     # The B3 dispatch boundary: the exact new dispatch test modules only.
@@ -576,10 +581,7 @@ def select(paths, *, full=False):
             # The backend recipe owns the admission policy the parked-set case covers;
             # run exactly that case instead of the whole admission module.
             if path == ".github/scripts/backend/runtime.py":
-                add(target("shaar", (
-                    "network::admission::policy::pending::tests::"
-                    "real_first_datagrams_fill_the_parked_set_and_the_allowed_peer_still_connects",
-                )))
+                add(target(*SUITES["backend-parked-set"]))
         # A change of the gate workflow itself must also run the job CI calls from it.
         if path == ".github/workflows/iroh-gate.yml":
             flags["backend"] = True

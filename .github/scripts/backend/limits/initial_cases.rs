@@ -305,3 +305,43 @@ fn closing_with_a_pending_ack_leaves_exact_close_room() {
         assert_eq!(stats.frame_tx.acks, acks_expected, "remaining {remaining}");
     }
 }
+
+// A connection closed by the very first packet drains on its close timer, not on
+// the idle timeout.
+#[test]
+fn a_close_in_the_first_packet_drains_on_the_close_timer() {
+    let (cert, key) = own_cert_key();
+    let server = Arc::new(ServerConfig::with_single_cert(vec![cert.clone()], key).unwrap());
+    let mut server_endpoint =
+        Endpoint::new(Arc::new(EndpointConfig::default()), Some(server), true);
+    let (_client_endpoint, mut client) = retry_client(&cert);
+    let now = Instant::now();
+    client.close(now, VarInt::from_u32(0), Bytes::new());
+    let mut buf = Vec::new();
+    client
+        .poll_transmit(now, NonZeroUsize::MIN, &mut buf)
+        .expect("the close leaves in the first Initial");
+
+    let from = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 5000);
+    let Some(DatagramEvent::NewConnection(incoming)) = server_endpoint.handle(
+        now,
+        FourTuple::new(from, None),
+        None,
+        BytesMut::from(&buf[..]),
+        &mut Vec::new(),
+    ) else {
+        panic!("the first Initial must open an incoming connection");
+    };
+    let Ok((_ch, mut conn)) = server_endpoint.accept(incoming, now, &mut Vec::new(), None) else {
+        panic!("a close in the first Initial is accepted");
+    };
+    assert!(conn.is_closed());
+    let deadline = conn.poll_timeout().expect("the close timer");
+    assert!(
+        deadline <= now + Duration::from_secs(10),
+        "a close timer, not the idle timeout: {:?}",
+        deadline - now
+    );
+    conn.handle_timeout(deadline);
+    assert!(conn.is_drained());
+}

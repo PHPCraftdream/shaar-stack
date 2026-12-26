@@ -71,6 +71,8 @@ class BackendGateTests(unittest.TestCase):
             POLICY.target("shaar", (full_name,)),
             POLICY.target("shaar", kind="test", name="native_graph_witness"),
         ])
+        # The runner refuses a filter that no suite registers.
+        RUN.validate(selected["targets"])
 
 
 class AdvisoryJobTests(unittest.TestCase):
