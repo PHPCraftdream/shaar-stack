@@ -386,6 +386,7 @@ async fn a_failed_handshake_keeps_its_place_until_its_token_dies() {
     }
     assert_eq!(pending.len(), 2);
     assert_eq!(pending.held.len(), 2);
+    assert!(!pending.none_running());
 
     let paused = tokio::time::Instant::now();
     for _ in 0..2 {
@@ -397,6 +398,7 @@ async fn a_failed_handshake_keeps_its_place_until_its_token_dies() {
     }
     assert_eq!(paused, tokio::time::Instant::now(), "time stays paused");
     tokio::time::advance(Duration::from_secs(37)).await;
+    assert!(pending.none_running());
     // The places stay counted under the live tokens, and that retained load
     // alone is enough to Retry the next attempt.
     assert_eq!(pending.len(), 2);
@@ -407,6 +409,66 @@ async fn a_failed_handshake_keeps_its_place_until_its_token_dies() {
     drop(tokens);
     assert_eq!(pending.len(), 0);
     assert!(pending.held.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_keyed_failed_handshake_holds_its_key_until_its_token_dies() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let mut server = bind(0x6153, &[], 4).await;
+        let keyed = key(0x6154);
+        let key_bytes = *keyed.as_bytes();
+        let address = server.local_addr();
+        let proxy = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        proxy.send_to(&first_close(0x6170), address).await.unwrap();
+
+        let incoming = server
+            .raw_endpoint()
+            .accept()
+            .await
+            .expect("the endpoint stays open");
+        let offer = server.offer().expect("a free pool offers");
+        server
+            .pending
+            .push_keyed(park_keyed_handshake(incoming, offer, key_bytes), key_bytes);
+        assert_eq!(server.pending.holds(key_bytes), 1, "the key is counted");
+        assert!(!server.pending.none_running(), "the keyed handshake runs");
+
+        let outcome = server.pending.next().await.expect("the failed handshake");
+        let guard = outcome
+            .token
+            .upgrade()
+            .expect("the token survives the drain");
+        assert!(outcome.connection.is_err(), "the close fails the place");
+        assert_eq!(
+            outcome.held_key,
+            Some(key_bytes),
+            "the failure is counted under the carrier key"
+        );
+        assert_eq!(
+            server.pending.holds(key_bytes),
+            1,
+            "draining keeps the key counted"
+        );
+        assert!(
+            server.pending.none_running(),
+            "nothing runs though a place is held"
+        );
+        assert_eq!(server.pending.len(), 1, "the drained place stays counted");
+        drop(guard);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while outcome.token.strong_count() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("engine releases the token");
+        assert_eq!(server.pending.holds(key_bytes), 0);
+        assert_eq!(server.pending.len(), 0);
+        assert!(server.pending.none_running());
+        server.close().await;
+    })
+    .await
+    .expect("keyed drain deadline");
 }
 
 /// Step 6 native TOTAL cap regression over real datagrams: more real first
@@ -457,6 +519,7 @@ async fn real_first_datagrams_fill_the_parked_set_and_the_allowed_peer_still_con
                     server.accept_any().await.is_err(),
                     "the close only fails the place"
                 );
+                assert!(server.pending.none_running());
             }
             let mut packet = [0u8; 2048];
             for datagram in &dials[half..] {

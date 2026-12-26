@@ -181,9 +181,7 @@ pub(crate) struct SharedState {
     pub(crate) first_close_error: Mutex<Option<StartupError>>,
     pub(crate) completion_tx: watch::Sender<Option<Result<(), StartupError>>>,
     #[cfg(test)]
-    pub(crate) publication_watch_for_tests: Mutex<
-        Option<watch::Receiver<crate::native_discovery::runtime::publisher::PublicationStatus>>,
-    >,
+    pub(crate) publication_watch_for_tests: Mutex<Option<test_access::OwnerWatches>>,
     #[cfg(test)]
     pub(crate) close_fault_for_tests: std::sync::atomic::AtomicBool,
     #[cfg(test)]
