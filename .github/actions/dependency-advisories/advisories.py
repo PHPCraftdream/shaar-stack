@@ -240,7 +240,7 @@ def _read_regular(path, limit, label):
     return content
 
 
-def _load_lock(lock_path):
+def _load_lock(lock_path, *, forks_only=False):
     content = _read_regular(lock_path, MAX_LOCK_BYTES, "Cargo.lock")
     try:
         lock = tomllib.loads(content.decode("utf-8"))
@@ -257,8 +257,14 @@ def _load_lock(lock_path):
             name = package.get("name")
             if not _safe_name(name):
                 raise ValueError("package name is not a safe path component")
-            version = parse_version(package.get("version"))
-            locked.setdefault(name, set()).add(version)
+            raw_version = package.get("version")
+            version = parse_version(raw_version)
+            if forks_only:
+                # Review identity includes build metadata, unlike SemVer precedence.
+                if name in FORK_PARENTS:
+                    locked.setdefault(name, {})[raw_version] = version
+            else:
+                locked.setdefault(name, set()).add(version)
     except (ValueError, TypeError) as exc:
         raise ScanError(f"invalid Cargo.lock package entry: {exc}") from exc
     return content, locked
@@ -340,10 +346,15 @@ def _kind(informational):
     )
 
 
-def _record(identifier, package, version, kind):
-    rendered_version = f"{version.major}.{version.minor}.{version.patch}"
-    if version.prerelease:
-        rendered_version += "-" + ".".join(map(str, version.prerelease))
+def _sanitized_id(filename):
+    """Render an unsafe advisory filename stem as a printable identifier."""
+    identifier = filename[:-3] if filename.endswith(".md") else filename
+    sanitized = re.sub(r"[^A-Za-z0-9_.+-]", "_", identifier)
+    return sanitized or "unknown"
+
+
+def _record(identifier, package, version, kind, *, fork=None):
+    rendered_version = _version_text(version) if fork is None else f"{fork}@{version}"
     return (
         f"advisory id={identifier} package={package} version={rendered_version} "
         f"kind={kind}"
@@ -358,6 +369,29 @@ def _database_root(path):
     if not stat.S_ISDIR(mode):
         raise ScanError("advisory database root is not a real directory")
     return path
+
+
+def _candidate_names(package_path, package, remaining):
+    try:
+        mode = os.lstat(package_path).st_mode
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        raise ScanError(f"cannot inspect package directory {package}: {exc}") from exc
+    if not stat.S_ISDIR(mode):
+        raise ScanError(f"package path is not a real directory: {package}")
+    names = []
+    try:
+        with os.scandir(package_path) as directory:
+            for entry in directory:
+                if entry.name.startswith("RUSTSEC-") and entry.name.endswith(".md"):
+                    if len(names) >= remaining:
+                        raise ScanError("advisory candidate count exceeds its configured limit")
+                    names.append(entry.name)
+    except OSError as exc:
+        raise ScanError(f"cannot read package directory {package}: {exc}") from exc
+    names.sort()
+    return names
 
 
 def scan(lock_path, database_path):
@@ -386,30 +420,9 @@ def scan(lock_path, database_path):
         if not _safe_name(package):
             raise ScanError("unsafe package name in lock")
         package_path = os.path.join(crates_path, package)
-        try:
-            package_mode = os.lstat(package_path).st_mode
-        except FileNotFoundError:
-            continue
-        except OSError as exc:
-            raise ScanError(
-                f"cannot inspect package directory {package}: {exc}"
-            ) from exc
-        if not stat.S_ISDIR(package_mode):
-            raise ScanError(f"package path is not a real directory: {package}")
-        try:
-            with os.scandir(package_path) as directory:
-                candidate_names = []
-                for entry in directory:
-                    if entry.name.startswith("RUSTSEC-") and entry.name.endswith(".md"):
-                        candidate_count += 1
-                        if candidate_count > MAX_ADVISORY_FILES:
-                            raise ScanError(
-                                "advisory candidate count exceeds its configured limit"
-                            )
-                        candidate_names.append(entry.name)
-        except OSError as exc:
-            raise ScanError(f"cannot read package directory {package}: {exc}") from exc
-        for name in sorted(candidate_names):
+        names = _candidate_names(package_path, package, MAX_ADVISORY_FILES - candidate_count)
+        candidate_count += len(names)
+        for name in names:
             path = os.path.join(package_path, name)
             try:
                 mode = os.lstat(path).st_mode
@@ -433,6 +446,12 @@ def scan(lock_path, database_path):
                 advisory = _parse_advisory(content, package, expected_id)
             except ValueError as exc:
                 malformed.append(f"{path}: {exc}")
+                for version in sorted(
+                    locked[package], key=cmp_to_key(compare_versions)
+                ):
+                    warnings.append(
+                        _record(_sanitized_id(name), package, version, "unreadable")
+                    )
                 continue
             if advisory["withdrawn"]:
                 withdrawn += 1
@@ -460,23 +479,22 @@ def scan(lock_path, database_path):
 
 def fork_parent_records(lock_path, database_path):
     """List parent advisories of locked forks. Versions are unrelated, so none is matched."""
-    _, locked = _load_lock(lock_path)
+    _, locked = _load_lock(lock_path, forks_only=True)
     crates_path = os.path.join(_database_root(database_path), "crates")
     records = []
     remaining = MAX_TOTAL_BYTES
+    candidate_count = 0
     for fork, parent in sorted(FORK_PARENTS.items()):
-        package_path = os.path.join(crates_path, parent)
-        if fork not in locked or not os.path.lexists(package_path):
+        if fork not in locked:
             continue
-        if not stat.S_ISDIR(os.lstat(package_path).st_mode):
-            raise ScanError(f"package path is not a real directory: {parent}")
-        names = sorted(os.listdir(package_path))
-        if len(names) > MAX_ADVISORY_FILES:
-            raise ScanError("advisory candidate count exceeds its configured limit")
+        package_path = os.path.join(crates_path, parent)
+        names = _candidate_names(package_path, parent, MAX_ADVISORY_FILES - candidate_count)
+        candidate_count += len(names)
+        builds = locked[fork]
+        precedence = cmp_to_key(compare_versions)
+        versions = sorted(builds, key=lambda raw: (precedence(builds[raw]), raw))
         for name in names:
             identifier = name[:-3]
-            if not name.endswith(".md") or not ID_RE.fullmatch(identifier):
-                continue
             path = os.path.join(package_path, name)
             limit = min(MAX_ADVISORY_BYTES, remaining)
             content = _read_regular(path, limit, "advisory " + path)
@@ -484,12 +502,12 @@ def fork_parent_records(lock_path, database_path):
             try:
                 if _parse_advisory(content, parent, identifier)["withdrawn"]:
                     continue
+                kind = "fork-parent"
             except ValueError:
-                pass  # Unreadable is still worth a look.
-            records.append(
-                f"parent advisory, check by hand: id={identifier} "
-                f"fork={fork} parent={parent}"
-            )
+                identifier = _sanitized_id(name)
+                kind = "unreadable"
+            for version in versions:
+                records.append(_record(identifier, parent, version, kind, fork=fork))
     return records
 
 
@@ -519,15 +537,13 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         vulnerabilities, warnings, skipped, malformed = scan(args.lock, args.database)
-        parents = fork_parent_records(args.lock, args.database)
+        warnings.extend(fork_parent_records(args.lock, args.database))
     except ScanError as exc:
         print(f"RustSec scan error: {exc}", file=sys.stderr)
         return 2
     for message in malformed:
         print(f"RustSec malformed advisory skipped: {message}", file=sys.stderr)
     print(format_report(vulnerabilities, warnings, skipped))
-    for record in parents:
-        print(record)
     return 0
 
 
