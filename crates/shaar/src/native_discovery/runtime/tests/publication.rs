@@ -565,7 +565,7 @@ mod periodic_failures {
             panic!("expected IPv4 loopback");
         };
         let clock = TestClock::new(WALL);
-        let mut owner = RuntimeOwner::start_controlled(
+        let owner = RuntimeOwner::start_controlled(
             Identity::from_seed(seed),
             "127.0.0.1:0".parse().expect("loopback bind"),
             &[bootstrap],
