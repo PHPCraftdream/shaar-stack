@@ -10,13 +10,13 @@
 
 use std::sync::Arc;
 
-use tokio::time::Instant;
+use tokio::time::{Instant, sleep_until};
 
 use super::fakes::{
     Dial, Events, FakeDial, cancelled_after, completed, config, kind, log, ms, rig, rig_with,
     roomy, within, ygg_lease,
 };
-use crate::path::{DialError, Mode, PathKind, StandbyError};
+use crate::path::{DialError, Mode, PathKind, PolicyConfig, StandbyError};
 
 #[tokio::test(start_paused = true)]
 async fn native_retries_follow_the_policy_schedule_behind_a_usable_yggdrasil_route() {
@@ -517,4 +517,62 @@ async fn a_new_round_dials_the_standby_at_once_and_it_may_carry_payload() {
         "the retry pause of the last round is gone"
     );
     assert_eq!(rig.fallback_dials(), [(0, 30), (15, 45)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn fourth_pause_ends_on_readiness_inside_the_handover_window() {
+    let config = PolicyConfig {
+        backoff_cap: 4_000,
+        maintenance_cap: 60_000,
+        max_attempts: 1,
+        ..config()
+    };
+    let events = Events::default();
+    let start = Instant::now();
+    let (native, native_log) = FakeDial::new(
+        "native closed",
+        &[
+            Dial::Fail,
+            Dial::Fail,
+            Dial::Fail,
+            Dial::Fail,
+            Dial::Window { start_ms: 29_000 },
+        ],
+        &events,
+        start,
+    );
+    let native = native.ready_at(29_000);
+    let (fallback, fallback_log) = FakeDial::new("fallback closed", &[], &events, start);
+    let mut rig = rig_with(
+        (native, native_log),
+        (fallback, fallback_log),
+        events,
+        Mode::Signal,
+        config,
+    );
+    let mut rounds = crate::path::Rounds::new(config);
+
+    for _ in 0..4 {
+        assert_eq!(rig.owner.follow().await, Err(StandbyError::Exhausted));
+        rounds.pause();
+        tokio::select! {
+            result = rig.owner.wait_for_ready() => assert_eq!(result, Ok(None)),
+            _ = sleep_until(rounds.resume_at().expect("paused")) => {}
+        }
+        rounds.resumed();
+        rig.owner.new_round();
+    }
+
+    assert_eq!(rig.owner.follow().await, Ok(PathKind::Native));
+    assert_eq!(ms(rig.start), 29_000);
+}
+
+#[tokio::test(start_paused = true)]
+async fn busy_native_resets_before_the_first_dial_of_the_next_round() {
+    let mut rig = rig(&[Dial::Hang, Dial::Up(None)], &[], Mode::Signal, config());
+    assert!(cancelled_after(1, rig.owner.follow()).await);
+    rig.owner.new_round();
+    assert_eq!(log(&rig.native).rounds, 0);
+    assert_eq!(rig.owner.follow().await, Ok(PathKind::Native));
+    assert_eq!(log(&rig.native).rounds_at_dial, [0, 1]);
 }

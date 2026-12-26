@@ -413,6 +413,14 @@ pub(crate) trait ErasedClientOwner {
         &'a mut self,
         lease: &'a mut Option<(PathKind, Arc<dyn RouteLink>)>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<PathKind, StandbyError>> + 'a>>;
+    /// [`StandbyOwner::wait_for_ready`]: resolves once the pause is over, so a
+    /// fresh budget round can start immediately; returns the kind of a route
+    /// installed along the way, if any.
+    fn wait_for_ready(
+        &mut self,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Option<PathKind>, StandbyError>> + '_>,
+    >;
     /// [`StandbyOwner::stream_opened`].
     fn stream_opened(&mut self);
     /// [`StandbyOwner::new_round`].
@@ -444,6 +452,14 @@ where
                 *lease = None;
             }
         }))
+    }
+
+    fn wait_for_ready(
+        &mut self,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Option<PathKind>, StandbyError>> + '_>,
+    > {
+        Box::pin(StandbyOwner::wait_for_ready(self))
     }
 
     fn stream_opened(&mut self) {

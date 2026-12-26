@@ -46,6 +46,14 @@ impl Rounds {
         self.resume
     }
 
+    pub(crate) fn demand_due(&self) -> bool {
+        let wait = Duration::from_millis(self.pause.min(u64::from(u32::MAX)));
+        self.resume.is_some_and(|end| {
+            Instant::now().duration_since(end - wait)
+                >= Duration::from_millis(self.config.backoff_cap)
+        })
+    }
+
     pub(crate) fn resumed(&mut self) {
         self.resume = None;
     }
@@ -90,6 +98,8 @@ where
         }
         if let Some(dialer) = self.native.idle_dialer() {
             dialer.new_round();
+        } else {
+            self.round_pending = true;
         }
     }
 }

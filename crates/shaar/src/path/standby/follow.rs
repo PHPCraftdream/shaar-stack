@@ -183,13 +183,40 @@ where
         [policy, pause, held].into_iter().flatten().min()
     }
 
+    /// Waits until the native side is ready again, consuming any finished
+    /// dial along the way. Returns the kind of a newly installed route, or
+    /// `None` when the native side was merely ready.
+    pub(crate) async fn wait_for_ready(&mut self) -> Result<Option<PathKind>, StandbyError> {
+        if self.ready_seen {
+            return Ok(None);
+        }
+        loop {
+            match evidence(&mut self.native, true).await {
+                Evidence::Ready => return Ok(None),
+                Evidence::Done(done) => {
+                    let event = self.on_native(done);
+                    self.step(event)?;
+                    if let Some((kind, _)) = self.route_id() {
+                        return Ok(Some(kind));
+                    }
+                    if self.denied() {
+                        return Err(StandbyError::Denied);
+                    }
+                }
+            }
+        }
+    }
+
     fn on_native(&mut self, done: Done<D>) -> Event {
         let Done {
-            dialer,
+            mut dialer,
             outcome,
             attempt,
         } = done;
         let informed = dialer.informed();
+        if std::mem::take(&mut self.round_pending) {
+            dialer.new_round();
+        }
         self.native.state = State::Idle(dialer);
         self.ready_seen = false;
         let accepted = self

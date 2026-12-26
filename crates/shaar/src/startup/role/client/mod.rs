@@ -85,14 +85,25 @@ pub(crate) type OpenReply =
 struct ClientParts {
     start: SharedResourcesStart,
     resources: SharedResources,
-    /// `None` once the joined owner close has run.
-    owner: Option<Box<dyn ErasedClientOwner>>,
+    live: LiveParts,
     /// Exactly ONE Arc is owned here; the second clone lives in `NativeDialer`
     /// and is dropped by `drop(owner)` before the exclusive unwrap below.
     native: Option<Arc<SignaledEndpoint>>,
+    joined: bool,
+    /// The keeper of the router mapping of the endpoint's port (leaf PORT-1, step 3c); stopped,
+    /// which deletes the mapping, by the joined close, and ended by `Drop` otherwise.
+    mapping: Option<crate::network::ports::mapping::Keeper>,
+}
+
+/// The run-loop-owned slice of [`ClientParts`]: every field the loop itself
+/// drives, split out so the loop is testable without starting the composition.
+struct LiveParts {
+    /// `None` once the joined owner close has run.
+    owner: Option<Box<dyn ErasedClientOwner>>,
     /// Owned payload pair; one Arc clone lives in `YggDialer`.
     payload: Option<(Arc<YggEndpoint>, YggPump)>,
     listener: Option<TcpListener>,
+    waiting: Option<TcpStream>,
     lease: Option<(PathKind, Arc<dyn RouteLink>)>,
     workers: JoinSet<(PathKind, Result<ForwardStats, ForwardError>)>,
     /// Tracked SDK open ingress (`connect_with_path`); `None` when absent or closed.
@@ -102,11 +113,6 @@ struct ClientParts {
     pump_finished: bool,
     /// Terminal run error (truthful first error).
     outcome: Option<StartupError>,
-    /// Set true only when `close_parts` completed.
-    joined: bool,
-    /// The keeper of the router mapping of the endpoint's port (leaf PORT-1, step 3c); stopped,
-    /// which deletes the mapping, by the joined close, and ended by `Drop` otherwise.
-    mapping: Option<crate::network::ports::mapping::Keeper>,
     #[cfg(test)]
     events: Option<RoleEventLog>,
 }
@@ -118,7 +124,7 @@ impl ClientParts {
     /// rollback and close to the composition owner task.
     fn restore_owners_sync(&mut self) {
         // Release the dialers' Arc clones so the unwraps below see at most the pending ones.
-        self.owner.take();
+        self.live.owner.take();
         let endpoint = match self.native.take() {
             Some(arc) => match Arc::try_unwrap(arc) {
                 Ok(endpoint) => Some(endpoint),
@@ -129,7 +135,7 @@ impl ClientParts {
             },
             None => None,
         };
-        let payload = match self.payload.take() {
+        let payload = match self.live.payload.take() {
             Some((arc, pump)) => match Arc::try_unwrap(arc) {
                 Ok(ygg) => Some((ygg, pump)),
                 Err(arc) => {
@@ -457,21 +463,24 @@ impl ClientRole {
         let parts = ClientParts {
             start,
             resources,
-            owner,
             native: native_arc,
-            payload,
-            listener: None,
-            lease: None,
-            workers: JoinSet::new(),
-            openings: None,
-            pump_finished: false,
-            outcome: seed,
             joined: false,
             mapping,
-            #[cfg(test)]
-            events: self.events.take(),
+            live: LiveParts {
+                owner,
+                payload,
+                listener: None,
+                waiting: None,
+                lease: None,
+                workers: JoinSet::new(),
+                openings: None,
+                pump_finished: false,
+                outcome: seed,
+                #[cfg(test)]
+                events: self.events.take(),
+            },
         };
-        if parts.outcome.is_some() {
+        if parts.live.outcome.is_some() {
             self.phase = ClientPhase::Closing(Box::pin(close_parts(parts)));
             self.await_closing().await
         } else {
@@ -523,11 +532,11 @@ impl ClientRole {
             unreachable!("phase restored to Live above")
         };
         // Resumable runs: install an incoming receiver once; plain `run` never discards it.
-        if parts.openings.is_none() {
-            parts.openings = openings;
+        if parts.live.openings.is_none() {
+            parts.live.openings = openings;
         }
         let rounds = self.rounds.as_mut();
-        run_parts(parts, listen, &self.listening, rounds, shutdown).await
+        run_parts(&mut parts.live, listen, &self.listening, rounds, shutdown).await
     }
 
     /// Resumable joined shutdown.

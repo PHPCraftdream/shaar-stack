@@ -123,6 +123,9 @@ where
     /// The idle native dialer announced it is ready and the policy was told; cleared when a
     /// native task ends, so a refused announcement cannot make `follow` spin (leaf BDAY-6b).
     ready_seen: bool,
+    /// `new_round` was requested while the native side was busy; applied to the dialer
+    /// as soon as its task hands it back, before the next dial starts.
+    round_pending: bool,
     dialer_closed: bool,
     fallback_closed: bool,
     closed: bool,
@@ -159,6 +162,7 @@ where
             native_cmd: None,
             native_exhausted: false,
             ready_seen: false,
+            round_pending: false,
             dialer_closed: false,
             fallback_closed: false,
             closed: false,

@@ -213,7 +213,7 @@ impl ClientRole {
 /// before). Once the outcome is set, `run` returns that error immediately; `Ok` closes nothing.
 /// cancel-safe: YES — parts retain all owners; cancelling drops borrowed waiters only.
 pub(super) async fn run_parts(
-    parts: &mut ClientParts,
+    parts: &mut LiveParts,
     listen: Option<SocketAddr>,
     listening: &tokio::sync::watch::Sender<Option<SocketAddr>>,
     mut rounds: Option<&mut Rounds>,
@@ -279,13 +279,34 @@ pub(super) async fn run_parts(
         let (resume_at, settle_at) = rounds.as_deref().map_or((None, None), |rounds| {
             (rounds.resume_at(), rounds.settle_at())
         });
-        // Between two rounds nothing is dialed and no local connection is kept.
         let paused = resume_at.is_some();
+        if parts.lease.is_some()
+            && parts.workers.len() < MAX_FORWARDS
+            && let Some(stream) = parts.waiting.take()
+        {
+            parts.owner.as_mut().expect("live").stream_opened();
+            spawn_tcp_forward(&parts.lease, &mut parts.workers, stream, &context);
+            #[cfg(test)]
+            if let Some((kind, _)) = parts.lease.as_ref() {
+                emit(parts.events.as_ref(), RoleEvent::ForwardStarted(*kind));
+            }
+        }
         tokio::select! {
             biased;
             () = &mut *shutdown => break,
-            advanced = parts.owner.as_mut().expect("live parts retain the path owner").follow(&mut parts.lease), if !paused => match advanced {
-                Ok(kind) => {
+            advanced = async {
+                let owner = parts.owner.as_mut().expect("live parts retain the path owner");
+                if paused {
+                    owner.wait_for_ready().await.transpose()
+                } else {
+                    Some(owner.follow(&mut parts.lease).await)
+                }
+            } => match advanced {
+                None => {
+                    rounds.as_deref_mut().expect("paused").resumed();
+                    parts.owner.as_mut().expect("live").new_round();
+                }
+                Some(Ok(kind)) => {
                     // The lease owns its `Arc<Session>`: switching routes never
                     // aborts in-flight forward workers.
                     parts.lease = parts
@@ -295,6 +316,7 @@ pub(super) async fn run_parts(
                         .route()
                         .map(|route| (kind, route));
                     if let Some(rounds) = rounds.as_deref_mut() {
+                        rounds.resumed();
                         rounds.routed();
                     }
                     #[cfg(test)]
@@ -308,18 +330,19 @@ pub(super) async fn run_parts(
                     }
                 }
                 // The owner is closed; end the loop cleanly.
-                Err(StandbyError::Closed) => break,
+                Some(Err(StandbyError::Closed)) => break,
                 // The denial is the answer of every open that waits.
-                Err(StandbyError::Denied) => {
+                Some(Err(StandbyError::Denied)) => {
                     refuse_openings(&mut parts.openings, ForwardError::AccessDenied);
                     let error = StartupError::AccessDenied;
                     parts.outcome = Some(error.clone());
                     return Err(error);
                 }
                 // Truthful exhaustion of the attempt budget: the end of a round, or of the role.
-                Err(_) => match rounds.as_deref_mut() {
+                Some(Err(_)) => match rounds.as_deref_mut() {
                     Some(rounds) => {
                         parts.lease = None;
+                        parts.waiting = None;
                         observe::emit(rounds.pause());
                         #[cfg(test)]
                         emit(parts.events.as_ref(), RoleEvent::RoundPaused);
@@ -354,10 +377,15 @@ pub(super) async fn run_parts(
                     owner.stream_opened();
                 }
                 match ingress {
-                    // No path until the next round: closed at once, so that none piles up.
                     Ingress::Tcp(Ok((stream, _))) if paused => {
                         accept_backoff.succeeded();
-                        drop(stream);
+                        if let Some(rounds) = rounds.as_deref_mut()
+                            .filter(|rounds| rounds.demand_due())
+                        {
+                            parts.waiting = Some(stream);
+                            rounds.resumed();
+                            parts.owner.as_mut().expect("live").new_round();
+                        }
                     }
                     Ingress::Tracked(Some(reply)) if paused => {
                         let _ = reply.send(Err(ForwardError::PathUnavailable));
@@ -442,12 +470,13 @@ pub(super) async fn run_parts(
 /// Never closes a live endpoint itself.
 pub(super) async fn close_parts(mut parts: ClientParts) -> Result<(), StartupError> {
     // Tracked-open ingress and its queued replies end before the ordered close.
-    parts.openings.take();
-    let mut first_error = parts.outcome.take();
+    parts.live.openings.take();
+    parts.live.waiting = None;
+    let mut first_error = parts.live.outcome.take();
     // Abort+join workers; every worker emits its line, the first fatal error
     // is kept; cancelled joins are self-induced shutdown.
-    parts.workers.abort_all();
-    while let Some(joined) = parts.workers.join_next().await {
+    parts.live.workers.abort_all();
+    while let Some(joined) = parts.live.workers.join_next().await {
         match joined {
             Ok((kind, outcome)) => {
                 observe::emit(observe::session_line(
@@ -470,7 +499,7 @@ pub(super) async fn close_parts(mut parts: ClientParts) -> Result<(), StartupErr
         }
     }
     // Joins both dialer sides; `drop(owner)` releases the dialers and their Arc clones before the exclusive unwraps.
-    if let Some(mut owner) = parts.owner.take() {
+    if let Some(mut owner) = parts.live.owner.take() {
         if owner.close().await.is_err() {
             first_error.get_or_insert(StartupError::Close {
                 stage: "path-owner",
@@ -496,7 +525,7 @@ pub(super) async fn close_parts(mut parts: ClientParts) -> Result<(), StartupErr
         },
         None => None,
     };
-    let payload = match parts.payload.take() {
+    let payload = match parts.live.payload.take() {
         Some((arc, pump)) => match Arc::try_unwrap(arc) {
             Ok(ygg) => Some((ygg, pump)),
             Err(arc) => {
