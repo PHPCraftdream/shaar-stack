@@ -617,11 +617,18 @@ class IsolatedLoaderTests(unittest.TestCase):
 
 
 class U3RootLockTests(unittest.TestCase):
+    @staticmethod
+    def _canonical_lock(raw: bytes) -> bytes:
+        """A uniform CRLF checkout holds the same reviewed lock; only the fixture canonicalizes."""
+        if raw.count(b"\r\n") != raw.count(b"\n"):
+            return raw
+        return raw.replace(b"\r\n", b"\n")
+
     @classmethod
     def setUpClass(cls):
         cls.before = subprocess.check_output(
             ["git", "show", f"{lock_audit.U3_BASE}:Cargo.lock"], cwd=REPOSITORY_ROOT)
-        cls.after = graph.read_lock(REPOSITORY_ROOT / "Cargo.lock")
+        cls.after = cls._canonical_lock(graph.read_lock(REPOSITORY_ROOT / "Cargo.lock"))
 
     def test_pinned_root_transition(self):
         self.assertEqual(hashlib.sha256(self.before).hexdigest(), lock_audit.U3_BEFORE)
@@ -636,6 +643,20 @@ class U3RootLockTests(unittest.TestCase):
         self.assertEqual(result["added"], sorted(new.keys() - old.keys()))
         self.assertEqual(result["removed"], sorted(old.keys() - new.keys()))
         self.assertEqual(sum(old[k] != new[k] for k in old.keys() & new.keys()), 11)
+
+    def test_crlf_checkout_canonicalizes_to_the_pinned_snapshot(self):
+        crlf = self.after.replace(b"\n", b"\r\n")
+        self.assertNotEqual(crlf, self.after)
+        self.assertEqual(self._canonical_lock(crlf), self.after)
+        self.assertEqual(hashlib.sha256(self._canonical_lock(crlf)).hexdigest(),
+                         lock_audit.U3_AFTER)
+        with self.assertRaisesRegex(ValueError, "U3"):
+            graph.audit_lock_delta(self.before, crlf)
+        mixed = self.after.replace(b"\n", b"\r\n", 1)
+        self.assertEqual(self._canonical_lock(mixed), mixed)
+        committed = subprocess.check_output(
+            ["git", "show", "HEAD:Cargo.lock"], cwd=REPOSITORY_ROOT)
+        self.assertEqual(hashlib.sha256(committed).hexdigest(), lock_audit.U3_AFTER)
 
     def test_rejects_unpinned_snapshots_and_reverse_transition(self):
         for before, after in ((self.before + b"\n", self.after),

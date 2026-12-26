@@ -204,6 +204,13 @@ impl NativeDial {
         self.address
     }
 
+    /// Test-only bound socket addresses of the wrapped endpoint, collected
+    /// only on a failure path.
+    #[cfg(test)]
+    pub(crate) fn bound_sockets(&self) -> Vec<SocketAddr> {
+        self.inner.bound_sockets()
+    }
+
     /// Reserves the one slot of the shared pool that the candidates of one dial share;
     /// refused at once, without a queue, when the pool is full or the endpoint closed.
     pub(crate) fn reserve(&self) -> Result<DialSlot, NetworkError> {

@@ -547,7 +547,7 @@ def _required_transitions(units, changes, windows, features, candidate):
     for source, target in changes:
         if _NETDEV_WIN[:2] in (source, target) or source[0].startswith("objc2") or source[0] == "chrono":
             continue
-        if source == _WATCH and target[0] in {"time", "chrono"} and not windows:
+        if not windows and (source, target) == (_WATCH, ("chrono", "0.4.45")):
             continue
         if windows and any(p[0].startswith("netlink-") for p in (source, target)):
             continue

@@ -82,17 +82,24 @@ def retained(parsed, units):
 
 def transitions(parsed, units, linux):
     old, new = "approved_route", "candidate"
-    # The other platform's normal metadata must not authorize a compiler edge.
+    # The other platform's normal metadata must not authorize a compiler edge,
+    # and a repeated required compiler edge must not pass twice.
     parent = _unit(units[old], "netwatch")
-    pair = ("time", "0.3.55") if linux else ("netlink-packet-core", "0.8.2")
-    alias = pair[0].replace("-", "_")
-    key = next(k for k in parsed[old][4] if k[:2] == pair)
-    child = dict(_form(*pair), package=key, triple=parent["triple"], target=alias)
-    parent["dependencies"].append(_dep(alias, child))
-    units[old].append(child)
-    yield "unbound U3 unit edge: netwatch", old, pair, "wrong platform"
-    units[old].pop()
-    parent["dependencies"].pop()
+    if linux:
+        dep = next(d for d in parent["dependencies"] if d["unit"]["package"][:2] == ("time", "0.3.55"))
+        parent["dependencies"].append(_dep(dep["alias"], dep["unit"]))
+        yield "unbound U3 unit edge: netwatch", old, ("time", "0.3.55"), "duplicate"
+        parent["dependencies"].pop()
+    else:
+        pair = ("netlink-packet-core", "0.8.2")
+        alias = pair[0].replace("-", "_")
+        key = next(k for k in parsed[old][4] if k[:2] == pair)
+        child = dict(_form(*pair), package=key, triple=parent["triple"], target=alias)
+        parent["dependencies"].append(_dep(alias, child))
+        units[old].append(child)
+        yield "unbound U3 unit edge: netwatch", old, pair, "wrong platform"
+        units[old].pop()
+        parent["dependencies"].pop()
 
     for role, reason in ((old, "unbound U3 unit edge: iroh-relay"), (new, "unbound U3 incoming edge: lru")):
         relay = _unit(units[role], "iroh-relay")
@@ -117,10 +124,9 @@ def transitions(parsed, units, linux):
                "aes-gcm": ("aead", "aes", "cipher", "ctr", "ghash", "subtle"),
                "aes": ("cfg-if", "cipher", "cpufeatures"), "ctr": ("cipher",),
                "ghash": ("opaque-debug", "polyval"), "polyval": ("cfg-if", "cpufeatures", "opaque-debug", "universal-hash")}
+    dropped["netwatch"] = ("time",)
     if linux:
         dropped["netlink-packet-route"] = ("bitflags", "libc", "log", "netlink-packet-core")
-    else:
-        dropped["netwatch"] = ("time",)
     for role, changes in ((old, dropped), (new, {"iroh-base": ("tracing",), "iroh-relay": ("percent-encoding",)})):
         for parent, children in changes.items():
             for child in children:

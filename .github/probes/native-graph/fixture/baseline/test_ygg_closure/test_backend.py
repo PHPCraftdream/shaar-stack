@@ -103,7 +103,7 @@ class BackendSourceTests(unittest.TestCase):
         transition(base, ("tracing", "0.1.44"), False)
         transition(relay, ("percent-encoding", "2.3.2"), False)
         transition(relay, ("iroh-metrics", "1.0.2"), True)
-        transition(watch, ("time", "0.3.55"), True, not linux)
+        transition(watch, ("time", "0.3.55"), True)
         for pair, historical in ((("netlink-packet-core", "0.8.2"), True), (("netlink-packet-core", "0.9.0"), False),
                                  (("netlink-sys", "0.8.8"), True), (("netlink-packet-route", "0.33.0"), False)):
             transition(watch, pair, historical, linux)

@@ -560,21 +560,42 @@ mod tests {
             .attached_stack()
             .expect("the live dialer exposes the attach stack");
         assert_eq!(stack.gate.count(), 0, "no guard is taken in this case");
-        let address_b = loopback_of(
-            role_b
-                .native_addr()
-                .expect("the dialed server has a native address"),
-        );
+        let native_b = role_b
+            .native_addr()
+            .expect("the dialed server has a native address");
+        let address_b = loopback_of(native_b);
 
-        // B's live loop accepts while A dials and exchanges one stream.
+        // B's live loop accepts while A dials and exchanges one stream. The
+        // B dial-handle clone lives only for this block.
         {
+            let dial_b = role_b
+                .attached_stack()
+                .expect("the dialed server exposes the attach stack")
+                .dial;
             let mut shutdown_b = std::pin::pin!(std::future::pending::<()>());
             let mut run_b = std::pin::pin!(role_b.run(&mut shutdown_b));
             let exchange = async {
-                let session = tokio::time::timeout(WAIT, stack.dial.dial(key_b, address_b))
-                    .await
-                    .expect("the dial resolves within the budget")
-                    .expect("the dial handle opens the session to the live server");
+                let dial_started = std::time::Instant::now();
+                let session =
+                    match tokio::time::timeout(WAIT, stack.dial.dial(key_b, address_b)).await {
+                        Ok(Ok(session)) => session,
+                        // Failure-only, bounded diagnostic: elapsed, the dial
+                        // target, and both peers' bound sockets. No output is
+                        // produced on the success path; every oracle below stays
+                        // unchanged.
+                        Ok(Err(error)) => panic!(
+                            "the dial handle opens the session to the live server: {error:?}; \
+                          dialer={} dialed={} elapsed_ms={} dialer_bound={:?} dialed_bound={:?}",
+                            stack.dial.local_addr(),
+                            address_b,
+                            dial_started.elapsed().as_millis(),
+                            stack.dial.bound_sockets(),
+                            dial_b.bound_sockets(),
+                        ),
+                        Err(_elapsed) => {
+                            panic!("the dial resolves within the budget")
+                        }
+                    };
                 let mut stream = tokio::time::timeout(WAIT, session.open_stream())
                     .await
                     .expect("the stream opens within the budget")

@@ -106,7 +106,8 @@ where
         let Err(failure) = send(outgoing).await else {
             continue;
         };
-        if retired.load(Ordering::Acquire) {
+        // Only the revocation that taking the binding away causes; any other failure counts.
+        if matches!(failure, DatagramError::Revoked) && retired.load(Ordering::Acquire) {
             continue;
         }
         let Some(reason) = drop_reason(&failure) else {
@@ -381,6 +382,106 @@ mod tests {
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(calls, 2, "both queued datagrams were offered and lost");
         assert_eq!(shared.dropped(), 0);
+        bridge.close().await.unwrap();
+    }
+
+    /// `Shared::close` retires a binding before revoking its sender, so a send
+    /// already in flight at the close fails `Revoked` without ending the writer.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_carrier_close_during_an_in_flight_send_ends_the_writer_cleanly() {
+        // Two-byte wide identity: no other fixture seed starts with 0xEB 0x17.
+        let mut seed = [0x17_u8; 32];
+        seed[..2].copy_from_slice(&[0xEB, 0x17]);
+        let transport = crate::YggTransport::start(crate::YggConfig {
+            seed,
+            listen: Vec::new(),
+            peers: Vec::new(),
+            allowed_public_keys: Vec::new(),
+            group_password: None,
+        })
+        .await
+        .expect("transport starts");
+        let bridge = crate::YggBridge::new(transport, []);
+        let peer = [0xB7; 32];
+        let capability = bridge.open_datagrams(peer, BUDGET).await.unwrap();
+        let shared = Arc::new(Shared::new(vec![(peer, capability.sender())]).unwrap());
+        let address = shared.peer_address(&peer).unwrap();
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(matches!(
+            shared.poll_send(&mut cx, &address, b"in flight"),
+            Poll::Ready(Ok(()))
+        ));
+        let closer = Arc::clone(&shared);
+        let mut calls = 0;
+        let result = tokio::time::timeout(
+            BUDGET,
+            write_all(&shared, |outgoing| {
+                calls += 1;
+                let closer = Arc::clone(&closer);
+                async move {
+                    closer.close();
+                    let sent = outgoing.sender.send(&outgoing.bytes, SEND_BUDGET).await;
+                    assert_eq!(sent, Err(DatagramError::Revoked));
+                    sent
+                }
+            }),
+        )
+        .await
+        .expect("writer deadline");
+        assert!(
+            result.is_ok(),
+            "the close-race revoke must not end the writer: {result:?}"
+        );
+        assert_eq!(calls, 1, "the closed carrier offers no further datagrams");
+        assert_eq!(
+            shared.dropped(),
+            0,
+            "a retired revoke is not counted as a drop"
+        );
+        assert!(shared.is_closed());
+        bridge.close().await.unwrap();
+    }
+
+    /// The close hides the revocation that it causes and no other terminal failure.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_carrier_close_does_not_hide_another_terminal_failure() {
+        // Two-byte wide identity: no other fixture seed starts with 0xEB 0x18.
+        let mut seed = [0x18_u8; 32];
+        seed[..2].copy_from_slice(&[0xEB, 0x18]);
+        let transport = crate::YggTransport::start(crate::YggConfig {
+            seed,
+            listen: Vec::new(),
+            peers: Vec::new(),
+            allowed_public_keys: Vec::new(),
+            group_password: None,
+        })
+        .await
+        .expect("transport starts");
+        let bridge = crate::YggBridge::new(transport, []);
+        let peer = [0xB8; 32];
+        let capability = bridge.open_datagrams(peer, BUDGET).await.unwrap();
+        let shared = Arc::new(Shared::new(vec![(peer, capability.sender())]).unwrap());
+        let address = shared.peer_address(&peer).unwrap();
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(matches!(
+            shared.poll_send(&mut cx, &address, b"in flight"),
+            Poll::Ready(Ok(()))
+        ));
+        let closer = Arc::clone(&shared);
+        let result = tokio::time::timeout(
+            BUDGET,
+            write_all(&shared, |_outgoing| {
+                let closer = Arc::clone(&closer);
+                async move {
+                    closer.close();
+                    Err(DatagramError::Closed)
+                }
+            }),
+        )
+        .await
+        .expect("writer deadline");
+        let failure = result.expect_err("a closed bridge still ends the writer");
+        assert_eq!(failure.kind(), io::ErrorKind::BrokenPipe);
         bridge.close().await.unwrap();
     }
 

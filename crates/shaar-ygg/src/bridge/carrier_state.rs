@@ -320,6 +320,10 @@ impl Shared {
             state.closed = true;
             state.queue.clear();
             for binding in &state.bindings {
+                // Retired before the revocation: a send already in flight at
+                // this close fails without ending the writer. Any other
+                // revocation keeps `retired` unset and still ends it.
+                binding.retired.store(true, Ordering::Release);
                 binding.sender.revoke();
             }
             std::mem::replace(&mut state.waiters, std::array::from_fn(|_| None))
