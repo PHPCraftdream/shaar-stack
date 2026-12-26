@@ -573,6 +573,13 @@ def select(paths, *, full=False):
                 if path.startswith(prefix):
                     for package, name in specs:
                         add(target(package, kind="test", name=name))
+            # The backend recipe owns the admission policy the parked-set case covers;
+            # run exactly that case instead of the whole admission module.
+            if path == ".github/scripts/backend/runtime.py":
+                add(target("shaar", (
+                    "network::admission::policy::pending::tests::"
+                    "real_first_datagrams_fill_the_parked_set_and_the_allowed_peer_still_connects",
+                )))
         # A change of the gate workflow itself must also run the job CI calls from it.
         if path == ".github/workflows/iroh-gate.yml":
             flags["backend"] = True

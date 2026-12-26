@@ -183,6 +183,7 @@ async fn actual_actor_retains_completed_result_leases_until_last_clone_drops() {
         .owned_ping(maintenance_address)
         .expect("independent maintenance RPC");
     let target = Id::from([0xb1; 20]);
+    let voted_address = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 7), 46953);
     let mut receivers = Vec::new();
     for _ in 0..8 {
         let (sender, receiver) = oneshot::channel();
@@ -211,6 +212,20 @@ async fn actual_actor_retains_completed_result_leases_until_last_clone_drops() {
     let (decoded, from) = receive_response(&mut actor).await;
     actor.process_message(decoded, from);
     actor.owned_note_response(request.transaction_id);
+    // Seed the walk's address vote directly: the finished walk must report this exact
+    // vote, with the walk's entry time, on the delivered completion.
+    let entry_expected = actor
+        .core
+        .iterative_queries
+        .get_mut(&target)
+        .expect("live walk")
+        .owned_entry();
+    actor
+        .core
+        .iterative_queries
+        .get_mut(&target)
+        .expect("live walk")
+        .add_address_vote(voted_address);
     actor.tick_owned();
 
     let mut completed = Vec::new();
@@ -227,6 +242,23 @@ async fn actual_actor_retains_completed_result_leases_until_last_clone_drops() {
             .iter()
             .all(|result| result.network_completed() && result.items().is_empty())
     );
+    // The finished walk carries its vote; the custom Debug form never mentions it.
+    for result in &completed {
+        let (entry, address) = result
+            .walk_vote()
+            .expect("full completion carries the walk vote");
+        assert_eq!(address, voted_address, "walk vote address is the voted one");
+        assert_eq!(entry, entry_expected, "walk vote entry is the walk's entry");
+        let debug = format!("{result:?}");
+        assert!(
+            !debug.contains("walk_vote"),
+            "Debug omits the walk vote: {debug}"
+        );
+        assert!(
+            !debug.contains("198.51.100.7:46953"),
+            "Debug omits the voted address: {debug}"
+        );
+    }
     let retained_clone = completed[0].clone();
     drop(completed.remove(0));
 

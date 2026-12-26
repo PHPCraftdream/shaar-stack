@@ -24,4 +24,21 @@ print("Protocol archive test lock SHA256:", hashlib.sha256(original_lock).hexdig
 PY
 log="$RUNNER_TEMP/shaar-native-retention.log"
 bash .github/scripts/p2p/discovery/owned_dns/cargo.sh tests::native_retention:: native-retention "$log" noq_proto target/native-retention/noq-proto-1.3.0/src/lib.rs target/native-retention/noq-proto-1.3.0/target normal --locked --manifest-path target/native-retention/noq-proto-1.3.0/Cargo.toml --lib
+proto_limits_receipt="$RUNNER_TEMP/shaar-inventory-proto-limits/cargo-run.log"
+if [ -e "$proto_limits_receipt" ]; then
+    : > "$proto_limits_receipt"
+fi
 bash .github/scripts/p2p/discovery/owned_dns/cargo.sh memory_limits:: proto-limits "$RUNNER_TEMP/shaar-proto-limits.log" noq_proto target/native-retention/noq-proto-1.3.0/src/lib.rs target/native-retention/noq-proto-1.3.0/target normal --locked --manifest-path target/native-retention/noq-proto-1.3.0/Cargo.toml --lib
+
+for case_name in \
+    an_oversized_cached_token_stops_the_connection \
+    a_fitting_cached_token_leaves_a_normal_initial \
+    an_oversized_retry_token_stops_the_connection \
+    a_fitting_retry_token_leaves_a_normal_initial \
+    closing_with_a_pending_ack_leaves_exact_close_room
+do
+    if ! grep -Fq "memory_limits::initial_cases::${case_name} ... ok" "$proto_limits_receipt"; then
+        echo "FAIL: proto-limits receipt missing passing result for ${case_name}" >&2
+        exit 1
+    fi
+done
