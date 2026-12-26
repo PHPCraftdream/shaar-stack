@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #![forbid(unsafe_code)]
 
-use super::recv_krpc;
+use super::recv_past_reset;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use tokio::net::UdpSocket;
@@ -16,6 +16,17 @@ pub(crate) const MAX_PACKET: usize = 2048;
 const NODE_ID: [u8; 20] = [0x41; 20];
 const TOKEN: &[u8] = b"ok";
 type Value = serde_bencode::value::Value;
+
+/// The next bencoded dictionary. Another test may have held this loopback port and still
+/// be sending to it: anything else is not for this stand-in.
+async fn recv_krpc(socket: &UdpSocket, packet: &mut [u8]) -> std::io::Result<(SocketAddr, Value)> {
+    loop {
+        let (length, source) = recv_past_reset(socket, packet).await?;
+        if let Ok(value @ Value::Dict(_)) = serde_bencode::from_bytes(&packet[..length]) {
+            return Ok((source, value));
+        }
+    }
+}
 
 fn dict(entries: impl IntoIterator<Item = (&'static [u8], Value)>) -> Value {
     Value::Dict(
