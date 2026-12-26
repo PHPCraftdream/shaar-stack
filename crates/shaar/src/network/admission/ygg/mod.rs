@@ -245,7 +245,7 @@ impl YggEndpoint {
             }
             tokio::select! {
                 biased;
-                completed = self.pending.next(), if !self.pending.is_empty() => {
+                completed = self.pending.next(), if !self.pending.none_running() => {
                     // The arm is disabled while the set is empty, so `None` cannot occur.
                     let Some(outcome) = completed else { continue };
                     #[cfg(test)]

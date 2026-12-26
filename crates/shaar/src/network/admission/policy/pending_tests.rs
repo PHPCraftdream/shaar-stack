@@ -246,7 +246,7 @@ async fn one_proven_source_holds_a_few_places_and_frees_them_when_they_end() {
         }
         assert_eq!(server.pending.len(), CAP / 2 + per_source(CAP));
         assert_eq!(server.pending.held.len(), per_source(CAP));
-        while !server.pending.is_empty() {
+        while !server.pending.none_running() {
             let completed: Result<Accepted, NetworkError> = server.accept_any().await;
             assert!(completed.is_err(), "a silent peer never completes");
         }

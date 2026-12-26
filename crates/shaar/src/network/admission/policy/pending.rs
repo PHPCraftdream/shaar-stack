@@ -218,7 +218,8 @@ impl Pending {
         self.set().len() + self.draining.len()
     }
 
-    pub(in crate::network::admission) fn is_empty(&mut self) -> bool {
+    /// No handshake is being polled; drained ones may still hold places.
+    pub(in crate::network::admission) fn none_running(&mut self) -> bool {
         self.set().is_empty()
     }
 
