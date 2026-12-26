@@ -8,21 +8,56 @@ import sys
 import tomllib
 
 ENTRY = re.compile(r"advisory id=(\S+) package=(\S+) version=(\S+) kind=(\S+)")
-FIELDS = {"id", "package", "reason", "expires"}
+FIELDS = {"id", "package", "reason"}
+# The gate runs in isolated mode. Validate the token without normalizing its version.
+NAME = r"[A-Za-z0-9][A-Za-z0-9_.+-]*"
+NUMBER = r"(?:0|[1-9][0-9]*)"
+PRE = rf"(?:{NUMBER}|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+FORK = re.compile(
+    rf"{NAME}@{NUMBER}\.{NUMBER}\.{NUMBER}"
+    rf"(?:-{PRE}(?:\.{PRE})*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
+)
+
+
+def review_key(item, blocked):
+    if not isinstance(item, dict):
+        raise ValueError("each review must be a table")
+    scope = "fork-parent" if blocked else item.get("kind", "direct")
+    if scope not in ("direct", "fork-parent"):
+        raise ValueError("acceptance kind must be direct or fork-parent")
+    fields = FIELDS | ({"fork"} if scope == "fork-parent" else set())
+    if not blocked:
+        fields.add("expires")
+        if "kind" in item:
+            fields.add("kind")
+        if type(item.get("expires")) is not datetime.date:
+            raise ValueError("an acceptance needs an expiry date")
+    if set(item) != fields:
+        raise ValueError("review fields must be: " + ", ".join(sorted(fields)))
+    for field in fields - {"expires"}:
+        value = item[field]
+        if not isinstance(value, str) or not value.strip() or value.splitlines() != [value]:
+            raise ValueError(f"{field} must be nonempty one-line text")
+    if scope == "fork-parent":
+        if (not re.fullmatch(r"RUSTSEC-[0-9]{4}-[0-9]{4,}", item["id"])
+                or not re.fullmatch(NAME, item["package"])):
+            raise ValueError("invalid parent advisory id or package")
+        if not FORK.fullmatch(item["fork"]):
+            raise ValueError("fork must be an exact name@version token")
+    return item["id"], item["package"], scope, item.get("fork", "")
 
 
 def load_accepted(text):
-    accepted = {}
-    for item in tomllib.loads(text).get("accepted", []):
-        if (set(item) != FIELDS or type(item["expires"]) is not datetime.date
-                or any(not isinstance(item[key], str) or not item[key].strip() or "\n" in item[key]
-                       for key in FIELDS - {"expires"})):
-            raise ValueError("an acceptance needs id, package, one-line reason and an expiry date")
-        key = (item["id"], item["package"])
-        if key in accepted:
-            raise ValueError("duplicate acceptance: " + item["id"])
-        accepted[key] = item
-    return accepted
+    reviews = {}
+    for section, items in tomllib.loads(text).items():
+        if section not in ("accepted", "blocked") or not isinstance(items, list):
+            raise ValueError("expected [[accepted]] or [[blocked]] reviews")
+        for item in items:
+            key = review_key(item, section == "blocked")
+            if key in reviews:
+                raise ValueError("duplicate or conflicting review: " + item["id"])
+            reviews[key] = item
+    return reviews
 
 
 def judge(report, accepted, today):
@@ -33,10 +68,14 @@ def judge(report, accepted, today):
         if not match:
             continue
         identifier, package, version, kind = match.groups()
-        seen.add((identifier, package))
-        item = accepted.get((identifier, package))
-        if item is None:
+        scope = kind if kind in ("fork-parent", "unreadable") else "direct"
+        key = (identifier, package, scope, version if scope == "fork-parent" else "")
+        seen.add(key)
+        item = accepted.get(key)
+        if kind == "unreadable" or item is None:
             verdict = "NOT ACCEPTED"
+        elif "expires" not in item:
+            verdict = f"BLOCKED: {item['reason']}"
         elif today > item["expires"]:
             verdict = f"ACCEPTANCE EXPIRED on {item['expires']}"
         else:
@@ -58,8 +97,10 @@ def main(argv=None, today=None):
         lines, rejected, unused = judge(source.read(), accepted, today or datetime.date.today())
     for line in lines:
         print("::warning::RustSec " + line)
-    for identifier, package in unused:
-        print(f"::notice::accepted advisory no longer reported: {identifier} {package}")
+    for identifier, package, scope, fork in unused:
+        item = accepted[identifier, package, scope, fork]
+        label = "accepted" if "expires" in item else "blocked"
+        print(f"::notice::{label} advisory no longer reported: {identifier} {package} ({scope}) {fork}".rstrip())
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary:
         with open(summary, "a", encoding="utf-8") as output:
