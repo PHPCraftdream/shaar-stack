@@ -591,6 +591,7 @@ async fn wake_after_queued_endpoint_change_signs_only_the_new_endpoint() {
     )
     .await
     .expect("owner");
+    let control = owner.reflexive_control().idle_watch_for_tests();
     let (_votes, votes) = watch::channel(None);
     let (queued, mut lines) = mpsc::channel(1);
     install_sink(Some(SinkHandle::new(move |line: &str| {
@@ -613,6 +614,7 @@ async fn wake_after_queued_endpoint_change_signs_only_the_new_endpoint() {
     let next = SocketAddr::from(([192, 0, 2, 9], 9125));
     assert!(!old.ip_addrs().any(|socket| *socket == next));
     let endpoint = EndpointAddr::from_parts(id, [TransportAddr::Ip(next)]);
+    let epoch = control.borrow().0;
     maintenance
         .commands
         .send(MaintenanceCommand::Endpoint(endpoint))
@@ -622,6 +624,8 @@ async fn wake_after_queued_endpoint_change_signs_only_the_new_endpoint() {
         .await
         .expect("endpoint update processed")
         .expect("successor queued");
+    assert_ne!(control.borrow().0, epoch);
+    assert!(control.borrow().3.is_some());
     let Some(PublicationStatus::Pending { generation }) =
         Maintenance::query_status(&maintenance.commands).await
     else {

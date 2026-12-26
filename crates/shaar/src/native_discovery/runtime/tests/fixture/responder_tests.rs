@@ -430,6 +430,25 @@ async fn observed_address_option_stamps_the_requester_endpoint_into_every_reply(
     .expect("bounded option-on observed-address exchange");
 }
 
+/// Another test may have held the port of this stand-in and still be sending to it.
+#[tokio::test]
+async fn a_stray_datagram_is_not_taken_for_a_query() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut peer = LoopbackPeer::bind().await;
+        let socket = UdpSocket::bind("127.0.0.1:0").await.expect("owned sender");
+        socket.connect(peer.address).await.expect("owned peer");
+        let item = record(0x7b);
+        // The first byte of a QUIC long header, then bytes that are no bencode.
+        socket.send(&[0xcf, 0, 0, 0, 1, 8]).await.expect("stray");
+        socket.send(&get(&item)).await.expect("GET");
+        let target = MutableItem::target_from_key(item.key(), None);
+        let (_, transaction) = peer.capture_get(target).await;
+        assert_eq!(transaction, b"gg");
+    })
+    .await
+    .expect("bounded stray exchange");
+}
+
 #[tokio::test]
 async fn discarding_queued_datagrams_answers_lookups_and_drops_stale_puts() {
     tokio::time::timeout(Duration::from_secs(10), async {

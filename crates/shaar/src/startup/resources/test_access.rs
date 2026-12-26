@@ -15,6 +15,15 @@ use std::sync::{Arc, PoisonError};
 use tokio::net::UdpSocket;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 
+#[cfg(test)]
+pub(crate) type IdleWatch = watch::Receiver<(u64, bool, u64, Option<tokio::time::Instant>)>;
+
+#[cfg(test)]
+pub(crate) struct OwnerWatches {
+    pub(crate) publication: watch::Receiver<PublicationStatus>,
+    pub(crate) idle: IdleWatch,
+}
+
 /// The detached shared state behind [`SharedResources::detached_for_tests`] and
 /// `SharedResourcesStart::detached_start_for_tests`: an empty slot and live watch channels.
 #[cfg(test)]
@@ -315,7 +324,18 @@ impl SharedResources {
             .publication_watch_for_tests
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+            .as_ref()
+            .map(|w| w.publication.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn resolver_idle_for_tests(&self) -> Option<IdleWatch> {
+        self.shared
+            .publication_watch_for_tests
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(|w| w.idle.clone())
     }
 }
 
@@ -439,7 +459,10 @@ pub(super) async fn register_owner_for_tests(shared: &super::SharedState, owner:
     *shared
         .publication_watch_for_tests
         .lock()
-        .unwrap_or_else(PoisonError::into_inner) = Some(owner.publication_watch());
+        .unwrap_or_else(PoisonError::into_inner) = Some(OwnerWatches {
+        publication: owner.publication_watch(),
+        idle: owner.reflexive_control().idle_watch_for_tests(),
+    });
     let actor_id: n0_mainline::Id = *owner
         .dht_handle()
         .expect("owned mainline DHT handle")

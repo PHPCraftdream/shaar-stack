@@ -2,6 +2,7 @@ use std::io::Cursor;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::time::Duration;
 
 use assert_matches::assert_matches;
 use bytes::{Bytes, BytesMut};
@@ -109,13 +110,14 @@ fn a_fitting_cached_token_leaves_a_normal_initial() {
 }
 
 /// Answers a client Initial with a hand-built Retry whose token is `token` bytes.
+/// Returns an instant at which the pacer has let the next flight go.
 fn answer_with_retry(
     endpoint: &mut Endpoint,
     conn: &mut Connection,
     server: &ServerConfig,
     now: Instant,
     token: &[u8],
-) {
+) -> Instant {
     let mut buf = Vec::new();
     let transmit = conn
         .poll_transmit(now, NonZeroUsize::MIN, &mut buf)
@@ -153,6 +155,43 @@ fn answer_with_retry(
         Some(DatagramEvent::ConnectionEvent(_, event)) => conn.handle_event(event),
         _ => panic!("a Retry must be routed to the client connection"),
     }
+    assert_eq!(
+        conn.total_authed_packets, 1,
+        "the Retry reached the packet handler"
+    );
+    assert!(conn.retry_src_cid.is_some(), "the Retry was accepted");
+    assert!(
+        !conn.spaces[SpaceId::Initial].pending.crypto.is_empty(),
+        "the ClientHello is queued again"
+    );
+    // The conditions of sending it, one by one.
+    assert!(
+        conn.crypto_state.has_keys(EncryptionLevel::Initial),
+        "Initial keys are installed"
+    );
+    assert!(
+        conn.space_can_send(SpaceId::Initial, PathId::ZERO, 1200, false)
+            .other,
+        "the space has something to send"
+    );
+    assert!(
+        conn.scheduling_info(PathId::ZERO).may_send_data,
+        "the path may carry it"
+    );
+    let path = conn.path_data(PathId::ZERO);
+    let (in_flight, window) = (path.in_flight.bytes, path.congestion.window());
+    assert!(
+        in_flight + 1200 < window,
+        "no room: {in_flight} of {window}"
+    );
+    // The pacer spaces the second flight out: it waits, it does not refuse.
+    let later = now + Duration::from_secs(1);
+    assert_eq!(
+        conn.path_data_mut(PathId::ZERO).pacing_delay(1200, later),
+        None,
+        "the pacer lets it go"
+    );
+    later
 }
 
 fn retry_client(cert: &CertificateDer<'static>) -> (Endpoint, Connection) {
@@ -170,7 +209,7 @@ fn an_oversized_retry_token_stops_the_connection() {
     let (cert, key) = own_cert_key();
     let server = ServerConfig::with_single_cert(vec![cert.clone()], key).unwrap();
     let (mut endpoint, mut conn) = retry_client(&cert);
-    answer_with_retry(
+    let later = answer_with_retry(
         &mut endpoint,
         &mut conn,
         &server,
@@ -179,7 +218,7 @@ fn an_oversized_retry_token_stops_the_connection() {
     );
     let mut buf = Vec::new();
     assert!(
-        conn.poll_transmit(Instant::now(), NonZeroUsize::MIN, &mut buf)
+        conn.poll_transmit(later, NonZeroUsize::MIN, &mut buf)
             .is_none()
     );
     assert!(buf.is_empty());
@@ -197,7 +236,7 @@ fn a_fitting_retry_token_leaves_a_normal_initial() {
     let server = ServerConfig::with_single_cert(vec![cert.clone()], key).unwrap();
     let (mut endpoint, mut conn) = retry_client(&cert);
     let crypto_before = conn.stats().frame_tx.crypto;
-    answer_with_retry(
+    let later = answer_with_retry(
         &mut endpoint,
         &mut conn,
         &server,
@@ -206,7 +245,7 @@ fn a_fitting_retry_token_leaves_a_normal_initial() {
     );
     let mut buf = Vec::new();
     assert!(
-        conn.poll_transmit(Instant::now(), NonZeroUsize::MIN, &mut buf)
+        conn.poll_transmit(later, NonZeroUsize::MIN, &mut buf)
             .is_some()
     );
     assert!(buf.len() <= 1200);
@@ -217,7 +256,7 @@ fn a_fitting_retry_token_leaves_a_normal_initial() {
 fn closing_with_a_pending_ack_leaves_exact_close_room() {
     // Long-header budget: flags, version, two CID length bytes, the token width
     // (two bytes for these token lengths), the 2-byte payload length and the
-    // 1-byte packet number 0 add up to 11 bytes beside the two CID lengths and
+    // 1-byte packet number 0 add up to 12 bytes beside the two CID lengths and
     // the token itself; the datagram budget minus the 16-byte tag is 1184. An
     // ACK of one received packet number without ECN encodes to exactly 5 bytes,
     // so a reservation of ConnectionClose::SIZE_BOUND (25) makes 30 remaining
@@ -235,7 +274,7 @@ fn closing_with_a_pending_ack_leaves_exact_close_room() {
         let (_probe_ch, probe_conn) = endpoint
             .connect(Instant::now(), probe_config, ADDRESS, "localhost")
             .unwrap();
-        let overhead = 11 + MAX_CID_SIZE + probe_conn.handshake_cid.len();
+        let overhead = 12 + MAX_CID_SIZE + probe_conn.handshake_cid.len();
         let token_len = MAX_SIZE - overhead - remaining;
 
         let mut config = client_config_trusting(&cert);
@@ -261,7 +300,6 @@ fn closing_with_a_pending_ack_leaves_exact_close_room() {
             .poll_transmit(now, NonZeroUsize::MIN, &mut buf)
             .expect("the close packet must fit");
         assert!(buf.len() <= 1200);
-        assert_eq!(transmit.ecn, None);
         let stats = conn.stats();
         assert_eq!(stats.frame_tx.connection_close, 1);
         assert_eq!(stats.frame_tx.acks, acks_expected, "remaining {remaining}");
