@@ -203,6 +203,10 @@ pub(super) struct Lane {
     /// Retired by its own task: it found no record and no route.
     unfound: AtomicBool,
     pub(super) join: Mutex<Option<JoinHandle<Result<(), SdkError>>>>,
+    /// The dialing Peer's key and this lane's destination key, for the probe
+    /// only; the events carry redacted categories, never an address or cause.
+    #[cfg(feature = "peer-probe")]
+    probe: OnceLock<(PeerKey, PeerKey)>,
     #[cfg(test)]
     pub(super) builds: std::sync::atomic::AtomicUsize,
 }
@@ -218,6 +222,14 @@ pub(super) enum LaneClient {
 }
 
 impl LaneClient {
+    /// The published denial evidence of this Direct Client generation.
+    pub(super) fn direct_denial(&self) -> Option<Arc<AtomicBool>> {
+        match self {
+            Self::Direct(client) => Some(client.denial_evidence()),
+            Self::Attached(_) => None,
+        }
+    }
+
     /// The path watch of a key-only lane; a Direct lane has none.
     pub(super) fn paths(&self) -> Option<watch::Receiver<Option<StreamPath>>> {
         match self {
@@ -256,6 +268,8 @@ impl Lane {
             retired: AtomicBool::new(false),
             unfound: AtomicBool::new(false),
             join: Mutex::new(None),
+            #[cfg(feature = "peer-probe")]
+            probe: OnceLock::new(),
             #[cfg(test)]
             builds: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -301,6 +315,18 @@ impl Lane {
 
     pub(super) fn is_unfound(&self) -> bool {
         self.unfound.load(Ordering::SeqCst)
+    }
+
+    /// Remembers the dialing Peer and the destination, for the probe only.
+    #[cfg(feature = "peer-probe")]
+    pub(super) fn note_probe_keys(&self, caller: PeerKey, target: PeerKey) {
+        let _ = self.probe.set((caller, target));
+    }
+
+    /// The remembered pair of keys, for the probe only.
+    #[cfg(feature = "peer-probe")]
+    fn probe_keys(&self) -> Option<(PeerKey, PeerKey)> {
+        self.probe.get().copied()
     }
 
     /// Whether an unfound lane's task has ended, so that nothing is left to join.
@@ -601,6 +627,30 @@ pub(super) async fn run_lane(
                 }
                 client.request_stop();
                 let joined = client.wait().await;
+                // Probe: redacted categories only; never an address or cause.
+                #[cfg(feature = "peer-probe")]
+                if let Some((caller, target)) = lane.upgrade().as_deref().and_then(Lane::probe_keys)
+                {
+                    let open = match &error {
+                        SdkError::AccessDenied => "access-denied",
+                        SdkError::Forward(ForwardError::PeerClosed) => "peer-closed",
+                        SdkError::Forward(ForwardError::PathUnavailable) => "path-unavailable",
+                        SdkError::Closed => "closed",
+                        _ => "other",
+                    };
+                    let joined = match &joined {
+                        Ok(()) => "ok",
+                        Err(SdkError::Closed) => "closed",
+                        Err(SdkError::AccessDenied) => "access-denied",
+                        Err(SdkError::Network(NetworkError::Closed)) => "network-closed",
+                        Err(_) => "other",
+                    };
+                    crate::network::refusal_probe::record(
+                        caller,
+                        target,
+                        format_args!("lane gone: open={open} joined={joined}"),
+                    );
+                }
                 // Recorded, then the queue closed: a later open still learns why.
                 match gone_error(direct, &error, &joined) {
                     SdkError::AccessDenied => {

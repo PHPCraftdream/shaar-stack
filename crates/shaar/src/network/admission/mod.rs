@@ -502,12 +502,67 @@ pub(in crate::network) async fn dial_route(
         _ => return Err(NetworkError::InvalidAddress),
     };
     let admission = admit_slot(inner, address, slots)?;
+    #[cfg(feature = "peer-probe")]
+    crate::network::refusal_probe::record(
+        PeerKey::from_iroh(inner.id()),
+        PeerKey::from_iroh(peer),
+        format_args!("dial start: local port={}", address.port()),
+    );
     let remote = EndpointAddr::from_parts(peer, [transport]);
     let connect = async {
-        let connection = inner
-            .connect(remote, ALPN)
-            .await
-            .map_err(NetworkError::from_connect)?;
+        let connection = match inner.connect(remote, ALPN).await {
+            Ok(connection) => connection,
+            Err(error) => {
+                // Probe: the transport close code only; no raw error, no keys.
+                #[cfg(feature = "peer-probe")]
+                {
+                    use iroh::endpoint::{ConnectError, ConnectWithOptsError, ConnectingError};
+                    match &error {
+                        ConnectError::Connection { source, .. }
+                        | ConnectError::Connecting {
+                            source: ConnectingError::ConnectionError { source, .. },
+                            ..
+                        } => {
+                            super::session::record_close(
+                                PeerKey::from_iroh(inner.id()),
+                                PeerKey::from_iroh(peer),
+                                "connect error",
+                                source,
+                            );
+                        }
+                        // Non-connection failures carry no close code; record
+                        // the redacted category once, never the raw error.
+                        other => {
+                            let category = match other {
+                                ConnectError::Connect {
+                                    source: ConnectWithOptsError::NoAddress { .. },
+                                    ..
+                                } => "no-address",
+                                ConnectError::Connect {
+                                    source: ConnectWithOptsError::LocallyRejected { .. },
+                                    ..
+                                } => "locally-rejected",
+                                ConnectError::Connect {
+                                    source: ConnectWithOptsError::EndpointClosed { .. },
+                                    ..
+                                } => "endpoint-closed",
+                                ConnectError::Connect {
+                                    source: ConnectWithOptsError::InvalidAlpn { .. },
+                                    ..
+                                } => "invalid-alpn",
+                                _ => "other",
+                            };
+                            crate::network::refusal_probe::record(
+                                PeerKey::from_iroh(inner.id()),
+                                PeerKey::from_iroh(peer),
+                                format_args!("connect error: {category}"),
+                            );
+                        }
+                    }
+                }
+                return Err(NetworkError::from_connect(error));
+            }
+        };
         finish_dial(inner, slots, custom, connection, admission, peer, source).await
     };
     tokio::time::timeout(HANDSHAKE_TIMEOUT, connect)

@@ -175,6 +175,26 @@ impl std::fmt::Debug for NetworkSpec {
     }
 }
 
+/// The facade-level reclassification of a Direct open answer: the ordinary
+/// refusal classes read as access denied once the redacted sampler heard the
+/// denial, while the budget and target classes keep their own classification.
+fn denied_open(
+    opened: Result<ServiceStream, ForwardError>,
+    denied: bool,
+) -> Result<ServiceStream, ForwardError> {
+    match opened {
+        Err(
+            ForwardError::PeerClosed
+            | ForwardError::PathUnavailable
+            | ForwardError::Deadline
+            | ForwardError::Io(_)
+            | ForwardError::StreamReset
+            | ForwardError::Protocol,
+        ) if denied => Err(ForwardError::AccessDenied),
+        opened => opened,
+    }
+}
+
 /// The `network` object of a typed shape, in the raw form of the configuration
 /// schema; it is validated by the rules of a file.
 fn network_file(network: &Network) -> Option<NetworkFile> {

@@ -306,8 +306,8 @@ struct Up {
     denied: Arc<AtomicBool>,
 }
 
-struct Open {
-    reply: oneshot::Sender<Result<ServiceStream, ForwardError>>,
+pub(super) struct Open {
+    pub(super) reply: oneshot::Sender<Result<ServiceStream, ForwardError>>,
 }
 
 impl std::fmt::Debug for Open {
@@ -343,7 +343,8 @@ async fn composed(
     let mut primary = match started {
         Some(Ok(())) => {
             let mut listening = std::pin::pin!(role.listening());
-            let mut run = std::pin::pin!(role.run_with_openings(Some(composed_rx), shutdown));
+            let mut run =
+                std::pin::pin!(role.run_with_openings(Some(composed_rx), Some(&denied), shutdown));
             let mut announced = !listener;
             // Moved into the ready announcement once; the loop re-enters the arm.
             let mut composed_tx = Some(composed_tx);
@@ -391,6 +392,12 @@ async fn dial(
 ) -> Result<Session, NetworkError> {
     let mut retry = 0u32;
     loop {
+        #[cfg(feature = "peer-probe")]
+        crate::network::refusal_probe::record(
+            endpoint.id(),
+            key,
+            format_args!("direct attempt {}", retry + 1),
+        );
         match tokio::time::timeout(CONNECT_TIMEOUT, endpoint.connect(key, address)).await {
             Ok(Ok(session)) => return Ok(session),
             Ok(Err(error @ (NetworkError::AccessDenied | NetworkError::PeerMismatch))) => {
@@ -464,10 +471,12 @@ async fn direct(
             request = open_rx.recv(), if workers.len() < MAX_FORWARDS => {
                 if let Some(Open { reply }) = request {
                     let session = Arc::clone(&session);
+                    let denied = Arc::clone(&denied);
                     let context = SinkContext::capture();
                     workers.spawn(context.wrap_gated(
                         async move {
-                            let _ = reply.send(session.open_stream().await);
+                            answer_open(reply, &denied, session.open_stream(), || session.is_denied())
+                                .await;
                         },
                         WorkLane::Worker,
                     ));
@@ -489,25 +498,57 @@ async fn direct(
             _ = workers.join_next(), if !workers.is_empty() => {}
         }
     };
-    // Before the queued and running opens lose their replies.
-    denied.store(session.is_denied(), Ordering::SeqCst);
-    workers.abort_all();
-    while workers.join_next().await.is_some() {}
-    let outcome = keep_denial(outcome, session.is_denied());
+    let outcome = finish_session(outcome, &mut workers, &denied, &session).await;
     drop(session);
     endpoint.close().await;
     outcome
 }
 
-/// A denial the session already heard stays the outcome: a stop that won the
-/// race against the close does not turn it into a clean end.
+pub(super) async fn answer_open(
+    reply: oneshot::Sender<Result<ServiceStream, ForwardError>>,
+    denied: &AtomicBool,
+    open: impl std::future::Future<Output = Result<ServiceStream, ForwardError>>,
+    observed: impl FnOnce() -> bool,
+) {
+    let opened = open.await;
+    let heard = matches!(&opened, Err(ForwardError::AccessDenied)) || observed();
+    let _ = reply.send(super::denied_open(opened, publish_denial(denied, heard)));
+}
+
+pub(super) async fn finish_direct(
+    outcome: Result<(), SdkError>,
+    workers: &mut JoinSet<()>,
+    denied: &AtomicBool,
+    observed: impl Fn() -> bool,
+) -> Result<(), SdkError> {
+    let outcome = keep_denial(outcome, publish_denial(denied, observed()));
+    workers.abort_all();
+    while workers.join_next().await.is_some() {}
+    keep_denial(outcome, publish_denial(denied, observed()))
+}
+
+pub(super) async fn finish_session(
+    outcome: Result<(), SdkError>,
+    workers: &mut JoinSet<()>,
+    denied: &AtomicBool,
+    session: &Session,
+) -> Result<(), SdkError> {
+    finish_direct(outcome, workers, denied, || session.sample_denial()).await
+}
+
+fn publish_denial(flag: &AtomicBool, heard: bool) -> bool {
+    if heard {
+        flag.store(true, Ordering::SeqCst);
+    }
+    flag.load(Ordering::SeqCst)
+}
+
 pub(super) fn keep_denial(outcome: Result<(), SdkError>, denied: bool) -> Result<(), SdkError> {
     match outcome {
         Ok(()) if denied => Err(SdkError::AccessDenied),
         outcome => outcome,
     }
 }
-
 /// A Client running through the shared generation; the handle is `Send`.
 #[derive(Debug)]
 pub struct RunningClient {
@@ -561,16 +602,7 @@ impl RunningClient {
             return Ok(OpenedStream { stream, path });
         }
         let opener = up.opener.as_ref().ok_or_else(|| self.ended())?;
-        let (reply, answer) = oneshot::channel();
-        opener
-            .send(Open { reply })
-            .await
-            .map_err(|_| self.ended())?;
-        let stream = answer.await.map_err(|_| self.ended())??;
-        Ok(OpenedStream {
-            stream,
-            path: StreamPath::Native,
-        })
+        direct_open(opener, &up.denied).await
     }
 
     /// [`RunningClient::connect_with_path`] without the path: the same
@@ -589,6 +621,9 @@ impl RunningClient {
         }
     }
 
+    pub(super) fn denial_evidence(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.running.ready.denied)
+    }
     /// Stops the Client and waits for its ordered shutdown.
     ///
     /// Because this consumes `self`, a cancelled `shutdown` future loses the
@@ -632,4 +667,25 @@ pub(crate) async fn tracked_open(
         .map_err(|_| SdkError::Closed)?
         .map_err(SdkError::from)?;
     Ok((stream, StreamPath::from_kind(kind)))
+}
+
+pub(super) async fn direct_open(
+    opener: &mpsc::Sender<Open>,
+    denied: &AtomicBool,
+) -> Result<OpenedStream, SdkError> {
+    let ended = || {
+        if denied.load(Ordering::SeqCst) {
+            SdkError::AccessDenied
+        } else {
+            SdkError::Closed
+        }
+    };
+    let (reply, answer) = oneshot::channel();
+    opener.send(Open { reply }).await.map_err(|_| ended())?;
+    let opened = answer.await.map_err(|_| ended())?;
+    let stream = super::denied_open(opened, denied.load(Ordering::SeqCst))?;
+    Ok(OpenedStream {
+        stream,
+        path: StreamPath::Native,
+    })
 }

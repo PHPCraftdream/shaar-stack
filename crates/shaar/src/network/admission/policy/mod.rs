@@ -619,6 +619,15 @@ impl Endpoint {
         let connection = outcome.connection?;
         let peer = PeerKey::from_iroh(connection.remote_id());
         if !self.allowlist.contains(&peer) {
+            // Probe: the incoming Ip port only; no raw source, no keys.
+            #[cfg(feature = "peer-probe")]
+            if let IncomingAddr::Ip(address) = outcome.source {
+                crate::network::refusal_probe::record(
+                    peer,
+                    self.id(),
+                    format_args!("allowlist close: incoming port={}", address.port()),
+                );
+            }
             connection.close(VarInt::from_u32(ACCESS_DENIED), b"");
             return Err(NetworkError::AccessDenied);
         }
