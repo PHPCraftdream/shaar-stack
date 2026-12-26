@@ -479,6 +479,7 @@ mod pause_tests {
         forwards: AtomicUsize,
         readiness: tokio::sync::Notify,
         release: tokio::sync::Notify,
+        close_gate: Option<CloseGate>,
     }
 
     struct ByteLink {
@@ -518,7 +519,7 @@ mod pause_tests {
         type Link = ByteLink;
 
         async fn dial(&mut self, _: tokio::time::Instant) -> Result<Self::Link, DialError> {
-            self.counters.dials.fetch_add(1, Ordering::SeqCst);
+            dial_started(&self.counters);
             if self.gated {
                 self.counters.release.notified().await;
             }
@@ -544,7 +545,7 @@ mod pause_tests {
         }
 
         async fn close(&mut self) -> Result<(), DialError> {
-            Ok(())
+            close_scripted(&self.counters).await
         }
     }
 
