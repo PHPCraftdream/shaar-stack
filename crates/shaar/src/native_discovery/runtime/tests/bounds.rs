@@ -136,6 +136,102 @@ async fn periodic_refresh_observes_one_fresh_put_after_elapsed_intervals() {
 }
 
 #[tokio::test]
+async fn wake_restarts_held_initial_and_refresh_puts_and_advances_idle_refresh() {
+    let mut peer = LoopbackPeer::bind().await;
+    let wall = 1_700_000_000_000_000;
+    let clock = super::super::TestClock::new(wall);
+    let mut seed = [0_u8; 32];
+    seed[..2].copy_from_slice(&0xd7a4_u16.to_le_bytes());
+    let mut owner = RuntimeOwner::start_controlled(
+        Identity::from_seed(seed),
+        "127.0.0.1:0".parse().expect("loopback bind"),
+        &[bootstrap(&peer)],
+        clock.clone(),
+    )
+    .await
+    .expect("owned loopback DHT");
+    let mut replace = Box::pin(owner.replace(vec![address(9124)]));
+    let (old_source, old_tx, old) = tokio::select! {
+        held = within("initial PUT", peer.capture_put()) => held,
+        result = &mut replace => panic!("initial PUT not held: {result:?}"),
+    };
+    tokio::time::pause();
+    clock.set(wall + 600_000_000);
+    tokio::time::advance(Duration::from_secs(6)).await;
+    tokio::time::resume();
+    let (source, tx, initial) = tokio::select! {
+        biased;
+        result = &mut replace => panic!("reply before fresh PUT: {result:?}"),
+        held = tokio::time::timeout(Duration::from_secs(5), peer.capture_put()) => {
+            held.expect("prompt initial wake PUT")
+        }
+    };
+    assert_eq!(initial.sequence, wall + 600_000_000);
+    assert_ne!(initial.signature, old.signature);
+    assert_eq!(initial.value, old.value);
+    assert_ne!(tx, old_tx);
+    std::future::poll_fn(|cx| {
+        assert!(replace.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    peer.acknowledge(source, &tx).await;
+    within("fresh initial ACK", replace)
+        .await
+        .expect("published");
+    peer.acknowledge(old_source, &old_tx).await;
+    let receipt = owner.barrier().await.expect("initial cleanup");
+    assert_eq!(receipt.cleanup_count, 2);
+
+    // Complete the one-off early refresh before testing the regular 60 s window.
+    let mut updates = owner.publication_updates();
+    updates.borrow_and_update();
+    tokio::time::pause();
+    clock.set(wall + 610_000_000);
+    clock.set_monotonic(10_000_000);
+    tokio::time::advance(Duration::from_secs(11)).await;
+    tokio::time::resume();
+    let (source, tx, held) = within("early refresh", peer.capture_put()).await;
+    tokio::time::pause();
+    clock.set(wall + 1_210_000_000);
+    tokio::time::advance(Duration::from_secs(6)).await;
+    tokio::time::resume();
+    let (fresh_source, fresh_tx, early) =
+        tokio::time::timeout(Duration::from_secs(5), peer.capture_put())
+            .await
+            .expect("prompt refresh wake PUT");
+    assert_eq!(early.sequence, wall + 1_210_000_000);
+    assert_ne!(early.signature, held.signature);
+    assert_eq!(early.value, initial.value);
+    let receipt = owner.barrier().await.expect("refresh cleanup");
+    assert_eq!(receipt.cleanup_count, 3);
+    peer.acknowledge(fresh_source, &fresh_tx).await;
+    peer.acknowledge(source, &tx).await;
+    within("early publication", updates.changed())
+        .await
+        .expect("publisher alive");
+    assert_eq!(
+        owner.barrier().await.expect("early receipt").refresh_count,
+        1
+    );
+
+    tokio::time::pause();
+    clock.set(wall + 1_810_000_000);
+    tokio::time::advance(Duration::from_secs(6)).await;
+    tokio::time::resume();
+    let refreshed = tokio::time::timeout(Duration::from_secs(5), peer.serve_until_put())
+        .await
+        .expect("wake PUT before the regular refresh");
+    assert!(refreshed.sequence > early.sequence);
+    assert_eq!(refreshed.value, initial.value);
+    assert_eq!(
+        owner.barrier().await.expect("wake receipt").refresh_count,
+        2
+    );
+    owner.close().await.expect("owner and actor joined");
+}
+
+#[tokio::test]
 async fn queued_replace_keeps_original_deadline_through_held_cleanup() {
     let mut peer = LoopbackPeer::bind().await;
     let identity = Identity::from_seed([0xc1; 32]);

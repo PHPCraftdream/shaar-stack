@@ -16,6 +16,7 @@ pub(super) fn deliver_completion(
     items: &Arc<[crate::MutableItem]>,
     network_completed: bool,
     partial: bool,
+    walk_vote: Option<(tokio::time::Instant, std::net::SocketAddrV4)>,
 ) {
     for waiter in waiters {
         let now = tokio::time::Instant::now();
@@ -25,6 +26,7 @@ pub(super) fn deliver_completion(
                     items: Arc::clone(items),
                     network_completed,
                     partial,
+                    walk_vote,
                     result_lease: Some(Arc::clone(&waiter.lease)),
                 })
             } else {
@@ -35,6 +37,14 @@ pub(super) fn deliver_completion(
 }
 
 impl Actor {
+    pub(super) fn apply_walk_vote(
+        &mut self,
+        query: &IterativeQuery,
+    ) -> Option<(tokio::time::Instant, std::net::SocketAddrV4)> {
+        let address = query.best_address()?;
+        self.core.public_address = Some(address);
+        Some((query.owned_entry(), address))
+    }
     /// The operation, hand-over instant and deadline of a record GET that holds a record, and
     /// whether that instant is the early one. A walk that a PUT shares (its sequence read),
     /// maintenance and failed walks have none.
@@ -117,9 +127,7 @@ impl Actor {
                 items.len(),
             );
             self.socket.retire_owned_deadline(operation);
-            if let Some(address) = query.best_address() {
-                self.core.public_address = Some(address);
-            }
+            let walk_vote = self.apply_walk_vote(&query);
             tracing::debug!(items = items.len(), early, "Owned GET handed over");
             let Some(owner) = self.owned_resources.as_mut() else {
                 continue;
@@ -129,7 +137,14 @@ impl Actor {
             owner.retire_reseed_trace(operation);
             owner.retire_reseed_marker(operation);
             if let Some(waiters) = owner.completions.remove(&target) {
-                deliver_completion(waiters, Some(deadline), &items, network_completed, true);
+                deliver_completion(
+                    waiters,
+                    Some(deadline),
+                    &items,
+                    network_completed,
+                    true,
+                    walk_vote,
+                );
             }
         }
     }

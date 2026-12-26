@@ -412,6 +412,7 @@ pub(crate) trait ErasedClientOwner {
     fn follow<'a>(
         &'a mut self,
         lease: &'a mut Option<(PathKind, Arc<dyn RouteLink>)>,
+        client_idle: Option<&'a tokio::sync::watch::Sender<bool>>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<PathKind, StandbyError>> + 'a>>;
     /// [`StandbyOwner::stream_opened`].
     fn stream_opened(&mut self);
@@ -434,11 +435,29 @@ where
     fn follow<'a>(
         &'a mut self,
         lease: &'a mut Option<(PathKind, Arc<dyn RouteLink>)>,
+        client_idle: Option<&'a tokio::sync::watch::Sender<bool>>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<PathKind, StandbyError>> + 'a>>
     {
         // Keep the full waiter alive: its owned timers must survive Pending polls.
-        Box::pin(self.follow_observing_route(move |route| {
-            if route.is_none() {
+        Box::pin(self.follow_observing_dials(move |route, dialing| {
+            // The lease still names the native link when that link goes away.
+            let lost =
+                matches!(lease, Some((PathKind::Native, _))) && route != Some(PathKind::Native);
+            if let Some(sender) = client_idle {
+                // Enter discovery rest only between dials. Once resting, a
+                // fallback retry is not native loss, even across follow calls.
+                let reported = sender.send_if_modified(|resting| {
+                    let native = route == Some(PathKind::Native);
+                    let eligible = native && !dialing;
+                    let next = eligible || (native && *resting);
+                    std::mem::replace(resting, next) != next
+                });
+                // A loss before the first rest changes no value, yet the resolver must probe.
+                if lost && !reported {
+                    sender.send_modify(|_| {});
+                }
+            }
+            if route.is_none() || lost {
                 *lease = None;
             }
         }))

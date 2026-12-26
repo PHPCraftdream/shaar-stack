@@ -13,12 +13,13 @@ use tokio::task::JoinHandle;
 
 /// Widen for the held lookup's typed cache-miss classification; no behavior change.
 pub(crate) use self::resolver::ResolveError;
+pub(crate) use self::resolver::ResolvedAddresses;
 use self::resolver::ResolverState;
-pub(crate) use self::resolver::{ReflexiveTally, ResolvedAddresses};
 use super::super::address::SnapshotError;
 #[cfg(test)]
 pub(crate) use super::clock::TestClock;
 use super::clock::{Clock, ClockSample};
+use super::publisher::Desired;
 use super::publisher::fault::{ClockLatch, is_clock_error};
 use super::publisher::relay::{MirrorSpec, MirrorTiming, RelayMirror, RelayReader, RelayUrl};
 use super::publisher::warm_cache;
@@ -46,6 +47,7 @@ pub(crate) enum RuntimeError {
     CloseTimeout,
     Clock,
     PutFailed,
+    Superseded,
 }
 
 impl RuntimeError {
@@ -96,11 +98,13 @@ pub(crate) struct RuntimeOwner {
     stop: Option<oneshot::Sender<()>>,
     publisher: Option<JoinHandle<()>>,
     reflexive: Option<JoinHandle<()>>,
+    reflexive_control: resolver::ReflexiveControl,
     reflexive_stop: Option<oneshot::Sender<()>>,
     dht: Option<OwnedDht>,
     warm: warm_cache::WarmRole,
     close_error: Option<RuntimeError>,
     clock: Clock,
+    desired: watch::Sender<Desired>,
     clock_fault: ClockLatch,
     resolver: ResolverState,
     /// The public pkarr relays that a lookup also reads from (leaf PKARR-4); `None` without any.
@@ -284,16 +288,18 @@ impl RuntimeOwner {
         // descendants (resolver probe/window/lookup lines); carry the role
         // sink across each task boundary explicitly.
         let context = SinkContext::capture();
+        let sinks = resolver::ReflexiveSinks {
+            sender: reflexive_tx,
+            hint: hint_tx,
+        };
+        let (reflexive_control, control) = resolver::ReflexiveControl::new(&sinks);
         let reflexive = tokio::spawn(
             context.clone().wrap_gated(
                 resolver::reflexive_loop(
                     reflexive_handle,
                     reflexive_target,
-                    ReflexiveTally::new(),
-                    resolver::ReflexiveSinks {
-                        sender: reflexive_tx,
-                        hint: hint_tx,
-                    },
+                    control,
+                    sinks,
                     reflexive_stop_receiver,
                     fast_reflexive,
                     walks,
@@ -302,11 +308,13 @@ impl RuntimeOwner {
                 WorkLane::Worker,
             ),
         );
+        let (desired, desired_rx) = watch::channel(Desired::Unrestricted);
         let publisher = tokio::spawn(
             context.wrap_gated(
                 loop_state::publisher_loop(
                     identity,
                     PublisherState::new(key)
+                        .with_desired(desired_rx)
                         .with_seal(extras.address_key.as_ref().map(AddressKey::duplicate))
                         .with_mirror(RelayMirror::start(key, extras.mirror)),
                     handle,
@@ -324,11 +332,13 @@ impl RuntimeOwner {
             stop: Some(stop),
             publisher: Some(publisher),
             reflexive: Some(reflexive),
+            reflexive_control,
             reflexive_stop: Some(reflexive_stop),
             dht: Some(dht),
             warm,
             close_error: None,
             clock: owner_clock.clone(),
+            desired,
             clock_fault,
             resolver: ResolverState::new(owner_clock, extras.address_key),
             reader: RelayReader::start(extras.mirror),
@@ -486,13 +496,6 @@ impl RuntimeOwner {
         self.dht.as_ref().map(OwnedDht::handle)
     }
 
-    pub(crate) fn publication_handle(&self) -> PublicationHandle {
-        PublicationHandle {
-            commands: self.commands.clone(),
-            clock_fault: self.clock_fault.clone(),
-        }
-    }
-
     pub(crate) fn is_closed(&self) -> bool {
         self.publisher.is_none() && self.reflexive.is_none() && self.dht.is_none()
     }
@@ -516,6 +519,10 @@ impl RuntimeOwner {
     #[cfg(test)]
     pub(crate) fn publication_watch(&self) -> watch::Receiver<PublicationStatus> {
         self.publication.clone()
+    }
+
+    pub(crate) fn reflexive_control(&self) -> resolver::ReflexiveControl {
+        self.reflexive_control.clone()
     }
 
     /// Synchronous snapshot of the advisory reflexive public IP (initially

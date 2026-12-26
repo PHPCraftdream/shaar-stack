@@ -86,6 +86,7 @@ impl Maintenance {
         let (watcher_stopped_tx, watcher_stopped) = oneshot::channel();
         let (mapping_watch, install) = watch::channel(None);
         let (chain_watch, chain_install) = watch::channel(None);
+        let (client_idle, idle) = watch::channel(false);
         let votes = owner.public_address_watch();
         let hint = owner.punch_hint_watch();
         // SDK child: capture the role's sink now (this constructor runs inside the
@@ -103,7 +104,7 @@ impl Maintenance {
                     publish,
                     rx,
                     stopped,
-                    (install, chain_install),
+                    (install, chain_install, idle),
                     votes,
                     birth,
                     (restart, renewed_tx)
@@ -138,6 +139,7 @@ impl Maintenance {
             watcher_stopped: Some(watcher_stopped),
             mapping_watch,
             chain_watch,
+            client_idle,
             terminal_failure: None,
         }
     }

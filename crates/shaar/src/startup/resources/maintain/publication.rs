@@ -15,6 +15,23 @@ use crate::network::signaling::ports::chain::ChainState;
 use crate::network::signaling::ports::mapping::State;
 use crate::startup::resources::MAX_SNAPSHOT_ADDRESSES;
 
+pub(super) enum Event {
+    Stop,
+    Command(Option<super::MaintenanceCommand>),
+    Snapshot(Vec<TransportAddr>),
+    VoteIgnored,
+    Abandoned,
+    Overtaken,
+    Retry,
+    Published(Result<(), RuntimeError>),
+    Withdrawn(Result<(), PublicationControlError>),
+    StatusQueried(Option<PublicationStatus>),
+    ResolveCanceled,
+    Resolved,
+    Replacement(super::Step),
+    Replaced,
+}
+
 pub(super) const RETRIES: [Duration; 4] = [
     Duration::from_secs(2),
     Duration::from_secs(10),
@@ -165,6 +182,13 @@ impl Publication {
         self.latest = None;
         self.retry_at = None;
         self.retry_step = 0;
+    }
+
+    // A wake cancelled the old PUT, not a failed attempt at the desired list.
+    // A return to the original list during cleanup may have cleared `latest`.
+    pub(super) fn superseded(&mut self) {
+        self.cancelled();
+        self.latest.clone_from(&self.last_composed);
     }
 
     /// Finishes a cancelled or discarded flight without scheduling a retry.
@@ -392,8 +416,21 @@ pub(super) async fn chain_update(
     }
 }
 
+/// Compare the ordered IP sockets before the publication cap can hide a change.
+pub(super) fn endpoint_update(
+    previous: &mut EndpointAddr,
+    address: EndpointAddr,
+    network_changed: impl FnOnce(),
+) -> Vec<TransportAddr> {
+    if previous.ip_addrs().ne(address.ip_addrs()) {
+        network_changed();
+    }
+    *previous = address;
+    snapshot(previous)
+}
+
 /// Consumes at most five IP candidates; over-cap and empty inputs produce an empty replacement.
-pub(super) fn snapshot(address: EndpointAddr) -> Vec<TransportAddr> {
+pub(super) fn snapshot(address: &EndpointAddr) -> Vec<TransportAddr> {
     let mut candidates: Vec<_> = address
         .ip_addrs()
         .take(MAX_SNAPSHOT_ADDRESSES + 1)
