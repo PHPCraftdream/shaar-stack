@@ -43,6 +43,11 @@ impl PublicationHandle {
             .send_replace(Desired::Snapshot(snapshot.to_vec()));
     }
 
+    #[cfg(test)]
+    pub(crate) fn desires_for_tests(&self, snapshot: &[TransportAddr]) -> bool {
+        matches!(&*self.desired.borrow(), Desired::Snapshot(list) if list == snapshot)
+    }
+
     /// cancel-safe: NO — queue admission can precede response delivery; publisher retains cleanup.
     pub(crate) async fn replace_with_admission(
         &self,

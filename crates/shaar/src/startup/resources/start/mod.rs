@@ -25,6 +25,8 @@ use crate::startup::preflight::ComposedStartupPlan;
 #[cfg(test)]
 use super::test_access::StageGates;
 use super::{OwnerRequest, SharedResources, SharedState, Status, slot_lock};
+#[cfg(test)]
+use super::{ROLE_INSTALLED, ROLE_RESOLVED, ROLE_START};
 
 mod names;
 mod run;
@@ -243,6 +245,10 @@ impl SharedResourcesStart {
             mainline_actor_id_for_tests: std::sync::Mutex::new(None),
         });
         let owner_shared = Arc::clone(&shared);
+        #[cfg(test)]
+        if unnamed {
+            let _ = ROLE_START.try_with(|slot| slot.replace(Some(Arc::downgrade(&shared))));
+        }
         let identity = identity.clone();
         #[cfg(test)]
         let controls = options.gates;

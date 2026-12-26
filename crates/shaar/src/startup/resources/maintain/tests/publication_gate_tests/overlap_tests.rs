@@ -84,6 +84,7 @@ async fn rig_with_observer(
     )
     .await
     .expect("owned runtime owner");
+    let publisher = owner.publication_handle();
     let observer = owner
         .dht_handle()
         .expect("owned mainline DHT handle")
@@ -114,6 +115,7 @@ async fn rig_with_observer(
             queued_lines,
             queue_events,
             native,
+            publisher,
         },
         observer,
     )

@@ -477,6 +477,7 @@ mod pause_tests {
         dials: AtomicUsize,
         new_rounds: AtomicUsize,
         forwards: AtomicUsize,
+        readiness: tokio::sync::Notify,
         release: tokio::sync::Notify,
     }
 
@@ -509,6 +510,7 @@ mod pause_tests {
     struct ScriptedDialer {
         gated: bool,
         success_after_round: bool,
+        fail: bool,
         counters: Arc<Counters>,
     }
 
@@ -521,7 +523,7 @@ mod pause_tests {
                 self.counters.release.notified().await;
             }
             let reset = self.counters.new_rounds.load(Ordering::SeqCst) > 0;
-            if self.success_after_round && !reset {
+            if self.fail || (self.success_after_round && !reset) {
                 return Err(DialError);
             }
             Ok(ByteLink {
@@ -531,6 +533,10 @@ mod pause_tests {
 
         fn new_round(&mut self) {
             self.counters.new_rounds.fetch_add(1, Ordering::SeqCst);
+        }
+
+        async fn ready(&mut self) {
+            self.counters.readiness.notified().await;
         }
 
         async fn lost(&mut self, _: &Self::Link) {
@@ -551,6 +557,7 @@ mod pause_tests {
             ScriptedDialer {
                 gated,
                 success_after_round,
+                fail: false,
                 counters: Arc::clone(counters),
             },
             MissingYggDialer,
@@ -636,6 +643,7 @@ mod pause_tests {
         counters.release.notify_one();
         let mut parts = live_parts(owner, listener);
         let (listening, _bound) = tokio::sync::watch::channel(None);
+        let (client_idle, mut idle_receiver) = tokio::sync::watch::channel(false);
         let mut shutdown = std::pin::pin!(async {
             let client = TcpStream::connect(address).await.unwrap();
             expect_shutdown(client, early).await
@@ -645,11 +653,12 @@ mod pause_tests {
             None,
             &listening,
             Some(&mut rounds),
-            None,
+            Some(client_idle),
             &mut shutdown,
         )))
         .await;
         result.unwrap();
+        assert_eq!(*idle_receiver.borrow_and_update(), !early);
         assert_eq!(Instant::now() - started, elapsed);
         assert_eq!(
             rounds.resume_at().is_some(),
@@ -686,4 +695,6 @@ mod pause_tests {
     async fn tcp_demand_before_the_window_closes_without_a_reset_or_a_dial() {
         scenario(false, Duration::from_millis(3999), true).await;
     }
+
+    include!("pause_cycle.rs");
 }

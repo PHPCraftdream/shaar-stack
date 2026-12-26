@@ -67,6 +67,36 @@ fn report(
     emit(server_publication(&token, retry_step));
 }
 
+pub(crate) trait EndpointWatch: Send {
+    fn initial(&mut self) -> EndpointAddr;
+    fn updated(&mut self) -> impl std::future::Future<Output = Result<EndpointAddr, ()>> + Send;
+}
+
+impl<T: Watcher<Value = EndpointAddr> + Send> EndpointWatch for T {
+    fn initial(&mut self) -> EndpointAddr {
+        Watcher::get(self)
+    }
+
+    async fn updated(&mut self) -> Result<EndpointAddr, ()> {
+        Watcher::updated(self).await.map_err(|_| ())
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct TestEndpoints(pub(crate) watch::Receiver<EndpointAddr>);
+
+#[cfg(test)]
+impl EndpointWatch for TestEndpoints {
+    fn initial(&mut self) -> EndpointAddr {
+        self.0.borrow_and_update().clone()
+    }
+
+    async fn updated(&mut self) -> Result<EndpointAddr, ()> {
+        self.0.changed().await.map_err(|_| ())?;
+        Ok(self.0.borrow().clone())
+    }
+}
+
 pub(crate) struct MaintenanceExit {
     pub(crate) owner: RuntimeOwner,
     pub(crate) faulted: bool,
@@ -98,7 +128,7 @@ impl Maintenance {
     #[cfg(test)]
     pub(crate) fn spawn(
         owner: RuntimeOwner,
-        watcher: impl Watcher<Value = EndpointAddr> + Send + 'static,
+        watcher: impl EndpointWatch + 'static,
         publish: PublishAddress,
         withheld: bool,
     ) -> Self {
@@ -108,7 +138,7 @@ impl Maintenance {
     /// With `restart`, an owner that faulted on the clock is replaced after a pause.
     pub(crate) fn spawn_replacing(
         owner: RuntimeOwner,
-        watcher: impl Watcher<Value = EndpointAddr> + Send + 'static,
+        watcher: impl EndpointWatch + 'static,
         publish: PublishAddress,
         withheld: bool,
         restart: Option<Restart>,
@@ -119,7 +149,7 @@ impl Maintenance {
     /// The maintenance of a plain Client: lookups and owner replacement, never a record.
     pub(crate) fn spawn_dial_only(
         owner: RuntimeOwner,
-        watcher: impl Watcher<Value = EndpointAddr> + Send + 'static,
+        watcher: impl EndpointWatch + 'static,
         restart: Option<Restart>,
     ) -> Self {
         Self::spawn_loop(owner, watcher, PublishAddress::Off, (false, false), restart)
@@ -127,7 +157,7 @@ impl Maintenance {
 
     fn spawn_loop(
         owner: RuntimeOwner,
-        watcher: impl Watcher<Value = EndpointAddr> + Send + 'static,
+        watcher: impl EndpointWatch + 'static,
         publish: PublishAddress,
         birth: (bool, bool),
         restart: Option<Restart>,

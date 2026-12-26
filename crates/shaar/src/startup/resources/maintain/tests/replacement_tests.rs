@@ -158,29 +158,41 @@ async fn each_clock_fault_gets_a_new_owner_that_publishes_the_same_list() {
         next(&mut events).await,
         ServerEvent::Publication(PublicationOutcome::Published)
     );
-    let mut idle = {
+    let mut first_idle = {
         let clocks = rig.clocks.lock().expect("clock list");
         clocks.first().expect("the first owner").1.clone()
     };
     rig.maintenance.client_idle.send_replace(true);
     drop(
-        tokio::time::timeout(BUDGET, idle.wait_for(|state| state.1))
+        tokio::time::timeout(BUDGET, first_idle.wait_for(|state| state.1))
             .await
             .expect("the initial owner learns the idle flag")
             .expect("the initial resolver lives"),
     );
-    drop(idle);
+    assert!(
+        Maintenance::resolve_idle_for_tests(&rig.maintenance.commands).await,
+        "the first owner rests"
+    );
+    drop(first_idle);
     for owners in [2, 3] {
         rig.set_clock_back().await;
         assert_eq!(rig.publishes(seed).await, first);
-        {
+        let idle = {
             let clocks = rig.clocks.lock().expect("clock list");
             assert_eq!(clocks.len(), owners);
-            assert!(
-                clocks[owners - 1].1.borrow().1,
-                "the replacement inherits idle"
-            );
-        }
+            clocks[owners - 1].1.clone()
+        };
+        assert!(idle.borrow().1, "the replacement rests before updates");
+        rig.maintenance.client_idle.send_replace(false);
+        let applied = Maintenance::resolve_idle_for_tests(&rig.maintenance.commands).await;
+        assert!(applied, "the idle barrier answers");
+        assert!(!idle.borrow().1, "the replacement control reports");
+        rig.maintenance.client_idle.send_replace(true);
+        assert!(
+            Maintenance::resolve_idle_for_tests(&rig.maintenance.commands).await,
+            "the replacement rests"
+        );
+        assert!(idle.borrow().1, "the replacement control rests");
         for outcome in [
             PublicationOutcome::ClockFault,
             PublicationOutcome::Replaced,

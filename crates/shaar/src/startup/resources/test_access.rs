@@ -10,7 +10,7 @@ use crate::network::Limits;
 use crate::network::observe::SinkContext;
 use crate::network::signaling::spray::{HardGate, Role};
 use crate::startup::preflight::ComposedStartupPlan;
-use iroh::{EndpointAddr, Watcher};
+use iroh::EndpointAddr;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::{Arc, PoisonError};
 use tokio::net::UdpSocket;
@@ -379,7 +379,7 @@ impl Maintenance {
     #[cfg(test)]
     pub(crate) fn spawn_controlled_for_tests(
         owner: RuntimeOwner,
-        watcher: impl Watcher<Value = EndpointAddr> + Send + 'static,
+        watcher: impl super::maintain::handle::EndpointWatch + 'static,
         publish: PublishAddress,
         votes: watch::Receiver<Option<std::net::IpAddr>>,
         withheld: bool,
