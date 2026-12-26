@@ -166,7 +166,15 @@ fn report_line<T>(shared: &Shared<T>, outcome: &str, record: usize, late: bool, 
 /// The outcome token and record count of a finished lookup, shared with the regression cases:
 /// `record` counts the addresses the record held; `None` means the record was found.
 pub(crate) fn lookup_outcome(record: usize, error: Option<&RuntimeError>) -> (String, usize) {
+    use crate::native_discovery::RecordError;
+    use crate::native_discovery::runtime::owner::ResolveError;
     match error {
+        Some(RuntimeError::Resolve(ResolveError::Policy(RecordError::TooFarFuture))) => {
+            ("failed:record-ahead".to_owned(), 0)
+        }
+        Some(RuntimeError::Resolve(ResolveError::Policy(RecordError::TooOld))) => {
+            ("failed:record-old".to_owned(), 0)
+        }
         Some(error) => (format!("failed:{}", error.trace_token()), 0),
         None => (
             if record == 0 {

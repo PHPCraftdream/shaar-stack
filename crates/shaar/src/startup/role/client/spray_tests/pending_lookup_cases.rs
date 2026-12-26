@@ -247,6 +247,59 @@ async fn only_a_record_with_an_address_that_has_not_failed_makes_the_dialer_read
     assert_eq!(begin.elapsed(), Duration::ZERO);
 }
 
+#[tokio::test]
+async fn newer_record_reopens_a_failed_address() {
+    let address = SocketAddr::from(([127, 0, 0, 1], 9));
+    let mut dialer = dialer(&RoleEventLog::new(), Link::None).await;
+    tokio::time::pause();
+    let other = SocketAddr::from(([127, 0, 0, 1], 10));
+    let mut attempts = Vec::new();
+    let records = [(2, address), (1, other), (2, address), (3, address)];
+    for (index, (sequence, published)) in records.into_iter().enumerate() {
+        dialer.pending_resolve = Some(HeldLookup::spawn(
+            async move {
+                Ok(ResolvedAddresses::for_tests_with_sequence(
+                    vec![published],
+                    sequence,
+                ))
+            },
+            |_| ("found".to_owned(), 1),
+        ));
+        if index == 2 {
+            assert!(timeout(BUDGET, dialer.ready()).await.is_err());
+        }
+        if index == 3 {
+            assert!(timeout(BUDGET, dialer.ready()).await.is_ok());
+        }
+        dialer
+            .resolve_candidates(Instant::now() + BUDGET)
+            .await
+            .expect("record");
+        let result = crate::startup::role::client::candidates::dial_candidate_list(
+            &mut dialer.candidates,
+            &mut dialer.failed,
+            Instant::now() + BUDGET,
+            None,
+            |candidate| {
+                attempts.push((sequence, candidate));
+                async move {
+                    if sequence < 3 {
+                        std::future::pending().await
+                    } else {
+                        Ok(candidate)
+                    }
+                }
+            },
+        )
+        .await
+        .expect("direct phase");
+        assert_eq!(result, (index == 3).then_some(address));
+        assert_eq!(attempts.len(), [1, 2, 2, 3][index]);
+    }
+    assert_eq!(attempts, [(2, address), (1, other), (3, address)]);
+    tokio::time::resume();
+}
+
 /// A denied dial returns before it collects the record, so the record must not wake the owner:
 /// attempts would follow each other with no backoff.
 #[tokio::test]

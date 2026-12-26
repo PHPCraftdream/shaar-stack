@@ -44,15 +44,21 @@ pub(super) fn resolve_budget(now: Instant, deadline: Instant, punch_present: boo
 pub(super) async fn record_found(
     lookup: Option<&HeldLookup<ResolvedAddresses>>,
     failed: &[SocketAddr],
+    failed_sequence: Option<i64>,
 ) {
     let Some(lookup) = lookup else {
         return std::future::pending().await;
     };
-    lookup.ready(|record| usable(record, failed)).await;
+    lookup
+        .ready(|record| usable(record, failed, failed_sequence))
+        .await;
 }
 
 /// Whether the record lists an address that has not failed.
-fn usable(record: &ResolvedAddresses, failed: &[SocketAddr]) -> bool {
+fn usable(record: &ResolvedAddresses, failed: &[SocketAddr], failed_sequence: Option<i64>) -> bool {
+    if failed_sequence.is_some_and(|old| record.sequence() > old) {
+        return !record.addresses().is_empty();
+    }
     let mut listed = record.addresses().iter().take(MAX_CANDIDATES);
     listed.any(|address| !failed.contains(address))
 }
@@ -63,17 +69,20 @@ fn usable(record: &ResolvedAddresses, failed: &[SocketAddr]) -> bool {
 pub(super) async fn await_record(
     lookup: &HeldLookup<ResolvedAddresses>,
     failed: &[SocketAddr],
+    failed_sequence: Option<i64>,
     deadline: Instant,
 ) {
     let until = deadline.min(Instant::now() + RESOLVE_BUDGET_WITH_PUNCH);
-    let _ = timeout_at(until, record_found(Some(lookup), failed)).await;
+    let _ = timeout_at(until, record_found(Some(lookup), failed, failed_sequence)).await;
 }
 
 impl<P: NativePort> NativeDialer<P> {
     /// Whether the pending lookup holds a record that [`record_found`] would resolve for.
     pub(super) fn has_record(&self) -> bool {
         let lookup = self.pending_resolve.as_ref();
-        lookup.is_some_and(|lookup| lookup.holds(|record| usable(record, &self.failed)))
+        lookup.is_some_and(|lookup| {
+            lookup.holds(|record| usable(record, &self.failed, self.failed_sequence))
+        })
     }
 
     /// One Mainline resolve (or none) for the route decision. Classifies the
@@ -101,6 +110,7 @@ impl<P: NativePort> NativeDialer<P> {
                     .retain(|a| candidate_is_local(*a) || !self.failed.contains(a));
             }
             self.failed.clear();
+            self.failed_sequence = None;
             ResolveObservation::cached(self.candidates.len(), 0)
         } else if listed > 0 {
             // Candidates already carried: the configured hint, or the retained
@@ -143,6 +153,13 @@ impl<P: NativePort> NativeDialer<P> {
                     std::mem::swap(&mut self.candidates, &mut addresses);
                     self.refresh_after_loss = false;
                     let record = self.candidates.len();
+                    if self
+                        .failed_sequence
+                        .is_some_and(|old| resolved.sequence() > old)
+                    {
+                        self.failed.clear();
+                    }
+                    self.failed_sequence = self.failed_sequence.max(Some(resolved.sequence()));
                     without_failed(&mut self.candidates, &self.failed);
                     ResolveObservation::from_answer(Some(record))
                 }
