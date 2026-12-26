@@ -547,6 +547,62 @@ def check_root_declarations(root: Path) -> list[str]:
     return errors
 
 
+CITED_DOC_PATHS = (
+    b"docs/verification/security.md",
+    b"docs/architecture/threat-model.md",
+)
+# Test-function names, except non-test helpers and inventory prefix helpers
+# whose names happen to contain an underscore but cite nothing.
+CITED_EXCLUDED_NAMES = frozenset({"catch_unwind", "read_from", "write_to"})
+TEST_FN_RE = re.compile(rb'(?m)^[ \t]*#\[(?:tokio::)?test(?:\([^\r\n]*\))?\]\s*'
+                        rb'(?:#\[[^\r\n]*\]\s*)*(?:async\s+)?fn\s+(\w+)\s*\(')
+
+
+def check_test_citations(root: Path, paths: list[bytes]) -> list[str]:
+    """Each backticked snake_case name in the cited docs must be a test name."""
+    present = set(paths)
+    doc_paths = [p for p in CITED_DOC_PATHS if p in present]
+    if not doc_paths:
+        return []
+    rs_paths = [p for p in paths if p.endswith(b".rs")]
+    test_names: set[str] = set()
+    for path in rs_paths:
+        full = root / path.decode("utf-8", "surrogateescape")
+        try:
+            with _open_checked(root, full) as fh:
+                data = fh.read()
+        except OSError as exc:
+            return [f"failed to read {path.decode('utf-8', 'replace')}: {exc}"]
+        for match in TEST_FN_RE.finditer(data):
+            name = match.group(1).decode("utf-8", "replace")
+            if name not in CITED_EXCLUDED_NAMES:
+                test_names.add(name)
+    errors: list[str] = []
+    for path in doc_paths:
+        full = root / path.decode("utf-8", "surrogateescape")
+        try:
+            with _open_checked(root, full) as fh:
+                text = fh.read().decode("utf-8", "replace")
+        except OSError as exc:
+            errors.append(f"failed to read {path.decode('utf-8', 'replace')}: {exc}")
+            continue
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            if "`" not in line:
+                continue
+            for chunk in line.split("`")[1::2]:
+                name = chunk.strip()
+                if "_" not in name or name.endswith("_"):
+                    continue
+                if name in CITED_EXCLUDED_NAMES or not re.fullmatch(r"[a-z][a-z0-9_]*", name):
+                    continue
+                if name not in test_names:
+                    errors.append(
+                        f"{path.decode('utf-8', 'replace')}:{lineno}: "
+                        f"cited test name not found: {name}"
+                    )
+    return errors
+
+
 def main(runner=run_git_ls_files, metadata=run_cargo_metadata, root: Path | None = None) -> int:
     """Entry point: git tracked paths, then checks; metadata after preflight."""
     root = Path.cwd() if root is None else root
@@ -568,6 +624,7 @@ def main(runner=run_git_ls_files, metadata=run_cargo_metadata, root: Path | None
         print(f"Total violations: {len(errors)}", file=sys.stderr)
         return 1
     errors += check_line_limits(root, paths)
+    errors += check_test_citations(root, paths)
     errors += check_item_limits(paths)
     try:
         meta = metadata(root)
