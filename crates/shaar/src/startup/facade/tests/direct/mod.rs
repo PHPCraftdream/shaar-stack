@@ -156,3 +156,137 @@ mod lifecycle;
 mod reaping;
 mod slow;
 mod targets;
+
+/// Ordered regressions for the direct shape's denial seams in
+/// `client::answer_open`, `client::finish_direct` and `client::direct_open`.
+mod denial_tests {
+    use std::pin::pin;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Context, Poll, Waker};
+
+    use tokio::sync::mpsc;
+    use tokio::task::JoinSet;
+
+    use crate::network::ForwardError;
+    use crate::startup::facade::client::{Open, answer_open, direct_open, finish_direct};
+    use crate::startup::facade::{OpenedStream, SdkError};
+
+    /// A drop witness: the flag flips when the owning future is destroyed.
+    struct Witness(Arc<AtomicBool>);
+
+    impl Drop for Witness {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Queues one `direct_open`, delivers `failure` through the captured
+    /// request, publishes the evidence and returns the caller's outcome.
+    async fn delivered(failure: ForwardError, publish: bool) -> Result<OpenedStream, SdkError> {
+        let (opener, mut requests) = mpsc::channel::<Open>(8);
+        let denied = AtomicBool::new(false);
+        let mut open = pin!(direct_open(&opener, &denied));
+        // One manual poll: the caller parks after queueing the request.
+        assert!(matches!(
+            open.as_mut().poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Pending
+        ));
+        let queued = requests.try_recv().expect("the request is queued");
+        assert!(queued.reply.send(Err(failure)).is_ok());
+        denied.store(publish, Ordering::SeqCst);
+        open.await
+    }
+
+    /// Test 1: a parked `direct_open` queues its request; `answer_open` fed
+    /// that request publishes the evidence before answering, and the caller
+    /// then reads the published refusal as access denied.
+    #[tokio::test]
+    async fn a_published_worker_denial_reaches_the_parked_caller() {
+        let (opener, mut requests) = mpsc::channel::<Open>(8);
+        let denied = AtomicBool::new(false);
+        let mut open = pin!(direct_open(&opener, &denied));
+        assert!(matches!(
+            open.as_mut().poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Pending
+        ));
+        let queued = requests.try_recv().expect("the request is queued");
+        let evidence = Arc::new(AtomicBool::new(false));
+        let sampler = Arc::clone(&evidence);
+        answer_open(
+            queued.reply,
+            &denied,
+            async move {
+                sampler.store(true, Ordering::SeqCst);
+                Err(ForwardError::Deadline)
+            },
+            || evidence.load(Ordering::SeqCst),
+        )
+        .await;
+        assert!(evidence.load(Ordering::SeqCst), "the evidence was sampled");
+        assert!(denied.load(Ordering::SeqCst), "the flag was published");
+        assert!(matches!(open.await, Err(SdkError::AccessDenied)));
+    }
+
+    /// Test 2: the teardown abort drops the pending worker's witness before
+    /// the second sample, denies the outcome, and a later open over a dropped
+    /// queue reads the published refusal instead of a closed channel.
+    #[tokio::test]
+    async fn an_aborted_workers_witness_denies_the_later_open() {
+        let denied = AtomicBool::new(false);
+        let dropped = Arc::new(AtomicBool::new(false));
+        let mut workers = JoinSet::new();
+        let guard = Witness(Arc::clone(&dropped));
+        workers.spawn(async move {
+            let _guard = guard;
+            std::future::pending::<()>().await;
+        });
+        assert!(!dropped.load(Ordering::SeqCst), "the worker owns it");
+        let outcome = finish_direct(Ok(()), &mut workers, &denied, || {
+            dropped.load(Ordering::SeqCst)
+        })
+        .await;
+        assert!(dropped.load(Ordering::SeqCst), "the abort dropped it");
+        assert!(matches!(outcome, Err(SdkError::AccessDenied)));
+        let (opener, requests) = mpsc::channel::<Open>(8);
+        drop(requests);
+        assert!(matches!(
+            direct_open(&opener, &denied).await,
+            Err(SdkError::AccessDenied)
+        ));
+    }
+
+    /// Test 3: a refusal delivered before the evidence is published reads as
+    /// access denied for the reclassified classes, while the budget and
+    /// target classes keep their own classification.
+    #[tokio::test]
+    async fn delivered_refusals_follow_the_published_flag() {
+        for refusal in [
+            ForwardError::Deadline,
+            ForwardError::StreamReset,
+            ForwardError::Io(std::io::ErrorKind::Other),
+            ForwardError::Protocol,
+            ForwardError::PeerClosed,
+            ForwardError::PathUnavailable,
+        ] {
+            assert!(matches!(
+                delivered(refusal, false).await,
+                Err(SdkError::Forward(error)) if error == refusal
+            ));
+            assert!(matches!(
+                delivered(refusal, true).await,
+                Err(SdkError::AccessDenied)
+            ));
+        }
+        for kept in [
+            ForwardError::LimitReached,
+            ForwardError::Capacity,
+            ForwardError::TargetUnavailable,
+        ] {
+            assert!(matches!(
+                delivered(kept, true).await,
+                Err(SdkError::Forward(error)) if error == kept
+            ));
+        }
+    }
+}

@@ -299,7 +299,10 @@ impl Peer {
                     continue;
                 }
                 let cut = self.stop_asked() || claim.lane().is_retired();
-                return Err(handle.unanswered(cut, target.address().is_some()));
+                let error = handle.unanswered(cut, target.address().is_some());
+                #[cfg(feature = "peer-probe")]
+                handle.record_unanswered(self.key(), target.key(), &error);
+                return Err(error);
             };
             if unfound {
                 let _starting = claim.lane().starting.lock().await;
@@ -368,8 +371,7 @@ impl Peer {
         }
         let _starting = lane.starting.lock().await;
         if lane.is_retired() {
-            // Also finishes a `forget` that was dropped; its caller is gone,
-            // so a panicked old task has nobody to be reported to.
+            // Also finishes a dropped `forget`: a panicked old task has nobody to be reported to.
             let _ = self.discard(claim).await;
             return Ok(None);
         }
@@ -386,6 +388,8 @@ impl Peer {
         let weak = Arc::downgrade(lane);
         let handle = LaneHandle::new(opens, stop, paths);
         let denial = handle.denial();
+        #[cfg(feature = "peer-probe")]
+        lane.note_probe_keys(self.key(), target.key());
         let lane_task = run_lane(client, search, commands, stopped, server_stop, weak, denial);
         let join = tokio::spawn(lane_task);
         lane.join
@@ -599,6 +603,8 @@ impl Peer {
                 .await
                 .map_err(|error| {
                     if peer_down(&error) {
+                        #[cfg(feature = "peer-probe")]
+                        LaneHandle::record_start(self.key(), key, &error);
                         SdkError::Peer(PeerError::PeerDown)
                     } else {
                         error
@@ -678,7 +684,6 @@ impl Peer {
     /// The number of successful lane builds for `key` (test oracle only).
     #[cfg(test)]
     pub(crate) fn lane_builds(&self, key: PeerKey) -> usize {
-        // Read under the map lock: a clone would count as a holder of the lane.
         self.lanes
             .lock()
             .expect("the peer lane map lock")

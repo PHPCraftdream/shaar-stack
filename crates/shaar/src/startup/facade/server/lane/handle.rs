@@ -21,6 +21,38 @@ pub(in crate::startup::facade::server) struct LaneHandle {
 }
 
 impl LaneHandle {
+    /// Probe: records a startup attempt to a peer that did not answer.
+    #[cfg(feature = "peer-probe")]
+    pub(in crate::startup::facade::server) fn record_start(
+        caller: crate::PeerKey,
+        target: crate::PeerKey,
+        error: &SdkError,
+    ) {
+        if let SdkError::Network(reason) = error {
+            crate::refusal_probe::record(
+                caller,
+                target,
+                format_args!("startup peer-down: {reason:?}"),
+            );
+        }
+    }
+
+    #[cfg(feature = "peer-probe")]
+    pub(in crate::startup::facade::server) fn record_unanswered(
+        &self,
+        caller: crate::PeerKey,
+        target: crate::PeerKey,
+        error: &SdkError,
+    ) {
+        if matches!(error, SdkError::Peer(PeerError::PeerDown)) {
+            crate::refusal_probe::record(
+                caller,
+                target,
+                format_args!("unanswered open: peer-down"),
+            );
+        }
+    }
+
     pub(in crate::startup::facade::server) fn new(
         opens: mpsc::Sender<OpenReply>,
         stop: watch::Sender<bool>,

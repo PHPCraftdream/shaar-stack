@@ -8,6 +8,35 @@ use crate::identity::PeerKey;
 
 pub(crate) const ACCESS_DENIED: u32 = 1;
 
+/// Silent peer-probe diagnostic: records the close code of `ApplicationClosed`
+/// and `ConnectionClosed`, and the redacted `observe::close_cause` token for
+/// every remaining category. No output is ever printed.
+#[cfg(feature = "peer-probe")]
+pub(in crate::network) fn record_close(
+    caller: PeerKey,
+    target: PeerKey,
+    stage: &str,
+    reason: &ConnectionError,
+) {
+    match reason {
+        ConnectionError::ApplicationClosed(closed) => crate::refusal_probe::record(
+            caller,
+            target,
+            format_args!("{stage} application {:?}", closed.error_code),
+        ),
+        ConnectionError::ConnectionClosed(closed) => crate::refusal_probe::record(
+            caller,
+            target,
+            format_args!("{stage} transport {:?}", closed.error_code),
+        ),
+        other => crate::refusal_probe::record(
+            caller,
+            target,
+            format_args!("{stage} {}", super::observe::close_cause(other)),
+        ),
+    }
+}
+
 mod lease;
 
 // The FLEX-L4a control channel: most items are now live; the remaining
@@ -297,7 +326,12 @@ impl Session {
     /// Observes connection closure, not protocol drain.
     /// cancel-safe: yes — dropping the observer does not close or consume the session.
     pub async fn closed(&self) -> NetworkError {
-        match self.connection.closed().await {
+        let reason = self.connection.closed().await;
+        #[cfg(feature = "peer-probe")]
+        if let Some(origin) = self.origin {
+            record_close(origin.local, self.peer_id(), "session", &reason);
+        }
+        match reason {
             ConnectionError::ApplicationClosed(reason)
                 if reason.error_code == VarInt::from_u32(ACCESS_DENIED) =>
             {

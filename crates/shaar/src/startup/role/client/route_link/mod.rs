@@ -360,6 +360,13 @@ pub(crate) trait RouteLink: Send + Sync + 'static {
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<ForwardStats, ForwardError>> + Send + '_>,
     >;
+
+    /// Whether the peer ended the held session with its access denial: a
+    /// synchronous, level-triggered fact read at the shutdown of the role.
+    /// The `()` placeholder is never routed, so the default is `false`.
+    fn reports_denial(&self) -> bool {
+        false
+    }
 }
 
 impl RouteLink for Session {
@@ -370,6 +377,10 @@ impl RouteLink for Session {
         Box<dyn std::future::Future<Output = Result<ForwardStats, ForwardError>> + Send + '_>,
     > {
         Box::pin(self.forward_input(input))
+    }
+
+    fn reports_denial(&self) -> bool {
+        Session::is_denied(self)
     }
 }
 
