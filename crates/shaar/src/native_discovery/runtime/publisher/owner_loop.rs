@@ -7,7 +7,7 @@ use std::time::Duration;
 use n0_mainline::{OwnedDhtHandle, OwnedPutAdmissionError, OwnedPutCleanup, OwnedPutError};
 use tokio::sync::{mpsc, oneshot, watch};
 
-use super::super::clock::Clock;
+use super::super::clock::{Clock, ClockSample};
 use super::super::owner::{Command, RuntimeError};
 #[cfg(test)]
 use super::super::publisher::CleanupReceipt;
@@ -22,6 +22,8 @@ use crate::identity::Identity;
 /// Single source of truth for the publication refresh window; the reflexive
 /// self-lookup in the owner aligns to it.
 pub(super) const REFRESH: Duration = Duration::from_secs(60);
+const WAKE_CHECK: Duration = Duration::from_secs(5);
+const WAKE_GAP_US: i128 = 30_000_000;
 
 enum Event {
     Command(Option<Command>),
@@ -29,6 +31,8 @@ enum Event {
     Admitted(Result<(), OwnedPutAdmissionError>),
     Work(Result<(), RuntimeError>),
     ReplyCancelled,
+    Wake,
+    Restart,
     Deadline,
 }
 
@@ -45,6 +49,9 @@ pub(super) async fn publisher_loop(
     let mut timer = tokio::time::interval(REFRESH);
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     timer.tick().await;
+    let mut wake = tokio::time::interval(WAKE_CHECK);
+    wake.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut previous: Option<ClockSample> = None;
 
     let mut flight: Option<Flight> = None;
     let mut queued: Option<Queued> = None;
@@ -56,13 +63,16 @@ pub(super) async fn publisher_loop(
     let mut refresh_count = 0_u64;
 
     loop {
+        if !state.has_active() {
+            previous = None;
+        }
         if let Some(mut current) = flight.take() {
             if current.revoked {
                 let cleanup = clean_work(&mut current.work).await;
-                if cleanup.is_ok() {
-                    cleanup_count = cleanup_count.saturating_add(1);
-                } else {
+                if cleanup.is_err() {
                     terminal = true;
+                } else if !matches!(current.work, Work::Restart) {
+                    cleanup_count = cleanup_count.saturating_add(1);
                 }
                 if !current.initial {
                     timer.reset();
@@ -83,26 +93,6 @@ pub(super) async fn publisher_loop(
                 }
                 if terminal {
                     fail_queued(&mut queued, &fault);
-                    continue;
-                }
-                if let Some((snapshot, deadline, reply)) = queued.take() {
-                    if expired(deadline) {
-                        send_deadline(reply);
-                        continue;
-                    }
-                    flight = make_replacement(
-                        &mut state,
-                        &identity,
-                        &handle,
-                        (snapshot, deadline, reply),
-                        PublicationServices {
-                            timer: &mut timer,
-                            terminal: &mut terminal,
-                            clock: &clock,
-                            fault: &fault,
-                            publication: &publication,
-                        },
-                    );
                 }
                 continue;
             }
@@ -114,6 +104,7 @@ pub(super) async fn publisher_loop(
                 _ = reply_closed(&mut current.reply), if has_reply => Event::ReplyCancelled,
                 command = commands.recv(), if !commands_closed => Event::Command(command),
                 _ = tokio::time::sleep_until(current.deadline) => Event::Deadline,
+                _ = wake.tick(), if !matches!(current.work, Work::Restart) => Event::Wake,
                 event = work_event(&mut current.work) => event,
             };
             match event {
@@ -185,6 +176,42 @@ pub(super) async fn publisher_loop(
                     stopping = true;
                     fail_queued(&mut queued, &fault);
                 }
+                Event::Wake => {
+                    let sample =
+                        checked_sample(&mut state, &clock, &fault, &mut terminal, &publication);
+                    match sample {
+                        Err(_) => current.revoked = true,
+                        Ok(now) if woke(&mut previous, now) => {
+                            if clean_work(&mut current.work).await.is_err() {
+                                terminal = true;
+                                revoke(&mut state, &mut terminal);
+                                if let Some(reply) = current.reply.take() {
+                                    let _ = reply.send(Err(fault.terminal_error()));
+                                }
+                                continue;
+                            }
+                            cleanup_count = cleanup_count.saturating_add(1);
+                            current.work = Work::Restart;
+                        }
+                        Ok(_) => {}
+                    }
+                }
+                Event::Restart => {
+                    flight = make_refresh(
+                        &mut state,
+                        &identity,
+                        &handle,
+                        Some(current),
+                        PublicationServices {
+                            timer: &mut timer,
+                            terminal: &mut terminal,
+                            clock: &clock,
+                            fault: &fault,
+                            publication: &publication,
+                        },
+                    );
+                    continue;
+                }
                 Event::Deadline => {
                     if current.initial {
                         revoke(&mut state, &mut terminal);
@@ -224,7 +251,7 @@ pub(super) async fn publisher_loop(
                             continue;
                         }
                     },
-                    Work::Operation(operation) => current.work = Work::Operation(operation),
+                    other => current.work = other,
                 },
                 Event::Admitted(Err(error)) => {
                     let clean = error.cleanup == OwnedPutCleanup::Clean;
@@ -299,24 +326,6 @@ pub(super) async fn publisher_loop(
                     }
                     if terminal {
                         fail_queued(&mut queued, &fault);
-                    } else if let Some((snapshot, deadline, reply)) = queued.take() {
-                        if expired(deadline) {
-                            send_deadline(reply);
-                        } else {
-                            flight = make_replacement(
-                                &mut state,
-                                &identity,
-                                &handle,
-                                (snapshot, deadline, reply),
-                                PublicationServices {
-                                    timer: &mut timer,
-                                    terminal: &mut terminal,
-                                    clock: &clock,
-                                    fault: &fault,
-                                    publication: &publication,
-                                },
-                            );
-                        }
                     }
                     continue;
                 }
@@ -351,6 +360,7 @@ pub(super) async fn publisher_loop(
                 &identity,
                 &handle,
                 (snapshot, deadline, reply),
+                &mut previous,
                 PublicationServices {
                     timer: &mut timer,
                     terminal: &mut terminal,
@@ -359,9 +369,11 @@ pub(super) async fn publisher_loop(
                     publication: &publication,
                 },
             );
+            if flight.is_some() {
+                wake.reset();
+            }
             continue;
         }
-
         tokio::select! {
             biased;
             _ = &mut stop => {
@@ -430,12 +442,22 @@ pub(super) async fn publisher_loop(
                     commands_closed = true;
                 }
             },
+            _ = wake.tick(), if state.has_active() && !terminal => {
+                let Ok(now) = checked_sample(&mut state, &clock, &fault, &mut terminal, &publication)
+                else {
+                    continue;
+                };
+                if woke(&mut previous, now) {
+                    timer.reset_immediately();
+                }
+            }
             _ = timer.tick(), if state.has_active() && !terminal => {
                 refresh_count = refresh_count.saturating_add(1);
                 flight = make_refresh(
                     &mut state,
                     &identity,
                     &handle,
+                    None,
                     PublicationServices {
                         timer: &mut timer,
                         terminal: &mut terminal,
@@ -453,6 +475,14 @@ pub(super) async fn publisher_loop(
     }
 }
 
+fn woke(previous: &mut Option<ClockSample>, now: ClockSample) -> bool {
+    previous.replace(now).is_some_and(|last| {
+        let wall = i128::from(now.wall_us) - i128::from(last.wall_us);
+        let monotonic = i128::from(now.monotonic_before_us) - i128::from(last.monotonic_before_us);
+        wall - monotonic > WAKE_GAP_US
+    })
+}
+
 fn sample_clock(
     state: &mut PublisherState,
     clock: &Clock,
@@ -460,10 +490,20 @@ fn sample_clock(
     terminal: &mut bool,
     deadline: tokio::time::Instant,
     publication: &watch::Sender<PublicationStatus>,
-) -> Result<super::super::clock::ClockSample, RuntimeError> {
+) -> Result<ClockSample, RuntimeError> {
     if expired(deadline) {
         return Err(RuntimeError::DeadlineExceeded);
     }
+    checked_sample(state, clock, fault, terminal, publication)
+}
+
+fn checked_sample(
+    state: &mut PublisherState,
+    clock: &Clock,
+    fault: &ClockLatch,
+    terminal: &mut bool,
+    publication: &watch::Sender<PublicationStatus>,
+) -> Result<ClockSample, RuntimeError> {
     if *terminal {
         return Err(fault.terminal_error());
     }
@@ -483,6 +523,7 @@ fn sample_clock(
 
 async fn work_event(work: &mut Work) -> Event {
     match work {
+        Work::Restart => Event::Restart,
         Work::Admission(admission) => Event::Admitted(admission.wait().await),
         Work::Operation(operation) => {
             Event::Work(operation.wait().await.map(|_| ()).map_err(map_put_error))
@@ -513,6 +554,7 @@ fn resource_put_failures_preserve_their_typed_cause() {
 
 async fn clean_work(work: &mut Work) -> Result<(), RuntimeError> {
     match work {
+        Work::Restart => Ok(()),
         Work::Admission(admission) => match admission.cancel_and_wait().await {
             OwnedPutCleanup::Clean => Ok(()),
             OwnedPutCleanup::Unknown => Err(RuntimeError::Closed),

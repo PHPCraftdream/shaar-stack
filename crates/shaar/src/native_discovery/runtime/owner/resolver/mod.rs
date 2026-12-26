@@ -299,11 +299,8 @@ fn policy_clock(sample: ClockSample) -> PolicyClock {
 /// Hard bound on one reflexive self-lookup, matching the adapter's internal
 /// 10 s cap on `resolve_mutable` (`resolve_mutable` uses the same default).
 pub(super) const REFLEXIVE_LOOKUP_BOUND: Duration = Duration::from_secs(10);
-/// Fast start (production builds): the first lookups run at once and then follow
-/// each other (`fast_start_pause`) until a vote is exposed or `FAST_START_WINDOW`
-/// has passed, so the public address is known within seconds instead of two
-/// refresh windows. Once per owner lifetime; afterwards the regular `REFRESH`
-/// windows apply. Live lookups take 6 to 10 s each, so the pause matters.
+/// Fast start runs at most seven lookups per active burst, at startup when enabled
+/// and after a network change. Stop on exposure or at `FAST_START_WINDOW`.
 pub(super) const FAST_START_INTERVAL: Duration = Duration::from_secs(5);
 pub(super) const FAST_START_WINDOW: Duration = Duration::from_secs(30);
 /// Pause after a window without any observation (lookup failed, bounded out or no vote
@@ -353,8 +350,8 @@ impl std::fmt::Display for Lookup {
     }
 }
 
-/// One window: the lookup outcome and the `info()` read (`None` when the read failed or
-/// was bounded out; `Some(None)` when no vote has been collected yet).
+/// One window: lookup outcome and address evidence (actor info before a reset,
+/// the actual walk's vote afterwards). `None` skips the window.
 pub(super) struct Window {
     pub(super) lookup: Lookup,
     pub(super) info: Option<Option<IpAddr>>,
@@ -396,28 +393,71 @@ impl Window {
     }
 }
 
-/// One self-lookup, then the `info()` read, each raced against `stop` and its own bound
-/// (`REFLEXIVE_LOOKUP_BOUND`, `INFO_READ_BOUND`). `None` means the watcher was stopped.
+/// After a reset, only a vote from the actual walk can establish freshness.
+/// Before it, retain the bounded actor read. `None` means stopped.
 async fn reflexive_probe(
     handle: &OwnedDhtHandle,
     target: n0_mainline::Id,
+    since: Option<tokio::time::Instant>,
     stop: &mut oneshot::Receiver<()>,
 ) -> Option<Window> {
+    let mut vote = None;
     let bound = tokio::time::Instant::now() + REFLEXIVE_LOOKUP_BOUND;
     let lookup = tokio::select! {
         biased;
         _ = &mut *stop => return None,
         _ = tokio::time::sleep_until(bound) => Lookup::Bounded,
         done = handle.resolve_mutable(target) => match done {
-            // A partial walk is not evidence that the lookup found no vote.
-            Ok(completion) if completion.network_completed() && !completion.is_partial() => {
-                Lookup::Completed
+            Ok(completion) => {
+                vote = completion.walk_vote();
+                if completion.network_completed() && !completion.is_partial() {
+                    Lookup::Completed
+                } else {
+                    Lookup::Incomplete
+                }
             }
-            Ok(_) => Lookup::Incomplete,
             Err(error) => Lookup::Failed(error),
         },
     };
+    if let Some(since) = since {
+        let info = walk_observation(since, vote);
+        return Some(Window {
+            lookup,
+            info,
+            mapping: PortMapping::Unknown,
+        });
+    }
     read_window(handle, lookup, stop).await
+}
+
+// A coalesced walk on the reset tick cannot be distinguished from an older one.
+fn walk_observation(
+    since: tokio::time::Instant,
+    vote: Option<(tokio::time::Instant, std::net::SocketAddrV4)>,
+) -> Option<Option<IpAddr>> {
+    match vote {
+        Some((started, address)) if started > since => Some(Some(IpAddr::V4(*address.ip()))),
+        Some(_) => None,
+        None => Some(None),
+    }
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn reset_requires_a_strictly_later_walk() {
+    use std::net::{Ipv4Addr, SocketAddrV4};
+    use tokio::time::Instant;
+
+    let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1);
+    let since = Instant::now();
+    let observe = |started| walk_observation(since, Some((started, address)));
+    assert_eq!(observe(since - Duration::from_nanos(1)), None);
+    assert_eq!(observe(Instant::now()), None);
+    tokio::time::sleep_until(since + Duration::from_nanos(1)).await;
+    assert_eq!(
+        observe(Instant::now()),
+        Some(Some(IpAddr::V4(*address.ip())))
+    );
 }
 
 /// The `info()` read of one window, raced like the lookup. `None` means stopped.
@@ -538,116 +578,11 @@ pub(super) struct ReflexiveSinks {
     pub(super) hint: watch::Sender<Option<IpAddr>>,
 }
 
-/// Advisory reflexive-address watcher. Never published anywhere (record,
-/// publisher and dial behavior are untouched): publication is leaf L3.
-///
-/// Resource bounds: at most one GET query per `REFRESH` window (60 s) after an optional
-/// fast start (at most seven lookups within the first 30 s, only until a vote is
-/// exposed), each lookup hard-bounded by `REFLEXIVE_LOOKUP_BOUND` (10 s), no queues — the watch
-/// channel is a single bounded slot. After the fast start, a walk signalled on `walks`
-/// (any finished query of this owner's actor that collected enough votes) is a window
-/// by itself: `info()` is read without a lookup and the next own lookup is put off by
-/// `REFRESH + WALK_GRACE`. `firewalled()` is deliberately never
-/// read: its confirm-by-ping branch is dead code in the pinned crate
-/// (compares the address with itself, core.rs:391-408), so only
-/// `public_address()` is trusted (Info::public_address, info.rs:35-37,
-/// reading actor.core.public_address, info.rs:76).
-///
-/// Only the IP is exposed (`IpAddr`, never an endpoint): the BEP 42 `ip`
-/// vote describes the DHT socket's mapping (6-byte IPv4+BE port,
-/// messages.rs:24, parse :498-499, bytes_to_sockaddr :807-818; IPv6
-/// rejected), and only the public IP is shared with the QUIC socket per
-/// docs/plans/p13-controlled-network.md section 2 D1.
-///
-/// Cancel-safety: the outer loop exits promptly on `stop`; a stop mid-lookup
-/// drops the in-flight future (adapter-documented cancel behavior: the
-/// request lease is released by a drop guard, actor-side cleanup is not
-/// joined) — this is the shutdown cancel path. The self-lookup races `stop`
-/// first (biased) against `REFLEXIVE_LOOKUP_BOUND` and the subsequent `info()`
-/// read against `INFO_READ_BOUND`, so shutdown cancels cleanly even while
-/// `info()` is in flight. `resolve_mutable` runs a real iterative GET (votes
-/// collected on every response, handle_response.rs:70-71) and the pinned crate
-/// overwrites `public_address` whenever ANY finished query collected at least
-/// one vote (core.rs:386-409). A lookup that completed counts whatever `info()`
-/// holds; one that failed, was bounded out or got no network answer still
-/// counts an address another finished query already learned, because the first
-/// live smokes showed every own lookup ending without a completion while the
-/// address stayed unknown (see `Window::observation`).
-pub(super) async fn reflexive_loop(
-    handle: OwnedDhtHandle,
-    target: n0_mainline::Id,
-    mut tally: ReflexiveTally,
-    sinks: ReflexiveSinks,
-    mut stop: oneshot::Receiver<()>,
-    fast_start: bool,
-    mut walks: watch::Receiver<()>,
-) {
-    let ReflexiveSinks { sender, hint } = sinks;
-    let mut sent: Option<IpAddr> = None;
-    let start = tokio::time::Instant::now();
-    if fast_start {
-        let deadline = start + FAST_START_WINDOW;
-        loop {
-            let Some(probe) = reflexive_probe(&handle, target, &mut stop).await else {
-                return;
-            };
-            probe.note(start);
-            let observation = probe.observation();
-            if let Some(observed) = observation {
-                let value = tally.observe(observed);
-                note_hint(&hint, observed, value);
-                if value != sent {
-                    sender.send_replace(value);
-                    sent = value;
-                    observe::emit(window_line("exposed", start.elapsed().as_millis()));
-                }
-            }
-            if sent.is_some() || tokio::time::Instant::now() >= deadline {
-                break;
-            }
-            tokio::select! {
-                biased;
-                _ = &mut stop => return,
-                _ = tokio::time::sleep(fast_start_pause(observation)) => {}
-            }
-        }
-    }
-    let mut window = tokio::time::interval(super::loop_state::REFRESH);
-    window.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    // Consume the immediate first tick (publisher_loop.rs:44-46) so the first
-    // lookup happens at the first window boundary.
-    window.tick().await;
-    // Walks finished before the windows begin stand in for none of them.
-    walks.borrow_and_update();
-    loop {
-        let probe = tokio::select! {
-            biased;
-            _ = &mut stop => return,
-            Ok(()) = walks.changed() => {
-                window.reset_after(super::loop_state::REFRESH + WALK_GRACE);
-                read_window(&handle, Lookup::Shared, &mut stop).await
-            }
-            _ = window.tick() => {
-                let probe = reflexive_probe(&handle, target, &mut stop).await;
-                // The own walk, and any that ran beside it, is covered by this window.
-                walks.borrow_and_update();
-                probe
-            }
-        };
-        let Some(probe) = probe else {
-            return;
-        };
-        probe.note(start);
-        // No observation this window (bounded out, failed or no vote learned).
-        let Some(observed) = probe.observation() else {
-            continue;
-        };
-        let value = tally.observe(observed);
-        note_hint(&hint, observed, value);
-        if value != sent {
-            sender.send_replace(value);
-            sent = value;
-            observe::emit(window_line("exposed", start.elapsed().as_millis()));
-        }
-    }
-}
+/// Reflexive address monitoring and owner controls. Network changes invalidate
+/// both outputs and restart discovery. Idle owners space self-lookups ten minutes
+/// apart; leaving idle requests an immediate probe. Shared walks supply windows
+/// only before the first reset. Stop and control changes interrupt outstanding work.
+mod reflexive;
+
+pub(crate) use reflexive::ReflexiveControl;
+pub(super) use reflexive::reflexive_loop;

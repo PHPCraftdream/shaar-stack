@@ -473,5 +473,187 @@ async fn a_withdraw_against_a_closed_owner_is_typed_and_the_loop_stays_withheld(
     native.close().await.expect("native endpoint closes");
 }
 
+#[test]
+fn only_changed_over_cap_sockets_clear_the_reflexive_signal() {
+    let mut seed = [0_u8; 32];
+    seed[..2].copy_from_slice(&0xd4a7_u16.to_le_bytes());
+    let key = crate::identity::Identity::from_seed(seed).public_key_bytes();
+    let id = iroh_base::EndpointId::from_bytes(&key).expect("endpoint key");
+    let endpoint = |last| {
+        let sockets = [1, 2, 3, 4, last]
+            .map(|port| TransportAddr::Ip(SocketAddr::from(([192, 0, 2, 1], port))));
+        EndpointAddr::from_parts(id, sockets)
+    };
+    let mut previous = endpoint(5);
+    assert!(snapshot(&previous).is_empty());
+    let hint = Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)));
+    let mut signal = hint;
+    for expected in [None, hint] {
+        let base = publication::endpoint_update(&mut previous, endpoint(6), || signal = None);
+        assert!(base.is_empty());
+        assert_eq!(signal, expected);
+        signal = hint;
+    }
+}
+
+#[tokio::test]
+async fn wake_during_endpoint_recomposition_cannot_sign_the_old_snapshot() {
+    use crate::native_discovery::runtime::owner::{RuntimeError, TestClock};
+    use iroh_dns::endpoint_info::EndpointInfo;
+
+    let mut seed = [0_u8; 32];
+    seed[..2].copy_from_slice(&0xd7e7_u16.to_le_bytes());
+    let identity = Identity::from_seed(seed);
+    let id = EndpointId::from_bytes(&identity.public_key_bytes()).expect("endpoint key");
+    let mut peer = LoopbackPeer::bind().await;
+    let SocketAddr::V4(bootstrap) = peer.address else {
+        panic!("IPv4 bootstrap");
+    };
+    let wall = 1_700_000_000_000_000;
+    let clock = TestClock::new(wall);
+    let mut owner = RuntimeOwner::start_controlled(
+        identity,
+        "127.0.0.1:0".parse().expect("loopback"),
+        &[bootstrap],
+        clock.clone(),
+    )
+    .await
+    .expect("owner");
+    let publisher = owner.publication_handle();
+    let old = SocketAddr::from(([192, 0, 2, 8], 9124));
+    let next = SocketAddr::from(([192, 0, 2, 9], 9125));
+    let mut endpoint = EndpointAddr::from_parts(id, [TransportAddr::Ip(old)]);
+    let initial = snapshot(&endpoint);
+    publisher.desire(&initial);
+    let (result, successor) = tokio::time::timeout(BUDGET, async {
+        let mut held = std::pin::pin!(owner.replace(initial));
+        let (_, _, packet, _) = tokio::select! {
+            packet = peer.capture_put_record() => packet,
+            result = &mut held => panic!("initial PUT completed: {result:?}"),
+        };
+        assert_eq!(sequence_of(&packet), 1_700_000_000_000_000);
+        let mut hints = owner.punch_hint_watch();
+        let successor = publication::endpoint_update(
+            &mut endpoint,
+            EndpointAddr::from_parts(id, [TransportAddr::Ip(next)]),
+            || publisher.network_changed(&owner.reflexive_control()),
+        );
+        hints.changed().await.expect("sink invalidated");
+        // Finish the real wake restart before making the successor eligible.
+        clock.set_wall(wall + 600_000_000);
+        advance_clock(Duration::from_secs(6)).await;
+        (held.await, successor)
+    })
+    .await
+    .expect("wake restart completed");
+    assert!(matches!(result, Err(RuntimeError::Superseded)));
+
+    publisher.desire(&successor);
+    let (result, ()) = tokio::time::timeout(BUDGET, async {
+        tokio::join!(owner.replace(successor), async {
+            let (source, tx, packet, _) = peer.capture_put_record().await;
+            assert_eq!(sequence_of(&packet), 1_700_000_600_000_000);
+            let record = EndpointInfo::from_pkarr_signed_packet(&packet).expect("record");
+            assert_eq!(record.ip_addrs().copied().collect::<Vec<_>>(), [next]);
+            peer.acknowledge(source, &tx).await;
+        })
+    })
+    .await
+    .expect("successor completed");
+    result.expect("successor acknowledged");
+    owner.close().await.expect("owner joined");
+}
+
+#[tokio::test]
+async fn wake_after_queued_endpoint_change_signs_only_the_new_endpoint() {
+    use crate::native_discovery::runtime::owner::TestClock;
+    use iroh_dns::endpoint_info::EndpointInfo;
+
+    let mut seed = [0_u8; 32];
+    seed[..2].copy_from_slice(&0xd7b9_u16.to_le_bytes());
+    let identity = Identity::from_seed(seed);
+    let id = EndpointId::from_bytes(&identity.public_key_bytes()).expect("endpoint key");
+    let bind = "127.0.0.1:0".parse().expect("loopback");
+    let native = SignaledEndpoint::bind(&identity, bind, bind, &[], Limits::default())
+        .await
+        .expect("endpoint");
+    let mut peer = LoopbackPeer::bind().await;
+    let SocketAddr::V4(bootstrap) = peer.address else {
+        panic!("IPv4 bootstrap");
+    };
+    let wall = 1_700_000_000_000_000;
+    let clock = TestClock::new(wall);
+    let owner = RuntimeOwner::start_controlled(
+        identity,
+        "127.0.0.1:0".parse().expect("loopback"),
+        &[bootstrap],
+        clock.clone(),
+    )
+    .await
+    .expect("owner");
+    let (_votes, votes) = watch::channel(None);
+    let (queued, mut lines) = mpsc::channel(1);
+    install_sink(Some(SinkHandle::new(move |line: &str| {
+        if line.contains(QUEUE_LINE) {
+            let _ = queued.try_send(());
+        }
+    })));
+    let mut maintenance = Maintenance::spawn_controlled_for_tests(
+        owner,
+        native.native_addr_watcher(),
+        PublishAddress::Plain,
+        votes,
+        false,
+    );
+    install_sink(None);
+    let (old_source, old_tx, held, _) = tokio::time::timeout(BUDGET, peer.capture_put_record())
+        .await
+        .expect("held initial PUT");
+    let old = EndpointInfo::from_pkarr_signed_packet(&held).expect("initial record");
+    let next = SocketAddr::from(([192, 0, 2, 9], 9125));
+    assert!(!old.ip_addrs().any(|socket| *socket == next));
+    let endpoint = EndpointAddr::from_parts(id, [TransportAddr::Ip(next)]);
+    maintenance
+        .commands
+        .send(MaintenanceCommand::Endpoint(endpoint))
+        .await
+        .expect("endpoint update");
+    tokio::time::timeout(BUDGET, lines.recv())
+        .await
+        .expect("endpoint update processed")
+        .expect("successor queued");
+    let Some(PublicationStatus::Pending { generation }) =
+        Maintenance::query_status(&maintenance.commands).await
+    else {
+        panic!("initial flight still pending");
+    };
+    clock.set_wall(wall + 600_000_000);
+    advance_clock(Duration::from_secs(6)).await;
+    let (source, tx, fresh, _) = tokio::time::timeout(BUDGET, peer.capture_put_record())
+        .await
+        .expect("wake replacement");
+    assert_eq!(sequence_of(&fresh), 1_700_000_600_000_000);
+    let record = EndpointInfo::from_pkarr_signed_packet(&fresh).expect("fresh record");
+    assert_eq!(record.endpoint_id, id);
+    assert_eq!(record.ip_addrs().copied().collect::<Vec<_>>(), [next]);
+    peer.acknowledge(old_source, &old_tx).await;
+    assert!(matches!(
+        Maintenance::query_status(&maintenance.commands).await,
+        Some(PublicationStatus::Pending { generation: current }) if current > generation
+    ));
+    peer.acknowledge(source, &tx).await;
+    PublicationControl::from_commands(maintenance.commands.clone())
+        .resume()
+        .await
+        .expect("replacement acknowledged");
+    maintenance.signal_stop();
+    assert!(maintenance.wait_watcher_stopped().await);
+    let Some(MaintenanceJoin::Exit(mut exit)) = maintenance.join_task().await else {
+        panic!("maintenance exit");
+    };
+    exit.owner.close().await.expect("owner joined");
+    native.close().await.expect("endpoint joined");
+}
+
 mod overlap_tests;
 mod waiter_tests;

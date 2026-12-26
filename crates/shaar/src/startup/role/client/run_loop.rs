@@ -207,6 +207,7 @@ pub(super) async fn run_parts(
     emit_payload_acquired(parts.events.as_ref(), parts.payload.is_some());
     // Split borrow of the owned pump for the select arm.
     let mut pump = parts.payload.as_mut().map(|(_, pump)| pump);
+    let client_idle = parts.resources.client_idle_sender();
     let mut accept_backoff = AcceptBackoff::default();
     loop {
         // Reap finished forward workers without blocking on the other arms.
@@ -261,7 +262,7 @@ pub(super) async fn run_parts(
         tokio::select! {
             biased;
             () = &mut *shutdown => break,
-            advanced = parts.owner.as_mut().expect("live parts retain the path owner").follow(&mut parts.lease) => match advanced {
+            advanced = parts.owner.as_mut().expect("live parts retain the path owner").follow(&mut parts.lease, client_idle.as_ref()) => match advanced {
                 Ok(kind) => {
                     // The lease owns its `Arc<Session>`: switching routes never
                     // aborts in-flight forward workers.

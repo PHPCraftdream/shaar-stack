@@ -507,14 +507,27 @@ impl Drop for ResultLease {
 
 /// Verified mutable records observed by the bounded actor query.
 /// Network completion means this query's GET transaction received an accepted response.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct OwnedQueryCompletion {
     pub(crate) items: Arc<[MutableItem]>,
     pub(crate) network_completed: bool,
     pub(crate) partial: bool,
+    pub(crate) walk_vote: Option<(tokio::time::Instant, std::net::SocketAddrV4)>,
     pub(crate) result_lease: Option<Arc<ResultLease>>,
 }
 
+impl std::fmt::Debug for OwnedQueryCompletion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OwnedQueryCompletion")
+            .field("items", &self.items)
+            .field("network_completed", &self.network_completed)
+            .field("partial", &self.partial)
+            .field("result_lease", &self.result_lease)
+            .finish()
+    }
+}
+
+// Compare query results, not walk provenance or waiter leases.
 impl PartialEq for OwnedQueryCompletion {
     fn eq(&self, other: &Self) -> bool {
         self.items == other.items && self.network_completed == other.network_completed
@@ -523,6 +536,10 @@ impl PartialEq for OwnedQueryCompletion {
 }
 
 impl OwnedQueryCompletion {
+    /// This walk's entry time and selected address, or `None` if it chose no address.
+    pub fn walk_vote(&self) -> Option<(tokio::time::Instant, std::net::SocketAddrV4)> {
+        self.walk_vote
+    }
     /// Return the verified mutable records observed by this query.
     pub fn items(&self) -> &[MutableItem] {
         &self.items[..]

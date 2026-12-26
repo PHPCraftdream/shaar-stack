@@ -353,6 +353,13 @@ impl SharedResources {
             })
     }
 
+    /// Only the Client run loop drives this maintenance signal.
+    pub(in crate::startup) fn client_idle_sender(&self) -> Option<watch::Sender<bool>> {
+        let slot = slot_lock(&self.shared.slot);
+        let maintenance = slot.resources.as_ref()?.maintenance.as_ref()?;
+        Some(maintenance.client_idle.clone())
+    }
+
     /// Hands the Server keeper's state watch to the retained publication
     /// maintenance (PORT-1-3D): only the Server role installs a receiver.
     /// Synchronous and cancel-safe; `false` when no maintenance is alive.
