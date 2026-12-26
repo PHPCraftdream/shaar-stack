@@ -166,7 +166,6 @@ impl fmt::Debug for Peer {
     }
 }
 #[cfg(test)]
-#[path = "peer/tests.rs"]
 mod tests;
 
 impl Peer {

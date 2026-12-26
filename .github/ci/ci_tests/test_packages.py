@@ -100,7 +100,7 @@ class PeerProbeTests(unittest.TestCase):
             RUN.validate([POLICY.target("shaar", kind="bin", name="shaar-peer-probe")])
 
     def test_a_facade_change_also_checks_the_probe_and_other_sdk_changes_do_not(self):
-        facade = POLICY.select(["crates/shaar/src/startup/facade/server/peer.rs"])
+        facade = POLICY.select(["crates/shaar/src/startup/facade/server/peer/mod.rs"])
         self.assertIn(self.PROBE, facade["targets"])
         RUN.validate(facade["targets"])
         for path in ("crates/shaar/src/startup/role/client/mod.rs", "crates/shaar/src/path/mod.rs"):
