@@ -436,6 +436,8 @@ pub(crate) async fn run_easy_agreed<P: Datagrams>(
     }
 }
 
+const _: () = assert!(DATAGRAM_LEN <= RECV_BUFFER);
+
 #[cfg(all(test, windows))]
 mod windows_lost_datagram_cases {
     use std::time::Duration;
@@ -579,5 +581,3 @@ mod loopback_cases {
         );
     }
 }
-
-const _: () = assert!(DATAGRAM_LEN <= RECV_BUFFER);
