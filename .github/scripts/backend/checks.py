@@ -56,6 +56,8 @@ class PreparationChecks(unittest.TestCase):
                 production = policy.replace(production, policy.NATIVE_CID_FIRST, "")
                 production = policy.replace(production, policy.NATIVE_CID_READY, "")
                 production = policy.strip_native_path_retention(production)
+            if relative in ("src/endpoint.rs", "src/connection/mod.rs"):
+                gate = prepare.runtime.admission_source(relative, gate)
             suffix = '\n#[cfg(test)]\n#[path = "payload_policy_bounds.rs"]\nmod payload_policy_bounds;\n'
             if relative.endswith("datagrams.rs"):
                 self.assertTrue(gate.endswith(suffix))
@@ -315,6 +317,8 @@ class PreparationChecks(unittest.TestCase):
                     policy.native_cid_events(root)
                     policy.native_path_retention(root)
                     prepare.proto_memory.apply(root)
+                    connection = root / "src/connection/mod.rs"
+                    connection.write_text(runtime.admission_source("src/connection/mod.rs", connection.read_text(encoding="utf-8")), encoding="utf-8")
                 baseline = [(root / name).read_text(encoding="utf-8") for name in names]
                 apply(root)
                 actual = [(root / name).read_text(encoding="utf-8") for name in names]
