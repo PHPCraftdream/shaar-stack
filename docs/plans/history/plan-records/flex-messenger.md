@@ -80,6 +80,9 @@ subset exactly, targets are distinct and never the source, bounds hold) and retu
   device or network. The DHT shows the old record (still
   present for unchosen contacts) and each target record signed by its own key; no public cryptographic link old to new
   is published. The interface must warn about shared keys and that the old key stays valid until it is explicitly removed or refused.
+- The signed Hello card binds the sender’s address key to the recipient’s key. It is
+  lasting, transferable proof of that relationship, not proof of current access. Whether
+  to drop the signature is the owner’s decision.
 - The application owns a durable journal (atomic write, schema version, public keys and key-store labels only, never a
   seed). Per contact: `Planned`, `TargetReady`, `Offered`, `Moved`, `Failed`, plus an explicit hard-cut record; the
   journal is written BEFORE each effect and every SDK call is idempotent, so a crash at any boundary resumes from the

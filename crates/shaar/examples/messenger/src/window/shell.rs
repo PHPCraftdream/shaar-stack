@@ -70,6 +70,17 @@ const BROWSER_DEFAULTS: &str = concat!(
 
 /// Opens the window and returns once it is closed and the runtime is shut down.
 pub fn run() -> Result<(), &'static str> {
+    // Every variable of the loader is refused, in every profile: a release run cannot prove
+    // what it would have done, so the shell starts with none of them.
+    for name in std::env::vars_os().map(|(name, _)| name) {
+        if name
+            .as_encoded_bytes()
+            .get(..9)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"WEBVIEW2_"))
+        {
+            return Err("unset WEBVIEW2_ environment variables before starting");
+        }
+    }
     // Without it WebView2 would make its profile beside the executable.
     let profile = web_profile(std::env::var_os("LOCALAPPDATA"))
         .ok_or("no local application data folder: set LOCALAPPDATA")?;
@@ -125,8 +136,7 @@ pub fn run() -> Result<(), &'static str> {
         // No cache or page storage of the web view is kept.
         .with_incognito(true)
         .with_url(START_URL);
-    // The library sets the browser arguments itself, so the loader's own variable for them
-    // is ignored: a debug build takes them from the test's. A release build reads none.
+    // Only debug builds accept the application's own smoke-test arguments.
     #[cfg(debug_assertions)]
     let builder = match std::env::var(TEST_ARGUMENTS) {
         Ok(extra) => builder.with_additional_browser_args(format!("{BROWSER_DEFAULTS} {extra}")),
