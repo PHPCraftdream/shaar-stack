@@ -231,7 +231,7 @@ impl Session {
                             "open",
                             reason,
                         ),
-                        None => crate::refusal_probe::record(
+                        None => crate::network::refusal_probe::record(
                             origin.local,
                             self.peer_id(),
                             format_args!("open no-close kind={error:?}"),

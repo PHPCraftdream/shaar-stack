@@ -6,6 +6,9 @@ use iroh::endpoint::{Connection, ConnectionError, VarInt};
 use super::{AdmissionPermit, AdmissionSlots, NetworkError};
 use crate::identity::PeerKey;
 
+#[cfg(any(feature = "peer-probe", test))]
+pub mod refusal_probe;
+
 pub(crate) const ACCESS_DENIED: u32 = 1;
 
 /// Silent peer-probe diagnostic: records the close code of `ApplicationClosed`
@@ -19,17 +22,17 @@ pub(in crate::network) fn record_close(
     reason: &ConnectionError,
 ) {
     match reason {
-        ConnectionError::ApplicationClosed(closed) => crate::refusal_probe::record(
+        ConnectionError::ApplicationClosed(closed) => crate::network::refusal_probe::record(
             caller,
             target,
             format_args!("{stage} application {:?}", closed.error_code),
         ),
-        ConnectionError::ConnectionClosed(closed) => crate::refusal_probe::record(
+        ConnectionError::ConnectionClosed(closed) => crate::network::refusal_probe::record(
             caller,
             target,
             format_args!("{stage} transport {:?}", closed.error_code),
         ),
-        other => crate::refusal_probe::record(
+        other => crate::network::refusal_probe::record(
             caller,
             target,
             format_args!("{stage} {}", super::observe::close_cause(other)),
@@ -120,7 +123,7 @@ impl Session {
                 Some(reason) => {
                     record_close(origin.local, self.peer_id(), "session teardown", reason)
                 }
-                None => crate::refusal_probe::record(
+                None => crate::network::refusal_probe::record(
                     origin.local,
                     self.peer_id(),
                     format_args!("session teardown no-close-reason"),

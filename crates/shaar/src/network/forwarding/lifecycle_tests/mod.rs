@@ -489,6 +489,35 @@ fn decoded_target_failure_is_not_replaced_by_a_later_refusal_close() {
     );
 }
 
+#[test]
+fn tracked_failure_keeps_decoded_target_unavailable_under_denial_close() {
+    use super::Session;
+    use iroh::endpoint::ApplicationClose;
+
+    let decoded = protocol::decode_status(1).unwrap_err();
+    let refusal = ConnectionError::ApplicationClosed(ApplicationClose {
+        error_code: VarInt::from_u32(crate::network::session::ACCESS_DENIED),
+        reason: "".into(),
+    });
+    let (reply, mut response) = oneshot::channel();
+    let worker = Session::failed_tracked(reply, decoded, || Some(refusal));
+    assert_eq!(worker.unwrap_err(), ForwardError::TargetUnavailable);
+    assert_eq!(
+        response.try_recv().unwrap().unwrap_err(),
+        ForwardError::TargetUnavailable
+    );
+
+    let (reply, mut response) = oneshot::channel();
+    let worker = Session::failed_tracked(reply, ForwardError::Protocol, || {
+        Some(ConnectionError::LocallyClosed)
+    });
+    assert_eq!(worker.unwrap_err(), ForwardError::PathUnavailable);
+    assert_eq!(
+        response.try_recv().unwrap().unwrap_err(),
+        ForwardError::PathUnavailable
+    );
+}
+
 /// The clean peer close classification, unit-checked without any network.
 #[test]
 fn from_connection_error_classifies_application_and_transport_closes() {

@@ -622,7 +622,7 @@ impl Endpoint {
             // Probe: the incoming Ip port only; no raw source, no keys.
             #[cfg(feature = "peer-probe")]
             if let IncomingAddr::Ip(address) = outcome.source {
-                crate::refusal_probe::record(
+                crate::network::refusal_probe::record(
                     peer,
                     self.id(),
                     format_args!("allowlist close: incoming port={}", address.port()),

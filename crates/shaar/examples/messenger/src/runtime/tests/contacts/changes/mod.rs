@@ -134,7 +134,7 @@ async fn served_by(peer: &Peer, to: PeerTarget) -> ServiceStream {
 
 async fn refused_by(peer: &Peer, to: PeerTarget) {
     // Opt-in denial diagnostics: the events reach the message only if this assertion fails.
-    let probe = shaar::refusal_probe::watch(peer.key(), to.key());
+    let probe = shaar::network::refusal_probe::watch(peer.key(), to.key());
     let refused = within(peer.connect(to))
         .await
         .map(|_| "a stream was opened");

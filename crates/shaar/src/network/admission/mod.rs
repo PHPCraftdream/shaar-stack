@@ -488,7 +488,7 @@ pub(in crate::network) async fn dial_route(
     };
     let admission = admit_slot(inner, address, slots)?;
     #[cfg(feature = "peer-probe")]
-    crate::refusal_probe::record(
+    crate::network::refusal_probe::record(
         PeerKey::from_iroh(inner.id()),
         PeerKey::from_iroh(peer),
         format_args!("dial start: local port={}", address.port()),
@@ -537,7 +537,7 @@ pub(in crate::network) async fn dial_route(
                                 } => "invalid-alpn",
                                 _ => "other",
                             };
-                            crate::refusal_probe::record(
+                            crate::network::refusal_probe::record(
                                 PeerKey::from_iroh(inner.id()),
                                 PeerKey::from_iroh(peer),
                                 format_args!("connect error: {category}"),

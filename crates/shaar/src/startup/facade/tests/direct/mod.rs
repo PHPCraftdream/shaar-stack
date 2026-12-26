@@ -158,7 +158,7 @@ mod slow;
 mod targets;
 
 /// Ordered regressions for the direct shape's denial seams in
-/// `client::answer_open`, `client::finish_direct` and `client::direct_open`.
+/// `client::answer_open`, `client::finish_session` and `client::direct_open`.
 mod denial_tests {
     use std::pin::pin;
     use std::sync::Arc;
@@ -342,22 +342,20 @@ mod denial_tests {
 
     /// Test 4: the teardown sampler of a real session records the redacted close
     /// category — including an explicit absence of a close reason — through the
-    /// production `finish_direct` boundary, without printing anything.
+    /// shared production `finish_session` boundary that owns the sampler
+    /// selection, without printing anything.
     #[tokio::test]
     async fn teardown_samples_the_redacted_close_category_including_its_absence() {
-        use crate::startup::facade::client::finish_direct;
+        use crate::startup::facade::client::finish_session;
 
         let (server, client, dialed, accepted) = teardown_pair().await;
-        let probe = crate::refusal_probe::watch(accepted.peer_id(), dialed.peer_id());
+        let probe = crate::network::refusal_probe::watch(accepted.peer_id(), dialed.peer_id());
         let mut workers = JoinSet::new();
         let denied = AtomicBool::new(false);
 
-        let outcome = timeout(
-            WAIT,
-            finish_direct(Ok(()), &mut workers, &denied, || dialed.sample_denial()),
-        )
-        .await
-        .expect("the teardown resolves in time");
+        let outcome = timeout(WAIT, finish_session(Ok(()), &mut workers, &denied, &dialed))
+            .await
+            .expect("the teardown resolves in time");
         assert!(outcome.is_ok(), "an open session is not denied");
         assert!(format!("{probe:?}").contains("session teardown no-close-reason"));
 
@@ -373,12 +371,9 @@ mod denial_tests {
             iroh::endpoint::ConnectionError::ApplicationClosed(_)
         ));
 
-        let outcome = timeout(
-            WAIT,
-            finish_direct(Ok(()), &mut workers, &denied, || dialed.sample_denial()),
-        )
-        .await
-        .expect("the teardown resolves in time");
+        let outcome = timeout(WAIT, finish_session(Ok(()), &mut workers, &denied, &dialed))
+            .await
+            .expect("the teardown resolves in time");
         assert!(outcome.is_ok(), "an ordinary close is not denied");
         assert!(!denied.load(Ordering::SeqCst));
         assert!(!format!("{probe:?}").contains("redaction sentinel"));

@@ -645,7 +645,7 @@ pub(super) async fn run_lane(
                         Err(SdkError::Network(NetworkError::Closed)) => "network-closed",
                         Err(_) => "other",
                     };
-                    crate::refusal_probe::record(
+                    crate::network::refusal_probe::record(
                         caller,
                         target,
                         format_args!("lane gone: open={open} joined={joined}"),

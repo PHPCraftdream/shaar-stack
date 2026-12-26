@@ -32,7 +32,7 @@ impl LaneHandle {
         error: &SdkError,
     ) {
         if let SdkError::Network(reason) = error {
-            crate::refusal_probe::record(
+            crate::network::refusal_probe::record(
                 caller,
                 target,
                 format_args!("startup peer-down: {reason:?}"),
@@ -48,7 +48,7 @@ impl LaneHandle {
         error: &SdkError,
     ) {
         if matches!(error, SdkError::Peer(PeerError::PeerDown)) {
-            crate::refusal_probe::record(
+            crate::network::refusal_probe::record(
                 caller,
                 target,
                 format_args!("unanswered open: peer-down"),

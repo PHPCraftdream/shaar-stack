@@ -393,7 +393,7 @@ async fn dial(
     let mut retry = 0u32;
     loop {
         #[cfg(feature = "peer-probe")]
-        crate::refusal_probe::record(
+        crate::network::refusal_probe::record(
             endpoint.id(),
             key,
             format_args!("direct attempt {}", retry + 1),
@@ -498,7 +498,7 @@ async fn direct(
             _ = workers.join_next(), if !workers.is_empty() => {}
         }
     };
-    let outcome = finish_direct(outcome, &mut workers, &denied, || session.sample_denial()).await;
+    let outcome = finish_session(outcome, &mut workers, &denied, &session).await;
     drop(session);
     endpoint.close().await;
     outcome
@@ -512,7 +512,7 @@ pub(super) async fn answer_open(
 ) {
     let opened = open.await;
     let heard = matches!(&opened, Err(ForwardError::AccessDenied)) || observed();
-    let _ = reply.send(denied_open(opened, publish_denial(denied, heard)));
+    let _ = reply.send(super::denied_open(opened, publish_denial(denied, heard)));
 }
 
 pub(super) async fn finish_direct(
@@ -525,6 +525,15 @@ pub(super) async fn finish_direct(
     workers.abort_all();
     while workers.join_next().await.is_some() {}
     keep_denial(outcome, publish_denial(denied, observed()))
+}
+
+pub(super) async fn finish_session(
+    outcome: Result<(), SdkError>,
+    workers: &mut JoinSet<()>,
+    denied: &AtomicBool,
+    session: &Session,
+) -> Result<(), SdkError> {
+    finish_direct(outcome, workers, denied, || session.sample_denial()).await
 }
 
 fn publish_denial(flag: &AtomicBool, heard: bool) -> bool {
@@ -540,24 +549,6 @@ pub(super) fn keep_denial(outcome: Result<(), SdkError>, denied: bool) -> Result
         outcome => outcome,
     }
 }
-
-fn denied_open(
-    opened: Result<ServiceStream, ForwardError>,
-    denied: bool,
-) -> Result<ServiceStream, ForwardError> {
-    match opened {
-        Err(
-            ForwardError::PeerClosed
-            | ForwardError::PathUnavailable
-            | ForwardError::Deadline
-            | ForwardError::Io(_)
-            | ForwardError::StreamReset
-            | ForwardError::Protocol,
-        ) if denied => Err(ForwardError::AccessDenied),
-        opened => opened,
-    }
-}
-
 /// A Client running through the shared generation; the handle is `Send`.
 #[derive(Debug)]
 pub struct RunningClient {
@@ -692,7 +683,7 @@ pub(super) async fn direct_open(
     let (reply, answer) = oneshot::channel();
     opener.send(Open { reply }).await.map_err(|_| ended())?;
     let opened = answer.await.map_err(|_| ended())?;
-    let stream = denied_open(opened, denied.load(Ordering::SeqCst))?;
+    let stream = super::denied_open(opened, denied.load(Ordering::SeqCst))?;
     Ok(OpenedStream {
         stream,
         path: StreamPath::Native,

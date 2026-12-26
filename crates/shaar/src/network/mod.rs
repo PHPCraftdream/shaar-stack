@@ -18,6 +18,8 @@ pub(crate) use admission::AccessError;
 pub(crate) use admission::FALLBACK_PLACES;
 pub(crate) use admission::Refusal;
 pub use session::MAX_SESSIONS_PER_KEY;
+#[cfg(any(feature = "peer-probe", test))]
+pub use session::refusal_probe;
 // Narrow crate-private re-export: the composed startup builds the custom-only
 // payload endpoint from the admitted bridge (a production consumer exists).
 pub(crate) use admission::ygg::YggEndpoint;
