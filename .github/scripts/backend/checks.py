@@ -91,6 +91,8 @@ class PreparationChecks(unittest.TestCase):
                     actual = (ROOTS[package] / relative).read_bytes()
                     if package == "iroh" and relative in prepare.runtime.NATIVE_GATE_SWAPS:
                         actual = prepare.runtime.native_gate_text(relative, actual.decode("utf-8"), reverse=True).encode("utf-8")
+                    if package == "noq-proto" and relative == "src/connection/packet_builder.rs":
+                        actual = prepare.runtime.transform_abort(actual.decode("utf-8"), prepare.proto_memory.PACKET_BUILDER_SWAPS, reverse=True).encode("utf-8")
                     if package == "iroh" and relative == "src/endpoint/connection.rs":
                         actual = policy.replace(actual.decode("utf-8"), policy.NATIVE_PATH_API, "").encode("utf-8")
                     elif package == "iroh" and relative == "src/socket/transports.rs":
