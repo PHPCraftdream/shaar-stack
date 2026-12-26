@@ -1,5 +1,6 @@
 """Explicit module ownership, not a transitive all-P2P test expansion."""
 
+import os
 import re
 
 DOMAINS = ("dns", "discovery", "mainline", "publication", "carrier", "carrier_frames", "relay", "resolver", "kad", "backend", "sdk", "apps", "license", "native_graph", "ygg")
@@ -304,13 +305,11 @@ PROOFS = (
     (".github/ci/", "ci_policy"),
     (".github/workflows/ci.yml", "ci_policy"),
     (".github/workflows/sdk-lock.yml", "ci_policy"),
-    (".github/workflows/nat-topology.yml", "ci_policy"),
-    (".github/workflows/quic-nat.yml", "ci_policy"),
-    # Dispatch-only release-build evidence for the five platform targets.
     (".github/workflows/platform-build.yml", "ci_policy"),
     # The merged gate workflow owning both the iroh bridge and noq backend jobs.
     (".github/workflows/iroh-gate.yml", "ci_policy"),
-    # The deleted noq-gate.yml path stays selectable: cumulative integration-base diffs list removed paths.
+    # Deleted workflow paths (nat-topology.yml, quic-nat.yml, noq-gate.yml) stay selectable:
+    # cumulative integration-base diffs list removed paths.
     (".github/workflows/noq-gate.yml", "ci_policy"),
     (".github/actions/dependency-advisories/", "ci_policy"),
     (".github/actions/prepare-sources/", "ci_policy"),
@@ -331,6 +330,33 @@ PROOFS = (
 )
 
 
+# Action edits that pull in whole proof domains beyond the ci_policy owner itself.
+ACTION_PROOFS = {
+    ".github/actions/wire-proofs/": ("ci_policy", "relay", "carrier", "carrier_frames"),
+    ".github/actions/archive-proofs/": ("ci_policy", "publication", "mainline", "sdk", "resolver", "dns",
+                                        "discovery", "kad", "backend"),
+}
+# Library owners keep their suites; these integration-test binaries are compiled by the same
+# sources, so their targets run supplemental to whatever owner the path already selects.
+SUPPLEMENTAL_TESTS = (
+    ("crates/shaar/src/config/", (("shaar", "config"), ("shaar", "config_load"), ("shaar", "config_endpoints"))),
+    ("crates/shaar/src/network/", (("shaar", "sdk_network"),)),
+    ("crates/shaar/src/startup/facade/", (("shaar", "sdk_network"),)),
+    ("crates/shaar/src/identity/", (("shaar", "identity"),)),
+    # The admission endpoint owner: the backend gate integration proof compiles it too.
+    ("crates/shaar/src/network/admission/mod.rs", (("shaar", "backend_gate"),)),
+    ("crates/shaar-p2p/src/carrier/", (("shaar-p2p", "relay_cancel"), ("shaar-p2p", "relay_expiry"),
+                                       ("shaar-p2p", "relay_lifecycle"))),
+    # The base58 address text lives in the discovery address source.
+    ("crates/shaar-p2p/src/discovery/address", (("shaar-p2p", "multibase_base58"),)),
+    # The executor drives the relay lifecycle proofs; it compiles their binaries too.
+    ("crates/shaar-p2p/src/executor.rs", (("shaar-p2p", "relay_expiry"), ("shaar-p2p", "relay_lifecycle"))),
+    ("crates/shaar-platform/src/", (("shaar-platform", "trace"), ("shaar-platform", "winfile"))),
+    ("crates/shaar-ygg-core/src/", (("shaar-ygg-core", "exchange"), ("shaar-ygg-core", "lifecycle"))),
+    # The witness target is declared against an external fixture path; the library
+    # entry source compiles it, so a lib.rs change selects it like any proof input.
+    ("crates/shaar/src/lib.rs", (("shaar", "native_graph_witness"),)),
+)
 # Identity harness inputs that can change which role prefix the unified process starts with;
 # only these additionally select the unified bin (ordinary fixtures stay identity-only).
 IDENTITY_PROCESS_INPUTS = frozenset(
@@ -460,7 +486,14 @@ def select(paths, *, full=False):
                             add(target("shaar", kind="test", name="native_graph_witness"))
                         owned = [proof]
                         break
-            if not owned:
+        if not owned:
+            # Exactly the absent retired workflows stay selectable: cumulative
+            # integration-base diffs still list their removed paths.
+            if path in {".github/workflows/nat-topology.yml", ".github/workflows/quic-nat.yml"} \
+                    and not os.path.isfile(path):
+                flags["ci_policy"] = True
+                owned = ["ci_policy"]
+            else:
                 match = re.fullmatch(r"crates/([^/]+)/tests/([A-Za-z_][A-Za-z0-9_-]*)\.rs", path)
                 if path == "docs/guide/examples/keygen.rs":
                     add(target("shaar", kind="test", name="sdk_network"))
@@ -518,6 +551,19 @@ def select(paths, *, full=False):
                                 flags["license"] = True
                             owned = ["package:" + package]
                             break
+        # The shared sources compile these integration binaries too; run them supplemental
+        # (a full run already builds every target, so it stays out of the supplemental loop).
+        if not full:
+            # Action edits pull in their whole proof domains, nested paths and .md
+            # documentation under the action directories included.
+            for prefix, extra in ACTION_PROOFS.items():
+                if path.startswith(prefix):
+                    for name in extra:
+                        flags[name] = True
+            for prefix, specs in SUPPLEMENTAL_TESTS:
+                if path.startswith(prefix):
+                    for package, name in specs:
+                        add(target(package, kind="test", name=name))
         # A change of the gate workflow itself must also run the job CI calls from it.
         if path == ".github/workflows/iroh-gate.yml":
             flags["backend"] = True
