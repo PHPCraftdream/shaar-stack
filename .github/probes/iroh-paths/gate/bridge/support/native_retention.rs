@@ -490,3 +490,45 @@ fn native_retention_data_of_a_silent_path_arrives_on_the_backup() -> TestResult 
 fn native_retention_data_survives_one_lost_path_abandon() -> TestResult {
     recover_on_backup(true)
 }
+
+#[test]
+fn native_retention_restores_nested_admission_tokens() {
+    use std::panic::catch_unwind;
+    use std::sync::Arc;
+
+    let outer = Arc::new(());
+    let nested = Arc::new(());
+
+    assert!(
+        crate::shaar_admission().is_none(),
+        "no admission token may be installed outside shaar_with_admission"
+    );
+
+    crate::shaar_with_admission(&outer, || {
+        // The outer token is visible inside the closure.
+        assert!(Arc::ptr_eq(&crate::shaar_admission().unwrap(), &outer));
+
+        // A nested install shadows it, and an ordinary return restores the outer token.
+        crate::shaar_with_admission(&nested, || {
+            assert!(Arc::ptr_eq(&crate::shaar_admission().unwrap(), &nested));
+        });
+        assert!(
+            Arc::ptr_eq(&crate::shaar_admission().unwrap(), &outer),
+            "ordinary return must restore the outer token"
+        );
+
+        // A panic unwinding out of the nested closure also restores the outer token.
+        assert!(
+            catch_unwind(|| crate::shaar_with_admission(&nested, || panic!("unwind"))).is_err()
+        );
+        assert!(
+            Arc::ptr_eq(&crate::shaar_admission().unwrap(), &outer),
+            "panic through the nested closure must restore the outer token"
+        );
+    });
+
+    assert!(
+        crate::shaar_admission().is_none(),
+        "returning from the outer closure must clear the token"
+    );
+}

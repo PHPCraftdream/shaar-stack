@@ -278,10 +278,47 @@ fn checked_wrong_key_receipt_cannot_fall_back_to_cached_winner() {
                     wall_us: signed_at_us,
                     monotonic_us: 11
                 },
-                vec![observation]
+                vec![observation.clone()]
             ),
         ),
         Err(RecordError::Unauthorized)
+    );
+    // A stale wrong-key observation must still report Unauthorized: the key
+    // check in `prepare_query` runs before the signed-age freshness guard.
+    assert_eq!(
+        owner.complete_query_addresses(
+            admitted_key,
+            CompletedQuery::new(
+                QuerySource::Network,
+                ClockSample {
+                    wall_us: signed_at_us + 301_000_000,
+                    monotonic_us: 12,
+                },
+                vec![observation],
+            ),
+        ),
+        Err(RecordError::Unauthorized)
+    );
+    // Likewise an oversized unverified observation is rejected by the batch
+    // size bound before freshness is ever consulted.
+    assert_eq!(
+        owner.complete_query_addresses(
+            admitted_key,
+            CompletedQuery::new(
+                QuerySource::Network,
+                ClockSample {
+                    wall_us: signed_at_us + 301_000_000,
+                    monotonic_us: 13,
+                },
+                vec![RecordObservation::fixture(
+                    signed_at_us,
+                    signed_at_us,
+                    vec![0; 1105],
+                    Vec::new(),
+                )],
+            ),
+        ),
+        Err(RecordError::BatchTooLarge)
     );
     assert_eq!(owner.cache_deadline(admitted_key), Some(30_000_010));
     assert_eq!(owner.winner_bytes(admitted_key).map(<[u8]>::to_vec), winner);

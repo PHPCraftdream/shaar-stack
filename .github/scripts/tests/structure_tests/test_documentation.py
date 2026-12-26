@@ -153,6 +153,39 @@ class RootDeclarationTests(TempCase):
             self.write(tmp, paths[-1].decode(), b"const SOME_CONSTANT: u8 = 0;\nfn owned_dns_record() {}\nfn some_test() {}\n")
             self.assertEqual(len(cs.check_test_citations(Path(tmp), paths)), 2)
 
+    def test_main_wires_test_citations(self):
+        rs = b"crates/x/lib.rs"
+        docs = cs.CITED_DOC_PATHS
+        body = b"#[tokio::test]\nasync fn some_test() {}\n"
+        good = b"See `some_test`.\n"
+        bad = b"See `missing_test`.\n"
+        cases = {"ok": (good, 0, ""), "stale": (bad, 1, "cited test name not found: missing_test")}
+        for label, (doc_body, code, needle) in cases.items():
+            with self.subTest(case=label), self.tmp() as tmp:
+                for rel in docs:
+                    self.write(tmp, rel.decode(), doc_body)
+                self.write(tmp, rs.decode(), body)
+                self.write(tmp, "f.rs", cs.FORBID + b"\n")
+                tracked = b"\0".join(docs) + b"\0" + rs + b"\0f.rs\0"
+                runner = mock.Mock(return_value=FakeProc(0, tracked))
+                metadata = mock.Mock(return_value=FakeProc(0, meta_json([pkg("m1", "local", [tgt(str(Path(tmp, "f.rs")), ["lib"])])])))
+                with mock.patch("sys.stderr", new_callable=io.StringIO) as stderr:
+                    self.assertEqual(cs.main(runner, metadata, Path(tmp)), code)
+                if needle:
+                    self.assertIn(needle, stderr.getvalue())
+
+    def test_main_skips_citations_when_docs_untracked(self):
+        # Negative control: with neither cited doc tracked, the guard must be a no-op, not a failure.
+        rs = b"crates/x/lib.rs"
+        with self.tmp() as tmp:
+            self.write(tmp, rs.decode(), b"See `missing_test`.\n")
+            self.write(tmp, "f.rs", cs.FORBID + b"\n")
+            tracked = rs + b"\0f.rs\0"
+            runner = mock.Mock(return_value=FakeProc(0, tracked))
+            metadata = mock.Mock(return_value=FakeProc(0, meta_json([pkg("m1", "local", [tgt(str(Path(tmp, "f.rs")), ["lib"])])])))
+            with mock.patch("sys.stderr", new_callable=io.StringIO):
+                self.assertEqual(cs.main(runner, metadata, Path(tmp)), 0)
+
 
 if __name__ == "__main__":
     unittest.main()
