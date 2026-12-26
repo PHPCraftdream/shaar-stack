@@ -220,11 +220,16 @@ async fn cross_path_capacity_refuses_while_one_shared_slot_is_held() {
             crate::config::Fallback::Signal,
             "C's policy excludes Ygg payload fallback"
         );
+        // B's refused attempts keep their places until the engine lets them go, a few
+        // seconds: like a real Client's budget, C's attempts outlast that.
+        let mut patient = tuned_policy();
+        patient.policy.max_attempts = 40;
+        patient.policy.backoff_cap = 500;
         let mut arm_c = Box::pin(arm_client_on_peer(
             client_c_config,
             identity_c,
             &mut client_c_peer,
-            tuned_policy(),
+            patient,
             ADMISSION_BUDGET,
         ));
         let (stop_c, mut client_c, log_c, listener_c) =

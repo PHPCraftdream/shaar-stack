@@ -56,7 +56,17 @@ async fn a_dial_only_maintenance_never_puts_while_its_lookup_works() {
     )
     .await
     .expect("dial-only owner");
+    let mut idle = owner.reflexive_control().idle_watch_for_tests();
     let mut maintenance = Maintenance::spawn_dial_only(owner, native.native_addr_watcher(), None);
+    for expected in [true, false] {
+        maintenance.client_idle.send_replace(expected);
+        drop(
+            tokio::time::timeout(BUDGET, idle.wait_for(|state| state.1 == expected))
+                .await
+                .expect("idle forwarding")
+                .expect("live resolver"),
+        );
+    }
 
     // Several refresh windows: the peer answers every query and returns only on a PUT.
     let windows = async {

@@ -181,9 +181,7 @@ pub(crate) struct SharedState {
     pub(crate) first_close_error: Mutex<Option<StartupError>>,
     pub(crate) completion_tx: watch::Sender<Option<Result<(), StartupError>>>,
     #[cfg(test)]
-    pub(crate) publication_watch_for_tests: Mutex<
-        Option<watch::Receiver<crate::native_discovery::runtime::publisher::PublicationStatus>>,
-    >,
+    pub(crate) publication_watch_for_tests: Mutex<Option<test_access::OwnerWatches>>,
     #[cfg(test)]
     pub(crate) close_fault_for_tests: std::sync::atomic::AtomicBool,
     #[cfg(test)]
@@ -351,6 +349,13 @@ impl SharedResources {
                     .as_ref()
                     .and_then(Maintenance::public_address)
             })
+    }
+
+    /// Only the Client run loop drives this maintenance signal.
+    pub(in crate::startup) fn client_idle_sender(&self) -> Option<watch::Sender<bool>> {
+        let slot = slot_lock(&self.shared.slot);
+        let maintenance = slot.resources.as_ref()?.maintenance.as_ref()?;
+        Some(maintenance.client_idle.clone())
     }
 
     /// Hands the Server keeper's state watch to the retained publication

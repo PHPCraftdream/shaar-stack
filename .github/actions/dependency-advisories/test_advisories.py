@@ -195,12 +195,14 @@ class AdvisoryContractTests(unittest.TestCase):
             "kind=notice",
             "advisory id=RUSTSEC-2024-0004 package=alpha version=1.3.0 "
             "kind=notice",
+            "advisory id=RUSTSEC-2024-0006 package=alpha version=1.2.0 kind=unreadable",
+            "advisory id=RUSTSEC-2024-0006 package=alpha version=1.3.0 kind=unreadable",
         ])
         self.assertEqual(len(malformed), 1)
         self.assertEqual(skipped, 2)
         report = AUDIT.format_report(vulnerabilities, warnings, skipped)
         self.assertLess(report.index("warnings:"), report.index(warnings[0]))
-        self.assertIn("summary: vulnerabilities=2 warnings=5 skipped=2", report)
+        self.assertIn("summary: vulnerabilities=2 warnings=7 skipped=2", report)
 
     def test_unaffected_ranges_take_precedence_over_patched_ranges(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -218,7 +220,7 @@ class AdvisoryContractTests(unittest.TestCase):
         self.assertEqual((vulnerabilities, warnings, malformed), ([], [], []))
         self.assertEqual(skipped, 0)
 
-    def test_malformed_advisory_is_skipped_without_aborting_scan(self):
+    def test_malformed_advisory_is_reported_without_aborting_scan(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             lock = root / "Cargo.lock"
@@ -234,7 +236,9 @@ class AdvisoryContractTests(unittest.TestCase):
             ))
             vulnerabilities, warnings, skipped, malformed = AUDIT.scan(lock, database)
         self.assertEqual(len(vulnerabilities), 1)
-        self.assertEqual(warnings, [])
+        self.assertEqual(warnings, [
+            "advisory id=RUSTSEC-2024-0001 package=alpha version=1.0.0 kind=unreadable",
+        ])
         self.assertEqual(len(malformed), 1)
         self.assertEqual(skipped, 1)
 
@@ -476,7 +480,7 @@ class AdvisoryContractTests(unittest.TestCase):
             "version=0.13.0 kind=vulnerability",
         ])
 
-    def test_malformed_requirements_are_skipped_by_the_scanner(self):
+    def test_malformed_requirements_are_reported_as_unreadable(self):
         invalid = (">= ", "banana", "1.2.3.4", ">= <2.0.0")
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -502,7 +506,10 @@ class AdvisoryContractTests(unittest.TestCase):
                 (package / f"{identifier}.md").write_text(text, encoding="utf-8")
             vulnerabilities, warnings, skipped, malformed = AUDIT.scan(lock, database)
         self.assertEqual(vulnerabilities, [])
-        self.assertEqual(warnings, [])
+        self.assertEqual(warnings, [
+            f"advisory id=RUSTSEC-2024-{number:04d} package=alpha version=1.0.0 "
+            "kind=unreadable" for number in range(6, 10)
+        ])
         self.assertEqual(skipped, len(invalid))
         self.assertEqual(len(malformed), len(invalid))
         for message in malformed:

@@ -11,7 +11,7 @@ use n0_mainline::{
 use tokio::sync::{oneshot, watch};
 
 use super::super::super::address::SnapshotError;
-use super::super::clock::Clock;
+use super::super::clock::{Clock, ClockSample};
 use super::super::owner::{RuntimeError, to_mutable};
 use super::super::publisher::fault::{ClockLatch, is_clock_error};
 use super::super::publisher::relay::RelayMirror;
@@ -27,6 +27,8 @@ pub(super) type Queued = (
 );
 
 pub(super) enum Work {
+    // Cleanup finished; give cancellation and queued commands priority over re-signing.
+    Restart,
     Admission(OwnedPutAdmission),
     Operation(OwnedPutOperation),
 }
@@ -237,6 +239,7 @@ pub(super) fn make_replacement(
     identity: &Identity,
     handle: &OwnedDhtHandle,
     request: Queued,
+    previous: &mut Option<ClockSample>,
     services: PublicationServices<'_>,
 ) -> Option<Flight> {
     let PublicationServices {
@@ -286,7 +289,16 @@ pub(super) fn make_replacement(
             return None;
         }
     };
-    let (generation, packet) = match state.replace(identity, &snapshot, sample) {
+    *previous = Some(sample);
+    let signed = state.sign_current(Some(&snapshot), |state| {
+        state.replace(identity, &snapshot, sample)
+    });
+    let Some(signed) = signed else {
+        publication.send_replace(PublicationStatus::unavailable(state.generation()));
+        let _ = reply.send(Err(RuntimeError::Superseded));
+        return None;
+    };
+    let (generation, packet) = match signed {
         Ok(value) => value,
         Err(error) => {
             if error == PublishError::ClockFault {
@@ -336,6 +348,7 @@ pub(super) fn make_refresh(
     state: &mut PublisherState,
     identity: &Identity,
     handle: &OwnedDhtHandle,
+    restart: Option<Flight>,
     services: PublicationServices<'_>,
 ) -> Option<Flight> {
     let PublicationServices {
@@ -345,9 +358,18 @@ pub(super) fn make_refresh(
         fault,
         publication,
     } = services;
+    let initial = restart.as_ref().is_some_and(|flight| flight.initial);
+    let deadline = restart.as_ref().map_or_else(
+        || tokio::time::Instant::now() + super::super::owner::PUBLISH_BOUND,
+        |flight| flight.deadline,
+    );
+    let reply = restart.and_then(|flight| flight.reply);
     let sample = match clock.sample() {
         Ok(sample) => sample,
-        Err(_) => {
+        Err(error) => {
+            if let Some(reply) = reply {
+                let _ = reply.send(Err(error));
+            }
             fault.raise();
             *terminal = true;
             revoke(state, terminal);
@@ -355,7 +377,16 @@ pub(super) fn make_refresh(
             return None;
         }
     };
-    let (generation, packet) = match state.refresh(identity, sample) {
+    // Both a cleaned wake restart and an idle refresh must still be wanted.
+    let Some(signed) = state.sign_current(None, |state| state.refresh(identity, sample)) else {
+        revoke(state, terminal);
+        publication.send_replace(PublicationStatus::unavailable(state.generation()));
+        if let Some(reply) = reply {
+            let _ = reply.send(Err(RuntimeError::Superseded));
+        }
+        return None;
+    };
+    let (generation, packet) = match signed {
         Ok(value) => value,
         Err(error) => {
             if error == PublishError::ClockFault {
@@ -366,7 +397,12 @@ pub(super) fn make_refresh(
                 PublishError::ClockFault | PublishError::GenerationOverflow
             ) {
                 *terminal = true;
+            }
+            if initial || *terminal {
                 revoke(state, terminal);
+            }
+            if let Some(reply) = reply {
+                let _ = reply.send(Err(RuntimeError::Publish(error)));
             }
             let generation = state.generation();
             publication.send_replace(PublicationStatus::unavailable(generation));
@@ -375,7 +411,13 @@ pub(super) fn make_refresh(
         }
     };
     let Some(packet) = packet else {
-        publication.send_replace(PublicationStatus::unavailable(generation));
+        if initial {
+            revoke(state, terminal);
+        }
+        if let Some(reply) = reply {
+            let _ = reply.send(Err(RuntimeError::Closed));
+        }
+        publication.send_replace(PublicationStatus::unavailable(state.generation()));
         timer.reset();
         return None;
     };
@@ -385,16 +427,16 @@ pub(super) fn make_refresh(
         packet,
         FlightDraft {
             generation,
-            reply: None,
-            initial: false,
-            deadline: tokio::time::Instant::now() + super::super::owner::PUBLISH_BOUND,
+            reply,
+            initial,
+            deadline,
             signed_at: state.signed_at(),
         },
         terminal,
         state.mirror(),
     );
     if flight.is_none() {
-        if *terminal {
+        if initial || *terminal {
             revoke(state, terminal);
         }
         publication.send_replace(PublicationStatus::unavailable(generation));

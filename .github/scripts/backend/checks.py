@@ -56,6 +56,8 @@ class PreparationChecks(unittest.TestCase):
                 production = policy.replace(production, policy.NATIVE_CID_FIRST, "")
                 production = policy.replace(production, policy.NATIVE_CID_READY, "")
                 production = policy.strip_native_path_retention(production)
+            if relative in ("src/endpoint.rs", "src/connection/mod.rs"):
+                gate = prepare.runtime.admission_source(relative, gate)
             suffix = '\n#[cfg(test)]\n#[path = "payload_policy_bounds.rs"]\nmod payload_policy_bounds;\n'
             if relative.endswith("datagrams.rs"):
                 self.assertTrue(gate.endswith(suffix))
@@ -91,6 +93,8 @@ class PreparationChecks(unittest.TestCase):
                     actual = (ROOTS[package] / relative).read_bytes()
                     if package == "iroh" and relative in prepare.runtime.NATIVE_GATE_SWAPS:
                         actual = prepare.runtime.native_gate_text(relative, actual.decode("utf-8"), reverse=True).encode("utf-8")
+                    if package == "noq-proto" and relative == "src/connection/packet_builder.rs":
+                        actual = prepare.runtime.transform_abort(actual.decode("utf-8"), prepare.proto_memory.PACKET_BUILDER_SWAPS, reverse=True).encode("utf-8")
                     if package == "iroh" and relative == "src/endpoint/connection.rs":
                         actual = policy.replace(actual.decode("utf-8"), policy.NATIVE_PATH_API, "").encode("utf-8")
                     elif package == "iroh" and relative == "src/socket/transports.rs":
@@ -315,6 +319,8 @@ class PreparationChecks(unittest.TestCase):
                     policy.native_cid_events(root)
                     policy.native_path_retention(root)
                     prepare.proto_memory.apply(root)
+                    connection = root / "src/connection/mod.rs"
+                    connection.write_text(runtime.admission_source("src/connection/mod.rs", connection.read_text(encoding="utf-8")), encoding="utf-8")
                 baseline = [(root / name).read_text(encoding="utf-8") for name in names]
                 apply(root)
                 actual = [(root / name).read_text(encoding="utf-8") for name in names]

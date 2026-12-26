@@ -110,6 +110,13 @@ pub(super) struct CleanupReceipt {
 }
 
 #[derive(Debug)]
+pub(super) enum Desired {
+    Unrestricted,
+    Ineligible,
+    Snapshot(Vec<TransportAddr>),
+}
+
+#[derive(Debug)]
 pub(super) struct PublisherState {
     key: EndpointId,
     last_timestamp_us: Option<i64>,
@@ -120,6 +127,8 @@ pub(super) struct PublisherState {
     clock_fault: bool,
     generation: u64,
     last_signed_at: tokio::time::Instant,
+    desired: Option<tokio::sync::watch::Receiver<Desired>>,
+    active_snapshot: Vec<TransportAddr>,
     active: Option<Vec<SocketAddr>>,
     seal: Option<AddressKey>,
     mirror: Option<RelayMirror>,
@@ -137,6 +146,8 @@ impl PublisherState {
             clock_fault: false,
             generation: 0,
             last_signed_at: tokio::time::Instant::now(),
+            desired: None,
+            active_snapshot: Vec::new(),
             active: None,
             seal: None,
             mirror: None,
@@ -161,6 +172,31 @@ impl PublisherState {
         self
     }
 
+    pub(super) fn with_desired(mut self, desired: tokio::sync::watch::Receiver<Desired>) -> Self {
+        self.desired = Some(desired);
+        self
+    }
+
+    /// Serialize maintenance updates with the signing decision, including signing itself.
+    pub(super) fn sign_current<T>(
+        &mut self,
+        replacement: Option<&[TransportAddr]>,
+        sign: impl FnOnce(&mut Self) -> T,
+    ) -> Option<T> {
+        let receiver = self.desired.clone();
+        let desired = receiver.as_ref().map(|rx| rx.borrow());
+        match desired.as_deref() {
+            Some(Desired::Ineligible) => return None,
+            Some(Desired::Snapshot(next)) => {
+                if next.as_slice() != replacement.unwrap_or(&self.active_snapshot) {
+                    return None;
+                }
+            }
+            None | Some(Desired::Unrestricted) => {}
+        }
+        Some(sign(self))
+    }
+
     pub(super) fn replace(
         &mut self,
         identity: &Identity,
@@ -177,6 +213,7 @@ impl PublisherState {
             return Ok((self.generation, None));
         }
         let packet = self.make_packet(identity, &addresses, sample.wall_us)?;
+        self.active_snapshot = snapshot.to_vec();
         self.active = Some(addresses);
         Ok((self.generation, Some(packet)))
     }
@@ -240,6 +277,7 @@ impl PublisherState {
             self.active = None;
             PublishError::GenerationOverflow
         })?;
+        self.active_snapshot.clear();
         self.active = None;
         Ok(self.generation)
     }

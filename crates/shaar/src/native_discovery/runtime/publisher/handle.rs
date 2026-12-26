@@ -6,16 +6,39 @@ use iroh_base::TransportAddr;
 use tokio::sync::{mpsc, oneshot};
 
 use super::super::owner::{Command, PUBLISH_BOUND, RuntimeError, bounded_replace};
-use super::super::publisher::PublicationStatus;
 use super::super::publisher::fault::ClockLatch;
+use super::super::publisher::{Desired, PublicationStatus};
 
 #[derive(Clone)]
 pub(crate) struct PublicationHandle {
     pub(super) commands: mpsc::Sender<Command>,
     pub(super) clock_fault: ClockLatch,
+    desired: tokio::sync::watch::Sender<Desired>,
+}
+
+impl super::RuntimeOwner {
+    pub(crate) fn publication_handle(&self) -> PublicationHandle {
+        PublicationHandle {
+            commands: self.commands.clone(),
+            clock_fault: self.clock_fault.clone(),
+            desired: self.desired.clone(),
+        }
+    }
 }
 
 impl PublicationHandle {
+    /// Wait for any current signature, then release the watch before touching sinks.
+    pub(crate) fn network_changed(&self, reflexive: &super::resolver::ReflexiveControl) {
+        self.desired.send_replace(Desired::Ineligible);
+        reflexive.network_changed();
+    }
+
+    /// Update signing eligibility without cancelling an already signed PUT.
+    pub(crate) fn desire(&self, snapshot: &[TransportAddr]) {
+        self.desired
+            .send_replace(Desired::Snapshot(snapshot.to_vec()));
+    }
+
     /// cancel-safe: NO — queue admission can precede response delivery; publisher retains cleanup.
     pub(crate) async fn replace_with_admission(
         &self,

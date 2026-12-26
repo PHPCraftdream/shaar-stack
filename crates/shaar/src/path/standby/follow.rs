@@ -302,11 +302,20 @@ where
     }
 
     /// Tells `observe` the kind of the held route, or none, whenever it may have changed:
-    /// a withdrawal before replacement work starts, a new route before it is returned.
+    /// a withdrawal before replacement work is polled, a new route before it is returned.
     /// cancel-safe: yes — progress stays retained and observation commits synchronously.
     pub(crate) async fn follow_observing_route(
         &mut self,
         mut observe: impl FnMut(Option<PathKind>),
+    ) -> Result<PathKind, StandbyError> {
+        self.follow_observing_dials(|route, _| observe(route)).await
+    }
+
+    /// Observe queued and running dials before either side can poll them.
+    /// cancel-safe: yes — the owner retains both tasks across waits.
+    pub(crate) async fn follow_observing_dials(
+        &mut self,
+        mut observe: impl FnMut(Option<PathKind>, bool),
     ) -> Result<PathKind, StandbyError> {
         if self.closed {
             return Err(StandbyError::Closed);
@@ -321,8 +330,13 @@ where
             self.step(event)?;
             self.tell_held()?;
             self.release_fallback()?;
-            observe(self.route_id().map(|(kind, _)| kind));
-            if let Some(attempt) = self.start_work(Instant::now()) {
+            let expired = self.start_work(Instant::now());
+            // A busy side with a link watches loss; without one it is dialing.
+            let dialing = self.native_cmd.is_some()
+                || (self.native.link.is_none() && !self.native.is_idle())
+                || (self.fallback.link.is_none() && !self.fallback.is_idle());
+            observe(self.route_id().map(|(kind, _)| kind), dialing);
+            if let Some(attempt) = expired {
                 event = Event::AttemptFailed { attempt };
                 continue;
             }

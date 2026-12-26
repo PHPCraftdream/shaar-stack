@@ -167,6 +167,7 @@ mod get_trace_tests {
                 items: Arc::from(Vec::<crate::MutableItem>::new()),
                 network_completed: true,
                 partial: false,
+                walk_vote: None,
                 result_lease: None,
             };
             trace.finish(&Ok(done));

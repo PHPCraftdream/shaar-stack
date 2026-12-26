@@ -478,9 +478,7 @@ impl Actor {
             // The owned tick returns before the public path's `cleanup_done_queries`, the only
             // writer of `core.public_address`; apply the BEP 42 votes of this finished query
             // here, before the completion is delivered, so `info()` observes them.
-            if let Some(address) = query.best_address() {
-                self.core.public_address = Some(address);
-            }
+            let walk_vote = self.apply_walk_vote(&query);
             if let Some(owner) = self.owned_resources.as_mut() {
                 owner.response_operations.remove(&operation);
                 if let Some(waiters) = owner.completions.remove(&target) {
@@ -490,6 +488,7 @@ impl Actor {
                         &items,
                         network_completed,
                         false,
+                        walk_vote,
                     );
                 }
                 // The walk finished: retire the per-walk trace metadata unconditionally,
