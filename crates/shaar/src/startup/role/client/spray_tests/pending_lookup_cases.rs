@@ -323,7 +323,12 @@ async fn only_a_record_with_an_address_that_has_not_failed_makes_the_dialer_read
 #[tokio::test]
 async fn newer_record_reopens_a_failed_address() {
     let address = SocketAddr::from(([127, 0, 0, 1], 9));
-    let mut dialer = dialer_with_hints(&RoleEventLog::new(), Link::None, vec![address]).await;
+    let local = Wide(0xE4, 0x72).bytes();
+    let peer = Identity::from_seed(Wide(0xE5, 0x72).bytes())
+        .transport_key()
+        .public();
+    let events = RoleEventLog::new();
+    let mut dialer = dialer_with_keys(&events, Link::None, vec![address], local, peer).await;
     tokio::time::pause();
     let other = SocketAddr::from(([127, 0, 0, 1], 10));
     dialer.candidates.clear();
