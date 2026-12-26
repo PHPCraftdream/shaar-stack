@@ -168,9 +168,12 @@ mod denial_tests {
     use tokio::sync::mpsc;
     use tokio::task::JoinSet;
 
+    use super::{WAIT, loopback};
+    use tokio::time::timeout;
+
     use crate::network::ForwardError;
     use crate::startup::facade::client::{Open, answer_open, direct_open, finish_direct};
-    use crate::startup::facade::{OpenedStream, SdkError};
+    use crate::startup::facade::{OpenedStream, PeerKey, SdkError};
 
     /// A drop witness: the flag flips when the owning future is destroyed.
     struct Witness(Arc<AtomicBool>);
@@ -288,5 +291,104 @@ mod denial_tests {
                 Err(SdkError::Forward(error)) if error == kept
             ));
         }
+    }
+
+    /// A fixed paired-identity seed: the two-byte Wide tag keeps the pair unique.
+    fn teardown_identity(tag: u8) -> crate::identity::Identity {
+        let mut seed = [0; 32];
+        seed[..2].copy_from_slice(&[0xE0, tag]);
+        crate::identity::Identity::from_seed(seed)
+    }
+
+    /// One real loopback session pair; both endpoints and both sessions stay alive.
+    async fn teardown_pair() -> (
+        crate::network::Endpoint,
+        crate::network::Endpoint,
+        crate::network::Session,
+        crate::network::Session,
+    ) {
+        use crate::network::{Allowlist, Endpoint, Limits};
+
+        let limits = Limits::new(1).unwrap();
+        let (server_id, client_id) = (teardown_identity(1), teardown_identity(2));
+        let (server_key, client_key) = (PeerKey::of(&server_id), PeerKey::of(&client_id));
+        let mut server = timeout(
+            WAIT,
+            Endpoint::bind(
+                &server_id,
+                loopback(),
+                Allowlist::new(&[client_key]).unwrap(),
+                limits,
+            ),
+        )
+        .await
+        .expect("the server endpoint binds in time")
+        .expect("the server endpoint binds");
+        let client = timeout(
+            WAIT,
+            Endpoint::bind(&client_id, loopback(), Allowlist::default(), limits),
+        )
+        .await
+        .expect("the client endpoint binds in time")
+        .expect("the client endpoint binds");
+        let address = server.local_addr();
+        let (dialed, accepted) = timeout(WAIT, async {
+            tokio::join!(client.connect(server_key, address), server.accept())
+        })
+        .await
+        .expect("the session pair settles in time");
+        (server, client, dialed.unwrap(), accepted.unwrap())
+    }
+
+    /// Test 4: the teardown sampler of a real session records the redacted close
+    /// category — including an explicit absence of a close reason — through the
+    /// production `finish_direct` boundary, without printing anything.
+    #[tokio::test]
+    async fn teardown_samples_the_redacted_close_category_including_its_absence() {
+        use crate::startup::facade::client::finish_direct;
+
+        let (server, client, dialed, accepted) = teardown_pair().await;
+        let probe = crate::refusal_probe::watch(accepted.peer_id(), dialed.peer_id());
+        let mut workers = JoinSet::new();
+        let denied = AtomicBool::new(false);
+
+        let outcome = timeout(
+            WAIT,
+            finish_direct(Ok(()), &mut workers, &denied, || dialed.sample_denial()),
+        )
+        .await
+        .expect("the teardown resolves in time");
+        assert!(outcome.is_ok(), "an open session is not denied");
+        assert!(format!("{probe:?}").contains("session teardown no-close-reason"));
+
+        let expected = iroh::endpoint::VarInt::from_u32(0);
+        accepted
+            .close_handle()
+            .close(expected, b"redaction sentinel");
+        let reason = timeout(WAIT, dialed.close_handle().closed())
+            .await
+            .expect("the peer close resolves in time");
+        assert!(matches!(
+            reason,
+            iroh::endpoint::ConnectionError::ApplicationClosed(_)
+        ));
+
+        let outcome = timeout(
+            WAIT,
+            finish_direct(Ok(()), &mut workers, &denied, || dialed.sample_denial()),
+        )
+        .await
+        .expect("the teardown resolves in time");
+        assert!(outcome.is_ok(), "an ordinary close is not denied");
+        assert!(!denied.load(Ordering::SeqCst));
+        assert!(!format!("{probe:?}").contains("redaction sentinel"));
+        assert!(
+            format!("{probe:?}").contains(&format!("session teardown application {expected:?}"))
+        );
+
+        drop(dialed);
+        drop(accepted);
+        server.close().await;
+        client.close().await;
     }
 }

@@ -12,7 +12,7 @@ use tokio::{
 };
 
 use super::{
-    ForwardError, ForwardStats, STREAM_LIMIT, ServeReport,
+    ForwardError, ForwardStats, STREAM_LIMIT, ServeReport, protocol,
     tests::{sessions, tcp_pair},
 };
 
@@ -466,6 +466,27 @@ async fn truncated_request_or_status_is_protocol_failure_not_generic_io() {
     })
     .await
     .expect("truncated protocol fields deadline");
+}
+
+#[test]
+fn decoded_target_failure_is_not_replaced_by_a_later_refusal_close() {
+    use iroh::endpoint::ApplicationClose;
+
+    let decoded = protocol::decode_status(1).unwrap_err();
+    let refusal = ConnectionError::ApplicationClosed(ApplicationClose {
+        error_code: VarInt::from_u32(crate::network::session::ACCESS_DENIED),
+        reason: "".into(),
+    });
+    assert_eq!(
+        ForwardError::classify_open_error(decoded, || Some(refusal)),
+        ForwardError::TargetUnavailable
+    );
+    assert_eq!(
+        ForwardError::classify_open_error(ForwardError::Protocol, || {
+            Some(ConnectionError::LocallyClosed)
+        }),
+        ForwardError::PathUnavailable
+    );
 }
 
 /// The clean peer close classification, unit-checked without any network.

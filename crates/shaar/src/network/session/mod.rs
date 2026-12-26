@@ -11,7 +11,7 @@ pub(crate) const ACCESS_DENIED: u32 = 1;
 /// Silent peer-probe diagnostic: records the close code of `ApplicationClosed`
 /// and `ConnectionClosed`, and the redacted `observe::close_cause` token for
 /// every remaining category. No output is ever printed.
-#[cfg(feature = "peer-probe")]
+#[cfg(any(feature = "peer-probe", test))]
 pub(in crate::network) fn record_close(
     caller: PeerKey,
     target: PeerKey,
@@ -110,6 +110,30 @@ pub(in crate::network) fn denied(connection: &Connection) -> bool {
 }
 
 impl Session {
+    /// The redacted close category sampled at Direct teardown, even when
+    /// shutdown wins the closure-observer select.
+    pub(crate) fn sample_denial(&self) -> bool {
+        let reason = self.connection.close_reason();
+        #[cfg(any(feature = "peer-probe", test))]
+        if let Some(origin) = self.origin {
+            match reason.as_ref() {
+                Some(reason) => {
+                    record_close(origin.local, self.peer_id(), "session teardown", reason)
+                }
+                None => crate::refusal_probe::record(
+                    origin.local,
+                    self.peer_id(),
+                    format_args!("session teardown no-close-reason"),
+                ),
+            }
+        }
+        matches!(
+            reason,
+            Some(ConnectionError::ApplicationClosed(reason))
+                if reason.error_code == VarInt::from_u32(ACCESS_DENIED)
+        )
+    }
+
     /// Whether the peer ended this session with its access denial.
     pub(crate) fn is_denied(&self) -> bool {
         denied(&self.connection)

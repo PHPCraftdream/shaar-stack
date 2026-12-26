@@ -165,6 +165,9 @@ impl fmt::Debug for Peer {
             .finish_non_exhaustive()
     }
 }
+#[cfg(test)]
+#[path = "peer/tests.rs"]
+mod tests;
 
 impl Peer {
     /// Starts `server` through the shared generation and keeps its identity.
@@ -309,7 +312,7 @@ impl Peer {
                 // A panicked lane task has no caller of its own to be reported to here.
                 let _ = self.discard(&claim).await;
             }
-            return outcome;
+            return handle.recheck_direct_denial(outcome);
         }
     }
 
@@ -386,7 +389,7 @@ impl Peer {
         let (stop, stopped) = watch::channel(false);
         let server_stop = self.server_stop.clone();
         let weak = Arc::downgrade(lane);
-        let handle = LaneHandle::new(opens, stop, paths);
+        let handle = LaneHandle::new(opens, stop, paths, client.direct_denial());
         let denial = handle.denial();
         #[cfg(feature = "peer-probe")]
         lane.note_probe_keys(self.key(), target.key());
@@ -663,16 +666,6 @@ impl Peer {
     pub(crate) fn composition(&self) -> Option<crate::startup::resources::SharedResources> {
         let server = self.server.as_ref();
         server.and_then(RunningServer::resources).cloned()
-    }
-
-    /// The number of registered destinations (test oracle only).
-    #[cfg(test)]
-    pub(crate) fn destination_count(&self) -> usize {
-        self.lanes
-            .lock()
-            .expect("the peer lane map lock")
-            .by_key
-            .len()
     }
 
     /// The attach-gate count of this Peer's composed Server (test oracle only).

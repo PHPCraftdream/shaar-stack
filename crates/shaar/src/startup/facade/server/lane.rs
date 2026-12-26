@@ -222,6 +222,14 @@ pub(super) enum LaneClient {
 }
 
 impl LaneClient {
+    /// The published denial evidence of this Direct Client generation.
+    pub(super) fn direct_denial(&self) -> Option<Arc<AtomicBool>> {
+        match self {
+            Self::Direct(client) => Some(client.denial_evidence()),
+            Self::Attached(_) => None,
+        }
+    }
+
     /// The path watch of a key-only lane; a Direct lane has none.
     pub(super) fn paths(&self) -> Option<watch::Receiver<Option<StreamPath>>> {
         match self {

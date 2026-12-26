@@ -36,7 +36,7 @@ pub use startup::facade::{AllowAction, allowlist_command};
 /// Opt-in denial diagnostics: records refusal events between watched peers so a
 /// failing assertion can carry them. No output is ever printed; the events are
 /// only shown when the caller formats a [`ProbeGuard`] into a failing message.
-#[cfg(feature = "peer-probe")]
+#[cfg(any(feature = "peer-probe", test))]
 pub mod refusal_probe {
     use std::fmt;
     use std::sync::{Arc, Mutex, OnceLock};

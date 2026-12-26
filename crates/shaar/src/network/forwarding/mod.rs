@@ -126,6 +126,16 @@ pub enum ForwardError {
 }
 
 impl ForwardError {
+    fn classify_open_error(
+        error: Self,
+        close_reason: impl FnOnce() -> Option<iroh::endpoint::ConnectionError>,
+    ) -> Self {
+        match error {
+            Self::TargetUnavailable | Self::LimitReached => error,
+            error => close_reason().map_or(error, Self::from_connection_error),
+        }
+    }
+
     pub(super) fn from_io(error: io::Error) -> Self {
         use iroh::endpoint::{ReadError, WriteError};
         let source = error.get_ref();

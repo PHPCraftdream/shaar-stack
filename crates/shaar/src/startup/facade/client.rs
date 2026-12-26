@@ -498,7 +498,7 @@ async fn direct(
             _ = workers.join_next(), if !workers.is_empty() => {}
         }
     };
-    let outcome = finish_direct(outcome, &mut workers, &denied, || session.is_denied()).await;
+    let outcome = finish_direct(outcome, &mut workers, &denied, || session.sample_denial()).await;
     drop(session);
     endpoint.close().await;
     outcome
@@ -630,6 +630,9 @@ impl RunningClient {
         }
     }
 
+    pub(super) fn denial_evidence(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.running.ready.denied)
+    }
     /// Stops the Client and waits for its ordered shutdown.
     ///
     /// Because this consumes `self`, a cancelled `shutdown` future loses the

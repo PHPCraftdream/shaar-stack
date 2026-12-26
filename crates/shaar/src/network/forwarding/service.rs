@@ -219,35 +219,27 @@ impl Session {
         drop(permit);
         match result {
             Ok(stream) => Ok(ServiceStream::from_quic(stream)),
-            Err(error) => Err(match error {
-                // A decoded budget refusal keeps its type even when the peer
-                // closes the session right after refusing.
-                ForwardError::LimitReached => error,
-                error => {
-                    let reason = self.connection.close_reason();
-                    // Probe: the close code or the redacted kind only; never the reason string.
-                    #[cfg(feature = "peer-probe")]
-                    if let Some(origin) = self.origin {
-                        match reason.as_ref() {
-                            Some(reason) => crate::network::session::record_close(
-                                origin.local,
-                                self.peer_id(),
-                                "open",
-                                reason,
-                            ),
-                            None => crate::refusal_probe::record(
-                                origin.local,
-                                self.peer_id(),
-                                format_args!("open no-close kind={error:?}"),
-                            ),
-                        }
-                    }
-                    match reason {
-                        Some(reason) => ForwardError::from_connection_error(reason),
-                        None => error,
+            Err(error) => Err(ForwardError::classify_open_error(error, || {
+                let reason = self.connection.close_reason();
+                // Probe: the close code or the redacted kind only; never the reason string.
+                #[cfg(feature = "peer-probe")]
+                if let Some(origin) = self.origin {
+                    match reason.as_ref() {
+                        Some(reason) => crate::network::session::record_close(
+                            origin.local,
+                            self.peer_id(),
+                            "open",
+                            reason,
+                        ),
+                        None => crate::refusal_probe::record(
+                            origin.local,
+                            self.peer_id(),
+                            format_args!("open no-close kind={error:?}"),
+                        ),
                     }
                 }
-            }),
+                reason
+            })),
         }
     }
 
