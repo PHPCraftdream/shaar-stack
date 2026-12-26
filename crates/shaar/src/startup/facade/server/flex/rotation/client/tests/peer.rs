@@ -37,7 +37,7 @@ async fn lose_an_acceptance(
     entered: &mut mpsc::UnboundedReceiver<()>,
     release: &Semaphore,
 ) {
-    let message = acceptance_message(current, &old.address(), &cl_key(me));
+    let message = acceptance_message(current, &old.key(), &cl_key(me));
     let request = Request::Accept(Acceptance {
         rotation_id: current.rotation_id,
         new: *current.target.as_bytes(),
@@ -55,7 +55,7 @@ async fn lose_an_acceptance(
     let address = old.local_addr().expect("a started Server is bound");
     timeout(WAIT, async {
         tokio::select! {
-            answer = persist(|| dial.control_exchange(old.address(), address, &request)) => {
+            answer = persist(|| dial.control_exchange(old.key(), address, &request)) => {
                 panic!("answered while the hook was held: {answer:?}")
             }
             _ = entered.recv() => {}
@@ -95,8 +95,8 @@ async fn an_accepted_offer_moves_the_contact_and_keeps_the_open_stream() {
         .expect("offered");
     let rotation = offered(&me, at(&old)).await;
     assert_eq!(rotation.rotation_id(), current.rotation_id);
-    assert_eq!(rotation.old(), old.address());
-    assert_eq!(rotation.target(), target.address());
+    assert_eq!(rotation.old(), old.key());
+    assert_eq!(rotation.target(), target.key());
     assert!(rotation.not_after() > unix_now() && rotation.not_after() <= current.window_end);
     assert_eq!(calls.load(Ordering::SeqCst), 0, "asking confirms nothing");
 
@@ -120,7 +120,7 @@ async fn an_accepted_offer_moves_the_contact_and_keeps_the_open_stream() {
         .expect("the reply arrives in time")
         .expect("the stream of the lane lived through the move");
     assert_eq!(reply, b"before after");
-    assert_eq!(me.lane_builds(old.address()), 1);
+    assert_eq!(me.lane_builds(old.key()), 1);
 
     drop(stream);
     stop_peer(me).await;
@@ -305,7 +305,7 @@ async fn a_move_whose_answer_was_lost_is_learned_again_after_the_window() {
     assert!(refused.is_err(), "the moved contact gets no data session");
 
     let rotation = offered(&me, at(&old)).await;
-    assert_eq!(rotation.target(), target.address());
+    assert_eq!(rotation.target(), target.key());
     accept(&me, &rotation, at(&old), at(&target))
         .await
         .expect("the recorded move is answered again");
@@ -351,7 +351,7 @@ async fn a_full_data_pool_of_the_old_address_still_answers_and_accepts() {
         .await
         .expect("the filler endpoint binds");
         for _ in 0..MAX_SESSIONS_PER_KEY {
-            let session = timeout(WAIT, filler.connect(old.address(), address))
+            let session = timeout(WAIT, filler.connect(old.key(), address))
                 .await
                 .expect("the filler connects in time")
                 .expect("a data slot is free");
@@ -422,7 +422,7 @@ async fn an_offer_is_bound_to_the_keys_it_was_verified_for() {
         matches!(impostor, Err(SdkError::Network(_))),
         "{impostor:?}"
     );
-    let by_key = ask(&me, PeerTarget::by_key(old.address())).await;
+    let by_key = ask(&me, PeerTarget::by_key(old.key())).await;
     assert!(
         matches!(by_key, Err(SdkError::Peer(PeerError::NotComposed))),
         "{by_key:?}"

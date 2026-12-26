@@ -54,7 +54,7 @@ pub(super) async fn contact(tag: u16) -> Peer {
 
 fn at(server: &RunningServer) -> PeerTarget {
     PeerTarget::direct(
-        server.address(),
+        server.key(),
         server.local_addr().expect("a started Server is bound"),
     )
 }
@@ -62,7 +62,7 @@ fn at(server: &RunningServer) -> PeerTarget {
 /// Whether `peer` gets a data stream of `server` and its bytes back.
 pub(super) async fn served(peer: &Peer, server: &RunningServer) -> bool {
     // The key may name a lane of an earlier start.
-    peer.forget(server.address()).await.expect("forgotten");
+    peer.forget(server.key()).await.expect("forgotten");
     let opened = timeout(WAIT * 4, peer.connect(at(server)))
         .await
         .expect("the connect resolves in time");
@@ -82,7 +82,7 @@ pub(super) async fn served(peer: &Peer, server: &RunningServer) -> bool {
 
 pub(super) fn host_server(server: &RunningServer) -> TargetServer {
     TargetServer {
-        key: server.address(),
+        key: server.key(),
         control: server.control(),
     }
 }
@@ -96,7 +96,7 @@ pub(super) async fn moves(peer: &Peer, home: &RunningServer, target: &RunningSer
     let RotationNotice::Offered(rotation) = notice else {
         panic!("expected an offer: {notice:?}");
     };
-    assert_eq!(rotation.target(), target.address());
+    assert_eq!(rotation.target(), target.key());
     timeout(
         WAIT * 4,
         peer.accept_rotation(&rotation, at(home), at(target)),
@@ -172,7 +172,7 @@ async fn two_of_three_contacts_move_and_stay_moved_after_a_restart_of_the_source
     assert_eq!(progress(&rotator, id), [ContactProgress::Moved; 2]);
 
     // The restart: only the journal file and the program's own lists are left.
-    script.stop(home.address());
+    script.stop(home.key());
     stop(home).await;
     rotator.close().await;
     let rotator = open().await.expect("reopened");

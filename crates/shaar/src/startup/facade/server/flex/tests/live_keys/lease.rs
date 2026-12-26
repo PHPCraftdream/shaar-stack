@@ -78,7 +78,7 @@ async fn start_pong(tag: u8, allowed: &[PeerKey]) -> RunningServer {
 async fn start_client(identity: Identity, server: &RunningServer) -> RunningClient {
     timeout(
         WAIT,
-        Client::builder(identity, server.address())
+        Client::builder(identity, server.key())
             .server_address(server.local_addr().expect("the bound address"))
             .build()
             .expect("the Client builds")

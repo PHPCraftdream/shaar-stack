@@ -21,6 +21,7 @@ use tokio::task::JoinSet;
 use self::flex::address::lease::KeyLease;
 use self::flex::control::{ControlCell, ServerControl, StopGuard, stop_requested};
 use self::flex::rotation::desk::RotationSettings;
+use super::SdkLog;
 use super::runtime::{self, Ready, Running};
 use super::{
     AllowList, BudgetError, PeerKey, ProgramBudget, SdkError, ServerBudget, Service, WorkLane,
@@ -57,7 +58,7 @@ pub struct Server {
     priority: Vec<PeerKey>,
     service: Service,
     address_key: Option<AddressKey>,
-    log_sink: Option<SinkHandle>,
+    pub(super) log_sink: SdkLog,
     budget: Option<ServerBudget>,
     /// The explicit builder weight, kept independently of the stream
     /// budget: an explicit `.budget(handle, weight)`, INCLUDING 1, is what
@@ -88,12 +89,12 @@ impl Server {
     /// behavior. Successful joined shutdown releases it; dropping while running is
     /// best-effort and may allow calls until exit.
     pub fn with_log_sink(mut self, sink: impl LogSink) -> Self {
-        self.log_sink = Some(SinkHandle::new(sink));
+        self.log_sink = SdkLog::Explicit(SinkHandle::new(sink));
         self
     }
 
-    /// The address clients use to find this Server.
-    pub fn address(&self) -> PeerKey {
+    /// The public key clients use to find this Server.
+    pub fn key(&self) -> PeerKey {
         PeerKey::of(&self.identity)
     }
     /// The validated configuration.
@@ -161,12 +162,12 @@ impl Server {
                 "a start-paused Server needs a control handle to resume it",
             ));
         }
-        if self.log_sink.is_none() {
+        if !matches!(self.log_sink, SdkLog::Explicit(_)) {
             // The process-wide key lease comes FIRST: no claim, bind or budget
             // side effect happens when another live Server holds this key.
             // `_lease` lives across the whole sink-free drive and drops when
             // `run` returns or this future is dropped.
-            let _lease = KeyLease::acquire(self.address())?;
+            let _lease = KeyLease::acquire(self.key())?;
             // The claim is atomic with the totals read: a declared
             // `program_threads` total refuses the sink-free run before any
             // start, while an uncapped claim keeps the caller-runtime path.
@@ -175,7 +176,13 @@ impl Server {
             }
             let live = self.live_allowlist()?;
             let mut shutdown = std::pin::pin!(shutdown);
-            return self.drive(&mut shutdown, live, |_, _, _| {}).await;
+            let sink = self.log_sink.sink();
+            let drive = self.drive(&mut shutdown, live, |_, _, _| {});
+            return if sink.is_some() {
+                SinkContext::from_sink_option(sink).wrap_scope(drive).await
+            } else {
+                drive.await
+            };
         }
         let mut running = self.start().await?;
         let role_result = tokio::select! {
@@ -203,7 +210,7 @@ impl Server {
     /// cancel-safe: NO — startup cancellation does not guarantee the
     /// role has ended: it is asked to stop but may outlive this future.
     pub async fn start(self) -> Result<RunningServer, SdkError> {
-        let address = self.address();
+        let address = self.key();
         // Before any bind, generation claim or budget side effect: a refused
         // start leaves nothing behind.
         let lease = KeyLease::acquire(address)?;
@@ -219,7 +226,7 @@ impl Server {
         let server = self
             .with_admission_gate(admission.clone())
             .with_publication_withheld(withheld);
-        let sink = server.log_sink.clone();
+        let sink = server.log_sink.sink();
         let cell = if start_paused {
             ControlCell::paused(admission, live.clone())
         } else {
@@ -319,7 +326,7 @@ impl Server {
             return Err(SdkError::Startup(StartupError::AddressKey));
         }
         // A fixed-target replacement must reach the configuration: the composed role serves
-        // `config.target()`, not the facade's service value. This validates through the
+        // `config.forward_target()`, not the facade's service value. This validates through the
         // config rules before any networking, so an invalid target fails the fallible start/run.
         if let Service::Target(target) = &service {
             config.set_target(*target).map_err(SdkError::Config)?;
@@ -593,8 +600,8 @@ struct ServerReady {
 }
 
 impl RunningServer {
-    /// The address clients use to find this Server.
-    pub fn address(&self) -> PeerKey {
+    /// The public key clients use to find this Server.
+    pub fn key(&self) -> PeerKey {
         self.address
     }
 

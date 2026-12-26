@@ -241,7 +241,7 @@ async fn two_allowlisted_pairs_exchange_exactly_and_stop_independently() {
             // The BOUND loopback address of this Server, not a wildcard.
             let bound = server.local_addr().expect("the Server bound loopback");
             assert_ne!(bound.port(), 0);
-            let client = Client::builder(identity(client_seed), server.address())
+            let client = Client::builder(identity(client_seed), server.key())
                 .server_address(bound)
                 .build()
                 .expect("the Client builds")
@@ -286,7 +286,7 @@ async fn two_allowlisted_pairs_exchange_exactly_and_stop_independently() {
     // succeed and the typed denial is observed at the stream-open boundary
     // or the role end.
     crossed_start_is_refused(
-        Client::builder(identity(2), second_server.address())
+        Client::builder(identity(2), second_server.key())
             .server_address(
                 second_server
                     .local_addr()
@@ -301,7 +301,7 @@ async fn two_allowlisted_pairs_exchange_exactly_and_stop_independently() {
     )
     .await;
     crossed_start_is_refused(
-        Client::builder(identity(4), first_server.address())
+        Client::builder(identity(4), first_server.key())
             .server_address(
                 first_server
                     .local_addr()
@@ -508,7 +508,7 @@ async fn a_handler_answers_an_admitted_client_with_the_authenticated_key() {
         .start()
         .await
         .unwrap();
-    assert_eq!(server.address(), expected_key);
+    assert_eq!(server.key(), expected_key);
     let client = client_of(2, &server).await.unwrap();
     assert_eq!(client.server(), expected_key);
     assert_eq!(

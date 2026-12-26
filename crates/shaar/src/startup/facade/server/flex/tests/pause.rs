@@ -84,7 +84,7 @@ async fn start_paused_direct_server_is_paused_from_birth_and_resume_serves() {
     assert_eq!(control.state(), ServingState::Paused);
     assert_eq!(*status.borrow_and_update(), ServingState::Paused);
     assert!(server.local_addr().is_some(), "start-paused still binds");
-    assert_eq!(server.address(), PeerKey::of(&pause_direct_identity(0x02)));
+    assert_eq!(server.key(), PeerKey::of(&pause_direct_identity(0x02)));
     assert!(matches!(
         events.try_recv(),
         Err(broadcast::error::TryRecvError::Empty)

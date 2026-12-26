@@ -257,7 +257,7 @@ pub(super) async fn native_client_of(
     };
     timeout(
         WAIT,
-        Client::builder(identity, server.address())
+        Client::builder(identity, server.key())
             .server_address(address)
             .build()
             .expect("the Direct Client builds")

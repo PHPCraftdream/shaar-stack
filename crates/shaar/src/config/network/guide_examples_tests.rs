@@ -88,10 +88,13 @@ fn assert_composed_network(network: &NetworkSettings) {
 #[test]
 fn direct_server_example_parses_with_documented_values() {
     let config = server(SERVER_DIRECT);
-    assert_eq!(config.target().to_string(), "127.0.0.1:8080");
+    assert_eq!(
+        config.forward_target().unwrap().to_string(),
+        "127.0.0.1:8080"
+    );
     assert_eq!(config.bind().to_string(), "0.0.0.0:0");
-    assert_eq!(config.key_file(), Path::new("server.key"));
-    assert_eq!(config.allowlist_path(), Path::new("allowed.txt"));
+    assert_eq!(config.identity_key_file(), Some(Path::new("server.key")));
+    assert_eq!(config.allowlist_file(), Some(Path::new("allowed.txt")));
     assert_eq!(config.fallback(), Fallback::Signal);
     assert!(config.network().is_none());
 }
@@ -104,7 +107,7 @@ fn direct_client_example_parses_with_documented_values() {
         config.server_address(),
         Some("198.51.100.8:49152".parse::<SocketAddr>().unwrap())
     );
-    assert_eq!(config.listen().to_string(), "127.0.0.1:2222");
+    assert_eq!(config.listen().unwrap().to_string(), "127.0.0.1:2222");
     assert_eq!(config.key_file(), Path::new("client.key"));
     assert_eq!(config.fallback(), Fallback::Signal);
     assert!(config.network().is_none());
@@ -113,8 +116,11 @@ fn direct_client_example_parses_with_documented_values() {
 #[test]
 fn composed_server_example_parses_with_documented_values() {
     let config = server(SERVER_COMPOSED);
-    assert_eq!(config.target().to_string(), "127.0.0.1:8080");
-    assert_eq!(config.key_file(), Path::new("server.key"));
+    assert_eq!(
+        config.forward_target().unwrap().to_string(),
+        "127.0.0.1:8080"
+    );
+    assert_eq!(config.identity_key_file(), Some(Path::new("server.key")));
     assert_eq!(config.fallback(), Fallback::Standby);
     assert_composed_network(config.network().expect("network object"));
 }
@@ -124,7 +130,7 @@ fn composed_client_example_parses_with_documented_values() {
     let config = client(CLIENT_COMPOSED);
     assert_eq!(config.server_key_bytes(), &SERVER_KEY);
     assert_eq!(config.server_address(), None, "key-only client");
-    assert_eq!(config.listen().to_string(), "127.0.0.1:2222");
+    assert_eq!(config.listen().unwrap().to_string(), "127.0.0.1:2222");
     assert_eq!(config.fallback(), Fallback::Standby);
     assert_composed_network(config.network().expect("network object"));
 }
@@ -132,8 +138,11 @@ fn composed_client_example_parses_with_documented_values() {
 #[test]
 fn relay_less_composed_server_example_parses_without_a_relay_pair() {
     let config = server(SERVER_COMPOSED_NO_RELAY);
-    assert_eq!(config.target().to_string(), "127.0.0.1:8080");
-    assert_eq!(config.key_file(), Path::new("server.key"));
+    assert_eq!(
+        config.forward_target().unwrap().to_string(),
+        "127.0.0.1:8080"
+    );
+    assert_eq!(config.identity_key_file(), Some(Path::new("server.key")));
     assert_eq!(config.fallback(), Fallback::Standby);
     let network = config.network().expect("network object");
     let signaling = network.signaling().expect("signaling section");
@@ -156,13 +165,13 @@ fn relay_less_composed_server_example_parses_without_a_relay_pair() {
 fn documented_defaults_apply_to_minimal_files() {
     let config = server("target: 127.0.0.1:8080\n");
     assert_eq!(config.bind().to_string(), "0.0.0.0:0");
-    assert_eq!(config.key_file(), Path::new("shaar.key"));
-    assert_eq!(config.allowlist_path(), Path::new("allowed.txt"));
+    assert_eq!(config.identity_key_file(), Some(Path::new("shaar.key")));
+    assert_eq!(config.allowlist_file(), Some(Path::new("allowed.txt")));
     assert_eq!(config.fallback(), Fallback::Standby);
     assert!(config.network().is_none());
 
     let config = client(&format!("server: {SERVER_KEY_HEX}\n"));
-    assert_eq!(config.listen().to_string(), "127.0.0.1:2222");
+    assert_eq!(config.listen().unwrap().to_string(), "127.0.0.1:2222");
     assert_eq!(config.server_address(), None);
     assert_eq!(config.key_file(), Path::new("shaar.key"));
     assert_eq!(config.fallback(), Fallback::Standby);

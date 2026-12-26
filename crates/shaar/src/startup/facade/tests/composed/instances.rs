@@ -38,7 +38,7 @@ async fn composed_connect_and_the_listener_report_a_remote_budget_refusal() {
     } else {
         address
     };
-    let client_builder = Client::builder(identity(0x4A), server.address())
+    let client_builder = Client::builder(identity(0x4A), server.key())
         .server_address(address)
         .network(Network::Custom(NetworkSpec {
             bootstrap: vec![bootstrap_address.to_string()],

@@ -155,7 +155,7 @@ async fn a_removed_and_allowed_moved_contact_is_moved_again() {
     assert_eq!(control.rotation(&key(PEER)), None);
     assert!(served(&peer, &home).await, "nothing marks it yet");
 
-    let reapplied = rotator.reapply(home.address(), &[key(PEER)]).await;
+    let reapplied = rotator.reapply(home.key(), &[key(PEER)]).await;
     assert_eq!(reapplied, Ok(()));
     let phase = control.rotation(&key(PEER)).map(|(_, phase)| phase);
     assert_eq!(phase, Some(RotationPhase::Moved));

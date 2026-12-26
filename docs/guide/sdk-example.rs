@@ -3,6 +3,7 @@
 //! the Server's key, and one exact exchange (direct shape, loopback); and a messenger
 //! Peer with one Server start, N destination connects, and one joined stop.
 //!
+//! Yggdrasil may write directly to stderr outside the SDK sink in composed mode.
 //! The tests of `shaar` compile and run this file verbatim
 //! (`startup::facade::tests::guide`). In an application the identities come from key files
 //! (`Identity::load_or_create`) and the Server address is handed to the Client's operator.
@@ -16,11 +17,11 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 pub async fn echo() -> Result<String, SdkError> {
     let server_identity = Identity::generate();
     let client_identity = Identity::generate();
-    let server_address = PeerKey::of(&server_identity);
     let client_key = PeerKey::of(&client_identity);
 
     // The Server admits exactly one Client key and answers every stream itself.
     let server = Server::builder(server_identity)
+        .log_sink(|line: &str| eprintln!("{line}"))
         .allow(AllowList::new([client_key])?)
         .bind("127.0.0.1:0".parse().expect("a socket address"))
         .handler(|peer: PeerKey, mut stream: ServiceStream| async move {
@@ -36,7 +37,8 @@ pub async fn echo() -> Result<String, SdkError> {
         .await?;
 
     // The Client knows the Server's key and, in the direct shape, where to dial.
-    let client = Client::builder(client_identity, server_address)
+    let client = Client::builder(client_identity, server.key())
+        .log_sink(|line: &str| eprintln!("{line}"))
         .server_address(
             server
                 .local_addr()
@@ -66,18 +68,17 @@ pub async fn messenger(targets: Vec<PeerTarget>) -> Result<(), SdkError> {
     // The inbound allowlist is the caller's: exactly the supplied target keys, which is
     // what makes this identity reachable — connecting out admits nobody by itself.
     let server = Server::builder(Identity::generate())
+        .log_sink(|line: &str| eprintln!("{line}"))
         .allow(AllowList::new(targets.iter().map(|target| target.key()))?)
         .bind("127.0.0.1:0".parse().expect("a socket address"))
         .handler(|_peer: PeerKey, _stream: ServiceStream| async move {})
         .build()?;
-    let mut peer = Peer::start(server).await?;
+    let peer = Peer::start(server).await?;
 
     // One open per supplied Direct destination; the same key reuses its Client.
     for target in targets {
         let _stream = peer.connect(target).await?;
     }
 
-    // One synchronous stop request, then one joined, resumable wait.
-    peer.request_stop();
-    peer.wait().await
+    peer.shutdown().await
 }

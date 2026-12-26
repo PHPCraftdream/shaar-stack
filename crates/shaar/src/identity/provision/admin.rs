@@ -545,9 +545,11 @@ async fn check_command(role: Role, path: &Path, text: &str) -> Result<Vec<String
                 ..ServerOverrides::default()
             };
             let config = ServerConfig::from_text(text, &over).map_err(|e| e.to_string())?;
+            let key = config.identity_key_file().ok_or("missing key_file")?;
+            let list = config.allowlist_file().ok_or("missing allowlist_path")?;
             (
-                config.key_file().to_path_buf(),
-                Some(config.allowlist_path().to_path_buf()),
+                key.to_path_buf(),
+                Some(list.to_path_buf()),
                 config.address_key_file().map(Path::to_path_buf),
             )
         }

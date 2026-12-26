@@ -12,6 +12,15 @@ autoexamples = false
 name = "contacts"
 path = "examples/contacts.rs"
 
+# Public network walkthroughs: compile only.
+[[example]]
+name = "key_only_server"
+path = "examples/key_only_server.rs"
+
+[[example]]
+name = "key_only_client"
+path = "examples/key_only_client.rs"
+
 [[test]]
 name = "native_graph_witness"
 path = "../../.github/probes/native-graph/fixture/witness.rs"

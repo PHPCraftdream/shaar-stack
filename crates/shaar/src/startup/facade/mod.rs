@@ -30,11 +30,17 @@ pub(in crate::startup) mod server;
 pub(crate) mod tests;
 
 use std::fmt;
+use std::io;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
+
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::config::{ConfigError, MainlineFile, NetworkFile, SignalingFile, YggFile};
 use crate::identity::{IdentityError, public_network_text};
+use crate::network::observe::SinkHandle;
 use crate::network::{ForwardError, NetworkError, ServiceStream};
 use crate::path::PathKind;
 use crate::startup::StartupError;
@@ -70,6 +76,28 @@ pub use server::{
     HARD_PEER_LIMIT, Handler, MAX_PEERS, Peer, PeerError, PeerTarget, RunningServer, Server,
     ServerBuilder,
 };
+
+// Only an explicit sink selects the shared generation for Server::run.
+#[derive(Debug)]
+enum SdkLog {
+    Silent,
+    Stderr,
+    Explicit(SinkHandle),
+}
+
+impl SdkLog {
+    fn from_builder(sink: Option<SinkHandle>) -> Self {
+        sink.map_or(Self::Silent, Self::Explicit)
+    }
+
+    fn sink(&self) -> Option<SinkHandle> {
+        match self {
+            Self::Silent => Some(SinkHandle::new(|_: &str| {})),
+            Self::Stderr => None,
+            Self::Explicit(sink) => Some(sink.clone()),
+        }
+    }
+}
 
 /// What the Server does with an admitted stream.
 #[derive(Clone)]
@@ -258,6 +286,34 @@ impl OpenedStream {
     /// Takes the byte stream.
     pub fn into_stream(self) -> ServiceStream {
         self.stream
+    }
+}
+
+impl AsyncRead for OpenedStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for OpenedStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
     }
 }
 
