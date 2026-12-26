@@ -235,8 +235,8 @@ async fn wake_restarts_held_initial_and_refresh_puts_and_advances_idle_refresh()
 async fn stale_desire_snapshot_is_superseded_before_any_put_and_matching_snapshot_publishes() {
     let mut peer = LoopbackPeer::bind().await;
     let clock = super::super::TestClock::new(1_700_000_000_000_000);
-    let mut seed = [0_u8; 32];
-    seed[..2].copy_from_slice(&0xd7eb_u16.to_le_bytes());
+    let mut seed = [0xea_u8; 32];
+    seed[16..].fill(0x02);
     let identity = Identity::from_seed(seed);
     let public_bytes = identity.public_key_bytes();
     let mut owner = RuntimeOwner::start_controlled(

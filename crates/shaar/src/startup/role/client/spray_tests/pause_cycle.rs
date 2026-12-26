@@ -220,3 +220,94 @@ async fn tracked_open_during_a_pause_is_refused_without_renewing_the_round() {
     assert!(parts.waiting.is_none());
     assert!(parts.workers.is_empty());
 }
+
+async fn close_scripted(counters: &Counters) -> Result<(), DialError> {
+    if let Some(gate) = &counters.close_gate {
+        gate.entered.notify_one();
+        gate.release.notified().await;
+    }
+    Ok(())
+}
+
+fn dial_started(counters: &Counters) {
+    counters.dials.fetch_add(1, Ordering::SeqCst);
+    if let Some(gate) = &counters.close_gate {
+        gate.dialing.notify_one();
+    }
+}
+
+#[derive(Default)]
+struct CloseGate {
+    dialing: tokio::sync::Notify,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_closes_parked_tcp_before_teardown_finishes() {
+    let counters = Arc::new(Counters {
+        close_gate: Some(Default::default()),
+        ..Default::default()
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let owner = scripted_owner(true, true, &counters);
+    let mut rounds = Rounds::new(PolicyConfig::default());
+    for _ in 0..4 {
+        rounds.pause();
+        rounds.resumed();
+    }
+    rounds.pause();
+    advance(Duration::from_secs(10)).await;
+    let mut parts = live_parts(owner, listener);
+    let (listening, _bound) = tokio::sync::watch::channel(None);
+    let (client_idle, _idle_receiver) = tokio::sync::watch::channel(false);
+    let gate = counters.close_gate.as_ref().unwrap();
+    let mut shutdown = std::pin::pin!(async { gate.dialing.notified().await });
+    bounded(std::pin::pin!(run_parts(
+        &mut parts,
+        None,
+        &listening,
+        Some(&mut rounds),
+        Some(client_idle),
+        &mut shutdown,
+    )))
+    .await
+    .unwrap();
+    assert!(parts.waiting.is_some(), "TCP remains parked at shutdown");
+    assert_eq!(counters.forwards.load(Ordering::SeqCst), 0);
+    let mut close = std::pin::pin!(close_parts(ClientParts {
+        start: SharedResources::detached_start_for_tests(),
+        resources: SharedResources::detached_for_tests(),
+        live: parts,
+        native: None,
+        joined: false,
+        mapping: None,
+    }));
+    bounded(std::pin::pin!(async {
+        tokio::select! {
+            result = close.as_mut() => panic!("close finished before the gate: {result:?}"),
+            () = gate.entered.notified() => {}
+        }
+    }))
+    .await;
+    let mut byte = [0_u8; 1];
+    bounded(std::pin::pin!(async {
+        tokio::select! {
+            result = close.as_mut() => panic!("close finished before EOF: {result:?}"),
+            result = client.read(&mut byte) => {
+                assert_eq!(result.unwrap(), 0, "EOF");
+            }
+        }
+    }))
+    .await;
+    gate.release.notify_one();
+    bounded(close).await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn tcp_demand_at_four_seconds_resets_the_fifth_pause_and_dials_once() {
+    scenario(false, Duration::from_millis(4000), false).await;
+}

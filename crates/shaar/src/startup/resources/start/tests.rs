@@ -13,13 +13,13 @@ use crate::identity::Identity;
 use crate::native_discovery::runtime::owner::LoopbackPeer;
 use crate::native_discovery::runtime::publisher::PublicationStatus;
 use crate::network::{Allowlist, Limits};
-use crate::startup::StartupError;
 use crate::startup::resources::{SharedState, StageControls, Status, slot_lock};
 use crate::startup::role::{ClientRole, RoleOptions, ServerRole};
 use crate::startup::tests::resources::{
     BUDGET, Wide, identity, parse_server_config, plan_for, probe_claim_free, published_on_watch,
     reserve_tcp_port, reserve_udp_port, server_config_text, start_listener, wait_admitted,
 };
+use crate::startup::{StartupError, start_repeating};
 
 use super::{ROLE_INSTALLED, ROLE_RESOLVED, ROLE_START, SharedResourcesStart};
 
@@ -293,8 +293,10 @@ fn public_key_hex(identity: &Identity) -> String {
 }
 
 /// Acceptance of both roles without a resolver: a fresh bootstrap error on
-/// every start, and on the third start a resolution that answers succeeds —
-/// the resolved config is observed installed on BOTH roles, the wait is
+/// every start (the first attempt direct, the second via
+/// `start_repeating(repeat = false)`), and on the third start a resolution
+/// that answers succeeds through `start_repeating(repeat = true)` — the
+/// resolved config is observed installed on BOTH roles, the wait is
 /// cancelled before the role goes live, and the joined shutdown is clean.
 #[tokio::test]
 async fn roles_without_a_resolver_report_a_fresh_bootstrap_error_on_every_start() {
@@ -351,9 +353,15 @@ async fn roles_without_a_resolver_report_a_fresh_bootstrap_error_on_every_start(
                 ROLE_START.with(|slot| {
                     *slot.borrow_mut() = Some(std::sync::Weak::new());
                 });
-                let started = tokio::time::timeout(BUDGET, server_role.start())
-                    .await
-                    .expect("the server start ends without a resolver");
+                let started = tokio::time::timeout(BUDGET, async {
+                    if attempt == 1 {
+                        server_role.start().await
+                    } else {
+                        start_repeating(&mut server_role, false, |_| {}).await
+                    }
+                })
+                .await
+                .expect("the server start ends without a resolver");
                 assert!(
                     ROLE_START.with(|slot| slot.borrow().is_none()),
                     "a fresh resolution consumed the start"
@@ -368,9 +376,15 @@ async fn roles_without_a_resolver_report_a_fresh_bootstrap_error_on_every_start(
                 ROLE_START.with(|slot| {
                     *slot.borrow_mut() = Some(std::sync::Weak::new());
                 });
-                let started = tokio::time::timeout(BUDGET, client_role.start())
-                    .await
-                    .expect("the client start ends without a resolver");
+                let started = tokio::time::timeout(BUDGET, async {
+                    if attempt == 1 {
+                        client_role.start().await
+                    } else {
+                        start_repeating(&mut client_role, false, |_| {}).await
+                    }
+                })
+                .await
+                .expect("the client start ends without a resolver");
                 assert!(
                     ROLE_START.with(|slot| slot.borrow().is_none()),
                     "a fresh resolution consumed the start"
@@ -394,7 +408,9 @@ async fn roles_without_a_resolver_report_a_fresh_bootstrap_error_on_every_start(
                             .expect("the third server start awaits the resolution");
                         tokio::select! {
                             biased;
-                            result = server_role.start() => {
+                            result = start_repeating(&mut server_role, true, |_| panic!(
+                                "unexpected server startup retry"
+                            )) => {
                                 panic!("the server start ended before cancellation: {result:?}")
                             }
                             () = std::future::ready(()) => {}
@@ -426,7 +442,9 @@ async fn roles_without_a_resolver_report_a_fresh_bootstrap_error_on_every_start(
                             .expect("the third client start awaits the resolution");
                         tokio::select! {
                             biased;
-                            result = client_role.start() => {
+                            result = start_repeating(&mut client_role, true, |_| panic!(
+                                "unexpected client startup retry"
+                            )) => {
                                 panic!("the client start ended before cancellation: {result:?}")
                             }
                             () = std::future::ready(()) => {}
