@@ -321,6 +321,7 @@ class DetachedWalkthroughCompileTests(unittest.TestCase):
         script.write_bytes("\n".join(lines).encode("utf-8"))
         return script
 
+    @unittest.skipIf(sys.platform == "win32", "bash on a Windows runner is the WSL stub")
     def test_the_detached_block_builds_both_examples_locked_and_never_runs(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
