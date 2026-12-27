@@ -21,7 +21,13 @@ async fn direct_client_cli_requires_a_listen_address_before_serving() {
     assert!(config.network().is_none());
     assert_eq!(config.listen(), None);
 
-    let startup = super::run_configured(config, shaar::Identity::generate(), None, "shaar-client");
+    let startup = super::run_configured(
+        config,
+        shaar::Identity::generate(),
+        None,
+        false,
+        "shaar-client",
+    );
     let error = tokio::time::timeout(Duration::from_secs(5), startup)
         .await
         .expect("a missing listener must stop startup before serving")
