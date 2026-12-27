@@ -12,12 +12,12 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
 #[cfg(test)]
-pub(super) use super::finish_direct;
+pub(super) use super::{finish_direct, keep_denial};
 use super::runtime::{self, Ready, Running};
 use super::{Network, SdkLog, network_file};
 use super::{OpenedStream, StreamPath};
 use super::{PeerKey, SdkError, WorkLane, WorkRole};
-pub(super) use super::{answer_open, direct_open, finish_session, keep_denial};
+pub(super) use super::{answer_open, direct_open, finish_session};
 use crate::config::{ClientConfig, ClientOverrides, ClientParts, Fallback, load_client};
 use crate::identity::{AddressKey, Identity};
 use crate::network::observe::{LogSink, SinkContext, SinkHandle};
