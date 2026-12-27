@@ -290,7 +290,7 @@ fn payload_policy_rejected_zero_rtt_retry_resend_stays_denied() {
         builder.server_transport_cfg.application_data_filter(filter);
         let (mut pair, config) = builder.build_pair();
         // The server statelessly retries the first, still-unvalidated incoming attempt.
-        pair.server.handle_incoming = Box::new(super::util::validate_incoming);
+        pair.server.handle_incoming = std::boxed::Box::new(super::util::validate_incoming);
         let first = pair.begin_connect(config.clone());
         assert!(!pair.drive_bounded(100));
         let _ = pair.server.assert_accept();
