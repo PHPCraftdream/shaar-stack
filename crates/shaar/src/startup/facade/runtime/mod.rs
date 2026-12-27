@@ -442,6 +442,11 @@ where
     // budget install: a NEW program_threads total cannot install after this.
     let _ = super::ProgramBudget::claim_generation_start();
     #[cfg(test)]
+    let stop_gate = STOP_GATE
+        .try_with(|slot| slot.borrow_mut().take())
+        .ok()
+        .flatten();
+    #[cfg(test)]
     probe::await_register_release().await;
     let job: RoleTask = Box::new(move |local: &LocalSet| {
         // Built by the admission stage callback; the host runs the job
@@ -465,7 +470,11 @@ where
                 let role = {
                     let _build_scope = context.enter();
                     build(
-                        Stop(stop_rx),
+                        Stop {
+                            signal: stop_rx,
+                            #[cfg(test)]
+                            gate: stop_gate,
+                        },
                         Ready {
                             boot: Some(boot_tx),
                             lease: Arc::clone(&lease),
@@ -608,12 +617,33 @@ where
 
 /// The stop signal of a role; completes when `shutdown` is requested or
 /// the handle is dropped.
-pub(super) struct Stop(oneshot::Receiver<()>);
+pub(super) struct Stop {
+    signal: oneshot::Receiver<()>,
+    /// The test-only stop gate: taken from the [`STOP_GATE`] task-local at
+    /// spawn time; `wait` awaits it after the stop signal, so a test can
+    /// observe the stop's immediate effect while the role is still running.
+    #[cfg(test)]
+    gate: Option<oneshot::Receiver<()>>,
+}
+
+/// The test-only stop gate receiver, staged by the start's caller scope;
+/// an empty slot (or no scope at all) leaves `Stop::wait` ungated.
+#[cfg(test)]
+tokio::task_local! {
+    pub(in crate::startup::facade) static STOP_GATE:
+        std::cell::RefCell<Option<oneshot::Receiver<()>>>;
+}
 
 impl Stop {
     pub(super) fn wait(self) -> Pin<Box<dyn Future<Output = ()> + Send>> {
         Box::pin(async move {
-            let _ = self.0.await;
+            let _ = self.signal.await;
+            // The gate is awaited only after the stop signal, never before:
+            // the role's stop is fully signalled, its end is what is held.
+            #[cfg(test)]
+            if let Some(gate) = self.gate {
+                let _ = gate.await;
+            }
         })
     }
 }

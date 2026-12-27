@@ -158,6 +158,41 @@ async fn each_clock_fault_gets_a_new_owner_that_publishes_the_same_list() {
         next(&mut events).await,
         ServerEvent::Publication(PublicationOutcome::Published)
     );
+    // Two refresh cycles with the clock itself left UNCHANGED (the controlled
+    // monotonic is crate-private to `native`): the record timestamp still moves
+    // forward via `next_timestamp`, so the previous record compares equal by
+    // list, not by sequence. Each periodic PUT is rejected on the wire and the
+    // owner reports `Failing { retry_step: 0 }`; nothing else may surface.
+    for advance_by in [Duration::from_secs(11), Duration::from_secs(61)] {
+        tokio::time::pause();
+        tokio::time::advance(advance_by).await;
+        tokio::time::resume();
+        let (source, transaction, _signed, _item) =
+            tokio::time::timeout(BUDGET, rig.peer.capture_put_record())
+                .await
+                .expect("the periodic refresh PUT arrives in time");
+        rig.peer.reject(source, &transaction).await;
+        assert_eq!(
+            next(&mut events).await,
+            ServerEvent::Publication(PublicationOutcome::Failing { retry_step: 0 })
+        );
+    }
+    // Isolation: a 5-second rest passes the maintenance retry deadline (2s)
+    // but not the 60s cap, and neither an extra event nor an extra PUT may
+    // appear. The idle query is a real loop barrier, not a timed sleep.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(5)).await;
+    tokio::time::resume();
+    assert!(
+        Maintenance::resolve_idle_for_tests(&rig.maintenance.commands).await,
+        "the loop answers the isolation barrier"
+    );
+    assert_eq!(
+        events.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty),
+        "no extra publication event while the clock rests"
+    );
+    rig.peer.assert_no_put_for(QUIET).await;
     let mut first_idle = {
         let clocks = rig.clocks.lock().expect("clock list");
         clocks.first().expect("the first owner").1.clone()

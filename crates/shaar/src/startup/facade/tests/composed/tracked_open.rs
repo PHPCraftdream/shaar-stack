@@ -350,6 +350,98 @@ async fn a_composed_client_listens_only_on_request_and_reports_a_refusal() {
     drop(bootstrap);
 }
 
+/// Turns red if a scripted Yggdrasil route stops reaching the composed
+/// status through the real `observe_path` callback, or if an unchanged path
+/// is reported as a status change.
+#[tokio::test]
+async fn a_scripted_yggdrasil_route_reaches_the_composed_status_once() {
+    use crate::path::PathKind;
+    use crate::startup::tests::path_probe;
+    use crate::startup::tests::resources::{Seed, Wide, identity};
+
+    let bootstrap = UdpSocket::bind(loopback()).await.unwrap();
+    let SocketAddr::V4(address) = bootstrap.local_addr().unwrap() else {
+        unreachable!("IPv4 fixture");
+    };
+    let (transit, port) = local_transit_listener_seed(Wide(0x7c, 0x12).bytes()).await;
+    // Bound and never read: the native hint stays silent, so the only route
+    // events are the scripted probe commands.
+    let silent = UdpSocket::bind(loopback()).await.unwrap();
+    let client_key = identity(Wide(0x7c, 0x10)).public_key_bytes();
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    path_probe::install(client_key, rx);
+    let client = hinted_client(
+        identity(Wide(0x7c, 0x10)),
+        PeerKey::of(&identity(Wide(0x7c, 0x11))),
+        silent.local_addr().unwrap(),
+        address,
+        port,
+    )
+    .build()
+    .unwrap();
+    let client = timeout(WAIT, client.start())
+        .await
+        .expect("starts in time")
+        .expect("a start without a listener does not wait for the Server");
+    let mut status = client.status();
+    assert_eq!(
+        *status.borrow(),
+        crate::ClientStatus::Running { path: None }
+    );
+
+    // First scripted route: acknowledged only after the exact registered
+    // callback ran, so the watch must already carry the standby mapping.
+    let command = async {
+        let (ack, ack_rx) = tokio::sync::oneshot::channel();
+        tx.send((PathKind::Yggdrasil, ack)).await.unwrap();
+        timeout(WAIT, ack_rx)
+            .await
+            .expect("the probe acknowledges in time")
+            .unwrap();
+    };
+    timeout(WAIT, command)
+        .await
+        .expect("the first command lands in time");
+    assert_eq!(
+        *status.borrow_and_update(),
+        crate::ClientStatus::Running {
+            path: Some(StreamPath::YggdrasilStandby),
+        }
+    );
+
+    // Second identical route: acknowledged again, but the version must not move.
+    let command = async {
+        let (ack, ack_rx) = tokio::sync::oneshot::channel();
+        tx.send((PathKind::Yggdrasil, ack)).await.unwrap();
+        timeout(WAIT, ack_rx)
+            .await
+            .expect("the probe acknowledges in time")
+            .unwrap();
+    };
+    timeout(WAIT, command)
+        .await
+        .expect("the second command lands in time");
+    assert!(
+        !status.has_changed().expect("the Client stays running"),
+        "an unchanged path must not change the version"
+    );
+    assert_eq!(
+        *status.borrow(),
+        crate::ClientStatus::Running {
+            path: Some(StreamPath::YggdrasilStandby),
+        }
+    );
+
+    // Drop the command sender before the close, ending the probe task.
+    drop(tx);
+    timeout(WAIT, client.shutdown())
+        .await
+        .expect("shuts down in time")
+        .unwrap();
+    timeout(WAIT, transit.close()).await.unwrap().unwrap();
+    drop((bootstrap, silent));
+}
+
 /// Turns red if an open to an absent Server succeeds, hangs or loses its type.
 #[tokio::test]
 async fn a_composed_open_to_an_absent_server_is_a_typed_path_failure() {
@@ -391,7 +483,9 @@ async fn a_composed_open_to_an_absent_server_is_a_typed_path_failure() {
 
 #[tokio::test]
 async fn shared_stop_wakes_a_pending_open_without_waiting_for_a_path() {
+    use crate::startup::facade::runtime::STOP_GATE;
     use crate::startup::tests::resources::{Seed, Wide, identity};
+    use std::cell::RefCell;
 
     let bootstrap = UdpSocket::bind(loopback()).await.unwrap();
     let SocketAddr::V4(address) = bootstrap.local_addr().unwrap() else {
@@ -408,7 +502,17 @@ async fn shared_stop_wakes_a_pending_open_without_waiting_for_a_path() {
     )
     .build()
     .unwrap();
-    let client = Arc::new(timeout(WAIT, client.start()).await.unwrap().unwrap());
+    // Gate the role's `Stop::wait`: after the stop signal the role keeps
+    // running until the gate is released, so the test can observe the
+    // pending open's immediate wake from the stop while the role is live.
+    let (gate_tx, gate_rx) = tokio::sync::oneshot::channel();
+    let client = Arc::new(
+        STOP_GATE
+            .scope(RefCell::new(Some(gate_rx)), timeout(WAIT, client.start()))
+            .await
+            .unwrap()
+            .unwrap(),
+    );
     let mut status = client.status();
     assert_eq!(
         *status.borrow(),
@@ -428,10 +532,19 @@ async fn shared_stop_wakes_a_pending_open_without_waiting_for_a_path() {
     timeout(WAIT, pending).await.unwrap().unwrap();
     client.request_stop();
     client.request_stop();
+    // The stop wakes the pending open WITHOUT ending the role: the gate is
+    // still held, so the role (and its shared stop) keeps running until it
+    // is released below.
     timeout(Duration::from_secs(1), waiter)
         .await
         .expect("stop must wake the pending open promptly")
         .unwrap();
+    assert_eq!(
+        *status.borrow(),
+        crate::ClientStatus::Running { path: None }
+    );
+    // Release the gate: the role may now end.
+    drop(gate_tx);
     assert!(matches!(
         client.connect_with_path().await,
         Err(SdkError::Closed)

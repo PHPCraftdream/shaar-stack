@@ -13,6 +13,8 @@ use tokio::sync::{oneshot, watch};
 use super::super::super::address::SnapshotError;
 use super::super::clock::{Clock, ClockSample};
 use super::super::owner::{RuntimeError, to_mutable};
+#[cfg(test)]
+use super::super::publisher::fault::RefreshFailure;
 use super::super::publisher::fault::{ClockLatch, is_clock_error};
 use super::super::publisher::relay::RelayMirror;
 use super::super::publisher::{PublicationStatus, PublishError, PublisherState, SignedSnapshot};
@@ -389,7 +391,13 @@ pub(super) fn make_refresh(
         }
     };
     // Both a cleaned wake restart and an idle refresh must still be wanted.
-    let Some(signed) = state.sign_current(None, |state| state.refresh(identity, sample)) else {
+    let Some(signed) = state.sign_current(None, |state| {
+        #[cfg(test)]
+        if fault.refresh_failure.get() == Some(&RefreshFailure::Signing) {
+            return Err(PublishError::Oversize);
+        }
+        state.refresh(identity, sample)
+    }) else {
         revoke(state, terminal);
         publication.send_replace(PublicationStatus::unavailable(state.generation()));
         if let Some(reply) = reply {

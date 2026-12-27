@@ -10,6 +10,8 @@ pub(super) mod fixture;
 mod lifetime;
 #[path = "tests/publication.rs"]
 mod publication;
+#[path = "tests/publication_signing.rs"]
+mod publication_signing;
 #[path = "tests/resolution.rs"]
 mod resolution;
 

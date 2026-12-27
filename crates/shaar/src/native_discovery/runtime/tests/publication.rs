@@ -404,6 +404,28 @@ async fn refresh_failure_clears_published() {
         Err(broadcast::error::TryRecvError::Empty)
     );
 
+    clock.set_wall(1_700_000_180_000_000);
+    clock.set_monotonic(180_000_000);
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(61)).await;
+    tokio::time::resume();
+    let (source, transaction, _) =
+        tokio::time::timeout(std::time::Duration::from_secs(5), peer.capture_put())
+            .await
+            .expect("periodic PUT after revocation arrives");
+    owner.publication_handle().desire(&[]);
+    peer.acknowledge(source, &transaction).await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), updates.changed())
+        .await
+        .expect("successful work still updates the watch")
+        .expect("publication watch remains open");
+    owner.barrier().await.expect("completion barrier");
+    assert_eq!(
+        events.try_recv(),
+        Err(broadcast::error::TryRecvError::Empty),
+        "revoked publication must not emit an event from its completed PUT"
+    );
+
     owner
         .close()
         .await
