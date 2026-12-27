@@ -404,8 +404,7 @@ class WorkflowTests(unittest.TestCase):
             impact = POLICY.select([relative])
             self.assertEqual(impact["selection"]["backend"], script == "protocol_close.sh")
             self.assertEqual(impact["selection"]["ci_policy"], script != "protocol_close.sh")
-            others = set(POLICY.DOMAINS) - {"backend", "ci_policy"}
-            self.assertFalse(any(impact["selection"][owner] for owner in others))
+            self.assertFalse(any(impact["selection"][d] for d in set(POLICY.DOMAINS) - {"backend", "ci_policy"}))
             self.assertEqual(impact["targets"], [])
         self.assertIn("runner.os == 'Windows' && fromJSON(inputs.selection).full",
                       steps["Diagnose native-after-signaling path lifecycle (Windows only)"])
