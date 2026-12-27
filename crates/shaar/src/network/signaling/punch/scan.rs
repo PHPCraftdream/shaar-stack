@@ -200,8 +200,8 @@ where
 /// Dials `centre`. In an attempt that scans (`ring` from this peer's [`ScanEpoch`]), the centre
 /// and the slice of the peer's ordered set are probed first (as one probe bounded by
 /// [`SCAN_SLICE`]) and the address on which the handshake completed is dialed; with none, the
-/// centre alone is probed once more, and with none again the attempt ends with
-/// [`NetworkError::Deadline`]. Outside a scanning attempt this is exactly `connect(centre)`.
+/// attempt ends with [`NetworkError::Deadline`]. Outside a scanning attempt this is exactly
+/// `connect(centre)`.
 /// cancel-safe: NO — the dial that follows a found address is not cancel-safe.
 pub(crate) async fn scan_then_connect<T, P, PFut, C, CFut>(
     centre: SocketAddr,
@@ -222,15 +222,8 @@ where
     }
     addresses.insert(0, centre);
     let probed = addresses.len();
-    let mut found = answering_address(addresses, SCAN_SLICE, &probe).await;
+    let found = answering_address(addresses, SCAN_SLICE, &probe).await;
     crate::network::observe::emit(scan_line("client", ring, probed, found.is_some()));
-    if found.is_none() {
-        // The one flight of the slice may reach the peer's NAT before the peer has sent, and the
-        // slice ends before a retransmission (controlled network run 52142192603). The centre,
-        // the address the peer itself named, gets one flight more.
-        found = answering_address(vec![centre], SCAN_SLICE, &probe).await;
-        crate::network::observe::emit(scan_line("client", ring, 1, found.is_some()));
-    }
     match found {
         Some(address) => connect(address).await,
         None => Err(NetworkError::Deadline),
@@ -630,7 +623,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_scan_that_finds_nothing_ends_typed_after_two_slices_and_never_dials() {
+    async fn a_scan_that_finds_nothing_ends_typed_within_one_slice_and_never_dials() {
         let started = tokio::time::Instant::now();
         let dialed: Result<SocketAddr, NetworkError> = scan_then_connect(
             public(40_000),
@@ -643,31 +636,9 @@ mod tests {
         assert!(matches!(dialed, Err(NetworkError::Deadline)));
         let elapsed = started.elapsed();
         assert!(
-            elapsed >= SCAN_SLICE * 2 && elapsed < SCAN_SLICE * 10,
+            elapsed >= SCAN_SLICE && elapsed < SCAN_SLICE * 10,
             "{elapsed:?}"
         );
-    }
-
-    /// The peer's NAT was still closed for the flight of the slice: the second flight to the
-    /// centre finds it open.
-    #[tokio::test]
-    async fn a_centre_that_misses_the_slice_is_probed_once_more_alone_and_dialed() {
-        let probes = std::sync::Mutex::new(Vec::new());
-        let dialed = scan_then_connect(
-            public(40_000),
-            &KEY,
-            1,
-            |addresses: Vec<SocketAddr>| {
-                let mut probes = probes.lock().unwrap();
-                probes.push(addresses.len());
-                let open = probes.len() == 2;
-                async move { open.then(|| addresses[0]) }
-            },
-            |address| async move { Ok::<_, NetworkError>(address) },
-        )
-        .await;
-        assert_eq!(dialed.unwrap(), public(40_000));
-        assert_eq!(*probes.lock().unwrap(), [SCAN_PORTS_PER_ATTEMPT + 1, 1]);
     }
 
     #[tokio::test]
