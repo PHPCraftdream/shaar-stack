@@ -142,14 +142,14 @@ The first full run after that repair (52076108184) stopped in the planning job: 
 binaries were not reachable from any source of the CI ownership check. Their build scripts are now
 listed there.
 
-**Phone series, both ends on 1.7** (2026-12-27, Server on the phone on mobile data, Client on the
-computer, debug builds of `2cfc32bc`; the later commits change tests, CI maps and documents only):
+**Phone series, both ends on 1.7** (2026-12-27, Server on the computer, Client on the phone on
+mobile data, debug builds of `2cfc32bc`; the later commits change tests, CI maps and documents only):
 six runs, five valid, all five passed. Lookup 3153, 3314, 2703, 4469 and 3915 ms (median 3314 ms; the
 series of the fourth train on 1.3.0 had 3259 ms), every exchange exact, every valid run ended on the
 direct path. One pair, not a rate. Two observations:
 
-1. Run 3 is void: the phone lost its network (both Yggdrasil peers of the Server went down in one
-   millisecond). The Client lost the direct link and ended for lack of a path.
+1. Run 3 is void. The computer lost its network (both Yggdrasil peers of the Server went down in one
+   millisecond, those of the Client stayed up). The Client lost the direct link and ended for lack of a path.
 2. In one valid run the Client's close of the direct connection did not reach the Server, which learned
    of the end by its idle timeout and reported the native session as failed; the Client had every echo.
    The drop of a punched session detaches its socket before the close frame has left. That order is
@@ -175,4 +175,9 @@ Upstream `main` is `5a25d8ff` (full CI run 52104074491, Ubuntu and Windows green
    `open_path_validation_fails_server_side_key_discard_first`, which the move dropped.
 5. Phone series: the first exchange started about as early as on 1.3.0 (median 5.0 s and 4.9 s after
    the launch), but went over the direct path first in one run of five, against three of five. Five
-   runs of one pair do not decide this.
+   runs of one pair do not decide this. In two of the five the birthday trial was skipped because less
+   than its minimum was left of the round (883 and 862 ms), and came 8 s later; such skips also occur
+   in the series on 1.3.0.
+6. New in the Client's output on Android, once per process: a panic message `android context was not
+   initialized`. Read from the sources: netdev 0.48 still catches it, but no longer silences it as 0.45
+   did. The lookup of the context gives nothing in both versions.
