@@ -626,8 +626,8 @@ pub(super) struct Stop {
     gate: Option<oneshot::Receiver<()>>,
 }
 
-/// The test-only stop gate receiver, staged by the start's caller scope;
-/// an empty slot (or no scope at all) leaves `Stop::wait` ungated.
+// The test-only stop gate receiver, staged by the start's caller scope;
+// an empty slot (or no scope at all) leaves `Stop::wait` ungated.
 #[cfg(test)]
 tokio::task_local! {
     pub(in crate::startup::facade) static STOP_GATE:

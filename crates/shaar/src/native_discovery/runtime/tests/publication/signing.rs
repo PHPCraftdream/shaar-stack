@@ -9,7 +9,6 @@ use crate::native_discovery::runtime::owner::RuntimeOwner;
 use crate::native_discovery::runtime::publisher::PublicationStatus;
 use crate::native_discovery::runtime::publisher::fault::{PublicationEvents, RefreshFailure};
 use crate::{PublicationOutcome, ServerEvent};
-use iroh::Watcher as _;
 use iroh_base::TransportAddr;
 use std::time::Duration;
 use tokio::sync::broadcast;
