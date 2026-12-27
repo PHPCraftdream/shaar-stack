@@ -6,9 +6,10 @@
 #[path = "idle_tests.rs"]
 mod idle_tests;
 
-use super::super::loop_state::REFRESH;
+use super::super::super::clock::{Clock, ClockSample, woke};
+use super::super::loop_state::{REFRESH, WAKE_CHECK};
 use super::*;
-use tokio::time::{Instant, sleep_until};
+use tokio::time::{Instant, MissedTickBehavior, sleep_until};
 
 const IDLE_REFRESH: Duration = Duration::from_secs(600);
 const FAST_START_LIMIT: u8 = 7;
@@ -71,9 +72,10 @@ pub(in super::super) async fn reflexive_loop(
     mut control: watch::Receiver<ControlState>,
     sinks: ReflexiveSinks,
     mut stop: oneshot::Receiver<()>,
-    fast_start: bool,
     mut walks: watch::Receiver<()>,
+    wake: (bool, Clock),
 ) {
+    let (fast_start, clock) = wake;
     let ReflexiveSinks { sender, hint } = sinks;
     let mut tally = ReflexiveTally::new();
     let mut sent = None;
@@ -87,6 +89,18 @@ pub(in super::super) async fn reflexive_loop(
     let mut fast = if fast_start { FAST_START_LIMIT } else { 0 };
     let mut next = if fast_start { start } else { start + REFRESH };
     walks.borrow_and_update();
+    // Wake detection at the publisher's cadence over the owner clock: one
+    // detected sleep/wake pulls `next` in once — even while idle — without
+    // clearing the address, bumping the epoch or touching fast start; wakes
+    // inside one probe window coalesce into that single probe.
+    let mut wake_timer = tokio::time::interval(WAKE_CHECK);
+    wake_timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut wake_previous: Option<ClockSample> = None;
+    // Freshness floor from one detected sleep/wake: pre-sleep actor data must
+    // never win a vote after the jump. It is set on detection, bounds every
+    // probe until a fresh actual walk vote lands (or an epoch reset re-bounds
+    // freshness), and is not dropped when a wake probe fails or retries.
+    let mut wake_floor: Option<Instant> = None;
 
     loop {
         // Both selects consume changes. Apply the latest snapshot here, including
@@ -110,6 +124,8 @@ pub(in super::super) async fn reflexive_loop(
             epoch = current;
             tally = ReflexiveTally::new();
             sent = None;
+            // A reset re-bounds freshness itself; the wake query folds into it.
+            wake_floor = None;
             walks.borrow_and_update();
             start = now;
             if !loss_probe {
@@ -122,6 +138,9 @@ pub(in super::super) async fn reflexive_loop(
         if let Some(boundary) = since {
             next = next.max(boundary + Duration::from_nanos(1));
         }
+        if let Some(boundary) = wake_floor {
+            next = next.max(boundary + Duration::from_nanos(1));
+        }
         if fast > 0
             && let Some(oldest) = starts[0]
         {
@@ -131,8 +150,24 @@ pub(in super::super) async fn reflexive_loop(
             biased;
             _ = &mut stop => return,
             Ok(()) = control.changed() => continue,
+            _ = wake_timer.tick() => {
+                if let Some(sample) = clock.wake_sample()
+                    && woke(&mut wake_previous, sample)
+                {
+                    // A floor left by a failed probe does not hold a later
+                    // wake back: every detected wake asks once.
+                    wake_floor = Some(Instant::now());
+                    // Pull the next lookup in now, even while idle; the
+                    // top-of-loop rebinding re-applies the control boundary
+                    // and rolling capacity on top of this.
+                    next = Instant::now();
+                }
+                continue;
+            }
             _ = sleep_until(next) => false,
-            Ok(()) = walks.changed(), if since.is_none() && fast == 0 && now < next => true,
+            // Shared walks stay disabled while a wake floor is pending: the
+            // wake probe must be its own bounded lookup.
+            Ok(()) = walks.changed(), if since.is_none() && wake_floor.is_none() && fast == 0 && now < next => true,
         };
 
         let now = Instant::now();
@@ -177,7 +212,7 @@ pub(in super::super) async fn reflexive_loop(
                         starts.rotate_left(1);
                         starts[FAST_START_LIMIT as usize - 1] = Some(began);
                     }
-                    reflexive_probe(&handle, target, since, &mut stop).await
+                    reflexive_probe(&handle, target, since.max(wake_floor), &mut stop).await
                 }
             } => result,
         };
@@ -195,8 +230,36 @@ pub(in super::super) async fn reflexive_loop(
         if state.0 != epoch {
             continue;
         }
+        // A pending wake floor turns this completed lookup into the wake
+        // probe. One fresh actual walk vote wins the wake window immediately
+        // for both outputs; the tally is re-seeded with that single vote and
+        // the exposed value directly — no invented votes, so a fresh B beats
+        // a stale AAA majority at once. A stale or missing vote is no
+        // evidence: nothing is cleared, the cached actor address of an
+        // unfinished walk never counts, and the floor survives so retries
+        // stay bounded. The clock is resampled either way, absorbing a jump
+        // that overlapped the probe window.
+        let mut fresh_wake = false;
+        if wake_floor.is_some() {
+            if let Some(Some(address)) = observation {
+                tally = ReflexiveTally {
+                    ring: [Some(address), None, None],
+                    cursor: 1,
+                    exposed: Some(address),
+                };
+                fresh_wake = true;
+                wake_floor = None;
+            }
+            if let Some(sample) = clock.wake_sample() {
+                wake_previous = Some(sample);
+            }
+        }
         if let Some(observed) = observation {
-            let value = tally.observe(observed);
+            let value = if fresh_wake {
+                tally.exposed
+            } else {
+                tally.observe(observed)
+            };
             note_hint(&hint, observed, value);
             if value != sent {
                 sender.send_replace(value);

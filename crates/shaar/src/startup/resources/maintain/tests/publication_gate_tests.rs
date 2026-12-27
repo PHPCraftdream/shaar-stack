@@ -3,13 +3,12 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use super::*;
 use crate::native_discovery::runtime::owner::RuntimeOwner;
 use crate::startup::resources::PublicationStatus;
 use crate::startup::resources::{Maintenance, PublicationControl, PublicationControlError};
 use crate::startup::tests::resources::{Seed, Wide};
 use tokio::sync::{mpsc, watch};
-
-use super::*;
 
 /// The control handle over one rig's maintenance command route.
 fn control(rig: &Rig) -> PublicationControl {
@@ -698,3 +697,4 @@ async fn check_wake_after_queued_change(endpoint_changed: bool) {
 
 mod overlap_tests;
 mod waiter_tests;
+mod wake_tests;

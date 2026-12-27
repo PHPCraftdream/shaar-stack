@@ -11,6 +11,8 @@ use tokio::net::UdpSocket;
 mod empty_responder;
 #[path = "wire/referring_responder.rs"]
 mod referring_responder;
+#[path = "wire/vote_responder.rs"]
+mod vote_responder;
 
 pub(crate) const MAX_PACKET: usize = 2048;
 const NODE_ID: [u8; 20] = [0x41; 20];

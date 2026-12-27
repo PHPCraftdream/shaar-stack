@@ -7,7 +7,7 @@ use std::time::Duration;
 use n0_mainline::{OwnedDhtHandle, OwnedPutAdmissionError, OwnedPutCleanup, OwnedPutError};
 use tokio::sync::{mpsc, oneshot, watch};
 
-use super::super::clock::{Clock, ClockSample};
+use super::super::clock::{Clock, ClockSample, woke};
 use super::super::owner::{Command, RuntimeError};
 #[cfg(test)]
 use super::super::publisher::CleanupReceipt;
@@ -24,8 +24,8 @@ use crate::identity::Identity;
 /// Single source of truth for the publication refresh window; the reflexive
 /// self-lookup in the owner aligns to it.
 pub(super) const REFRESH: Duration = Duration::from_secs(60);
-const WAKE_CHECK: Duration = Duration::from_secs(5);
-const WAKE_GAP_US: i128 = 30_000_000;
+/// Wake-check cadence shared with the reflexive loop's wake detection.
+pub(super) const WAKE_CHECK: Duration = Duration::from_secs(5);
 
 enum Event {
     Command(Option<Command>),
@@ -520,14 +520,6 @@ pub(super) async fn publisher_loop(
             }
         }
     }
-}
-
-fn woke(previous: &mut Option<ClockSample>, now: ClockSample) -> bool {
-    previous.replace(now).is_some_and(|last| {
-        let wall = i128::from(now.wall_us) - i128::from(last.wall_us);
-        let monotonic = i128::from(now.monotonic_before_us) - i128::from(last.monotonic_before_us);
-        wall - monotonic > WAKE_GAP_US
-    })
 }
 
 fn sample_clock(

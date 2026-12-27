@@ -105,6 +105,32 @@ impl TestClock {
     }
 }
 
+/// Wall gain over the monotonic clock, in microseconds, that marks one
+/// detected sleep/wake. The publisher's active-only check and the reflexive
+/// loop's wake detection share this threshold and the [`woke`] predicate.
+pub(super) const WAKE_GAP_US: i128 = 30_000_000;
+
+/// `true` when the wall clock gained more than [`WAKE_GAP_US`] over the
+/// monotonic clock between the stored sample and `now`: one detected
+/// sleep/wake. The caller stores `now` as the next baseline; a failed sample
+/// (never stored) keeps the baseline so the next success sees the whole jump.
+pub(super) fn woke(previous: &mut Option<ClockSample>, now: ClockSample) -> bool {
+    previous.replace(now).is_some_and(|last| {
+        let wall = i128::from(now.wall_us) - i128::from(last.wall_us);
+        let monotonic = i128::from(now.monotonic_before_us) - i128::from(last.monotonic_before_us);
+        wall - monotonic > WAKE_GAP_US
+    })
+}
+
+impl Clock {
+    /// A sample for wake detection; `None` when the read fails. The reflexive
+    /// loop is not a clock-fault authority — the publisher's sampled paths
+    /// keep that role — so a failed read here only skips one check.
+    pub(super) fn wake_sample(&self) -> Option<ClockSample> {
+        self.sample().ok()
+    }
+}
+
 fn wall_micros() -> Result<i64, RuntimeError> {
     let elapsed = SystemTime::now()
         .duration_since(UNIX_EPOCH)

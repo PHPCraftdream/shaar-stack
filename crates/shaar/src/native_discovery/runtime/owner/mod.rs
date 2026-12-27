@@ -301,8 +301,8 @@ impl RuntimeOwner {
                     control,
                     sinks,
                     reflexive_stop_receiver,
-                    fast_reflexive,
                     walks,
+                    (fast_reflexive, clock.clone()),
                 )
                 .with_subscriber(dht_trace.clone()),
                 WorkLane::Worker,
