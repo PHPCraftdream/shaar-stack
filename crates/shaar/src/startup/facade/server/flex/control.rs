@@ -472,12 +472,18 @@ impl ServerControl {
         self.cell.status()
     }
 
-    /// The bounded refusal observer of the Server's live allowlist (#963.2):
-    /// an authenticated data peer key the table does not hold is closed like
-    /// an unknown key and, if this observer is installed, recorded with a
-    /// local timestamp; explicit refusals, control-only attempts and source
-    /// mismatches are never recorded. Idempotent: a repeated call returns a
-    /// receiver over the same log. Nonblocking; never touches admission.
+    /// The bounded refusal observer of the Server's live allowlist
+    /// (#963.2): an authenticated data peer key the admission lookup finds
+    /// absent is recorded with a local timestamp; an unbound hit, an
+    /// explicit refusal, a control-only attempt or a source mismatch is
+    /// never recorded. Every call takes the live table's write lock and
+    /// returns a receiver over the same log, which queues the first 32
+    /// distinct keys: any attempt while the log is busy counts in the
+    /// shared overflow count, even a duplicate of a queued key; otherwise a
+    /// duplicate keeps the queued record's first timestamp, and a new key
+    /// while the log is full counts instead. A record names the
+    /// authenticated handshake key, not a guaranteed caller identity. The
+    /// call never touches admission.
     pub fn refusal_observer(&self) -> RefusalReceiver {
         self.cell.allowlist().install_refusal_observer()
     }

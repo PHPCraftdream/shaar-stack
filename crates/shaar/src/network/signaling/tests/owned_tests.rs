@@ -319,19 +319,20 @@ async fn custom_client(owner: &Owned, identity: &Identity) -> iroh::Endpoint {
 #[tokio::test(flavor = "current_thread")]
 async fn actual_custom_source_must_match_final_tls_key_even_when_both_keys_are_allowed() {
     tokio::time::timeout(Duration::from_secs(35), async {
-        for mismatch in [false, true] {
+        for (mismatch, absent) in [(false, false), (true, false), (true, true)] {
             let a = Identity::generate();
             let b = Identity::generate();
             let d = Identity::generate();
-            let mut server = SignaledEndpoint::bind(
-                &b,
-                loopback(),
-                loopback(),
-                &[public(&a), public(&d)],
-                Limits::default(),
-            )
-            .await
-            .unwrap();
+            let allowed: &[PublicKey] = if absent {
+                &[public(&a)]
+            } else {
+                &[public(&a), public(&d)]
+            };
+            let mut server =
+                SignaledEndpoint::bind(&b, loopback(), loopback(), allowed, Limits::default())
+                    .await
+                    .unwrap();
+            let receiver = server.allowlist().install_refusal_observer();
             let owner = Owned::start(&a, loopback(), &[public(&b)], None).unwrap();
             owner.ready().await.unwrap();
             let remote = peer_id(&public(&b)).unwrap();
@@ -351,7 +352,11 @@ async fn actual_custom_source_must_match_final_tls_key_even_when_both_keys_are_a
             let target = EndpointAddr::from_parts(server.id(), [TransportAddr::Custom(address)]);
             let (connected, accepted) = tokio::join!(client.connect(target, ALPN), server.accept());
             let accepted: Option<Session> = if mismatch {
-                assert!(matches!(accepted, Err(NetworkError::PeerMismatch)));
+                if absent {
+                    assert!(matches!(accepted, Err(NetworkError::AccessDenied)));
+                } else {
+                    assert!(matches!(accepted, Err(NetworkError::PeerMismatch)));
+                }
                 None
             } else {
                 let accepted = accepted.unwrap();
@@ -363,6 +368,7 @@ async fn actual_custom_source_must_match_final_tls_key_even_when_both_keys_are_a
             client.close().await;
             owner.close().await.unwrap();
             server.close().await.unwrap();
+            assert!(receiver.take().is_empty());
             assert!(factory.peer_address(remote).is_err());
             drop((connected, accepted));
         }

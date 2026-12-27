@@ -6,7 +6,8 @@
 //! with the access-denied code, exactly as before; only then, and only for a
 //! data ALPN handshake whose source matched, is the key handed to the shared
 //! refusal observer. No control-only attempts, mismatches or explicit
-//! refusals are recorded.
+//! refusals are recorded. Under the `peer-probe` feature the incoming Ip
+//! port of such a close is probed before the connection is closed.
 
 use iroh::endpoint::{IncomingAddr, VarInt};
 use iroh_base::PublicKey;
@@ -129,6 +130,15 @@ impl Endpoint {
         match self.allowlist.lookup(&peer) {
             KeyLookup::Active => {}
             refusal @ (KeyLookup::Refused | KeyLookup::Absent) => {
+                // Probe: the incoming Ip port only; no raw source, no keys.
+                #[cfg(feature = "peer-probe")]
+                if let IncomingAddr::Ip(address) = outcome.source {
+                    crate::network::refusal_probe::record(
+                        peer,
+                        self.id(),
+                        format_args!("allowlist close: incoming port={}", address.port()),
+                    );
+                }
                 connection.close(VarInt::from_u32(ACCESS_DENIED), b"");
                 if refusal == KeyLookup::Absent
                     && connection.alpn() == ALPN

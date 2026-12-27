@@ -549,10 +549,14 @@ async fn bound_native_endpoint_uses_the_configured_initial_rtt() {
 /// native data path observes the access-denied close code with an empty
 /// reason, the Server's accept answers `AccessDenied`, and no session is
 /// published on either side. With the shared refusal observer installed on
-/// the Server's live table, the absent key is observed with a local
-/// timestamp, a second dial is observed again, and an explicitly `Refused`
-/// key is denied but recorded nowhere. The known contact's control
-/// connection is untouched.
+/// the Server's live table before the second unlisted dial, that dial is
+/// observed with a local timestamp, a later dial is observed again, and an
+/// explicitly `Refused` key is denied but recorded nowhere. The known
+/// contact's control connection is untouched.
+///
+/// Ordering note: the first unlisted dial runs before the shared refusal
+/// observer is installed, so it is recorded nowhere; the observer only sees
+/// the dials after installation.
 /// cancel-safe: NO — the outer deadline aborts fixture tasks.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unlisted_peer_on_the_native_data_path_is_closed_with_the_denial_code() {
@@ -562,15 +566,14 @@ async fn an_unlisted_peer_on_the_native_data_path_is_closed_with_the_denial_code
     let explicitly_refused = Identity::generate();
     tokio::time::timeout(Duration::from_secs(25), async {
         let mut fixture = Fixture::start().await;
-        // #963.2: the shared observer attaches to the Server's live table
-        // before any refusal happens.
-        let receiver = fixture.server.allowlist().install_refusal_observer();
+        // The actual server slot count: refusals must never change it.
+        let server_permits = fixture.server.admission_slots().available_permits();
+        assert!(server_permits > 0);
         // A present but explicitly refused key: denied, never recorded.
         let refused_key = PeerKey::from_iroh(explicitly_refused.transport_key().public());
-        fixture.server.allowlist().allow(refused_key).unwrap();
-        fixture
-            .server
-            .allowlist()
+        let refused_allowlist = fixture.server.allowlist();
+        refused_allowlist.allow(refused_key).unwrap();
+        refused_allowlist
             .set_access(refused_key, crate::network::KeyAccess::Refused)
             .unwrap();
 
@@ -597,35 +600,52 @@ async fn an_unlisted_peer_on_the_native_data_path_is_closed_with_the_denial_code
             matches!(denied, Err(NetworkError::AccessDenied)),
             "the Server must deny the unlisted handshake, got {denied:?}"
         );
-        assert_eq!(fixture.client.slots.available_permits(), 1);
+        assert_eq!(
+            fixture.server.admission_slots().available_permits(),
+            server_permits,
+            "a refused data handshake takes no server session permit"
+        );
         let closed = outbound.closed().await;
         match closed {
             ConnectionError::ApplicationClosed(close) => {
-                assert_eq!(
-                    close.error_code,
-                    VarInt::from_u32(crate::network::session::ACCESS_DENIED)
-                );
+                assert_eq!(close.error_code, VarInt::from_u32(1));
                 assert!(close.reason.is_empty(), "the denial reason must be empty");
             }
             other => panic!("expected the application denial close, got {other:?}"),
         }
-        // The observer holds exactly the absent data key, never the refused one.
+
+        // #963.2: install the shared observer after the first dial has fully
+        // closed — it sees just post-install refusals, with no backlog.
+        let receiver = fixture.server.allowlist().install_refusal_observer();
+        assert!(receiver.take().is_empty(), "no backlog at installation");
+
+        // A second unlisted dial, now observed: the first recorded refusal.
+        let (outbound, denied) = tokio::join!(dial(&stranger, &target), fixture.server.accept());
+        assert!(matches!(denied, Err(NetworkError::AccessDenied)));
+        let closed = outbound.closed().await;
+        let ConnectionError::ApplicationClosed(close) = closed else {
+            panic!("expected the application denial close, got {closed:?}")
+        };
+        assert_eq!(close.error_code, VarInt::from_u32(1));
+        assert!(close.reason.is_empty());
+        assert_eq!(
+            fixture.server.admission_slots().available_permits(),
+            server_permits,
+            "no refusal changed the server slot count"
+        );
         let records = receiver.take();
         assert_eq!(records.len(), 1, "{records:?}");
         assert_eq!(records[0].key, stranger_key);
-        assert!(
-            records[0].at_millis > 0,
-            "the record carries a local timestamp"
-        );
+        assert!(records[0].at_millis > 0, "the record carries a timestamp");
 
-        // A second unlisted dial is observed again.
+        // A third unlisted dial proves the observer re-records the stranger.
         let (outbound, denied) = tokio::join!(dial(&stranger, &target), fixture.server.accept());
         assert!(matches!(denied, Err(NetworkError::AccessDenied)));
         let closed = outbound.closed().await;
         assert!(matches!(closed, ConnectionError::ApplicationClosed(_)));
         let records = receiver.take();
         assert_eq!(records.len(), 1, "{records:?}");
-        assert_eq!(records[0].key, stranger_key);
+        assert_eq!(records[0].key, stranger_key, "{records:?}");
 
         // The explicitly refused key gets the same denial but no record.
         let refused_client = Endpoint::bind(
@@ -642,10 +662,7 @@ async fn an_unlisted_peer_on_the_native_data_path_is_closed_with_the_denial_code
         let closed = outbound.closed().await;
         match closed {
             ConnectionError::ApplicationClosed(close) => {
-                assert_eq!(
-                    close.error_code,
-                    VarInt::from_u32(crate::network::session::ACCESS_DENIED)
-                );
+                assert_eq!(close.error_code, VarInt::from_u32(1));
                 assert!(close.reason.is_empty());
             }
             other => panic!("expected the application denial close, got {other:?}"),
@@ -653,6 +670,31 @@ async fn an_unlisted_peer_on_the_native_data_path_is_closed_with_the_denial_code
         assert!(
             receiver.take().is_empty(),
             "an explicit Refused key is never recorded"
+        );
+        assert_eq!(
+            fixture.server.admission_slots().available_permits(),
+            server_permits,
+            "a refused data handshake takes no server session permit"
+        );
+
+        let (outbound, denied) = tokio::join!(
+            stranger
+                .inner
+                .connect(target.clone(), crate::network::CONTROL_ALPN),
+            fixture.server.accept()
+        );
+        assert!(
+            matches!(denied, Err(NetworkError::AccessDenied)),
+            "{denied:?}"
+        );
+        let closed = outbound.unwrap().closed().await;
+        assert!(matches!(
+            closed,
+            ConnectionError::ApplicationClosed(close) if close.error_code == VarInt::from_u32(1)
+        ));
+        assert!(
+            receiver.take().is_empty(),
+            "a control-only attempt is never recorded"
         );
         refused_client.close().await;
         stranger.close().await;

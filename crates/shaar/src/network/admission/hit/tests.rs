@@ -13,6 +13,8 @@ use super::handover::{Direction, Handover, HitSink};
 use super::*;
 use crate::network::AdmissionSlots;
 
+mod observer;
+
 fn identity(seed: u8) -> Identity {
     Identity::from_seed([seed; 32])
 }
@@ -229,6 +231,7 @@ async fn a_peer_off_the_allowlist_is_refused_on_both_sides() {
 async fn a_source_other_than_the_hit_peer_never_gets_a_session() {
     tokio::time::timeout(Duration::from_secs(30), async {
         let mut server = bind(0xC2, &[key(0xC1), key(0xC3)], pool(2)).await;
+        let receiver = server.allowlist.install_refusal_observer();
         let (server_socket, server_address) = socket().await;
         let (_client_socket, client_address) = socket().await;
         server.attach(server_socket, client_address, never).unwrap();
@@ -243,6 +246,7 @@ async fn a_source_other_than_the_hit_peer_never_gets_a_session() {
         assert!(attempt.is_err(), "the stranger got no answer");
         let accepted = tokio::time::timeout(Duration::from_secs(1), server.accept()).await;
         assert!(accepted.is_err(), "the server saw no handshake");
+        assert!(receiver.take().is_empty());
         stranger.close().await;
         server.close().await;
     })

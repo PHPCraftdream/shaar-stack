@@ -512,3 +512,118 @@ async fn rejected_peer_returns_both_owners_for_joined_cleanup() {
     .await
     .expect("rejected fallback cleanup deadline");
 }
+
+/// #963.2: the shared refusal observer records only an authenticated data
+/// handshake whose carrier source matches its TLS key while the table does
+/// not hold that key. Looped over fresh seed pairs: absent data (recorded,
+/// access-denied close code on the wire), absent control (never recorded),
+/// absent mismatched TLS (never recorded) and an explicitly `Refused` key
+/// (never recorded); no denial holds a session permit.
+#[tokio::test]
+async fn ygg_refusal_observer_records_only_matching_source_absent_data_peers() {
+    use crate::network::KeyAccess;
+    tokio::time::timeout(Duration::from_secs(120), async {
+        for (index, (mismatch, control, refused)) in [
+            (false, false, false),
+            (false, true, false),
+            (true, false, false),
+            (false, false, true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let base = 0x30 + (index as u8) * 4;
+            let server_identity = identity(base);
+            let carrier_identity = identity(base + 1);
+            let tls_identity = identity(base + 3);
+            let (server_transport, port) = listener(base).await;
+            let client_transport = dialer(base + 1, port).await;
+            let server_bridge =
+                YggBridge::new(server_transport, [carrier_identity.public_key_bytes()]);
+            let client_bridge =
+                YggBridge::new(client_transport, [server_identity.public_key_bytes()]);
+            let carrier_key = PeerKey::from_iroh(carrier_identity.transport_key().public());
+            let (mut server, mut server_pump) = YggEndpoint::bind(
+                &server_identity,
+                &server_bridge,
+                Allowlist::new(&[carrier_key]).unwrap(),
+                Limits::new(1).unwrap(),
+            )
+            .await
+            .unwrap();
+            let receiver = server.allowlist.install_refusal_observer();
+            // The carrier peer must be listed to attach its transport, then
+            // leaves the table without closing the live carrier.
+            if refused {
+                server
+                    .allowlist
+                    .set_access(carrier_key, KeyAccess::Refused)
+                    .unwrap();
+            } else {
+                server.allowlist.remove(carrier_key, false).unwrap();
+            }
+            let (carrier, mut client_pump) = YggCarrier::attach(
+                &client_bridge,
+                carrier_identity.public_key_bytes(),
+                &[server_identity.public_key_bytes()],
+                HANDSHAKE_TIMEOUT,
+            )
+            .await
+            .unwrap();
+            let tls = if mismatch {
+                tls_identity
+            } else {
+                carrier_identity
+            };
+            let client = crate::network::admission::pq_peer_builder(&tls)
+                .alpns(vec![ALPN.to_vec()])
+                .clear_ip_transports()
+                .add_custom_transport(carrier.clone())
+                .bind()
+                .await
+                .unwrap();
+            let address = carrier
+                .peer_address(&server_identity.public_key_bytes())
+                .unwrap();
+            let remote = EndpointAddr::from_parts(server.id(), [TransportAddr::Custom(address)]);
+            tokio::select! {
+                result = async {
+                    let alpn = if control { CONTROL_ALPN } else { ALPN };
+                    let (connected, accepted) =
+                        tokio::join!(client.connect(remote, alpn), server.accept());
+                    assert!(matches!(accepted, Err(NetworkError::AccessDenied)));
+                    // The close code is checked while both pumps still run.
+                    let closed = connected.unwrap().closed().await;
+                    assert!(matches!(
+                        closed,
+                        iroh::endpoint::ConnectionError::ApplicationClosed(close)
+                            if close.error_code == VarInt::from_u32(1)
+                                && close.reason.is_empty()
+                    ));
+                } => result,
+                result = client_pump.run() => panic!("client writer stopped: {result:?}"),
+                result = server_pump.run() => panic!("server writer stopped: {result:?}"),
+            };
+            if control || mismatch || refused {
+                assert!(receiver.take().is_empty());
+            } else {
+                let records = receiver.take();
+                assert_eq!(records.len(), 1, "{records:?}");
+                assert_eq!(records[0].key, carrier_key);
+                assert!(records[0].at_millis > 0, "the record carries a local time");
+            }
+            assert_eq!(
+                server.slots.available_permits(),
+                1,
+                "no denial holds a session permit"
+            );
+            let (_, closed) = tokio::join!(client.close(), server.close(&mut server_pump));
+            closed.unwrap();
+            client_pump.close().await.unwrap();
+            client_bridge.close().await.unwrap();
+            server_bridge.close().await.unwrap();
+        }
+    })
+    .await
+    .expect("Ygg refusal-observer loop deadline");
+}

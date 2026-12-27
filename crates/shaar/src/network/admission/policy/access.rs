@@ -170,8 +170,7 @@ impl Allowlist {
 
     /// Installs the shared refusal observer of #963.2 and hands back its
     /// receiver. Idempotent: a repeated call returns a receiver over the
-    /// same log, never a second one. Works while `Paused`; the empty table
-    /// of a fresh clone installs its own log that no one reads.
+    /// same log, never a second one. Works while `Paused`.
     pub(crate) fn install_refusal_observer(&self) -> RefusalReceiver {
         let mut table = self
             .table
@@ -185,9 +184,7 @@ impl Allowlist {
         }
     }
 
-    /// Hands one authenticated absent data peer key to the shared observer,
-    /// if installed. Bounded by the log itself; it takes the same short read
-    /// lock as the admission lookup, so a concurrent mutation loses nothing.
+    /// Observation follows the denial close request; the extra work for absent keys may affect timing.
     pub(crate) fn record_unlisted(&self, key: PeerKey) {
         let log = self
             .table
@@ -249,7 +246,7 @@ impl Allowlist {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard(&table, &key)?;
         let removed_since = |at: u64| {
-            let removed = table.removed.iter();
+            let mut removed = table.removed.iter();
             removed.any(|&(number, gone)| gone == key && number > at)
         };
         if since.is_some_and(removed_since) {

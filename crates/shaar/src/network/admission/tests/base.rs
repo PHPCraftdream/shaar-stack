@@ -143,9 +143,13 @@ async fn denied_peer_never_receives_an_inbound_session_and_releases_slot() {
         let mut server = bind(67, &[key(69)], 1).await;
         let client = bind(68, &[], 1).await;
         let address = server.local_addr();
+        #[cfg(feature = "peer-probe")]
+        let probe = crate::network::refusal_probe::watch(client.id(), server.id());
         let (accepted, connected) = tokio::join!(server.accept(), client.connect(key(67), address));
         assert!(matches!(accepted, Err(NetworkError::AccessDenied)));
         assert_eq!(server.slots.available_permits(), 1);
+        #[cfg(feature = "peer-probe")]
+        assert!(format!("{probe:?}").contains("allowlist close: incoming port="));
         if let Ok(session) = connected {
             assert!(matches!(session.closed().await, NetworkError::AccessDenied));
             session.close();
@@ -162,10 +166,12 @@ async fn wrong_pinned_key_cannot_authenticate_the_real_server() {
     tokio::time::timeout(Duration::from_secs(30), async {
         let mut server = bind(67, &[key(68)], 1).await;
         let client = bind(68, &[], 1).await;
+        let receiver = server.allowlist().install_refusal_observer();
         let address = server.local_addr();
         let (accepted, connected) = tokio::join!(server.accept(), client.connect(key(69), address));
         assert!(connected.is_err());
         assert!(accepted.is_err());
+        assert!(receiver.take().is_empty());
         assert_eq!(client.slots.available_permits(), 1);
         assert_eq!(server.slots.available_permits(), 1);
         tokio::join!(server.close(), client.close());

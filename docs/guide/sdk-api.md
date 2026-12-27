@@ -851,6 +851,23 @@ Server, and `UnknownKey` from `set_access` on an absent key. `KeyAccess` and
 `SessionClose` are `#[non_exhaustive]` too; match them with a wildcard arm.
 `AccessError`, `KeyAccess` and `SessionClose` are root re-exports of the crate.
 
+- `refusal_observer()` returns the bounded observer of the same live table
+  (#963.2): an authenticated data peer key the admission lookup finds absent
+  is recorded with a local millisecond timestamp. An unbound hit, an explicit
+  refusal (`KeyAccess::Refused`), a control-only attempt or a source mismatch
+  is never recorded. Every call takes the live table's write lock and returns
+  a `RefusalReceiver` over the same log, which queues the first 32 distinct
+  keys: any attempt while the log is busy counts in the receivers' shared
+  `RefusalReceiver::overflow_count()`, even a duplicate of a queued key;
+  otherwise a duplicate keeps the queued record's first timestamp, and a new
+  key while the log is full counts instead; `take()` drains the queued
+  records oldest first without resetting that count. A record
+  (`UnlistedRefusal`, `#[non_exhaustive]`, `shaar::network` re-export) names
+  the authenticated handshake key and the local time of the denial, not a
+  guaranteed caller identity. The call is synchronous and works while the
+  Server is `Paused`; it never touches admission, and a restart starts an
+  empty log.
+
 A removed or refused contact sees exactly what an unknown key sees on every
 path: the same access-denied close code (`1`) with an empty reason and no new
 wire message, ALPN or close code. Its Client gets a typed access-denied error:
