@@ -561,7 +561,11 @@ def select(paths, *, full=False):
                         binary_or_small = package not in {"shaar", "shaar-p2p"} and path.startswith(f"crates/{package}/src/")
                         shared_entry = path == f"crates/{package}/src/lib.rs"
                         nested_lock = package in NESTED and path == f"crates/{package}/Cargo.lock"
-                        if binary_or_small or shared_entry or nested_lock or path == f"crates/{package}/Cargo.toml":
+                        script = path == f"crates/{package}/build.rs" and package in {"shaar-server", "shaar-client"}
+                        if script:
+                            # The build script sets the stack of the executables; `stack` reads it back.
+                            add(target(package, kind="test", name="stack"))
+                        if binary_or_small or shared_entry or nested_lock or script or path == f"crates/{package}/Cargo.toml":
                             add(target(package))
                             if path.endswith("Cargo.toml"):
                                 flags["license"] = True

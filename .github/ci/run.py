@@ -171,9 +171,11 @@ def process_feedback_required(targets):
 def windows_only_skips(targets):
     if sys.platform == "win32":
         return []
-    winfile = [index for index, spec in enumerate(targets)
-               if (spec["package"], spec["kind"], spec["name"]) == ("shaar-platform", "test", "winfile")]
-    return winfile if len(winfile) < len(targets) else []
+    windows = {("shaar-platform", "test", "winfile"), ("shaar-server", "test", "stack"),
+               ("shaar-client", "test", "stack")}
+    skipped = [index for index, spec in enumerate(targets)
+               if (spec["package"], spec["kind"], spec["name"]) in windows]
+    return skipped if len(skipped) < len(targets) else []
 
 
 def tests(targets):

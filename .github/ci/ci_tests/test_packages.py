@@ -245,6 +245,13 @@ class WindowsOnlySkipTests(unittest.TestCase):
             self.assertEqual(RUN.windows_only_skips([self.OTHER]), [])
             self.assertEqual(RUN.windows_only_skips([self.OTHER, self.OTHER]), [])
 
+    def test_the_stack_cases_of_the_executables_are_windows_only_too(self):
+        stacks = [POLICY.target(package, kind="test", name="stack") for package in ("shaar-server", "shaar-client")]
+        with patch.object(RUN.sys, "platform", "linux"):
+            self.assertEqual(RUN.windows_only_skips([*stacks, self.OTHER]), [0, 1])
+        with patch.object(RUN.sys, "platform", "win32"):
+            self.assertEqual(RUN.windows_only_skips([*stacks, self.OTHER]), [])
+
     def test_present_retired_workflows_have_no_owner(self):
         for name in ("nat-topology.yml", "quic-nat.yml"):
             with self.subTest(name=name), patch.object(POLICY.os.path, "isfile", return_value=True), \

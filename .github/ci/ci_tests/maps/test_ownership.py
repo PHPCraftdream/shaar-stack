@@ -124,6 +124,11 @@ class OwnershipTests(unittest.TestCase):
                 with self.subTest(suite=suite, value=value):
                     self.assertTrue(any(value in name for _, name in self.TESTS[package]))
 
+    def test_a_build_script_of_an_executable_selects_its_stack_case(self):
+        for package in ("shaar-server", "shaar-client"):
+            targets = POLICY.select([f"crates/{package}/build.rs"])["targets"]
+            self.assertIn(("test", "stack"), {(spec["kind"], spec["name"]) for spec in targets})
+
     def test_the_address_rules_select_every_layer_that_calls_them(self):
         result = POLICY.select(["crates/shaar/src/config/raw/address_scope.rs"])
         self.assertEqual(result["suites"], ["native-discovery", "sdk-admission", "sdk-config",
