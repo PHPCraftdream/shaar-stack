@@ -289,7 +289,8 @@ PROOFS = (
     (".github/scripts/p2p/discovery/dns/", "dns"),
     (".github/scripts/p2p/discovery/owned_dns/", "ci_policy"),
     (".github/scripts/p2p/discovery/foundation", "dns"),
-    (".github/probes/iroh-paths/ci/protocol_close.sh", "ci_policy"),
+    # The backend step in ci.yml runs it; the negative control is a backend input.
+    (".github/probes/iroh-paths/ci/protocol_close.sh", "backend"),
     (".github/probes/iroh-paths/ci/windows_native_lifecycle.sh", "ci_policy"),
     (".github/scripts/backend/", "backend"),
     # The backend source preparation reads this lock (`prepare.py --lock`).
@@ -333,6 +334,7 @@ PROOFS = (
 
 # Action edits that pull in whole proof domains beyond the ci_policy owner itself.
 ACTION_PROOFS = {
+    ".github/actions/native-graph-proof/": ("ci_policy", "native_graph"),
     ".github/actions/wire-proofs/": ("ci_policy", "relay", "carrier", "carrier_frames"),
     ".github/actions/archive-proofs/": ("ci_policy", "publication", "mainline", "sdk", "resolver", "dns",
                                         "discovery", "kad", "backend"),
