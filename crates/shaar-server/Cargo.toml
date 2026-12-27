@@ -12,10 +12,10 @@ path = "src/cli/lib.rs"
 [dependencies]
 shaar = { path = "../shaar" }
 shaar-client = { path = "../shaar-client", optional = true }
-clap = { version = "=4.6.8", default-features = false, features = ["std", "help", "usage", "error-context"] }
+clap = { version = "4.6.8", default-features = false, features = ["std", "help", "usage", "error-context"] }
 # QUIC 1.7 (2026-12-25): iroh-base 1.7.0, published 2026-12-10.
-iroh-base = { version = "=1.7.0", default-features = false, features = ["key"] }
-tokio = { version = "=1.54.1", features = ["rt-multi-thread", "macros", "signal", "fs", "io-util", "time", "sync", "net"] }
+iroh-base = { version = "1.7.0", default-features = false, features = ["key"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "signal", "fs", "io-util", "time", "sync", "net"] }
 
 [features]
 unified = ["dep:shaar-client"]

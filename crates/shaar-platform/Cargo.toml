@@ -12,13 +12,13 @@ file-dialog = ["windows-sys/Win32_System_Com", "windows-sys/Win32_UI_Controls_Di
 
 # The unit tests build the dialog's FFI without the feature.
 [target.'cfg(windows)'.dev-dependencies]
-windows-sys = { version = "=0.61.2", features = ["Win32_System_Com", "Win32_UI_Controls_Dialogs"] }
+windows-sys = { version = "0.61.2", features = ["Win32_System_Com", "Win32_UI_Controls_Dialogs"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
-libc = "=0.2.191"
+libc = "0.2.191"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "=0.61.2", features = [
+windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_IpHelper",
     "Win32_Security",

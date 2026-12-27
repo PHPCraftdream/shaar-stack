@@ -84,7 +84,10 @@ def create(repository, destination, relay_source, swarm_source, kad_source, dns_
                 continue
             dependency = dependencies.get(name)
             declared = dependency.get("version") if isinstance(dependency, dict) else dependency
-            if declared != "=" + version:
+            allowed = ("=" + version,)
+            if name in ("libp2p", "libp2p-request-response"):
+                allowed += (version,)
+            if declared not in allowed:
                 raise ValueError("product dependency family differs from reviewed candidate")
         candidate = original
     destination.mkdir(parents=True, exist_ok=False)

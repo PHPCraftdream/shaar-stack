@@ -10,7 +10,7 @@ Do this before you write code: first [prepare the sources](#prepare-the-sources)
 
 - **The patches apply to the whole application.** The `[patch.crates-io]` table redirects those crates for every member of your workspace and every dependency of theirs, not only for the crate that uses `shaar`.
 - **Some patches fail silently.** Without the patch, `hickory-resolver`, `multibase` and `n0-future` still compile and the protection of the patched copy is lost, so run the [check](#add-the-sdk-to-an-existing-application) after every dependency change. The `libp2p-swarm` patch matters for wasm only.
-- **It pins `tokio`.** `shaar` requires `tokio` exactly `=1.54.1`, so every crate built together with it must accept that version.
+- **`tokio` uses a compatible range.** Ordinary, unpatched requirements — `tokio` among them — are declared as Cargo compatible ranges with the old tested version as the floor, so `shaar` requires `tokio` `1.54.1` (any `1.x` at or above that floor), not an exact pin. Only the recipe-patched and vendored library requirements stay exact-pinned. The product's own build is not affected by a consumer's choice: its resolved versions stay governed by its unchanged `Cargo.lock`, the 7-day new-version quarantine, license notices and the dependency-graph guards.
 - **The new-application recipe overwrites the lock.** `cp ../shaar-stack/Cargo.lock Cargo.lock` replaces `Cargo.lock`; do not use it on an application that has its own.
 
 ### Prepare the sources
@@ -67,8 +67,10 @@ For an application with its own `Cargo.lock` and dependencies. The script only r
    `fragment` does not print a `tokio` line. The examples of this guide need these features in the crate that uses the SDK (keep the ones you already have; `signal` is for the Server program that stops on Ctrl-C):
 
    ```toml
-   tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread", "time", "io-util", "signal"] }
+   tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "time", "io-util", "signal"] }
    ```
+
+   This is a compatible range, not an exact pin: any `tokio` `1.x` at `1.54.1` or newer satisfies `shaar`, and you may keep your own newer `1.x` requirement. The exact `=1.54.1` form also works and is what the product's lock resolves to.
 2. Move the shared crates to the tested versions:
 
    ```sh
@@ -1867,7 +1869,7 @@ The bounds an embedding program can meet, in this one table. "Setting" names wha
 
 ## Appendix: detached Direct consumer checkout
 
-Read [step 0](#step-0-set-up-the-build) first: it names what this recipe changes. The recipe assumes the product checkout is at `../shaar-stack`, with its [source trees prepared](#prepare-the-sources) under `target/` (CI does it with the prepare-sources action), and an independent consumer application is at `../shaar-sdk-consumer`. The consumer has its own workspace and lockfile; it is not a member of the product workspace. The consumer manifest is not hand-written: the product root `Cargo.toml` owns the `[patch.crates-io]` table that redirects crates-io dependencies to the prepared source trees under `target/`, and the consumer workspace must carry the same patch entries rebased to its own location, plus a `shaar` path dependency on the product's `crates/shaar` and the pinned `tokio` declaration. Generate it by running, from the product checkout root:
+Read [step 0](#step-0-set-up-the-build) first: it names what this recipe changes. The recipe assumes the product checkout is at `../shaar-stack`, with its [source trees prepared](#prepare-the-sources) under `target/` (CI does it with the prepare-sources action), and an independent consumer application is at `../shaar-sdk-consumer`. The consumer has its own workspace and lockfile; it is not a member of the product workspace. The consumer manifest is not hand-written: the product root `Cargo.toml` owns the `[patch.crates-io]` table that redirects crates-io dependencies to the prepared source trees under `target/`, and the consumer workspace must carry the same patch entries rebased to its own location, plus a `shaar` path dependency on the product's `crates/shaar` and a `tokio` requirement declaration (the compatible-range floor described in [step 0](#step-0-set-up-the-build)). Generate it by running, from the product checkout root:
 
 ```sh
 python -I .github/actions/prepare-sources/sdk-consumer/render_consumer_manifest.py Cargo.toml ../shaar-sdk-consumer/Cargo.toml

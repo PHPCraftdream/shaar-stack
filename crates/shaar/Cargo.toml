@@ -35,71 +35,71 @@ path = "probes/peer.rs"
 required-features = ["peer-probe"]
 
 [dependencies]
-futures = "=0.3.34"
+futures = "0.3.34"
 # QUIC 1.7 (2026-12-25): iroh, iroh-base, iroh-dns 1.7.0 (published 2026-12-10), noq 1.7.0 (2026-12-09) and simple-dns
 # 0.13.1 (2026-11-16; iroh-dns and n0-dns-resolver require 0.13), all past the 7-day quarantine.
 iroh = { version = "=1.7.0", default-features = false, features = ["tls-ring", "unstable-custom-transports"] }
 shaar-ygg = { path = "../shaar-ygg" }
 shaar-p2p = { path = "../shaar-p2p" }
-ktav = "=0.9.0"
-iroh-base = { version = "=1.7.0", default-features = false, features = ["key"] }
+ktav = "~0.9.0"
+iroh-base = { version = "1.7.0", default-features = false, features = ["key"] }
 iroh-dns = "=1.7.0"
 iroh-mainline-address-lookup = { version = "=0.6.1", path = "../../target/native-graph/adapter/iroh-mainline-address-lookup" }
 n0-mainline = "=0.7.0"
 simple-dns = "=0.13.1"
-serde = { version = "=1.0.230", features = ["derive"] }
-tokio = { version = "=1.54.1", features = ["fs", "io-util", "rt", "sync", "time", "net", "macros"] }
-zeroize = "=1.9.1"
+serde = { version = "1.0.230", features = ["derive"] }
+tokio = { version = "1.54.1", features = ["fs", "io-util", "rt", "sync", "time", "net", "macros"] }
+zeroize = "1.9.1"
 # The portable text form of a key (leaf KEY-1, owner decision of 2026-11-19: base58). Already-locked edge: no new
 # package or version (bs58 0.5.1 is used by libp2p-identity); the codec runs on fixed buffers, so no feature is needed.
-bs58 = { version = "=0.5.1", default-features = false }
+bs58 = { version = "0.5.1", default-features = false }
 # The encrypted key file and its password prompt (leaf KEY-2, owner decisions of 2026-11-19: a new library is fine).
 # argon2 0.6.0 (published 2026-08-27) has only already-locked dependencies (its `alloc` feature is left off because it
 # would pull password-hash and phc; the code supplies the memory blocks itself); rpassword 7.5.5 (2026-11-10) brings
 # rtoolbox 0.0.6 (2026-08-26). All three are past the 7-day quarantine; notices and manifests are updated with them.
-argon2 = { version = "=0.6.0", default-features = false, features = ["zeroize"] }
-rpassword = "=7.5.5"
+argon2 = { version = "0.6.0", default-features = false, features = ["zeroize"] }
+rpassword = "7.5.5"
 # L3b sealed address (owner approval 2026-11-16): authorized already-locked edges, no new package or version.
 # `alloc` only: the random salt comes from the identity generator, so no getrandom edge is enabled.
-chacha20poly1305 = { version = "=0.10.1", default-features = false, features = ["alloc"] }
-hkdf = "=0.13.0"
-sha2 = "=0.11.1"
-libp2p-identity = { version = "=0.3.0", default-features = false, features = ["ed25519", "peerid"] }
+chacha20poly1305 = { version = "0.10.1", default-features = false, features = ["alloc"] }
+hkdf = "0.13.0"
+sha2 = "0.11.1"
+libp2p-identity = { version = "0.3.0", default-features = false, features = ["ed25519", "peerid"] }
 
 # Same URL parser the pinned Yggdrasil backend uses; composed peer URIs are
 # validated against its exact parsing and decoding semantics. Authorized
 # already-locked edge: no new package (url 2.5.9, the RUSTSEC-2026-0592 fix).
-url = "=2.5.9"
+url = "2.5.9"
 
 # The DHT library's query counters reach the operator trace (leaf FIX-3b). Already-locked edge:
 # no new package or version (tracing 0.1.44 was a dev dependency of this package).
-tracing = { version = "=0.1.44", default-features = false, features = ["std"] }
+tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 
 # The home router of this machine, whose mapping port the port mapping asks (leaf PORT-1). Already-locked
 # edge: iroh uses it. netwatch 0.20.3 (published 2026-12-01) is the version iroh 1.7.0 requires.
-netwatch = "=0.20.3"
+netwatch = "0.20.3"
 
 # The mirror of the signed record to public pkarr relays (leaf PKARR-1): one HTTPS `PUT` per relay. Already-locked edges, no
 # new package or version (reqwest 0.13.5 and rustls 0.23.46 come with iroh, webpki-roots 1.0.10 with iroh-relay). The
 # preconfigured rustls client uses the ring provider and the bundled roots, not the platform verifier, which needs a Java
 # environment that a native process on the phone does not have.
-reqwest = { version = "=0.13.5", default-features = false, features = ["rustls-no-provider"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider"] }
 # PQ-S1: peer endpoint TLS adds the AWS-LC hybrid X25519MLKEM768 key exchange next to the
 # retained ring feature; the explicit ring configurations of the secure DNS and pkarr HTTP
 # clients are unchanged. Feature addition only: aws-lc-rs is already in the lock graph.
-rustls = { version = "=0.23.46", default-features = false, features = [
+rustls = { version = "0.23.46", default-features = false, features = [
     "ring",
     "std",
     "tls12",
     "aws_lc_rs",
 ] }
-webpki-roots = "=1.0.10"
+webpki-roots = "1.0.10"
 
 # Secure wire/transport (leaf DNS-WIRE-TLS-2); already-locked edges, no new package/version.
-h2 = { version = "=0.4.20", default-features = false } # DoH HTTP/2 client.
-http = { version = "=1.5.0", default-features = false } # DoH request/response types.
+h2 = { version = "0.4.20", default-features = false } # DoH HTTP/2 client.
+http = { version = "1.5.0", default-features = false } # DoH request/response types.
 # TLS over tokio sockets; default `aws_lc_rs` off.
-tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
 
 [target.'cfg(any(windows, target_os = "linux", target_os = "android"))'.dependencies]
 shaar-platform = { path = "../shaar-platform" }
@@ -109,15 +109,15 @@ shaar-platform = { path = "../shaar-platform" }
 shaar-p2p = { path = "../shaar-p2p", features = ["relay-search"] }
 iroh = { version = "=1.7.0", default-features = false, features = ["tls-ring", "unstable-custom-transports", "shaar-native-gate"] }
 serde_bencode = "=0.2.4"
-tracing-subscriber = { version = "=0.3.20", default-features = false, features = ["fmt", "registry"] }
-libp2p = { version = "=0.57.1", default-features = false, features = ["ed25519", "tokio", "tcp", "noise", "yamux", "relay"] }
+tracing-subscriber = { version = "0.3.20", default-features = false, features = ["fmt", "registry"] }
+libp2p = { version = "0.57.1", default-features = false, features = ["ed25519", "tokio", "tcp", "noise", "yamux", "relay"] }
 n0-future = "=0.3.2"
-tokio-util = { version = "=0.7.20", features = ["rt"] }
+tokio-util = { version = "0.7.20", features = ["rt"] }
 # Throwaway fixture CA/leaf certificates; already-locked rcgen edge, `pem` off (DER only).
-rcgen = { version = "=0.13.2", default-features = false, features = ["crypto", "ring"] }
+rcgen = { version = "0.13.2", default-features = false, features = ["crypto", "ring"] }
 # PQ-S1 handshake metadata oracle (noq is iroh's pinned QUIC backend): the `rustls`
 # feature exposes `noq::crypto::rustls::HandshakeData` for the negotiated-group
 # assertion. Default features stay off (already-locked edge, no new version).
 noq = { version = "=1.7.0", default-features = false, features = ["rustls"] }
 # Multi-thread execution and deterministic test coordination only.
-tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread", "sync", "time", "net", "process", "test-util"] }
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "sync", "time", "net", "process", "test-util"] }

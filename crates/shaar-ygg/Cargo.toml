@@ -12,10 +12,10 @@ shaar-ygg-core = { path = "../shaar-ygg-core" }
 # QUIC 1.7 (2026-12-25): iroh, iroh-base and noq-udp 1.7.0 (published 2026-12-09/10) and n0-watcher 1.0.1
 # (2026-10-20), the versions iroh 1.7.0 requires; all past the 7-day quarantine.
 iroh = { version = "=1.7.0", default-features = false, features = ["tls-ring", "unstable-custom-transports"] }
-iroh-base = { version = "=1.7.0", default-features = false, features = ["key"] }
-n0-watcher = "=1.0.1"
-noq-udp = "=1.7.0"
-tokio = { version = "=1.54.1", features = ["macros", "rt", "sync", "time"] }
+iroh-base = { version = "1.7.0", default-features = false, features = ["key"] }
+n0-watcher = "1.0.1"
+noq-udp = "1.7.0"
+tokio = { version = "1.54.1", features = ["macros", "rt", "sync", "time"] }
 
 [dev-dependencies]
-tokio = { version = "=1.54.1", features = ["rt", "macros", "time", "net"] }
+tokio = { version = "1.54.1", features = ["rt", "macros", "time", "net"] }

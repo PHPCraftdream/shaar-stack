@@ -166,6 +166,27 @@ version = "=0.4.79"\n''', encoding="utf-8")
             graph.create(repository, destination, self.relay, self.swarm, self.kad, self.dns, self.resolver, self.simple_dns)
         self.assertFalse(destination.exists())
 
+    def test_unpatched_family_accepts_bare_full_floors(self):
+        repository = self.repository_fixture(True)
+        manifest = repository / "crates/shaar-p2p/Cargo.toml"
+        manifest.write_text(
+            manifest.read_text().replace("=0.57.1", "0.57.1").replace("=0.30.0", "0.30.0"),
+            encoding="utf-8",
+        )
+        destination = repository / "candidate"
+        original_lock = (repository / "Cargo.lock").read_bytes()
+        graph.create(repository, destination, self.relay, self.swarm, self.kad, self.dns, self.resolver, self.simple_dns)
+        self.assertEqual((destination / "crates/shaar-p2p/Cargo.toml").read_text(encoding="utf-8"), manifest.read_text(encoding="utf-8"))
+        self.assertEqual((destination / "baseline.lock").read_bytes(), original_lock)
+        for old, new in (("=0.57.1", "0.57.*"), ("=0.30.0", "0.30.*"), ("=0.57.1", "0.57.2"), ("=0.30.0", "0.30.1"), ("=0.48.0", "0.48"), ("=0.22.0", "0.22")):
+            repository = self.repository_fixture(True)
+            manifest = repository / "crates/shaar-p2p/Cargo.toml"
+            manifest.write_text(manifest.read_text().replace(old, new), encoding="utf-8")
+            destination = repository / "candidate-reject"
+            with self.assertRaisesRegex(ValueError, "product dependency family"):
+                graph.create(repository, destination, self.relay, self.swarm, self.kad, self.dns, self.resolver, self.simple_dns)
+            self.assertFalse(destination.exists())
+
     def test_prepared_lease_and_monotonic_expiry_provenance_are_exact(self):
         import hashlib
         import json

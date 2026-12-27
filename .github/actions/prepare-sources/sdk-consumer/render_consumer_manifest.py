@@ -121,7 +121,7 @@ def render_manifest(product_manifest: Path, consumer_manifest: Path) -> str:
         "",
         "[dependencies]",
         f"shaar = {{ path = {_toml_string(shaar_path)} }}",
-        f'tokio = {{ version = "=1.54.1", features = [{features}] }}',
+        f'tokio = {{ version = "1.54.1", features = [{features}] }}',
         "",
         f"[{PATCH_SECTION}.{PATCH_SOURCE}]",
     ]

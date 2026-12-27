@@ -124,7 +124,7 @@ class ConsumerManifestRenderingTests(unittest.TestCase):
             self.assertEqual(document["workspace"]["resolver"], "3")
             self.assertEqual(document["package"]["name"], "shaar-sdk-consumer")
             self.assertEqual(document["package"]["edition"], "2024")
-            self.assertEqual(document["dependencies"]["tokio"]["version"], "=1.54.1")
+            self.assertEqual(document["dependencies"]["tokio"]["version"], "1.54.1")
             self.assertEqual(
                 document["dependencies"]["tokio"]["features"],
                 ["io-util", "io-std", "macros", "rt-multi-thread", "time"],
