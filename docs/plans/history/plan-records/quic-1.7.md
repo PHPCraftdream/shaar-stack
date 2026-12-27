@@ -138,5 +138,22 @@ Windows with a main thread stack overflow: about 1.01 MiB of nested command line
 (`build.rs` of `shaar-server` and `shaar-client`, read back by `tests/stack.rs`). Not covered: a program
 that embeds the SDK and serves on its own main thread, and release builds.
 
-Open before the merge: a full run of the head, the phone series with both ends on 1.7, the controlled
-network, and a new resource budget dispatch (the accepted one measured the old engine).
+The first full run after that repair (52076108184) stopped in the planning job: the two `stack`
+binaries were not reachable from any source of the CI ownership check. Their build scripts are now
+listed there.
+
+**Phone series, both ends on 1.7** (2026-12-27, Server on the phone on mobile data, Client on the
+computer, debug builds of `2cfc32bc`; the later commits change tests, CI maps and documents only):
+six runs, five valid, all five passed. Lookup 3153, 3314, 2703, 4469 and 3915 ms (median 3314 ms; the
+series of the fourth train on 1.3.0 had 3259 ms), every exchange exact, every valid run ended on the
+direct path. One pair, not a rate. Two observations:
+
+1. Run 3 is void: the phone lost its network (both Yggdrasil peers of the Server went down in one
+   millisecond). The Client lost the direct link and ended for lack of a path.
+2. In one valid run the Client's close of the direct connection did not reach the Server, which learned
+   of the end by its idle timeout and reported the native session as failed; the Client had every echo.
+   The drop of a punched session detaches its socket before the close frame has left. That order is
+   older than this move; whether 1.7 loses the frame more often is not established. Not repaired here.
+
+Open before the merge: a green full run of the head, the controlled network, and a new resource budget
+dispatch (the accepted one measured the old engine).
