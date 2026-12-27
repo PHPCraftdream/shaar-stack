@@ -2,9 +2,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #![forbid(unsafe_code)]
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
-use tokio::sync::watch;
+use tokio::sync::{broadcast, watch};
+
+use crate::{PublicationOutcome, ServerEvent};
 
 use super::PublishError;
 use crate::native_discovery::policy::RecordError;
@@ -23,21 +25,93 @@ pub(crate) fn is_clock_error(error: &RuntimeError) -> bool {
 
 /// The terminal clock fault of one owner, shared by every route into it.
 #[derive(Clone)]
-pub(crate) struct ClockLatch(Arc<watch::Sender<bool>>);
+pub(crate) struct ClockLatch {
+    raised: Arc<watch::Sender<bool>>,
+    events: Arc<OnceLock<PublicationEvents>>,
+    #[cfg(test)]
+    pub(in crate::native_discovery::runtime) refresh_failure: Arc<OnceLock<RefreshFailure>>,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::native_discovery::runtime) enum RefreshFailure {
+    Admission,
+    MissingOperation,
+    Signing,
+    WakeCleanup,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct PublicationEvents(pub(crate) Option<broadcast::WeakSender<ServerEvent>>);
+
+impl PublicationEvents {
+    pub(crate) fn report(&self, outcome: PublicationOutcome) {
+        if let Some(sender) = self.0.as_ref().and_then(broadcast::WeakSender::upgrade) {
+            let _ = sender.send(ServerEvent::Publication(outcome));
+        }
+    }
+}
 
 impl ClockLatch {
     pub(crate) fn new() -> Self {
-        Self(Arc::new(watch::channel(false).0))
+        Self {
+            raised: Arc::new(watch::channel(false).0),
+            events: Arc::default(),
+            #[cfg(test)]
+            refresh_failure: Arc::default(),
+        }
+    }
+
+    pub(crate) fn observe(&self, events: PublicationEvents) {
+        if events.0.is_none() {
+            return;
+        }
+        let _ = self.events.set(events);
     }
 
     /// Latches the fault; only the first call prints the operator line.
     pub(crate) fn raise(&self) {
-        let first = self
-            .0
-            .send_if_modified(|raised| !std::mem::replace(raised, true));
+        let first = self.raised.send_if_modified(|raised| {
+            if *raised {
+                return false;
+            }
+            // Publish before the watch can wake replacement on another worker.
+            if let Some(events) = self.events.get() {
+                events.report(PublicationOutcome::ClockFault);
+            }
+            *raised = true;
+            true
+        });
         if first {
             emit(server_publication("failed:clock", 0));
         }
+    }
+
+    pub(in crate::native_discovery::runtime) fn report_refresh(
+        &self,
+        state: &mut super::PublisherState,
+        initial: bool,
+        generation: u64,
+        successful: bool,
+    ) {
+        // Maintenance owns initial attempts, including their wake restarts.
+        if initial || !state.generation_is_active(generation) {
+            return;
+        }
+        let Some(events) = self.events.get() else {
+            return;
+        };
+        // Serialize with both snapshot invalidation and the terminal clock event.
+        let _ = state.sign_current(None, |_| {
+            let raised = self.raised.borrow();
+            if !*raised {
+                events.report(if successful {
+                    PublicationOutcome::Published
+                } else {
+                    PublicationOutcome::Failing { retry_step: 0 }
+                });
+            }
+        });
     }
 
     pub(crate) fn note<T>(&self, result: &Result<T, RuntimeError>) {
@@ -47,7 +121,7 @@ impl ClockLatch {
     }
 
     pub(crate) fn error(&self) -> Option<RuntimeError> {
-        (*self.0.borrow()).then_some(RuntimeError::Publish(PublishError::ClockFault))
+        (*self.raised.borrow()).then_some(RuntimeError::Publish(PublishError::ClockFault))
     }
 
     /// The answer of a terminal publisher: the clock error after a fault, else `Closed`.
@@ -56,7 +130,7 @@ impl ClockLatch {
     }
 
     pub(crate) fn watch(&self) -> watch::Receiver<bool> {
-        self.0.subscribe()
+        self.raised.subscribe()
     }
 }
 
@@ -76,6 +150,8 @@ mod tests {
             seen.fetch_add(1, Ordering::SeqCst);
         });
         let latch = ClockLatch::new();
+        let (sender, mut events) = broadcast::channel(4);
+        latch.observe(PublicationEvents(Some(sender.downgrade())));
         assert!(matches!(latch.terminal_error(), RuntimeError::Closed));
         SinkContext::from_sink(sink)
             .wrap(async {
@@ -86,6 +162,14 @@ mod tests {
             })
             .await;
         assert_eq!(count.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            events.try_recv().expect("one fault"),
+            ServerEvent::Publication(PublicationOutcome::ClockFault)
+        );
+        assert!(matches!(
+            events.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
         assert!(is_clock_error(&latch.terminal_error()));
         assert!(*latch.watch().borrow());
     }

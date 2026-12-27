@@ -11,6 +11,12 @@ impl super::super::KrpcSocket {
         }
     }
 
+    /// Fixes the request time-out, as measured round trips would.
+    pub(crate) fn set_owned_rtt_for_test(&mut self, rtt: std::time::Duration) {
+        self.inflight_requests.estimated_rtt = rtt;
+        self.inflight_requests.deviation_rtt = std::time::Duration::ZERO;
+    }
+
     pub(crate) fn owned_test_state(&self) -> Option<(usize, usize, usize, usize)> {
         let owned = self.owned.as_ref()?;
         Some((

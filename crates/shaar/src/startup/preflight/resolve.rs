@@ -1,5 +1,5 @@
-//! One bounded resolution of the Mainline bootstrap host names before the
-//! composed startup. Numeric entries pass through unchanged; each host name
+//! One bounded resolution of the Mainline bootstrap host names of a composed
+//! startup; only Mainline waits for it. Numeric entries pass through unchanged; each host name
 //! contributes its first usable IPv4 address. Lookup errors and host names
 //! are never echoed. The mode comes from `network.bootstrap_dns`: `auto`
 //! (the default) resolves through the encrypted catalog and, for every name
@@ -423,6 +423,23 @@ pub(crate) async fn resolve_for_role(
     role: &'static str,
     network: Option<&NetworkSettings>,
 ) -> Result<Option<NetworkSettings>, StartupError> {
+    #[cfg(test)]
+    if let Some(answer) = crate::startup::resources::ROLE_RESOLVED
+        .try_with(|slot| slot.borrow_mut().take())
+        .ok()
+        .flatten()
+    {
+        return answer
+            .await
+            .unwrap_or(Err(StartupError::BootstrapUnresolved));
+    }
+    #[cfg(test)]
+    if crate::startup::resources::ROLE_START
+        .try_with(|_| ())
+        .is_ok()
+    {
+        return crate::startup::resources::held_role_resolution().await;
+    }
     let resolved = resolve_network(network).await?;
     Ok(resolved.map(|settings| emit_downgrade_lines(role, settings)))
 }

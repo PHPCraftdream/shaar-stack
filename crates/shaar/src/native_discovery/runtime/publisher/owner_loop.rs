@@ -12,6 +12,8 @@ use super::super::owner::{Command, RuntimeError};
 #[cfg(test)]
 use super::super::publisher::CleanupReceipt;
 use super::super::publisher::fault::ClockLatch;
+#[cfg(test)]
+use super::super::publisher::fault::RefreshFailure;
 use super::super::publisher::{PublicationStatus, PublisherState};
 use super::flight::{
     Flight, PublicationServices, Queued, Work, addresses_are_ready, expired, fail_queued,
@@ -107,6 +109,24 @@ pub(super) async fn publisher_loop(
                 _ = wake.tick(), if !matches!(current.work, Work::Restart) => Event::Wake,
                 event = work_event(&mut current.work) => event,
             };
+            #[cfg(test)]
+            let failure = fault
+                .refresh_failure
+                .get()
+                .copied()
+                .filter(|_| !current.initial);
+            #[cfg(test)]
+            let event = match (failure, event, &mut current.work) {
+                (
+                    Some(RefreshFailure::Admission),
+                    Event::Admitted(Ok(())),
+                    Work::Admission(put),
+                ) => Event::Admitted(Err(OwnedPutAdmissionError {
+                    error: n0_mainline::ResourceError::OperationLimit,
+                    cleanup: put.cancel_and_wait().await,
+                })),
+                (_, event, _) => event,
+            };
             match event {
                 Event::Command(Some(Command::Replace(snapshot, deadline, reply, admitted))) => {
                     revoke(&mut state, &mut terminal);
@@ -182,7 +202,16 @@ pub(super) async fn publisher_loop(
                     match sample {
                         Err(_) => current.revoked = true,
                         Ok(now) if woke(&mut previous, now) => {
-                            if clean_work(&mut current.work).await.is_err() {
+                            let failed = clean_work(&mut current.work).await.is_err();
+                            #[cfg(test)]
+                            let failed = failed || failure == Some(RefreshFailure::WakeCleanup);
+                            if failed {
+                                fault.report_refresh(
+                                    &mut state,
+                                    current.initial,
+                                    current.generation,
+                                    false,
+                                );
                                 terminal = true;
                                 revoke(&mut state, &mut terminal);
                                 if let Some(reply) = current.reply.take() {
@@ -213,6 +242,7 @@ pub(super) async fn publisher_loop(
                     continue;
                 }
                 Event::Deadline => {
+                    fault.report_refresh(&mut state, current.initial, current.generation, false);
                     if current.initial {
                         revoke(&mut state, &mut terminal);
                     }
@@ -232,10 +262,22 @@ pub(super) async fn publisher_loop(
                     fail_queued(&mut queued, &fault);
                 }
                 Event::Admitted(Ok(())) => match current.work {
-                    Work::Admission(mut admission) => match admission.take_operation() {
-                        Some(operation) => current.work = Work::Operation(operation),
-                        None => {
+                    Work::Admission(mut admission) => {
+                        let operation = match &mut admission {
+                            #[cfg(test)]
+                            _ if failure == Some(RefreshFailure::MissingOperation) => None,
+                            put => put.take_operation(),
+                        };
+                        if let Some(operation) = operation {
+                            current.work = Work::Operation(operation);
+                        } else {
                             let cleanup = admission.cancel_and_wait().await;
+                            fault.report_refresh(
+                                &mut state,
+                                current.initial,
+                                current.generation,
+                                false,
+                            );
                             if cleanup == OwnedPutCleanup::Clean {
                                 cleanup_count = cleanup_count.saturating_add(1);
                             }
@@ -250,10 +292,11 @@ pub(super) async fn publisher_loop(
                             fail_queued(&mut queued, &fault);
                             continue;
                         }
-                    },
+                    }
                     other => current.work = other,
                 },
                 Event::Admitted(Err(error)) => {
+                    fault.report_refresh(&mut state, current.initial, current.generation, false);
                     let clean = error.cleanup == OwnedPutCleanup::Clean;
                     if clean {
                         cleanup_count = cleanup_count.saturating_add(1);
@@ -309,9 +352,13 @@ pub(super) async fn publisher_loop(
                         &mut current,
                         outcome,
                         before_deadline,
-                        &mut terminal,
-                        &mut timer,
-                        &publication,
+                        PublicationServices {
+                            timer: &mut timer,
+                            terminal: &mut terminal,
+                            clock: &clock,
+                            fault: &fault,
+                            publication: &publication,
+                        },
                     );
                     if let Some(reply) = withdrawal.take() {
                         let result = if clean && !terminal {

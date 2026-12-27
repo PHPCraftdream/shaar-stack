@@ -18,6 +18,7 @@ use crate::path::{Mode, PolicyConfig, StandbyOwner};
 use crate::startup::resources::{TrialWorld, lookup_outcome};
 use crate::startup::role::RoleEventLog;
 use crate::startup::role::client::route_link::ScriptedLink;
+use crate::startup::tests::resources::{Seed, Wide};
 
 const BUDGET: Duration = Duration::from_secs(3);
 
@@ -45,6 +46,26 @@ fn gated() -> (oneshot::Sender<Answer>, HeldLookup<ResolvedAddresses>) {
     (release, lookup)
 }
 
+/// A lookup published at `sequence` that stays pending until the case sends its answer.
+fn gated_at(sequence: i64) -> (oneshot::Sender<Answer>, HeldLookup<ResolvedAddresses>) {
+    let (release, gate) = oneshot::channel::<Answer>();
+    let lookup = HeldLookup::spawn(
+        async move {
+            match gate.await {
+                Ok(answer) => {
+                    answer.map(|a| ResolvedAddresses::for_tests_with_sequence(a, sequence))
+                }
+                Err(_) => std::future::pending().await,
+            }
+        },
+        |answer| {
+            let listed = answer.as_ref().map_or(0, |found| found.addresses().len());
+            lookup_outcome(listed, answer.as_ref().err())
+        },
+    );
+    (release, lookup)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Link {
     None,
@@ -53,10 +74,24 @@ enum Link {
     Answering,
 }
 
-async fn dialer(events: &RoleEventLog, link: Link) -> NativeDialer {
+async fn dialer_with_hints(
+    events: &RoleEventLog,
+    link: Link,
+    hints: Vec<SocketAddr>,
+) -> NativeDialer {
+    dialer_with_keys(events, link, hints, [0xE4; 32], key(0xE5)).await
+}
+
+async fn dialer_with_keys(
+    events: &RoleEventLog,
+    link: Link,
+    hints: Vec<SocketAddr>,
+    local: [u8; 32],
+    peer: PublicKey,
+) -> NativeDialer {
     let endpoint = Arc::new(
         SignaledEndpoint::bind(
-            &Identity::from_seed([0xE4; 32]),
+            &Identity::from_seed(local),
             SocketAddr::from(([0, 0, 0, 0], 0)),
             SocketAddr::from(([127, 0, 0, 1], 0)),
             &[],
@@ -67,13 +102,13 @@ async fn dialer(events: &RoleEventLog, link: Link) -> NativeDialer {
     );
     let carrier = (link == Link::Carrier).then(|| {
         let port = endpoint.punch_port().expect("a punch port");
-        punch::CarrierPunch::new(port, &key(0xE5)).expect("a punch link")
+        punch::CarrierPunch::new(port, &peer).expect("a punch link")
     });
     let mut dialer = NativeDialer::new(
         endpoint,
-        key(0xE5),
+        peer,
         SharedResources::detached_for_tests(),
-        Vec::new(),
+        hints,
         None,
         watch::channel(None).0,
         None,
@@ -86,6 +121,10 @@ async fn dialer(events: &RoleEventLog, link: Link) -> NativeDialer {
         dialer.punch = Some(DialLink::Scripted(scripted));
     }
     dialer
+}
+
+async fn dialer(events: &RoleEventLog, link: Link) -> NativeDialer {
+    dialer_with_hints(events, link, Vec::new()).await
 }
 
 /// The timer wheel rounds up to a millisecond at each step.
@@ -183,13 +222,37 @@ async fn a_record_that_arrives_in_an_attempt_is_dialed_in_it() {
     // Bound and never read: a candidate that stays silent.
     let silent = std::net::UdpSocket::bind("127.0.0.1:0").expect("loopback bind");
     let address = silent.local_addr().expect("local address");
-    // The answer, the dial of it and whether the dial counts.
-    for (answer, dialed, counts) in [(100, 1500, true), (1800, 1800, true), (2400, 2400, false)] {
+    // The answer, the dial of it, whether the dial counts and whether a prior attempt has
+    // already failed the address at sequence 2 (the retry record arrives at sequence 3).
+    for (answer, dialed, counts, retry) in [
+        (100, 1500, true, false),
+        (1800, 1800, true, false),
+        (2400, 2400, false, false),
+        (1800, 1800, true, true),
+    ] {
         let events = RoleEventLog::new();
         let mut dialer = dialer(&events, Link::Silent).await;
-        let (release, lookup) = gated();
-        dialer.pending_resolve = Some(lookup);
         tokio::time::pause();
+        let (release, lookup) = if retry {
+            // The failed record of the earlier attempt.
+            dialer.pending_resolve = Some(HeldLookup::spawn(
+                async move { Ok(ResolvedAddresses::for_tests_with_sequence(vec![address], 2)) },
+                |_| ("found".to_owned(), 1),
+            ));
+            timeout(BUDGET, dialer.ready())
+                .await
+                .expect("the failed record");
+            dialer
+                .resolve_candidates(Instant::now() + BUDGET)
+                .await
+                .expect("record");
+            dialer.candidates.clear();
+            dialer.failed.push(address);
+            gated_at(3)
+        } else {
+            gated()
+        };
+        dialer.pending_resolve = Some(lookup);
         let begin = Instant::now();
         let answered = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(answer)).await;
@@ -210,6 +273,60 @@ async fn a_record_that_arrives_in_an_attempt_is_dialed_in_it() {
         assert!(dialer.pending_resolve.is_none(), "the record is collected");
         tokio::time::resume();
     }
+}
+
+#[tokio::test]
+async fn newer_pending_record_for_a_failed_address_gets_a_real_dial_attempt() {
+    let silent = std::net::UdpSocket::bind("127.0.0.1:0").expect("loopback bind");
+    let address = silent.local_addr().expect("local address");
+    let events = RoleEventLog::new();
+    let local = Wide(0xE4, 0x71).bytes();
+    let peer_seed = Wide(0xE5, 0x71).bytes();
+    let peer = Identity::from_seed(peer_seed).transport_key().public();
+    let mut dialer = dialer_with_keys(&events, Link::Silent, Vec::new(), local, peer).await;
+    dialer.failed = vec![address];
+    dialer.failed_sequence = Some(1);
+    let (release, gate) = oneshot::channel::<Result<ResolvedAddresses, RuntimeError>>();
+    let lookup = HeldLookup::spawn(
+        async move {
+            match gate.await {
+                Ok(answer) => answer,
+                Err(_) => std::future::pending().await,
+            }
+        },
+        |answer| {
+            let listed = answer.as_ref().map_or(0, |found| found.addresses().len());
+            lookup_outcome(listed, answer.as_ref().err())
+        },
+    );
+    dialer.pending_resolve = Some(lookup);
+
+    tokio::time::pause();
+    let begin = Instant::now();
+    let answered = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(1800)).await;
+        assert!(
+            release
+                .send(Ok(ResolvedAddresses::for_tests_with_sequence(
+                    vec![address],
+                    2
+                )))
+                .is_ok()
+        );
+    });
+    assert!(dialer.dial(begin + BUDGET).await.is_err());
+    answered.await.expect("the answer was sent");
+
+    let traces = events.trace_snapshot();
+    let candidate = traces
+        .iter()
+        .find(|trace| trace.kind == "candidate")
+        .expect("the newer record reaches the actual direct candidate attempt");
+    assert_at(candidate.at - begin, Duration::from_millis(1800));
+    assert_eq!(dialer.failed, vec![address]);
+    assert_eq!(dialer.failed_sequence, Some(2));
+    assert!(dialer.pending_resolve.is_none());
+    tokio::time::resume();
 }
 
 #[tokio::test]
@@ -250,9 +367,15 @@ async fn only_a_record_with_an_address_that_has_not_failed_makes_the_dialer_read
 #[tokio::test]
 async fn newer_record_reopens_a_failed_address() {
     let address = SocketAddr::from(([127, 0, 0, 1], 9));
-    let mut dialer = dialer(&RoleEventLog::new(), Link::None).await;
+    let local = Wide(0xE4, 0x72).bytes();
+    let peer = Identity::from_seed(Wide(0xE5, 0x72).bytes())
+        .transport_key()
+        .public();
+    let events = RoleEventLog::new();
+    let mut dialer = dialer_with_keys(&events, Link::None, vec![address], local, peer).await;
     tokio::time::pause();
     let other = SocketAddr::from(([127, 0, 0, 1], 10));
+    dialer.candidates.clear();
     let mut attempts = Vec::new();
     let records = [(2, address), (1, other), (2, address), (3, address)];
     for (index, (sequence, published)) in records.into_iter().enumerate() {
@@ -297,6 +420,23 @@ async fn newer_record_reopens_a_failed_address() {
         assert_eq!(attempts.len(), [1, 2, 2, 3][index]);
     }
     assert_eq!(attempts, [(2, address), (1, other), (3, address)]);
+    dialer.failed = vec![address];
+    dialer.punch_cut = true;
+    dialer.refresh_after_loss = false;
+    crate::path::Dialer::new_round(&mut dialer);
+    assert!(!dialer.punch_cut);
+    assert!(dialer.refresh_after_loss);
+    assert!(dialer.failed.is_empty());
+    let result = crate::startup::role::client::candidates::dial_candidate_list(
+        &mut dialer.candidates,
+        &mut dialer.failed,
+        Instant::now() + BUDGET,
+        None,
+        |candidate| async move { Ok(candidate) },
+    )
+    .await
+    .expect("direct phase");
+    assert_eq!(result, Some(address));
     tokio::time::resume();
 }
 

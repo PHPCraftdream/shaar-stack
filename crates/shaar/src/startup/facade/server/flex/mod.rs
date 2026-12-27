@@ -21,7 +21,9 @@ pub use access::{AccessError, SessionClose};
 pub use address::{
     AddressError, AddressId, AddressInfo, AddressRegistry, DEFAULT_LIVE_LIMIT, HARD_LIVE_LIMIT,
 };
-pub use control::{ControlError, PublicationFailure, ServerControl, ServerEvent, ServingState};
+pub use control::{
+    ControlError, PublicationFailure, PublicationOutcome, ServerControl, ServerEvent, ServingState,
+};
 pub use planner::{
     Contact, ContactState, Grouping, PlanError, RotationBounds, RotationGroup, RotationPlan,
     RotationRequest, RotationTarget, plan_rotation,

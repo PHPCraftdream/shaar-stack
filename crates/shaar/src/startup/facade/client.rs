@@ -8,13 +8,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
 use super::runtime::{self, Ready, Running};
 use super::{Network, SdkLog, network_file};
 use super::{OpenedStream, StreamPath};
 use super::{PeerKey, SdkError, WorkLane, WorkRole};
+pub(super) use super::{answer_open, direct_open, finish_session};
+#[cfg(test)]
+pub(super) use super::{finish_direct, keep_denial};
 use crate::config::{ClientConfig, ClientOverrides, ClientParts, Fallback, load_client};
 use crate::identity::{AddressKey, Identity};
 use crate::network::observe::{LogSink, SinkContext, SinkHandle};
@@ -242,13 +245,20 @@ impl Client {
         let server = self.server();
         // Work routes by the Client's OWN key, never its destination.
         let role = self.work_role();
+        let path = self
+            .config
+            .network()
+            .is_none()
+            .then_some(StreamPath::Native);
+        let (publish, status) = watch::channel(ClientStatus::Running { path });
+        let lifecycle = Lifecycle(publish);
         let running = runtime::spawn_with_role(
             "shaar-client",
             self.log_sink.sink(),
             role,
             move |stop, mut ready: Ready<Up>| async move {
                 let mut stop = std::pin::pin!(stop.wait());
-                let outcome = self.drive(&mut stop, &mut ready).await;
+                let outcome = self.drive(&mut stop, &mut ready, &lifecycle).await;
                 match outcome {
                     Ok(()) => Ok(()),
                     // A start failure goes to the waiting `start` call.
@@ -261,13 +271,19 @@ impl Client {
             },
         )
         .await?;
-        Ok(RunningClient { server, running })
+        Ok(RunningClient {
+            server,
+            running,
+            status,
+            stop: watch::channel(false).0,
+        })
     }
 
     async fn drive(
         self,
         shutdown: &mut std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
         ready: &mut Ready<Up>,
+        lifecycle: &Lifecycle,
     ) -> Result<(), SdkError> {
         let Client {
             mut config,
@@ -284,6 +300,7 @@ impl Client {
                 denied,
                 shutdown,
                 ready,
+                lifecycle,
             )
             .await
         } else {
@@ -306,8 +323,8 @@ struct Up {
     denied: Arc<AtomicBool>,
 }
 
-struct Open {
-    reply: oneshot::Sender<Result<ServiceStream, ForwardError>>,
+pub(super) struct Open {
+    pub(super) reply: oneshot::Sender<Result<ServiceStream, ForwardError>>,
 }
 
 impl std::fmt::Debug for Open {
@@ -324,6 +341,7 @@ async fn composed(
     denied: Arc<AtomicBool>,
     shutdown: &mut std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
     ready: &mut Ready<Up>,
+    lifecycle: &Lifecycle,
 ) -> Result<(), SdkError> {
     let limits = Limits::new(1).map_err(SdkError::from)?;
     let mut role = ClientRole::new(config.clone(), identity, limits, RoleOptions::default())
@@ -342,8 +360,16 @@ async fn composed(
     };
     let mut primary = match started {
         Some(Ok(())) => {
+            let status = lifecycle.0.clone();
+            role.observe_path(move |kind| {
+                let next = ClientStatus::Running {
+                    path: kind.map(StreamPath::from_kind),
+                };
+                status.send_if_modified(|current| std::mem::replace(current, next) != next);
+            });
             let mut listening = std::pin::pin!(role.listening());
-            let mut run = std::pin::pin!(role.run_with_openings(Some(composed_rx), shutdown));
+            let mut run =
+                std::pin::pin!(role.run_with_openings(Some(composed_rx), Some(&denied), shutdown));
             let mut announced = !listener;
             // Moved into the ready announcement once; the loop re-enters the arm.
             let mut composed_tx = Some(composed_tx);
@@ -391,6 +417,12 @@ async fn dial(
 ) -> Result<Session, NetworkError> {
     let mut retry = 0u32;
     loop {
+        #[cfg(feature = "peer-probe")]
+        crate::network::refusal_probe::record(
+            endpoint.id(),
+            key,
+            format_args!("direct attempt {}", retry + 1),
+        );
         match tokio::time::timeout(CONNECT_TIMEOUT, endpoint.connect(key, address)).await {
             Ok(Ok(session)) => return Ok(session),
             Ok(Err(error @ (NetworkError::AccessDenied | NetworkError::PeerMismatch))) => {
@@ -464,10 +496,12 @@ async fn direct(
             request = open_rx.recv(), if workers.len() < MAX_FORWARDS => {
                 if let Some(Open { reply }) = request {
                     let session = Arc::clone(&session);
+                    let denied = Arc::clone(&denied);
                     let context = SinkContext::capture();
                     workers.spawn(context.wrap_gated(
                         async move {
-                            let _ = reply.send(session.open_stream().await);
+                            answer_open(reply, &denied, session.open_stream(), || session.is_denied())
+                                .await;
                         },
                         WorkLane::Worker,
                     ));
@@ -489,22 +523,30 @@ async fn direct(
             _ = workers.join_next(), if !workers.is_empty() => {}
         }
     };
-    // Before the queued and running opens lose their replies.
-    denied.store(session.is_denied(), Ordering::SeqCst);
-    workers.abort_all();
-    while workers.join_next().await.is_some() {}
-    let outcome = keep_denial(outcome, session.is_denied());
+    let outcome = finish_session(outcome, &mut workers, &denied, &session).await;
     drop(session);
     endpoint.close().await;
     outcome
 }
 
-/// A denial the session already heard stays the outcome: a stop that won the
-/// race against the close does not turn it into a clean end.
-pub(super) fn keep_denial(outcome: Result<(), SdkError>, denied: bool) -> Result<(), SdkError> {
-    match outcome {
-        Ok(()) if denied => Err(SdkError::AccessDenied),
-        outcome => outcome,
+/// Current state of a started Client. Use [`RunningClient::wait`] for the joined outcome.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ClientStatus {
+    /// The role is running, possibly still looking for a path.
+    Running {
+        /// Current payload path, or `None` while no route is available.
+        path: Option<StreamPath>,
+    },
+    /// The role has ended and will not reconnect.
+    Ended,
+}
+
+struct Lifecycle(watch::Sender<ClientStatus>);
+
+impl Drop for Lifecycle {
+    fn drop(&mut self) {
+        self.0.send_replace(ClientStatus::Ended);
     }
 }
 
@@ -513,9 +555,20 @@ pub(super) fn keep_denial(outcome: Result<(), SdkError>, denied: bool) -> Result
 pub struct RunningClient {
     server: PeerKey,
     running: Running<Up>,
+    status: watch::Receiver<ClientStatus>,
+    stop: watch::Sender<bool>,
 }
 
 impl RunningClient {
+    /// Watches the current path and terminal state without consuming the outcome.
+    /// Copy the status and drop the guard from `borrow`, `borrow_and_update` or
+    /// `wait_for` before any `.await` or blocking work. A held guard can block
+    /// publication and stall other roles on the shared host.
+    pub fn status(&self) -> watch::Receiver<ClientStatus> {
+        let mut status = self.status.clone();
+        status.mark_unchanged();
+        status
+    }
     /// The Server this Client reaches.
     pub fn server(&self) -> PeerKey {
         self.server
@@ -548,7 +601,15 @@ impl RunningClient {
     /// cancel-safe: NO — cancellation abandons the caller's result; the Server
     /// may still observe the open.
     pub async fn connect_with_path(&self) -> Result<OpenedStream, SdkError> {
-        // No new open once the role was asked to stop or has ended.
+        let mut stop = self.stop.subscribe();
+        tokio::select! {
+            biased;
+            _ = stop.wait_for(|requested| *requested) => Err(self.ended()),
+            result = self.open() => result,
+        }
+    }
+
+    async fn open(&self) -> Result<OpenedStream, SdkError> {
         if self.running.stopping() {
             return Err(self.ended());
         }
@@ -561,16 +622,7 @@ impl RunningClient {
             return Ok(OpenedStream { stream, path });
         }
         let opener = up.opener.as_ref().ok_or_else(|| self.ended())?;
-        let (reply, answer) = oneshot::channel();
-        opener
-            .send(Open { reply })
-            .await
-            .map_err(|_| self.ended())?;
-        let stream = answer.await.map_err(|_| self.ended())??;
-        Ok(OpenedStream {
-            stream,
-            path: StreamPath::Native,
-        })
+        direct_open(opener, &up.denied).await
     }
 
     /// [`RunningClient::connect_with_path`] without the path: the same
@@ -589,6 +641,9 @@ impl RunningClient {
         }
     }
 
+    pub(super) fn denial_evidence(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.running.ready.denied)
+    }
     /// Stops the Client and waits for its ordered shutdown.
     ///
     /// Because this consumes `self`, a cancelled `shutdown` future loses the
@@ -604,7 +659,9 @@ impl RunningClient {
     /// only the first call sends the stop signal; later calls do nothing.
     /// Combine with [`RunningClient::wait`] to observe the outcome.
     /// cancel-safe: not applicable — this never awaits.
-    pub fn request_stop(&mut self) {
+    pub fn request_stop(&self) {
+        self.stop
+            .send_if_modified(|stopped| !std::mem::replace(stopped, true));
         self.running.request_stop();
     }
 

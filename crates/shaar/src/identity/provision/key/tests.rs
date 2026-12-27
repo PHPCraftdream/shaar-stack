@@ -311,21 +311,21 @@ async fn encryption_refuses_an_empty_password_a_bad_cost_and_a_second_run() {
             .unwrap_err()
             .contains("empty")
     );
-    let heavy = KeyCost {
-        memory_kib: u32::MAX,
-        ..FAST
-    };
-    assert!(
-        encrypt_key(&key, "pw", heavy)
-            .await
-            .unwrap_err()
-            .contains("bounds")
-    );
-    assert_eq!(
-        std::fs::read(&key).unwrap(),
-        plain,
-        "the plain file is untouched"
-    );
+    let minimum = "at least 19456 KiB of memory and 2 passes";
+    for (memory_kib, passes, expected) in [
+        (19_455, 2, minimum),
+        (19_456, 1, minimum),
+        (u32::MAX, 2, "bounds"),
+    ] {
+        let cost = KeyCost {
+            memory_kib,
+            passes,
+            ..FAST
+        };
+        let error = encrypt_key(&key, "pw", cost).await.unwrap_err();
+        assert!(error.contains(expected), "{error}");
+        assert_eq!(std::fs::read(&key).unwrap(), plain);
+    }
     encrypt_key(&key, "pw", FAST).await.unwrap();
     let again = encrypt_key(&key, "pw", FAST).await.unwrap_err();
     assert!(again.contains("already encrypted"), "{again}");

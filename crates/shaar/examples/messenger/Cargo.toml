@@ -30,6 +30,9 @@ zeroize = "1.9.1"
 # The loopback nodes of the composed-network case: already-locked edges at the SDK's versions.
 n0-mainline = "=0.7.0"
 serde_bencode = "=0.2.4"
+# The same SDK, tests only, with its diagnostics feature on: the gated close-code
+# and lane probes reach this crate's test stderr. No new package or version.
+shaar = { path = "../..", features = ["peer-probe"] }
 shaar-ygg = { path = "../../../shaar-ygg" }
 tokio = { version = "1.54.1", features = ["test-util"] }
 

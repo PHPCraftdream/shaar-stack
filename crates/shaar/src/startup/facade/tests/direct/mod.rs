@@ -156,3 +156,234 @@ mod lifecycle;
 mod reaping;
 mod slow;
 mod targets;
+
+/// Ordered regressions for the direct shape's denial seams in
+/// `client::answer_open`, `client::finish_session` and `client::direct_open`.
+mod denial_tests {
+    use std::pin::pin;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Context, Poll, Waker};
+
+    use tokio::sync::mpsc;
+    use tokio::task::JoinSet;
+
+    use super::{WAIT, loopback};
+    use tokio::time::timeout;
+
+    use crate::network::ForwardError;
+    use crate::startup::facade::client::{Open, answer_open, direct_open, finish_direct};
+    use crate::startup::facade::{OpenedStream, PeerKey, SdkError};
+
+    /// A drop witness: the flag flips when the owning future is destroyed.
+    struct Witness(Arc<AtomicBool>);
+
+    impl Drop for Witness {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Queues one `direct_open`, delivers `failure` through the captured
+    /// request, publishes the evidence and returns the caller's outcome.
+    async fn delivered(failure: ForwardError, publish: bool) -> Result<OpenedStream, SdkError> {
+        let (opener, mut requests) = mpsc::channel::<Open>(8);
+        let denied = AtomicBool::new(false);
+        let mut open = pin!(direct_open(&opener, &denied));
+        // One manual poll: the caller parks after queueing the request.
+        assert!(matches!(
+            open.as_mut().poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Pending
+        ));
+        let queued = requests.try_recv().expect("the request is queued");
+        assert!(queued.reply.send(Err(failure)).is_ok());
+        denied.store(publish, Ordering::SeqCst);
+        open.await
+    }
+
+    /// Test 1: a parked `direct_open` queues its request; `answer_open` fed
+    /// that request publishes the evidence before answering, and the caller
+    /// then reads the published refusal as access denied.
+    #[tokio::test]
+    async fn a_published_worker_denial_reaches_the_parked_caller() {
+        let (opener, mut requests) = mpsc::channel::<Open>(8);
+        let denied = AtomicBool::new(false);
+        let mut open = pin!(direct_open(&opener, &denied));
+        assert!(matches!(
+            open.as_mut().poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Pending
+        ));
+        let queued = requests.try_recv().expect("the request is queued");
+        let evidence = Arc::new(AtomicBool::new(false));
+        let sampler = Arc::clone(&evidence);
+        answer_open(
+            queued.reply,
+            &denied,
+            async move {
+                sampler.store(true, Ordering::SeqCst);
+                Err(ForwardError::Deadline)
+            },
+            || evidence.load(Ordering::SeqCst),
+        )
+        .await;
+        assert!(evidence.load(Ordering::SeqCst), "the evidence was sampled");
+        assert!(denied.load(Ordering::SeqCst), "the flag was published");
+        assert!(matches!(open.await, Err(SdkError::AccessDenied)));
+    }
+
+    /// Test 2: the teardown abort drops the pending worker's witness before
+    /// the second sample, denies the outcome, and a later open over a dropped
+    /// queue reads the published refusal instead of a closed channel.
+    #[tokio::test]
+    async fn an_aborted_workers_witness_denies_the_later_open() {
+        let denied = AtomicBool::new(false);
+        let dropped = Arc::new(AtomicBool::new(false));
+        let mut workers = JoinSet::new();
+        let guard = Witness(Arc::clone(&dropped));
+        workers.spawn(async move {
+            let _guard = guard;
+            std::future::pending::<()>().await;
+        });
+        assert!(!dropped.load(Ordering::SeqCst), "the worker owns it");
+        let outcome = finish_direct(Ok(()), &mut workers, &denied, || {
+            dropped.load(Ordering::SeqCst)
+        })
+        .await;
+        assert!(dropped.load(Ordering::SeqCst), "the abort dropped it");
+        assert!(matches!(outcome, Err(SdkError::AccessDenied)));
+        let (opener, requests) = mpsc::channel::<Open>(8);
+        drop(requests);
+        assert!(matches!(
+            direct_open(&opener, &denied).await,
+            Err(SdkError::AccessDenied)
+        ));
+    }
+
+    /// Test 3: a refusal delivered before the evidence is published reads as
+    /// access denied for the reclassified classes, while the budget and
+    /// target classes keep their own classification.
+    #[tokio::test]
+    async fn delivered_refusals_follow_the_published_flag() {
+        for refusal in [
+            ForwardError::Deadline,
+            ForwardError::StreamReset,
+            ForwardError::Io(std::io::ErrorKind::Other),
+            ForwardError::Protocol,
+            ForwardError::PeerClosed,
+            ForwardError::PathUnavailable,
+        ] {
+            assert!(matches!(
+                delivered(refusal, false).await,
+                Err(SdkError::Forward(error)) if error == refusal
+            ));
+            assert!(matches!(
+                delivered(refusal, true).await,
+                Err(SdkError::AccessDenied)
+            ));
+        }
+        for kept in [
+            ForwardError::LimitReached,
+            ForwardError::Capacity,
+            ForwardError::TargetUnavailable,
+        ] {
+            assert!(matches!(
+                delivered(kept, true).await,
+                Err(SdkError::Forward(error)) if error == kept
+            ));
+        }
+    }
+
+    /// A fixed paired-identity seed: the two-byte Wide tag keeps the pair unique.
+    fn teardown_identity(tag: u8) -> crate::identity::Identity {
+        let mut seed = [0; 32];
+        seed[..2].copy_from_slice(&[0xE0, tag]);
+        crate::identity::Identity::from_seed(seed)
+    }
+
+    /// One real loopback session pair; both endpoints and both sessions stay alive.
+    async fn teardown_pair() -> (
+        crate::network::Endpoint,
+        crate::network::Endpoint,
+        crate::network::Session,
+        crate::network::Session,
+    ) {
+        use crate::network::{Allowlist, Endpoint, Limits};
+
+        let limits = Limits::new(1).unwrap();
+        let (server_id, client_id) = (teardown_identity(1), teardown_identity(2));
+        let (server_key, client_key) = (PeerKey::of(&server_id), PeerKey::of(&client_id));
+        let mut server = timeout(
+            WAIT,
+            Endpoint::bind(
+                &server_id,
+                loopback(),
+                Allowlist::new(&[client_key]).unwrap(),
+                limits,
+            ),
+        )
+        .await
+        .expect("the server endpoint binds in time")
+        .expect("the server endpoint binds");
+        let client = timeout(
+            WAIT,
+            Endpoint::bind(&client_id, loopback(), Allowlist::default(), limits),
+        )
+        .await
+        .expect("the client endpoint binds in time")
+        .expect("the client endpoint binds");
+        let address = server.local_addr();
+        let (dialed, accepted) = timeout(WAIT, async {
+            tokio::join!(client.connect(server_key, address), server.accept())
+        })
+        .await
+        .expect("the session pair settles in time");
+        (server, client, dialed.unwrap(), accepted.unwrap())
+    }
+
+    /// Test 4: the teardown sampler of a real session records the redacted close
+    /// category — including an explicit absence of a close reason — through the
+    /// shared production `finish_session` boundary that owns the sampler
+    /// selection, without printing anything.
+    #[tokio::test]
+    async fn teardown_samples_the_redacted_close_category_including_its_absence() {
+        use crate::startup::facade::client::finish_session;
+
+        let (server, client, dialed, accepted) = teardown_pair().await;
+        let probe = crate::network::refusal_probe::watch(accepted.peer_id(), dialed.peer_id());
+        let mut workers = JoinSet::new();
+        let denied = AtomicBool::new(false);
+
+        let outcome = timeout(WAIT, finish_session(Ok(()), &mut workers, &denied, &dialed))
+            .await
+            .expect("the teardown resolves in time");
+        assert!(outcome.is_ok(), "an open session is not denied");
+        assert!(format!("{probe:?}").contains("session teardown no-close-reason"));
+
+        let expected = iroh::endpoint::VarInt::from_u32(0);
+        accepted
+            .close_handle()
+            .close(expected, b"redaction sentinel");
+        let reason = timeout(WAIT, dialed.close_handle().closed())
+            .await
+            .expect("the peer close resolves in time");
+        assert!(matches!(
+            reason,
+            iroh::endpoint::ConnectionError::ApplicationClosed(_)
+        ));
+
+        let outcome = timeout(WAIT, finish_session(Ok(()), &mut workers, &denied, &dialed))
+            .await
+            .expect("the teardown resolves in time");
+        assert!(outcome.is_ok(), "an ordinary close is not denied");
+        assert!(!denied.load(Ordering::SeqCst));
+        assert!(!format!("{probe:?}").contains("redaction sentinel"));
+        assert!(
+            format!("{probe:?}").contains(&format!("session teardown application {expected:?}"))
+        );
+
+        drop(dialed);
+        drop(accepted);
+        server.close().await;
+        client.close().await;
+    }
+}

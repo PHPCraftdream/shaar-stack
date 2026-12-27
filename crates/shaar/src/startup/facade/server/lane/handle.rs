@@ -1,12 +1,13 @@
 //! The handle of one started destination lane, and what an ended lane answers.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use tokio::sync::{mpsc, watch};
 
 use super::{OpenReply, PeerError};
-use crate::network::NetworkError;
-use crate::startup::facade::{SdkError, StreamPath};
+use crate::network::{ForwardError, NetworkError};
+use crate::startup::facade::{OpenedStream, SdkError, StreamPath};
 
 /// The two per-lane signals of one started destination: the bounded open queue
 /// and the stop signal that never travels through that queue.
@@ -18,19 +19,79 @@ pub(in crate::startup::facade::server) struct LaneHandle {
     pub(in crate::startup::facade::server) paths: Option<watch::Receiver<Option<StreamPath>>>,
     /// The denial that ended the lane, set before its queue closes.
     denial: Arc<OnceLock<NetworkError>>,
+    /// The authenticated denial publication of this Direct Client generation.
+    direct_denial: Option<Arc<AtomicBool>>,
 }
 
 impl LaneHandle {
+    /// Probe: records a startup attempt to a peer that did not answer.
+    #[cfg(feature = "peer-probe")]
+    pub(in crate::startup::facade::server) fn record_start(
+        caller: crate::PeerKey,
+        target: crate::PeerKey,
+        error: &SdkError,
+    ) {
+        if let SdkError::Network(reason) = error {
+            crate::network::refusal_probe::record(
+                caller,
+                target,
+                format_args!("startup peer-down: {reason:?}"),
+            );
+        }
+    }
+
+    #[cfg(feature = "peer-probe")]
+    pub(in crate::startup::facade::server) fn record_unanswered(
+        &self,
+        caller: crate::PeerKey,
+        target: crate::PeerKey,
+        error: &SdkError,
+    ) {
+        if matches!(error, SdkError::Peer(PeerError::PeerDown)) {
+            crate::network::refusal_probe::record(
+                caller,
+                target,
+                format_args!("unanswered open: peer-down"),
+            );
+        }
+    }
+
     pub(in crate::startup::facade::server) fn new(
         opens: mpsc::Sender<OpenReply>,
         stop: watch::Sender<bool>,
         paths: Option<watch::Receiver<Option<StreamPath>>>,
+        direct_denial: Option<Arc<AtomicBool>>,
     ) -> Self {
         Self {
             opens,
             stop,
             paths,
             denial: Arc::default(),
+            direct_denial,
+        }
+    }
+
+    /// Rechecks the authenticated denial evidence of this exact Direct Client generation.
+    pub(in crate::startup::facade::server) fn recheck_direct_denial(
+        &self,
+        outcome: Result<OpenedStream, SdkError>,
+    ) -> Result<OpenedStream, SdkError> {
+        match outcome {
+            Err(SdkError::Forward(
+                ForwardError::PeerClosed
+                | ForwardError::PathUnavailable
+                | ForwardError::Deadline
+                | ForwardError::Io(_)
+                | ForwardError::StreamReset
+                | ForwardError::Protocol,
+            )) if self
+                .direct_denial
+                .as_ref()
+                .is_some_and(|denied| denied.load(Ordering::SeqCst)) =>
+            {
+                Err(SdkError::AccessDenied)
+            }
+            outcome => outcome,
         }
     }
 

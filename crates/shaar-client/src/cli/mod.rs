@@ -64,7 +64,11 @@ pub(crate) enum Invocation {
         path: PathBuf,
         from: Option<PathBuf>,
     },
-    Connect(Place),
+    Connect {
+        place: Place,
+        /// End when a round of attempts finds no path, instead of trying again.
+        exit_without_path: bool,
+    },
     Config {
         place: Place,
         action: ConfigAction,
@@ -157,7 +161,14 @@ pub(crate) fn command_named(program: &'static str) -> Command {
                 .subcommand(key::address_import_command()),
         )
         .subcommand(place_args(
-            Command::new("connect").about("Connect and forward the local port to the Server"),
+            Command::new("connect")
+                .about("Connect and forward the local port to the Server")
+                .arg(
+                    Arg::new("exit-without-path")
+                        .long("exit-without-path")
+                        .action(ArgAction::SetTrue)
+                        .help("Exit when no path is found, instead of trying again (for scripts)"),
+                ),
             false,
         ))
         .subcommand(place_args(
@@ -263,7 +274,10 @@ pub(crate) fn parse_named(
                 from: import.get_one::<PathBuf>("from").cloned(),
             }
         }
-        "connect" => Invocation::Connect(place_of(sub)),
+        "connect" => Invocation::Connect {
+            place: place_of(sub),
+            exit_without_path: sub.get_flag("exit-without-path"),
+        },
         "key" => match key::parse(sub).map_err(ParseError::Value)? {
             KeyCommand::Public => Invocation::Address(place_of(sub)),
             command => Invocation::Key {
@@ -352,7 +366,7 @@ pub(crate) async fn execute(
         }
         Invocation::AddressKeyImport { path, from } => key::import_address(&path, from).await,
         Invocation::Key { place, command } => key::run(&key_file(&place).await?, command).await,
-        Invocation::Connect(_) => Err("connect is not an administration command".to_owned()),
+        Invocation::Connect { .. } => Err("connect is not an administration command".to_owned()),
     }
 }
 
@@ -441,8 +455,12 @@ pub(crate) async fn main_as(program: &'static str, args: Vec<String>) -> ExitCod
             return ExitCode::FAILURE;
         }
     };
-    if let Invocation::Connect(place) = invocation {
-        return crate::connect_command(place, program).await;
+    if let Invocation::Connect {
+        place,
+        exit_without_path,
+    } = invocation
+    {
+        return crate::connect_command(place, exit_without_path, program).await;
     }
     match execute(invocation, program).await {
         Ok(lines) => {

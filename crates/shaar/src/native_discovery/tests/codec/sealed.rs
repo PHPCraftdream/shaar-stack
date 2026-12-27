@@ -30,20 +30,40 @@ fn server() -> [u8; 32] {
 
 /// A signed record whose only address data is `user_data`, plus any plain `extra` addresses.
 fn record_with(user_data: String, extra: Vec<iroh_base::TransportAddr>, signed_at: u64) -> Vec<u8> {
-    let owner = identity();
+    record_with_owner(&identity(), user_data, extra, signed_at)
+}
+
+/// The same record signed by `owner` instead of the default fixture identity.
+fn record_with_owner(
+    owner: &crate::identity::Identity,
+    user_data: String,
+    extra: Vec<iroh_base::TransportAddr>,
+    signed_at: u64,
+) -> Vec<u8> {
     let data =
         EndpointData::new(extra).with_user_data(UserData::try_from(user_data).expect("fits"));
-    EndpointInfo::from_parts(id(server()), data)
+    EndpointInfo::from_parts(id(owner.public_key_bytes()), data)
         .to_pkarr_signed_packet_at(&owner.transport_key(), 30, signed_at)
         .expect("signed record")
         .as_bytes()
         .to_vec()
 }
 
+/// A record sealed at `sealed_at` and signed at `signed_at` by `owner`.
+pub(super) fn sealed_record_for(
+    owner: &crate::identity::Identity,
+    secret: &AddressKey,
+    sealed_at: u64,
+    signed_at: u64,
+) -> Vec<u8> {
+    let sealed =
+        seal_addresses(secret, &owner.public_key_bytes(), sealed_at, &addresses()).expect("sealed");
+    record_with_owner(owner, sealed, Vec::new(), signed_at)
+}
+
 /// A record sealed at `sealed_at` and signed at `signed_at`.
 pub(super) fn sealed_record(secret: &AddressKey, sealed_at: u64, signed_at: u64) -> Vec<u8> {
-    let sealed = seal_addresses(secret, &server(), sealed_at, &addresses()).expect("sealed");
-    record_with(sealed, Vec::new(), signed_at)
+    sealed_record_for(&identity(), secret, sealed_at, signed_at)
 }
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {

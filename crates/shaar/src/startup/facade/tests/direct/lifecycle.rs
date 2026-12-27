@@ -106,13 +106,26 @@ async fn shutdown_ends_the_server_and_later_streams_fail() {
         .unwrap();
     let client = client_of(2, &server).await.unwrap();
     assert_eq!(exchange(&client, b"up").await, b"up");
+    let mut status = client.status();
+    assert_eq!(
+        *status.borrow_and_update(),
+        crate::ClientStatus::Running {
+            path: Some(crate::StreamPath::Native),
+        }
+    );
     server.shutdown().await.unwrap();
+    timeout(WAIT, status.changed())
+        .await
+        .expect("session loss")
+        .unwrap();
+    assert_eq!(*status.borrow(), crate::ClientStatus::Ended);
     let late = timeout(WAIT, client.connect()).await.expect("answers");
-    assert!(late.is_err(), "a stopped Server serves nothing");
+    assert!(matches!(late, Err(crate::SdkError::Closed)));
     // The Client notices the lost session and ends with an error.
     let mut client = client;
     let outcome = timeout(WAIT, client.wait()).await.expect("ends");
     assert!(outcome.is_err());
+    assert_eq!(*client.status().borrow(), crate::ClientStatus::Ended);
 }
 
 #[tokio::test]

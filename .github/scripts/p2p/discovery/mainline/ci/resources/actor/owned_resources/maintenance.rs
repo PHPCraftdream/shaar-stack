@@ -416,6 +416,12 @@ impl Actor {
                     .values()
                     .filter_map(|query| query.owned_next_round()),
             )
+            .chain(
+                self.core
+                    .iterative_queries
+                    .values()
+                    .filter_map(|query| query.owned_place_due(&self.socket)),
+            )
             .chain(owner.reseed_parks.values().map(|park| park.deadline))
             .chain(
                 self.core

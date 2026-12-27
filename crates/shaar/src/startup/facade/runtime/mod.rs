@@ -59,6 +59,12 @@ mod tests;
 
 use generation::{Lease, RoleLease, RoleTask};
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static JOINED_SHUTDOWNS: std::cell::Cell<usize>;
+    pub(super) static BEGUN_SHUTDOWNS: std::cell::Cell<usize>;
+}
+
 /// Installs (or re-validates) the shared-runtime thread total before the
 /// first generation; used by the process budget install while it holds the
 /// budget singleton mutex. Typed: a conflicting total is
@@ -93,7 +99,7 @@ pub(crate) fn layout_for_total(total: u32) -> Option<(usize, usize)> {
 
 /// Handle to a role running in the shared generation.
 pub(super) struct Running<R> {
-    stop: Option<oneshot::Sender<()>>,
+    stop: Mutex<Option<oneshot::Sender<()>>>,
     done: Option<oneshot::Receiver<Result<(), SdkError>>>,
     /// The role-side join receipt (the role task's own completion, including
     /// a contained panic). For the role that triggered the generation drain,
@@ -131,7 +137,11 @@ impl<R> Running<R> {
     /// receiver is dropped, which the retained sender sees. A running role
     /// has sent nothing and keeps an open `stop`.
     pub(super) fn stopping(&self) -> bool {
-        self.stop.as_ref().is_none_or(oneshot::Sender::is_closed)
+        self.stop
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_none_or(oneshot::Sender::is_closed)
             || self.outcome.is_some()
             || self.done.as_ref().is_none_or(|done| !done.is_empty())
     }
@@ -139,8 +149,9 @@ impl<R> Running<R> {
     /// Asks the role to stop without waiting for it to end. Synchronous and
     /// idempotent: only the first call sends the signal; later calls do
     /// nothing. Combine with [`Running::wait`] to observe the outcome.
-    pub(super) fn request_stop(&mut self) {
-        if let Some(stop) = self.stop.take() {
+    pub(super) fn request_stop(&self) {
+        let stop = self.stop.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(stop) = stop {
             let _ = stop.send(());
         }
         // The Server's stop point retires its work account: new gated
@@ -152,8 +163,15 @@ impl<R> Running<R> {
     /// Signals the role to stop and waits for its joined shutdown.
     /// cancel-safe: YES — the signal is sent once; a later call only waits.
     pub(super) async fn shutdown(&mut self) -> Result<(), SdkError> {
+        #[cfg(test)]
+        let _ = BEGUN_SHUTDOWNS.try_with(|count| count.set(count.get() + 1));
         self.request_stop();
-        self.wait().await
+        let result = self.wait().await;
+        #[cfg(test)]
+        if result.is_ok() {
+            let _ = JOINED_SHUTDOWNS.try_with(|count| count.set(count.get() + 1));
+        }
+        result
     }
 
     /// Keeps the role outcome in `self` once it is received; `false` when no
@@ -246,7 +264,12 @@ impl<R> std::fmt::Debug for Running<R> {
 impl<R> Drop for Running<R> {
     fn drop(&mut self) {
         // Best effort: ask the role to stop; the generation joins the host.
-        if let Some(stop) = self.stop.take() {
+        if let Some(stop) = self
+            .stop
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
             let _ = stop.send(());
         }
         generation::work::retire(self.retire.as_ref());
@@ -419,6 +442,11 @@ where
     // budget install: a NEW program_threads total cannot install after this.
     let _ = super::ProgramBudget::claim_generation_start();
     #[cfg(test)]
+    let stop_gate = STOP_GATE
+        .try_with(|slot| slot.borrow_mut().take())
+        .ok()
+        .flatten();
+    #[cfg(test)]
     probe::await_register_release().await;
     let job: RoleTask = Box::new(move |local: &LocalSet| {
         // Built by the admission stage callback; the host runs the job
@@ -442,7 +470,11 @@ where
                 let role = {
                     let _build_scope = context.enter();
                     build(
-                        Stop(stop_rx),
+                        Stop {
+                            signal: stop_rx,
+                            #[cfg(test)]
+                            gate: stop_gate,
+                        },
                         Ready {
                             boot: Some(boot_tx),
                             lease: Arc::clone(&lease),
@@ -541,7 +573,7 @@ where
                 guard.commit();
             }
             Ok(Running {
-                stop: Some(stop_tx),
+                stop: Mutex::new(Some(stop_tx)),
                 done: Some(done_rx),
                 joining: Some(joined_rx),
                 outcome: None,
@@ -585,12 +617,33 @@ where
 
 /// The stop signal of a role; completes when `shutdown` is requested or
 /// the handle is dropped.
-pub(super) struct Stop(oneshot::Receiver<()>);
+pub(super) struct Stop {
+    signal: oneshot::Receiver<()>,
+    /// The test-only stop gate: taken from the [`STOP_GATE`] task-local at
+    /// spawn time; `wait` awaits it after the stop signal, so a test can
+    /// observe the stop's immediate effect while the role is still running.
+    #[cfg(test)]
+    gate: Option<oneshot::Receiver<()>>,
+}
+
+// The test-only stop gate receiver, staged by the start's caller scope;
+// an empty slot (or no scope at all) leaves `Stop::wait` ungated.
+#[cfg(test)]
+tokio::task_local! {
+    pub(in crate::startup::facade) static STOP_GATE:
+        std::cell::RefCell<Option<oneshot::Receiver<()>>>;
+}
 
 impl Stop {
     pub(super) fn wait(self) -> Pin<Box<dyn Future<Output = ()> + Send>> {
         Box::pin(async move {
-            let _ = self.0.await;
+            let _ = self.signal.await;
+            // The gate is awaited only after the stop signal, never before:
+            // the role's stop is fully signalled, its end is what is held.
+            #[cfg(test)]
+            if let Some(gate) = self.gate {
+                let _ = gate.await;
+            }
         })
     }
 }

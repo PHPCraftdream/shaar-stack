@@ -336,6 +336,143 @@ class PreparationChecks(unittest.TestCase):
                     apply(root)
                 self.assertEqual([(root / name).read_bytes() for name in names], snapshot)
 
+    def test_prepared_sources_carry_initial_token_checks_close_capacity_and_admission(self):
+        # Every expectation below is stated as a concrete source snippet of the
+        # prepared trees, never via the patch constants that produced them.
+        # Ported to noq-proto 1.7.0: the regression cases are an owned prepared
+        # file (limits/initial_cases.rs), not an embedded recipe module, and the
+        # obsolete protocol-memory recipe checks are not asserted here.
+        connection = (ROOTS["noq-proto"] / "src/connection/mod.rs").read_text(encoding="utf-8")
+        builder = (ROOTS["noq-proto"] / "src/connection/packet_builder.rs").read_text(encoding="utf-8")
+        # The Initial token preflight kills the connection instead of building an
+        # oversized long-header packet, and names the frame constants it reserves for.
+        # The preflight is bounded by its opening `if` and the header encode it
+        # precedes; upstream may repeat the predicates, so count inside that span.
+        encode = builder.index("let partial_encode = header.encode(buffer);")
+        preflight_start = builder.rindex("if space_id == SpaceId::Initial {", 0, encode)
+        preflight = builder[preflight_start:encode]
+        for snippet in ("if space_id == SpaceId::Initial {",
+                        "ConnectionSide::Client { token, .. } => token.len(),",
+                        "ConnectionSide::Server { .. } => 0,",
+                        'conn.kill(TransportError::PROTOCOL_VIOLATION("Initial token too large").into());',
+                        "(frame::Crypto::SIZE_BOUND + 1).max(frame::ConnectionClose::SIZE_BOUND)"):
+            self.assertEqual(preflight.count(snippet), 1)
+        self.assertEqual(builder.count("frame::{self, EncodableFrame, FrameStruct},"), 1)
+        # The Initial regression cases are prepared as their own owned test file
+        # beside connection/mod.rs, declared next to the upstream test module.
+        backend = Path(policy.__file__).resolve().parents[1]
+        owned_cases = (backend / "limits" / "initial_cases.rs").read_text(encoding="utf-8")
+        prepared_cases = (ROOTS["noq-proto"] / "src/connection/initial_cases.rs").read_text(encoding="utf-8")
+        self.assertEqual(prepared_cases, owned_cases)
+        self.assertEqual(connection.count(" mod initial_cases;"), 1)
+        self.assertLess(connection.index(" mod initial_cases;"), connection.index("#[cfg(test)]\nmod tests {"))
+        for case in ("an_oversized_cached_token_stops_the_connection",
+                     "a_fitting_cached_token_leaves_a_normal_initial",
+                     "retry_token_state_stays_inside_the_initial_budget",
+                     "a_fitting_retry_token_leaves_a_normal_initial",
+                     "closing_with_a_pending_ack_leaves_exact_close_room",
+                     "a_peer_min_ack_delay_above_the_rtt_ceiling_stays_ordered",
+                     "a_close_in_the_first_packet_drains_on_the_close_timer"):
+            self.assertIn(f"fn {case}()", owned_cases)
+        # Close capacity: ACK emission reserves exactly one CONNECTION_CLOSE of
+        # space on the close path and nothing on the plain path.
+        self.assertEqual(connection.count("self.crypto_state.has_keys(space_id.encryption_level()),\n"
+                                          "                        frame::ConnectionClose::SIZE_BOUND,\n"
+                                          "                    );"), 1)
+        self.assertEqual(connection.count("                    space_has_keys,\n                    0,\n                );"), 1)
+        self.assertEqual(connection.count("        stats: &mut FrameStats,\n        space_has_keys: bool,\n"
+                                          "        reserve: usize,\n    ) {"), 1)
+        self.assertEqual(connection.count("Self::write_acked(builder, stats, frame, reserve);"), 2)
+        self.assertEqual(connection.count("builder.frame_space_remaining() >= frame::ConnectionClose::SIZE_BOUND"), 1)
+        self.assertEqual(connection.count("frame::ConnectionClose::SIZE_BOUND <= builder.frame_space_remaining()"), 1)
+        self.assertNotIn("builder.frame_space_remaining() > frame::ConnectionClose::SIZE_BOUND", connection)
+        self.assertNotIn("frame::ConnectionClose::SIZE_BOUND < builder.frame_space_remaining()", connection)
+        # The branch ACK ceiling: the automatic ACK delay upper bound never goes
+        # below the peer-advertised min_ack_delay.
+        ack = (ROOTS["noq-proto"] / "src/connection/ack_frequency.rs").read_text(encoding="utf-8")
+        self.assertIn("let upper = rtt.max(MIN_AUTOMATIC_ACK_DELAY).max(min_ack_delay);", ack)
+        self.assertEqual(ack.count("            .clamp(min_ack_delay, upper)"), 1)
+        # Admission bridge: the token helpers live in noq-proto's library, are
+        # re-exported by iroh, and every connection meta records the live token.
+        proto_lib = (ROOTS["noq-proto"] / "src/lib.rs").read_text(encoding="utf-8")
+        self.assertEqual(proto_lib.count("std::thread_local! {\n    static SHAAR_ADMISSION:"), 1)
+        self.assertEqual(proto_lib.count(
+            "pub fn shaar_with_admission<R>(token: &std::sync::Arc<()>, f: impl FnOnce() -> R) -> R {"), 1)
+        self.assertEqual(proto_lib.count("pub fn shaar_admission() -> Option<std::sync::Arc<()>> {"), 1)
+        iroh_lib = (ROOTS["iroh"] / "src/lib.rs").read_text(encoding="utf-8")
+        self.assertEqual(iroh_lib.count("pub use noq_proto::shaar_with_admission;"), 1)
+        endpoint = (ROOTS["noq-proto"] / "src/endpoint.rs").read_text(encoding="utf-8")
+        self.assertEqual(endpoint.count("    _shaar_admission: Option<std::sync::Arc<()>>,"), 1)
+        self.assertEqual(endpoint.count("_shaar_admission: crate::shaar_admission(),"), 1)
+        # The first-packet close timer is upstream-native in 1.7.0: a closed peer's
+        # Initial still closes, arms the close timer and skips coalesced packets.
+        # The qlog packet emit precedes the close guard, so the span runs from the
+        # method start to its post-guard recovery metric, never to the packet emit.
+        handle = connection.index("pub(crate) fn handle_first_packet(")
+        recovered = connection.index("self.qlog.emit_recovery_metrics(", handle)
+        first_packet = connection[handle:recovered]
+        emit = first_packet.index("self.qlog.emit_packet_received(qlog, now);")
+        for snippet in ("if self.state.is_closed() {", "self.close_common();",
+                        "if !self.state.is_drained() {", "self.set_close_timer(now);",
+                        "else if let Some(data) = remaining {",
+                        "self.handle_coalesced(now, network_path, path_id, ecn, data);"):
+            self.assertIn(snippet, first_packet)
+            self.assertEqual(first_packet.count(snippet), 1)
+        # The guard sits after the packet emit; upstream code may use the same
+        # predicates earlier, so anchor from the last guard.
+        closed = first_packet.rindex("if self.state.is_closed() {")
+        close_common = first_packet.index("self.close_common();", closed)
+        drained = first_packet.index("if !self.state.is_drained() {", close_common)
+        timer = first_packet.index("self.set_close_timer(now);", drained)
+        coalesced = first_packet.index("else if let Some(data) = remaining {", timer)
+        self.assertLess(emit, closed)
+        self.assertLess(closed, close_common)
+        self.assertLess(close_common, drained)
+        self.assertLess(drained, timer)
+        self.assertLess(timer, coalesced)
+
+    def test_provenance_receipt_matches_patch_sources_and_tree_fingerprints(self):
+        fixture = Path(__file__).resolve().parents[2] / "probes/native-graph/fixture"
+        previous_path = sys.path[:]
+        sys.path.insert(0, str(fixture.parent.parent / "native-graph-proof"))
+        sys.path.insert(0, str(fixture))
+        try:
+            from unittest.mock import patch
+            with patch.dict(sys.modules):
+                sys.modules.pop("prepare", None)
+                import evidence
+                from baseline import backend_sources, projection
+        finally:
+            sys.path[:] = previous_path
+        receipt = json.loads((ARGS.destination / "provenance.json").read_text(encoding="utf-8"))
+        backend = Path(policy.__file__).resolve().parents[1]
+        recipes = {name: hashlib.sha256((backend / name).read_bytes()).hexdigest()
+                   for name in projection.NOQ_RECIPE}
+        self.assertIn("limits/initial_cases.rs", recipes)
+        self.assertIn("runtime.py", recipes)
+        self.assertEqual(receipt["patch_sources"], recipes)
+        self.assertEqual(receipt["patch_sha256"], recipes["policy/__init__.py"])
+        # The prepared trees carry the retained fixture tree fingerprints.
+        for name in ("iroh", "noq-proto"):
+            self.assertEqual(backend_sources.version(name, "new"), prepare.VERSION)
+            self.assertEqual(backend_sources.archive(name, "new"), prepare.PACKAGES[name])
+            self.assertEqual(receipt["archives"][name], backend_sources.archive(name, "new"))
+            self.assertEqual(projection._tree_digest(ROOTS[name]),
+                             backend_sources.SOURCES[name]["new_tree"])
+        # The production evidence binding must derive the retained recipe
+        # digest from the real receipt and prepared tree, not a local formula.
+        with tempfile.TemporaryDirectory(dir=ARGS.destination) as staging:
+            receipt_root = Path(staging) / "target" / "backend"
+            receipt_root.mkdir(parents=True)
+            shutil.copyfile(ARGS.destination / "provenance.json", receipt_root / "provenance.json")
+            prepared = receipt_root / f"noq-proto-{prepare.VERSION}"
+            shutil.copytree(ROOTS["noq-proto"], prepared)
+            binding = evidence._binding(staging, prepared,
+                                        {"name": "noq-proto", "version": backend_sources.version("noq-proto", "new")},
+                                        backend_sources.archive("noq-proto", "new"))
+        self.assertEqual(binding["identity"], "prepared")
+        self.assertEqual(binding["recipe_sha256"], backend_sources.recipe("noq-proto", "new"))
+        self.assertEqual(binding["tree_sha256"], backend_sources.SOURCES["noq-proto"]["new_tree"])
     def test_driver_abort_returns_original_error_and_drops_resources_after_unlock(self):
         runtime = prepare.runtime
         text = (ROOTS["noq"] / "src/connection.rs").read_text(encoding="utf-8")

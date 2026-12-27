@@ -25,16 +25,26 @@ GATE = text(".github/workflows/iroh-gate.yml")
 
 
 class BackendGateTests(unittest.TestCase):
-    def test_ci_calls_the_gate_under_the_backend_flag_without_the_manual_job(self):
+    def test_ci_calls_the_gate_under_the_backend_flag_with_unconditional_production_checks(self):
         job = CI.split("\n  backend_gate:\n", 1)[1].split("\n  native_graph_resolve:\n", 1)[0]
         self.assertIn("fromJSON(needs.plan.outputs.selection).backend }}", job)
         self.assertIn("uses: ./.github/workflows/iroh-gate.yml", job)
+        self.assertNotIn("backend_only", job)
         header = GATE.split("\npermissions:", 1)[0]
         for trigger in ("  workflow_call:\n", "  workflow_dispatch:\n", "        default: true\n"):
             self.assertIn(trigger, header)
         self.assertNotIn("develop", header)
         self.assertNotIn("  push:", header)
-        self.assertIn("  bridge:\n    if: ${{ !inputs.backend_only }}\n", GATE)
+        # The bridge job itself is unconditional; only its calibration steps are gated.
+        self.assertIn("  bridge:\n    runs-on: ${{ matrix.os }}\n", GATE)
+        self.assertNotIn("  bridge:\n    if:", GATE)
+        bridge = GATE.split("\n  bridge:\n", 1)[1].split("\n  backend:\n", 1)[0]
+        production = bridge.index("python3 -I .github/scripts/backend/checks.py")
+        self.assertNotIn("if:", bridge[:production])
+        self.assertIn("--destination target/iroh-gate/production -v\n", bridge)
+        calibration = bridge.index("- name: Prepare bridge calibration")
+        self.assertGreater(calibration, production)
+        self.assertIn("if: ${{ !inputs.backend_only }}", bridge[calibration:])
         self.assertNotIn("    if:", GATE.split("\n  backend:\n", 1)[1].split("    steps:", 1)[0])
 
     def test_every_recipe_input_of_the_gate_sets_the_backend_flag(self):
@@ -65,6 +75,19 @@ class BackendGateTests(unittest.TestCase):
 
     def test_the_gate_cases_must_run(self):
         self.assertEqual(GATE.count("workspace.py counted cargo test "), 2)
+
+    def test_a_backend_recipe_change_selects_the_exact_parked_set_case(self):
+        selected = POLICY.select([".github/scripts/backend/runtime.py"])
+        self.assertTrue(selected["selection"]["backend"])
+        full_name = ("network::admission::policy::pending::tests::"
+                     "real_first_datagrams_fill_the_parked_set_and_the_allowed_peer_still_connects")
+        # The exact parked-set case plus the graph witness the backend recipes always carry.
+        self.assertCountEqual(selected["targets"], [
+            POLICY.target("shaar", (full_name,)),
+            POLICY.target("shaar", kind="test", name="native_graph_witness"),
+        ])
+        # The runner refuses a filter that no suite registers.
+        RUN.validate(selected["targets"])
 
 
 class AdvisoryJobTests(unittest.TestCase):

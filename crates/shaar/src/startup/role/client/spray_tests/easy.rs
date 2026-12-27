@@ -1,6 +1,5 @@
-//! Contract of the Client's easy side of the birthday trial (leaf BDAY-1b-4b, slice 4b-2): an easy
-//! Client opens a spray socket, offers its endpoint, starts its side on a hard Answer, and a peer
-//! that would refuse the Offer anyway costs it no socket.
+//! Contract of the Client's easy side of the birthday trial (leaf BDAY-1b-4b, slice 4b-2): an easy Client opens a spray socket,
+//! offers its endpoint, starts its side on a hard Answer, and a peer that would refuse the Offer anyway costs it no socket.
 
 use std::net::SocketAddrV4;
 use std::sync::Arc;
@@ -453,4 +452,249 @@ async fn an_early_open_that_learned_no_endpoint_is_not_repeated_after_the_round(
     assert!(!dial.attempt(&mut link, PEER, 1, later(), reason).await);
     assert!(link.offers().is_empty());
     assert_eq!(opened.load(Ordering::SeqCst), 1);
+}
+
+mod pause_tests {
+    use crate::path::{DialError, Dialer, PolicyConfig};
+    use crate::startup::role::client::run_loop::run_parts;
+    use crate::startup::role::client::*;
+
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::time::{Instant, advance};
+
+    const WALL_BOUND: Duration = Duration::from_secs(15);
+
+    #[derive(Default)]
+    struct Counters {
+        dials: AtomicUsize,
+        new_rounds: AtomicUsize,
+        forwards: AtomicUsize,
+        readiness: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+        close_gate: Option<CloseGate>,
+    }
+
+    struct ByteLink {
+        counters: Arc<Counters>,
+    }
+
+    impl RouteLink for ByteLink {
+        fn forward(
+            &self,
+            input: LocalForward,
+        ) -> Pin<Box<dyn Future<Output = Result<ForwardStats, ForwardError>> + Send + '_>> {
+            let counters = Arc::clone(&self.counters);
+            Box::pin(async move {
+                match input {
+                    LocalForward::Tcp(mut stream) => {
+                        counters.forwards.fetch_add(1, Ordering::SeqCst);
+                        stream.write_all(b"x").await.unwrap();
+                        Err(ForwardError::PathUnavailable)
+                    }
+                    LocalForward::Tracked { reply, .. } => {
+                        let _ = reply.send(Err(ForwardError::PathUnavailable));
+                        Err(ForwardError::PathUnavailable)
+                    }
+                }
+            })
+        }
+    }
+
+    struct ScriptedDialer {
+        gated: bool,
+        success_after_round: bool,
+        fail: bool,
+        counters: Arc<Counters>,
+    }
+
+    impl Dialer for ScriptedDialer {
+        type Link = ByteLink;
+
+        async fn dial(&mut self, _: tokio::time::Instant) -> Result<Self::Link, DialError> {
+            dial_started(&self.counters);
+            if self.gated {
+                self.counters.release.notified().await;
+            }
+            let reset = self.counters.new_rounds.load(Ordering::SeqCst) > 0;
+            if self.fail || (self.success_after_round && !reset) {
+                return Err(DialError);
+            }
+            Ok(ByteLink {
+                counters: Arc::clone(&self.counters),
+            })
+        }
+
+        fn new_round(&mut self) {
+            self.counters.new_rounds.fetch_add(1, Ordering::SeqCst);
+        }
+
+        async fn ready(&mut self) {
+            self.counters.readiness.notified().await;
+        }
+
+        async fn lost(&mut self, _: &Self::Link) {
+            std::future::pending::<()>().await;
+        }
+
+        async fn close(&mut self) -> Result<(), DialError> {
+            close_scripted(&self.counters).await
+        }
+    }
+
+    fn scripted_owner(
+        gated: bool,
+        success_after_round: bool,
+        counters: &Arc<Counters>,
+    ) -> StandbyOwner<ScriptedDialer, MissingYggDialer> {
+        StandbyOwner::new(
+            ScriptedDialer {
+                gated,
+                success_after_round,
+                fail: false,
+                counters: Arc::clone(counters),
+            },
+            MissingYggDialer,
+            Mode::Signal,
+            PolicyConfig::default(),
+        )
+        .unwrap()
+    }
+
+    fn live_parts(
+        owner: StandbyOwner<ScriptedDialer, MissingYggDialer>,
+        listener: TcpListener,
+    ) -> LiveParts {
+        LiveParts {
+            owner: Some(Box::new(owner)),
+            payload: None,
+            listener: Some(listener),
+            waiting: None,
+            lease: None,
+            workers: JoinSet::new(),
+            openings: None,
+            path_observer: None,
+            pump_finished: false,
+            outcome: None,
+            events: None,
+        }
+    }
+
+    async fn expect_shutdown(mut client: TcpStream, early: bool) {
+        let mut byte = [0_u8; 1];
+        let count = client.read(&mut byte).await.unwrap();
+        if early {
+            assert_eq!(count, 0, "the unserved stream closed the connection");
+        } else {
+            assert_eq!(count, 1, "exactly the scripted byte");
+            assert_eq!(byte[0], b'x');
+        }
+    }
+
+    async fn bounded<T>(run: Pin<&mut impl Future<Output = T>>) -> T {
+        let started = std::time::Instant::now();
+        let mut run = run;
+        loop {
+            tokio::select! {
+                biased;
+                result = run.as_mut() => return result,
+                () = tokio::task::yield_now() => {
+                    assert!(started.elapsed() < WALL_BOUND, "wall-clock bound");
+                }
+            }
+        }
+    }
+
+    async fn scenario(busy: bool, elapsed: Duration, early: bool) {
+        let started = Instant::now();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let counters = Arc::new(Counters::default());
+        let mut owner = scripted_owner(busy, !busy, &counters);
+        if busy {
+            tokio::select! {
+                biased;
+                result = owner.follow() => panic!("unexpected {result:?}"),
+                () = std::future::ready(()) => {}
+            }
+        }
+        let mut rounds = Rounds::new(PolicyConfig::default());
+        if busy {
+            rounds.pause();
+        } else {
+            for _ in 0..4 {
+                rounds.pause();
+                rounds.resumed();
+            }
+            rounds.pause();
+            assert_eq!(
+                rounds.resume_at(),
+                Some(Instant::now() + Duration::from_secs(60)),
+                "the maintenance pause lasts 60 s"
+            );
+        }
+        advance(elapsed).await;
+        counters.release.notify_one();
+        let mut parts = live_parts(owner, listener);
+        let (listening, _bound) = tokio::sync::watch::channel(None);
+        let (client_idle, mut idle_receiver) = tokio::sync::watch::channel(false);
+        let mut shutdown = std::pin::pin!(async {
+            let client = TcpStream::connect(address).await.unwrap();
+            expect_shutdown(client, early).await
+        });
+        let result = bounded(std::pin::pin!(run_parts(
+            &mut parts,
+            None,
+            &listening,
+            Some(&mut rounds),
+            Some(client_idle),
+            None,
+            &mut shutdown,
+        )))
+        .await;
+        result.unwrap();
+        assert_eq!(*idle_receiver.borrow_and_update(), !early);
+        assert_eq!(Instant::now() - started, elapsed);
+        assert_eq!(
+            rounds.resume_at().is_some(),
+            early,
+            "pause remains iff early"
+        );
+        assert!(parts.waiting.is_none(), "no stream parked");
+        assert_eq!(
+            parts.lease.as_ref().map(|(kind, _)| *kind),
+            (!early).then_some(PathKind::Native)
+        );
+        assert_eq!(counters.dials.load(Ordering::SeqCst), usize::from(!early));
+        assert_eq!(
+            counters.forwards.load(Ordering::SeqCst),
+            usize::from(!early)
+        );
+        assert_eq!(
+            counters.new_rounds.load(Ordering::SeqCst),
+            usize::from(!busy && !early)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dial_completing_during_a_pause_installs_the_lease_and_serves_tcp() {
+        scenario(true, Duration::from_secs(1), false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tcp_demand_after_ten_seconds_resets_the_fifth_pause_and_dials_once() {
+        scenario(false, Duration::from_secs(10), false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tcp_demand_before_the_window_closes_without_a_reset_or_a_dial() {
+        scenario(false, Duration::from_millis(3999), true).await;
+    }
+
+    include!("pause_cycle.rs");
 }

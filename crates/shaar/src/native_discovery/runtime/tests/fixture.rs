@@ -14,6 +14,26 @@ use std::net::SocketAddr;
 pub(crate) use wire::{CapturedPut, LoopbackPeer};
 
 impl LoopbackPeer {
+    /// The next PUT whose record was not signed at `held` (0: none is held). The actor re-sends
+    /// an unanswered PUT unchanged, so a case that holds one past its request timeout would
+    /// read that retry in place of the record it waits for.
+    pub(crate) async fn capture_put_record_after(
+        &mut self,
+        held: u64,
+    ) -> (
+        SocketAddr,
+        Vec<u8>,
+        iroh_dns::pkarr::SignedPacket,
+        n0_mainline::MutableItem,
+    ) {
+        loop {
+            let captured = self.capture_put_record().await;
+            if captured.2.timestamp().as_micros() != held {
+                return captured;
+            }
+        }
+    }
+
     pub(crate) async fn capture_put_record(
         &mut self,
     ) -> (

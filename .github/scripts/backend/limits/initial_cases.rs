@@ -10,8 +10,8 @@ use bytes::Bytes;
 use super::*;
 use crate::transport_parameters::TransportParameters;
 use crate::{
-    AckFrequencyConfig, ClientConfig, ConnectionError, Duration, Endpoint, EndpointConfig, Event,
-    Instant, PathId, TokenStore, TransportErrorCode, VarInt,
+    AckFrequencyConfig, ClientConfig, ConnectionError, DatagramEvent, Duration, Endpoint,
+    EndpointConfig, Event, Instant, PathId, TokenStore, TransportErrorCode, VarInt,
 };
 
 use crate::crypto::rustls::{QuicClientConfig, configured_provider};
@@ -253,4 +253,171 @@ fn a_peer_min_ack_delay_above_the_rtt_ceiling_stays_ordered() {
             "min {min_us} us, rtt {rtt_ms} ms, configured {configured:?}"
         );
     }
+}
+
+// A connection closed by the very first packet drains on its close timer, not on
+// the idle timeout. The exchange carries no token at all, which is the ordinary
+// unvalidated first contact.
+#[test]
+fn a_close_in_the_first_packet_drains_on_the_close_timer() {
+    let (cert, key) = own_cert_key();
+    let server = Arc::new(ServerConfig::with_single_cert(vec![cert.clone()], key).unwrap());
+    let mut server_endpoint =
+        Endpoint::new(Arc::new(EndpointConfig::default()), Some(server), true);
+    let config = client_config_trusting(&cert);
+    let mut client_endpoint = seeded_endpoint();
+    let (_ch, mut client) = client_endpoint
+        .connect(Instant::now(), config, ADDRESS, "localhost")
+        .unwrap();
+    let now = Instant::now();
+    client.close(now, VarInt::from_u32(0), Bytes::new());
+    let mut buf = Vec::new();
+    client
+        .poll_transmit(now, NonZeroUsize::MIN, &mut buf)
+        .expect("the close leaves in the first Initial");
+
+    let from = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 5000);
+    let Some(DatagramEvent::NewConnection(incoming)) = server_endpoint.handle(
+        now,
+        FourTuple::new(from, None),
+        None,
+        BytesMut::from(&buf[..]),
+        &mut Vec::new(),
+    ) else {
+        panic!("the first Initial must open an incoming connection");
+    };
+    let Ok((_ch, mut conn)) = server_endpoint.accept(incoming, now, &mut Vec::new(), None) else {
+        panic!("a close in the first Initial is accepted");
+    };
+    assert!(conn.is_closed());
+    let deadline = conn.poll_timeout().expect("the close timer");
+    assert!(deadline > now, "a real timer, not an immediate expiry");
+    // The close timer is min(3 * PTO, MAX_THREE_PTO) (connection/mod.rs
+    // set_close_timer). Before any RTT sample the Initial-space PTO is
+    // pto_base() = initial_rtt + 4 * (initial_rtt / 2) = 3 * initial_rtt, and
+    // the default transport initial_rtt is 333 ms (config/transport.rs), so the
+    // deadline is 3 * 999 ms from `now` — far below any idle timeout.
+    assert!(
+        deadline <= now + Duration::from_millis(3_000),
+        "three deterministic Initial-space PTOs, not the idle timeout: {:?}",
+        deadline - now
+    );
+    conn.handle_timeout(deadline);
+    assert!(conn.is_drained());
+}
+
+// A server Retry, issued through the real `Endpoint::retry` path, hands the
+// client a Retry token that the client stores and carries on every later
+// Initial. A fitting token must leave a normal, fully padded Initial with the
+// ClientHello on the wire, and the preflight must stay in place for it.
+#[test]
+fn a_fitting_retry_token_leaves_a_normal_initial() {
+    let (cert, key) = own_cert_key();
+    let server = Arc::new(ServerConfig::with_single_cert(vec![cert.clone()], key).unwrap());
+    let mut server_endpoint =
+        Endpoint::new(Arc::new(EndpointConfig::default()), Some(server), true);
+    let config = client_config_trusting(&cert);
+    let mut client_endpoint = seeded_endpoint();
+    let (_ch, mut conn) = client_endpoint
+        .connect(Instant::now(), config, ADDRESS, "localhost")
+        .unwrap();
+
+    let now = Instant::now();
+    let mut buf = Vec::new();
+    conn.poll_transmit(now, NonZeroUsize::MIN, &mut buf)
+        .expect("the first Initial");
+    assert!(buf.len() <= 1200);
+    let from = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 5000);
+    let Some(DatagramEvent::NewConnection(incoming)) = server_endpoint.handle(
+        now,
+        FourTuple::new(from, None),
+        None,
+        BytesMut::from(&buf[..]),
+        &mut Vec::new(),
+    ) else {
+        panic!("the first Initial must open an incoming connection");
+    };
+    assert!(incoming.may_retry(), "a fresh incoming may be retried");
+    let mut retry_buf = Vec::new();
+    let retry = server_endpoint
+        .retry(incoming, &mut retry_buf)
+        .expect("the server issues one Retry");
+    assert_eq!(retry.destination, from);
+    assert!(!retry_buf.is_empty());
+
+    // The Retry carries the client's source CID as its destination, so the
+    // client endpoint routes it to the live connection.
+    let Some(DatagramEvent::ConnectionEvent(_, event)) = client_endpoint.handle(
+        now,
+        FourTuple::new(ADDRESS, None),
+        None,
+        BytesMut::from(&retry_buf[..]),
+        &mut Vec::new(),
+    ) else {
+        panic!("the Retry must reach the client connection");
+    };
+    let crypto_before = conn.stats().frame_tx.crypto;
+    conn.handle_event(event);
+    let ConnectionSide::Client { token, .. } = &conn.side else {
+        unreachable!("the client side carries the Retry token state");
+    };
+    assert!(!token.is_empty(), "the Retry token is stored for resending");
+
+    // The retransmission may be pacing-delayed: advance to the next armed
+    // timer as virtual time, bounded, never sleeping.
+    let mut now = now;
+    let mut buf = Vec::new();
+    if conn
+        .poll_transmit(now, NonZeroUsize::MIN, &mut buf)
+        .is_none()
+    {
+        // The retransmission is pacing-delayed: advance virtual time to the
+        // armed timer, bounded, and drive it once — never sleeping.
+        assert!(buf.is_empty(), "a pacing hold emits no bytes");
+        let deadline = conn.poll_timeout().expect("the retransmission timer");
+        assert!(deadline >= now);
+        assert!(
+            deadline - now <= Duration::from_secs(1),
+            "a bounded pacing delay, not a long backoff: {:?}",
+            deadline - now
+        );
+        conn.handle_timeout(deadline);
+        now = deadline;
+        assert!(
+            conn.poll_transmit(now, NonZeroUsize::MIN, &mut buf)
+                .is_some(),
+            "the token-bearing Initial is retransmitted"
+        );
+    }
+    assert!(!buf.is_empty());
+    assert_eq!(
+        buf.len(),
+        1200,
+        "the fitting Retry token keeps the minimum packet inside the budget"
+    );
+    assert!(
+        conn.stats().frame_tx.crypto > crypto_before,
+        "the ClientHello rides on the retransmitted Initial"
+    );
+    assert!(conn.poll().is_none());
+
+    // The retransmitted Initial carries the Retry token, so the server accepts
+    // it as address-validated.
+    let Some(DatagramEvent::NewConnection(incoming)) = server_endpoint.handle(
+        now,
+        FourTuple::new(from, None),
+        None,
+        BytesMut::from(&buf[..]),
+        &mut Vec::new(),
+    ) else {
+        panic!("the token-bearing Initial must open an incoming connection");
+    };
+    assert!(
+        incoming.remote_address_validated(),
+        "the emitted Retry token validates the client address"
+    );
+    assert!(!incoming.may_retry(), "the Retry token is spent");
+    server_endpoint
+        .accept(incoming, now, &mut Vec::new(), None)
+        .expect("the validated incoming is accepted");
 }

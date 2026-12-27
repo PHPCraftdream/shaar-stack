@@ -329,7 +329,7 @@ class WorkflowTests(unittest.TestCase):
 
     def test_sdk_lock_jobs_validate_the_40_hex_revision_before_checkout(self):
         text = (ROOT / ".github/workflows/sdk-lock.yml").read_text(encoding="utf-8")
-        for name in ("resolve", "direct-feedback", "public-smoke-server", "public-smoke-client"):
+        for name in ("resolve", "direct-feedback", "public-smoke-build", "public-smoke-server", "public-smoke-client"):
             with self.subTest(job=name):
                 job = job_blocks(text).get(name, "")
                 self.assertTrue(job)
@@ -625,7 +625,7 @@ class WorkflowTests(unittest.TestCase):
 
 
 class SdkLockRevisionGateTests(unittest.TestCase):
-    JOBS = ("resolve", "direct-feedback", "public-smoke-server", "public-smoke-client")
+    JOBS = ("resolve", "direct-feedback", "public-smoke-build", "public-smoke-server", "public-smoke-client")
 
     def setUp(self):
         self.isolated = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}

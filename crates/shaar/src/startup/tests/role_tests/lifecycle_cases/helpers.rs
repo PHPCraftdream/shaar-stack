@@ -6,12 +6,13 @@ use std::time::Duration;
 use shaar_ygg::{YggConfig, YggError, YggTransport};
 
 use crate::config::{ClientConfig, ServerConfig};
+use crate::startup::tests::resources::Seed;
 
 const RELEASE_BUDGET: Duration = Duration::from_secs(20);
 
-pub(super) async fn assert_key_released_once(seed: u8, who: &str) {
+pub(super) async fn assert_key_released_once(seed: impl Seed, who: &str) {
     let config = YggConfig {
-        seed: [seed; 32],
+        seed: seed.bytes(),
         listen: Vec::new(),
         peers: Vec::new(),
         allowed_public_keys: Vec::new(),

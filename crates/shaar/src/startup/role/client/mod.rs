@@ -49,7 +49,7 @@ use crate::network::signaling::punch;
 use crate::network::{
     ForwardError, ForwardStats, Limits, LocalForward, ServiceStream, SignaledEndpoint, YggEndpoint,
 };
-use crate::path::{Mode, PathKind, StandbyError, StandbyOwner};
+use crate::path::{Mode, PathKind, Rounds, StandbyError, StandbyOwner};
 use crate::startup::StartupError;
 use crate::startup::preflight::preflight_client;
 use crate::startup::preflight::resolve::resolve_for_role;
@@ -61,7 +61,7 @@ pub(in crate::startup) mod run_loop;
 pub(super) mod spray;
 #[cfg(test)]
 mod spray_tests;
-use run_loop::run_parts;
+use run_loop::{close_parts, run_parts};
 
 fn require_live_ingress(
     listen: Option<std::net::SocketAddr>,
@@ -95,14 +95,26 @@ pub(crate) type OpenReply =
 struct ClientParts {
     start: SharedResourcesStart,
     resources: SharedResources,
-    /// `None` once the joined owner close has run.
-    owner: Option<Box<dyn ErasedClientOwner>>,
+    live: LiveParts,
     /// Exactly ONE Arc is owned here; the second clone lives in `NativeDialer`
     /// and is dropped by `drop(owner)` before the exclusive unwrap below.
     native: Option<Arc<SignaledEndpoint>>,
+    joined: bool,
+    /// The keeper of the router mapping of the endpoint's port (leaf PORT-1, step 3c); stopped,
+    /// which deletes the mapping, by the joined close, and ended by `Drop` otherwise.
+    mapping: Option<crate::network::ports::mapping::Keeper>,
+}
+
+/// The run-loop-owned slice of [`ClientParts`]: every field the loop itself
+/// drives, split out so the loop is testable without starting the composition.
+struct LiveParts {
+    path_observer: Option<Box<dyn Fn(Option<PathKind>)>>,
+    /// `None` once the joined owner close has run.
+    owner: Option<Box<dyn ErasedClientOwner>>,
     /// Owned payload pair; one Arc clone lives in `YggDialer`.
     payload: Option<(Arc<YggEndpoint>, YggPump)>,
     listener: Option<TcpListener>,
+    waiting: Option<TcpStream>,
     lease: Option<(PathKind, Arc<dyn RouteLink>)>,
     workers: JoinSet<(PathKind, Result<ForwardStats, ForwardError>)>,
     /// Tracked SDK open ingress (`connect_with_path`); `None` when absent or closed.
@@ -112,11 +124,6 @@ struct ClientParts {
     pump_finished: bool,
     /// Terminal run error (truthful first error).
     outcome: Option<StartupError>,
-    /// Set true only when `close_parts` completed.
-    joined: bool,
-    /// The keeper of the router mapping of the endpoint's port (leaf PORT-1, step 3c); stopped,
-    /// which deletes the mapping, by the joined close, and ended by `Drop` otherwise.
-    mapping: Option<crate::network::ports::mapping::Keeper>,
     #[cfg(test)]
     events: Option<RoleEventLog>,
 }
@@ -128,7 +135,7 @@ impl ClientParts {
     /// rollback and close to the composition owner task.
     fn restore_owners_sync(&mut self) {
         // Release the dialers' Arc clones so the unwraps below see at most the pending ones.
-        self.owner.take();
+        self.live.owner.take();
         let endpoint = match self.native.take() {
             Some(arc) => match Arc::try_unwrap(arc) {
                 Ok(endpoint) => Some(endpoint),
@@ -139,7 +146,7 @@ impl ClientParts {
             },
             None => None,
         };
-        let payload = match self.payload.take() {
+        let payload = match self.live.payload.take() {
             Some((arc, pump)) => match Arc::try_unwrap(arc) {
                 Ok(ygg) => Some((ygg, pump)),
                 Err(arc) => {
@@ -197,10 +204,22 @@ pub struct ClientRole {
     listening: tokio::sync::watch::Sender<Option<SocketAddr>>,
     /// The facade builder's in-memory address key, if any.
     address_key: Option<AddressKey>,
+    /// `Some` when a spent attempt budget starts a new round instead of ending the role.
+    rounds: Option<Rounds>,
     phase: ClientPhase,
 }
 
 impl ClientRole {
+    pub(crate) fn observe_path(&mut self, observe: impl Fn(Option<PathKind>) + 'static) {
+        // cfg(test) callback probe: a registered Client key gets a local task
+        // that owns the same callback and serves scripted, acknowledged kinds.
+        #[cfg(test)]
+        let observe = crate::startup::tests::path_probe::attach(&self.identity, observe);
+        if let ClientPhase::Live(parts) = &mut self.phase {
+            parts.live.path_observer = Some(Box::new(observe));
+        }
+    }
+
     /// Builds the retained role. Sync validation only (`RoleOptions::validate`).
     pub fn new(
         config: ClientConfig,
@@ -254,6 +273,7 @@ impl ClientRole {
             events,
             listening: tokio::sync::watch::channel(None).0,
             address_key: None,
+            rounds: None,
             phase: ClientPhase::New,
         })
     }
@@ -265,10 +285,6 @@ impl ClientRole {
     pub async fn start(&mut self) -> Result<(), StartupError> {
         // Preflight runs before taking the phase; `start_shared` copies what the owner task needs.
         if matches!(self.phase, ClientPhase::New) {
-            // Cancel-safe: the phase stays `New` until the lookup completes.
-            if let Some(network) = resolve_for_role("client", self.config.network()).await? {
-                self.config.set_network(network);
-            }
             let start = {
                 let service_key = PublicKey::from_bytes(self.config.server_key_bytes())
                     .map_err(|_| StartupError::InvalidPolicy)?;
@@ -306,16 +322,36 @@ impl ClientRole {
     /// Waits for admission, builds the live parts; a seed error enters the
     /// joined `Closing` rollback with its truthful first error.
     async fn resume_start(&mut self) -> Result<(), StartupError> {
-        // cancel-safe watch loop; the start handle stays in the phase.
-        let waited = match &mut self.phase {
-            ClientPhase::Starting(start) => start.wait().await,
-            _ => unreachable!("resume_start is only called on Starting"),
+        let ClientPhase::Starting(start) = &mut self.phase else {
+            unreachable!("resume_start is only called on Starting")
         };
-        let resources = match waited {
-            Ok(resources) => resources,
-            // The start handle was never removed: a retry resumes truthfully.
-            Err(error) => return Err(error),
+        // Cancel-safe: the config keeps its host names until the resolution succeeds.
+        let resolution = resolve_for_role("client", self.config.network());
+        let named = start.name_bootstrap(resolution).await;
+        match named {
+            Ok(Some(network)) => {
+                self.config.set_network(network);
+                #[cfg(test)]
+                crate::startup::resources::record_installed_role_network(
+                    self.config
+                        .network()
+                        .expect("a network section was installed"),
+                );
+            }
+            Ok(None) => {}
+            Err(unnamed) => {
+                // A joined failure lets the next call resolve again.
+                if unnamed.closed {
+                    self.phase = ClientPhase::New;
+                }
+                return Err(unnamed.error);
+            }
+        }
+        let ClientPhase::Starting(start) = &mut self.phase else {
+            unreachable!("still starting")
         };
+        // cancel-safe watch loop; a failed wait keeps the start handle for a retry.
+        let resources = start.wait().await?;
         // Fallible validation keeps the phase `Starting`: the `?` retains the
         // start handle; later steps are infallible or seed the parts outcome.
         let service_key = PublicKey::from_bytes(self.config.server_key_bytes())
@@ -453,21 +489,25 @@ impl ClientRole {
         let parts = ClientParts {
             start,
             resources,
-            owner,
             native: native_arc,
-            payload,
-            listener: None,
-            lease: None,
-            workers: JoinSet::new(),
-            openings: None,
-            pump_finished: false,
-            outcome: seed,
             joined: false,
             mapping,
-            #[cfg(test)]
-            events: self.events.take(),
+            live: LiveParts {
+                owner,
+                payload,
+                listener: None,
+                waiting: None,
+                lease: None,
+                workers: JoinSet::new(),
+                openings: None,
+                path_observer: None,
+                pump_finished: false,
+                outcome: seed,
+                #[cfg(test)]
+                events: self.events.take(),
+            },
         };
-        if parts.outcome.is_some() {
+        if parts.live.outcome.is_some() {
             self.phase = ClientPhase::Closing(Box::pin(close_parts(parts)));
             self.await_closing().await
         } else {
@@ -485,13 +525,16 @@ impl ClientRole {
         &mut self,
         shutdown: &mut std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
     ) -> Result<(), StartupError> {
-        self.run_with_openings(None, shutdown).await
+        self.run_with_openings(None, None, shutdown).await
     }
 
-    /// [`ClientRole::run`] with the optional tracked-open ingress; `None` preserves plain behavior.
+    /// [`ClientRole::run`] with the optional tracked-open ingress; `None` preserves plain
+    /// behavior. `denied` is stored before the open queues close, so a composed caller
+    /// observes the refusal without racing the facade's own store after the run returns.
     pub(crate) async fn run_with_openings(
         &mut self,
         openings: Option<tokio::sync::mpsc::Receiver<OpenReply>>,
+        denied: Option<&std::sync::atomic::AtomicBool>,
         shutdown: &mut std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
     ) -> Result<(), StartupError> {
         match std::mem::replace(&mut self.phase, ClientPhase::Done(Ok(()))) {
@@ -520,11 +563,22 @@ impl ClientRole {
             unreachable!("phase restored to Live above")
         };
         // Resumable runs: install an incoming receiver once; plain `run` never discards it.
-        if parts.openings.is_none() {
-            parts.openings = openings;
+        if parts.live.openings.is_none() {
+            parts.live.openings = openings;
         }
-        require_live_ingress(listen, parts.openings.is_some())?;
-        run_parts(parts, listen, &self.listening, shutdown).await
+        require_live_ingress(listen, parts.live.openings.is_some())?;
+        let rounds = self.rounds.as_mut();
+        let client_idle = parts.resources.client_idle_sender();
+        run_parts(
+            &mut parts.live,
+            listen,
+            &self.listening,
+            rounds,
+            client_idle,
+            denied,
+            shutdown,
+        )
+        .await
     }
 
     /// Resumable joined shutdown.
@@ -585,111 +639,12 @@ impl ClientRole {
             unreachable!("await_closing is only called on Closing")
         }
     }
-}
 
-/// Owns forward drain, owner close, restore and canonical ordered resource close.
-/// Never closes a live endpoint itself.
-async fn close_parts(mut parts: ClientParts) -> Result<(), StartupError> {
-    // Tracked-open ingress and its queued replies end before the ordered close.
-    parts.openings.take();
-    let mut first_error = parts.outcome.take();
-    // Abort+join workers; every worker emits its line, the first fatal error
-    // is kept; cancelled joins are self-induced shutdown.
-    parts.workers.abort_all();
-    while let Some(joined) = parts.workers.join_next().await {
-        match joined {
-            Ok((kind, outcome)) => {
-                observe::emit(observe::session_line(
-                    observe::Product::Client,
-                    observe::RoutePath::from_kind(kind),
-                    observe::SessionOutcome::of_worker(&outcome),
-                ));
-                if matches!(outcome, Err(ForwardError::TaskFailure)) {
-                    first_error.get_or_insert(StartupError::Close {
-                        stage: "forward-drain",
-                    });
-                }
-            }
-            Err(join_error) if !join_error.is_cancelled() => {
-                first_error.get_or_insert(StartupError::Close {
-                    stage: "forward-drain",
-                });
-            }
-            Err(_) => {}
-        }
-    }
-    // Joins both dialer sides; `drop(owner)` releases the dialers and their Arc clones before the exclusive unwraps.
-    if let Some(mut owner) = parts.owner.take() {
-        if owner.close().await.is_err() {
-            first_error.get_or_insert(StartupError::Close {
-                stage: "path-owner",
-            });
-        }
-        drop(owner);
-    }
-    // Delete the router mapping of the endpoint's port, within the keeper's short bound.
-    if let Some(keeper) = parts.mapping.take() {
-        keeper.stop().await;
-    }
-    // Restore as OWNED values; unwraps succeed on the normal two-Arc path, failure is a pending orphan.
-    let endpoint = match parts.native.take() {
-        Some(arc) => match Arc::try_unwrap(arc) {
-            Ok(endpoint) => Some(endpoint),
-            Err(arc) => {
-                parts.resources.record_orphan_native(arc);
-                first_error.get_or_insert(StartupError::Close {
-                    stage: "native-close",
-                });
-                None
-            }
-        },
-        None => None,
-    };
-    let payload = match parts.payload.take() {
-        Some((arc, pump)) => match Arc::try_unwrap(arc) {
-            Ok(ygg) => Some((ygg, pump)),
-            Err(arc) => {
-                parts.resources.record_orphan_ygg((arc, pump));
-                first_error.get_or_insert(StartupError::Close { stage: "ygg-close" });
-                None
-            }
-        },
-        None => None,
-    };
-    parts.resources.restore_live_owners(endpoint, payload);
-    // Canonical composition close: watcher stop + publication withdraw +
-    // Mainline close before native endpoint close, payload before bridge.
-    // An incomplete attempt keeps routes owned by `parts.start`; this SAME
-    // continuation retries every second until terminal, so a cancelled
-    // waiter resumes the same operation and the phase terminalizes only
-    // when cleanup finishes.
-    loop {
-        let result = parts.start.shutdown().await;
-        match result {
-            Ok(()) => {
-                parts.joined = true;
-                return match first_error {
-                    Some(error) => Err(error),
-                    None => Ok(()),
-                };
-            }
-            Err(error) => {
-                if parts.start.shutdown_pending() {
-                    // Incomplete: retain the first error truthfully and retry;
-                    // joined completion has NOT happened yet.
-                    first_error.get_or_insert(error);
-                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                    continue;
-                }
-                // Terminal: cleanup finished, possibly with a recorded
-                // persistent close error.
-                parts.joined = true;
-                first_error.get_or_insert(error);
-                return match first_error {
-                    Some(error) => Err(error),
-                    None => Ok(()),
-                };
-            }
+    #[cfg(test)]
+    pub(in crate::startup) fn idle_for_tests(&self) -> tokio::sync::watch::Receiver<bool> {
+        match &self.phase {
+            ClientPhase::Live(parts) => parts.resources.client_idle_sender().unwrap().subscribe(),
+            _ => unreachable!("idle watch exists only on the Live phase"),
         }
     }
 }

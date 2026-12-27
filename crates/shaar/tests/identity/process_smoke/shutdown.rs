@@ -1,5 +1,49 @@
 use super::*;
 
+impl Processes {
+    pub(super) fn spawn(
+        &mut self,
+        role: Role,
+        exe: &str,
+        config: &Path,
+        working_dir: &Path,
+    ) -> Result<usize, String> {
+        self.spawn_as(role, exe, &["--config"], config, working_dir)
+    }
+
+    /// `words` precede the configuration path.
+    pub(super) fn spawn_as(
+        &mut self,
+        role: Role,
+        exe: &str,
+        words: &[&str],
+        config: &Path,
+        working_dir: &Path,
+    ) -> Result<usize, String> {
+        let mut command = Command::new(exe);
+        role.apply(&mut command)?;
+        command
+            .args(words)
+            .arg(config)
+            .current_dir(working_dir)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        {
+            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+            command.creation_flags(CREATE_NEW_PROCESS_GROUP);
+        }
+        let mut child = command.spawn().map_err(|error| error.to_string())?;
+        let stdout = child.stdout.take().ok_or("piped stdout unavailable")?;
+        self.0.push(Process {
+            child,
+            stdout: BufReader::new(stdout),
+        });
+        Ok(self.0.len() - 1)
+    }
+}
+
 /// cancel-safe: NO — the caller must reap processes and join tasks after cancellation.
 pub(super) async fn shutdown_scenario(
     temp: &Temp,

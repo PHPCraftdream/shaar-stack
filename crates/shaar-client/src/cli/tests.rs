@@ -142,12 +142,21 @@ fn subcommands_parse_into_typed_invocations() {
     );
     assert_eq!(
         parsed(&["connect", "--config", "c.ktav"]),
-        Invocation::Connect(Place {
-            config: Some("c.ktav".into()),
-            dir: None
-        })
+        Invocation::Connect {
+            place: Place {
+                config: Some("c.ktav".into()),
+                dir: None
+            },
+            exit_without_path: false
+        }
     );
-    assert_eq!(parsed(&["connect"]), Invocation::Connect(Place::default()));
+    assert_eq!(
+        parsed(&["connect", "--exit-without-path"]),
+        Invocation::Connect {
+            place: Place::default(),
+            exit_without_path: true
+        }
+    );
     assert_eq!(
         parsed(&["config", "--dir", "d", "set", "listen", "127.0.0.1:3000"]),
         Invocation::Config {
@@ -400,8 +409,10 @@ async fn a_missing_file_is_reported_and_connect_is_not_an_administration_command
         .await
         .unwrap_err();
     assert_eq!(none, "could not read the configuration");
-    let error = execute(Invocation::Connect(Place::default()), "shaar-client")
-        .await
-        .unwrap_err();
+    let connect = Invocation::Connect {
+        place: Place::default(),
+        exit_without_path: false,
+    };
+    let error = execute(connect, "shaar-client").await.unwrap_err();
     assert_eq!(error, "connect is not an administration command");
 }

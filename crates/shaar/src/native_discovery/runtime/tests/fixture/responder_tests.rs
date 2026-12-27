@@ -23,8 +23,8 @@ fn dict(entries: impl IntoIterator<Item = (&'static [u8], Value)>) -> Value {
     )
 }
 
-fn record(seed: u8) -> MutableItem {
-    let identity = Identity::from_seed([seed; 32]);
+fn record_from_seed(seed: [u8; 32]) -> MutableItem {
+    let identity = Identity::from_seed(seed);
     let mut publisher = PublisherState::new(endpoint_key(&identity).expect("fixture key"));
     let (_, signed) = publisher
         .replace(
@@ -40,6 +40,10 @@ fn record(seed: u8) -> MutableItem {
         )
         .expect("signed fixture record");
     super::super::super::to_mutable(&signed.expect("snapshot")).expect("typed fixture record")
+}
+
+fn record(seed: u8) -> MutableItem {
+    record_from_seed([seed; 32])
 }
 
 fn query(transaction: &[u8], method: &[u8], arguments: Value) -> Vec<u8> {
@@ -437,7 +441,9 @@ async fn a_stray_datagram_is_not_taken_for_a_query() {
         let mut peer = LoopbackPeer::bind().await;
         let socket = UdpSocket::bind("127.0.0.1:0").await.expect("owned sender");
         socket.connect(peer.address).await.expect("owned peer");
-        let item = record(0x7b);
+        let mut seed = [0xea_u8; 32];
+        seed[16..].fill(0x01);
+        let item = record_from_seed(seed);
         // The first byte of a QUIC long header, then bytes that are no bencode.
         socket.send(&[0xcf, 0, 0, 0, 1, 8]).await.expect("stray");
         socket.send(&get(&item)).await.expect("GET");

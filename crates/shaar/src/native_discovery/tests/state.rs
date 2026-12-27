@@ -484,3 +484,55 @@ fn a_batch_of_only_stale_replicas_is_too_old_and_keeps_the_winner() {
     );
     assert_eq!(owner.winner_sequence(key), Some(winner));
 }
+
+#[test]
+fn all_rejected_mixed_batches_report_the_highest_priority_error_in_both_orders() {
+    // Every ordered pair of rejected replica kinds lands in one all-rejected
+    // batch: the reported error follows the policy priority chain
+    // TooFarFuture > InvalidSequence > InvalidObservation > TooOld, in both
+    // batch orders.
+    let now = 2_000_000_000_i64;
+    let cases = [
+        (
+            super::policy_fixture(now + 31_000_000, now + 31_000_000, vec![1], vec![]),
+            RecordError::TooFarFuture,
+        ),
+        (
+            super::policy_fixture(now + 1, now, vec![2], vec![]),
+            RecordError::InvalidSequence,
+        ),
+        (
+            super::policy_fixture(now, now, vec![], vec![]),
+            RecordError::InvalidObservation,
+        ),
+        (
+            super::policy_fixture(now - 301_000_000, now - 301_000_000, vec![3], vec![]),
+            RecordError::TooOld,
+        ),
+    ];
+    for (index, (higher, expected)) in cases.iter().enumerate() {
+        for (lower, _) in cases.iter().skip(index + 1) {
+            let mut owner = crate::native_discovery::PolicyOwner::new();
+            let key = id(PUB1);
+            owner.admit_expected_key(key).expect("authorized");
+            let completed = ClockSample {
+                wall_us: now,
+                monotonic_us: 10_000_000,
+            };
+            for records in [
+                Vec::from([higher.clone(), lower.clone()]),
+                Vec::from([lower.clone(), higher.clone()]),
+            ] {
+                assert_eq!(
+                    owner.complete_query(
+                        key,
+                        CompletedQuery::new(QuerySource::Network, completed, records,),
+                    ),
+                    Err(*expected),
+                );
+                assert_eq!(owner.cache_deadline(key), None);
+                assert_eq!(owner.winner_sequence(key), None);
+            }
+        }
+    }
+}

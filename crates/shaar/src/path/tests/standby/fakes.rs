@@ -18,6 +18,10 @@ pub(super) enum Dial {
     /// Connect at once; the link is lost at the given offset, never when `None`.
     Up(Option<u64>),
     Fail,
+    /// Connect only while the offset lies in `start_ms..start_ms + 15_000`.
+    Window {
+        start_ms: u64,
+    },
     /// Never finish; only the owner's deadline ends it.
     Hang,
     /// Connect successfully at an absolute offset, whatever the dial started at.
@@ -40,6 +44,10 @@ pub(super) struct Log {
     pub(super) links_dropped: usize,
     /// Successful `close` calls.
     pub(super) closed: usize,
+    /// `new_round` calls.
+    pub(super) rounds: usize,
+    /// The round count at which every dial started.
+    pub(super) rounds_at_dial: Vec<usize>,
 }
 
 pub(super) type Shared = Arc<Mutex<Log>>;
@@ -188,9 +196,12 @@ impl Dialer for FakeDial {
 
     async fn dial(&mut self, deadline: Instant) -> Result<FakeLink, DialError> {
         let mut guard = {
+            let mut shared = lock(&self.shared);
             let begun = self.offset(Instant::now());
             let limit = self.offset(deadline);
-            lock(&self.shared).dials.push((begun, limit));
+            shared.dials.push((begun, limit));
+            let rounds = shared.rounds;
+            shared.rounds_at_dial.push(rounds);
             DialGuard {
                 shared: Arc::clone(&self.shared),
                 done: false,
@@ -200,6 +211,14 @@ impl Dialer for FakeDial {
         let result = match self.script.pop_front().unwrap_or(Dial::Fail) {
             Dial::Up(loss) => Ok(self.link(loss)),
             Dial::Fail => Err(DialError),
+            Dial::Window { start_ms } => {
+                let now = self.offset(Instant::now());
+                if (start_ms..start_ms + 15_000).contains(&now) {
+                    Ok(self.link(None))
+                } else {
+                    Err(DialError)
+                }
+            }
             Dial::Slow { ready_at_ms, loss } => {
                 sleep_until(self.at(ready_at_ms)).await;
                 Ok(self.link(loss))
@@ -210,6 +229,10 @@ impl Dialer for FakeDial {
         let ended = self.offset(Instant::now());
         lock(&self.shared).completed.push((ended, result.is_ok()));
         result
+    }
+
+    fn new_round(&mut self) {
+        lock(&self.shared).rounds += 1;
     }
 
     fn informed(&self) -> bool {

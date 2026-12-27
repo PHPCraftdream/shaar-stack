@@ -492,7 +492,7 @@ pub(super) async fn arm_client_on_peer_with_openings(
             let mut shutdown = std::pin::pin!(async move {
                 let _ = stop_rx.await;
             });
-            let outcome = role.run_with_openings(openings, &mut shutdown).await;
+            let outcome = role.run_with_openings(openings, None, &mut shutdown).await;
             let close = role.shutdown().await;
             outcome.and(close)
         });

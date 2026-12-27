@@ -393,6 +393,14 @@ impl<P: NativePort> Dialer for NativeDialer<P> {
         Ok(session)
     }
 
+    /// Starts over as a new dialer would: the hints are back and a fresh record is asked for.
+    fn new_round(&mut self) {
+        self.candidates.clone_from(&self.hints);
+        self.failed.clear();
+        self.punch_cut = false;
+        self.refresh_after_loss = true;
+    }
+
     fn denied(&self) -> bool {
         self.denial.settled(self.spray.as_ref(), self.lane.as_ref())
     }

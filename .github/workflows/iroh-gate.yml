@@ -1,7 +1,7 @@
 name: iroh and noq payload gates
 
 on:
-  # CI calls the backend job when its plan selects `backend`; the bridge job stays manual and pull-request only.
+  # Production preparation always runs; calibration is for pull requests and manual dispatch.
   workflow_call:
     inputs:
       backend_only:
@@ -23,7 +23,6 @@ concurrency:
 
 jobs:
   bridge:
-    if: ${{ !inputs.backend_only }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
@@ -65,18 +64,27 @@ jobs:
             --probe .github/probes/iroh-paths \
             --gate-noq target/iroh-gate/noq-source/noq-proto-1.7.0 \
             --destination target/iroh-gate/production -v
+      - name: Prepare bridge calibration
+        if: ${{ !inputs.backend_only }}
+        run: |
+          set -euo pipefail
           python3 -I .github/probes/iroh-paths/gate/bridge/prepare.py \
             --archive target/iroh-gate/iroh-archive/iroh.crate \
             --probe .github/probes/iroh-paths \
             --runtime-source target/iroh-gate/production/noq/noq-1.7.0 \
             --noq-source target/iroh-gate/noq-source/noq-proto-1.7.0 \
             --destination target/iroh-gate/bridge
+      - name: Verify bridge checks
+        if: ${{ !inputs.backend_only }}
+        run: |
+          set -euo pipefail
           python3 -I .github/probes/iroh-paths/gate/bridge/checks.py \
             --archive target/iroh-gate/iroh-archive/iroh.crate \
             --probe .github/probes/iroh-paths \
             --runtime-source target/iroh-gate/production/noq/noq-1.7.0 \
             --noq-source target/iroh-gate/noq-source/noq-proto-1.7.0
       - name: Verify clean production source preparation and runtime gate
+        if: ${{ !inputs.backend_only }}
         run: |
           set -euo pipefail
           manifest=target/iroh-gate/production/probe/Cargo.toml
@@ -84,6 +92,7 @@ jobs:
           cargo test --manifest-path "$manifest" --locked --lib
           cargo test --manifest-path "$manifest" --locked --test calibration -- --nocapture
       - name: Check authored formatting and execute real iroh calibration
+        if: ${{ !inputs.backend_only }}
         run: |
           set -euo pipefail
           manifest=target/iroh-gate/bridge/probe/Cargo.toml
@@ -108,7 +117,7 @@ jobs:
           python3 -I .github/probes/iroh-paths/gate/bridge/support/nat/process_checks.py \
             --binary "$binary" --out target/iroh-gate/process-fault --fault-after-ready
       - name: Upload bridge evidence
-        if: always()
+        if: ${{ always() && !inputs.backend_only }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: iroh-gate-${{ matrix.os }}

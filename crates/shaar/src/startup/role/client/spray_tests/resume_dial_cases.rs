@@ -251,12 +251,19 @@ async fn a_lost_link_drops_the_pending_lookup() {
         std::future::pending(),
         |_| (String::new(), 0),
     ));
+    // A failed set from earlier attempts, pinned by its sequence: the loss must drop
+    // both together, so the next record is judged fresh.
+    let failed = SocketAddr::from(([127, 0, 0, 1], 9));
+    dialer.failed = vec![failed];
+    dialer.failed_sequence = Some(7);
     drop(peer_side);
     tokio::time::timeout(Duration::from_secs(10), link.closed())
         .await
         .expect("the peer close is observed");
     dialer.lost(&link).await;
     assert!(dialer.pending_resolve.is_none());
+    assert!(dialer.failed.is_empty());
+    assert_eq!(dialer.failed_sequence, None);
 }
 
 /// The Server admits another key than the Client's: the handover of the hit is denied, and the

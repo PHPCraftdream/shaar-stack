@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import io
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import tomllib
@@ -288,6 +289,62 @@ class SdkSelectionTests(unittest.TestCase):
                 selected = POLICY.select([path])
                 self.assertFalse(selected["selection"]["sdk"])
                 self.assertFalse(selected["selection"]["full"])
+
+
+class DetachedWalkthroughCompileTests(unittest.TestCase):
+    """The extracted run.sh block compiles both public-network examples, never runs them."""
+
+    RUN_SH = ROOT / ".github/actions/prepare-sources/sdk-consumer/run.sh"
+    EXAMPLES = ROOT / "crates/shaar/examples"
+    EXAMPLE_NAMES = ("key_only_server.rs", "key_only_client.rs")
+
+    def _extract_block(self) -> str:
+        text = self.RUN_SH.read_text(encoding="utf-8")
+        start = text.index("# Compile the public-network walkthroughs")
+        end = text.index("# Only the loopback contacts walkthrough runs")
+        return text[start:end]
+
+    def _stage(self, directory: Path) -> Path:
+        script = directory / "walkthrough.sh"
+        lines = [
+            "set -euo pipefail",
+            "origin=$PWD",
+            'calls="$PWD/cargo-calls.log"',
+            ": > \"$calls\"",
+            "consumer=\"target/sdk consumer checkout\"",
+            "cargo() {",
+            "    [[ $PWD == \"$origin/$consumer\" ]]",
+            "    printf '%s\\n' \"$*\" >> \"$calls\"",
+            "}",
+            self._extract_block(),
+        ]
+        script.write_bytes("\n".join(lines).encode("utf-8"))
+        return script
+
+    @unittest.skipIf(sys.platform == "win32", "bash on a Windows runner is the WSL stub")
+    def test_the_detached_block_builds_both_examples_locked_and_never_runs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            examples = root / "crates" / "shaar" / "examples"
+            examples.mkdir(parents=True)
+            staged = {}
+            for name in self.EXAMPLE_NAMES:
+                source = self.EXAMPLES / name
+                stand_in = examples / name
+                stand_in.write_text(source.read_text(encoding="utf-8"), encoding="utf-8")
+                staged[name] = stand_in.read_bytes()
+            consumer = root / "target" / "sdk consumer checkout"
+            consumer.mkdir(parents=True)
+            script = self._stage(root)
+            subprocess.run(["bash", script.name], cwd=root, check=True)
+            calls = (root / "cargo-calls.log").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(
+                calls, ["build --locked --example key_only_server --example key_only_client"]
+            )
+            for name in self.EXAMPLE_NAMES:
+                staged_file = consumer / "examples" / name
+                self.assertTrue(staged_file.is_file(), name)
+                self.assertEqual(staged_file.read_bytes(), staged[name])
 
 
 if __name__ == "__main__":

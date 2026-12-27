@@ -262,6 +262,15 @@ impl Default for PolicyConfig {
 }
 
 impl PolicyConfig {
+    /// The pause that follows `previous` (zero for none): `backoff_cap`, then double up to
+    /// `maintenance_cap`, never below `backoff_cap`.
+    pub(crate) fn next_pause(&self, previous: Millis) -> Millis {
+        previous
+            .saturating_mul(2)
+            .min(self.maintenance_cap)
+            .max(self.backoff_cap)
+    }
+
     /// Reject parameter sets that would make the policy degenerate.
     pub(crate) fn validate(&self) -> Result<(), ConfigError> {
         let required = [

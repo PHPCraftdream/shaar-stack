@@ -30,7 +30,7 @@ pub(crate) use owner::{DialError, Dialer};
 // child module itself stays private.
 #[cfg(test)]
 pub(crate) use standby::NativeObservation;
-pub(crate) use standby::{Route, StandbyError, StandbyOwner};
+pub(crate) use standby::{Rounds, Route, StandbyError, StandbyOwner};
 
 #[cfg(test)]
 pub(crate) use model::RegistryBuilder;

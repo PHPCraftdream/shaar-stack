@@ -635,3 +635,53 @@ impl SharedResources {
         }
     }
 }
+
+#[cfg(test)]
+pub(in crate::startup) type RoleResolution =
+    Result<Option<crate::config::NetworkSettings>, crate::startup::StartupError>;
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(in crate::startup) static ROLE_START: std::cell::RefCell<Option<std::sync::Weak<SharedState>>>;
+    /// The answer one role start resolves with, when the test hands it over.
+    pub(in crate::startup) static ROLE_RESOLVED:
+        std::cell::RefCell<Option<tokio::sync::oneshot::Receiver<RoleResolution>>>;
+    /// The resolved config a role installed, once it does.
+    pub(in crate::startup) static ROLE_INSTALLED:
+        std::cell::RefCell<Option<crate::config::NetworkSettings>>;
+}
+
+/// Records the resolved configuration one role installed, when a test observes it.
+#[cfg(test)]
+pub(in crate::startup) fn record_installed_role_network(network: &crate::config::NetworkSettings) {
+    let _ = ROLE_INSTALLED.try_with(|slot| *slot.borrow_mut() = Some(network.clone()));
+}
+
+#[cfg(test)]
+pub(in crate::startup) async fn held_role_resolution()
+-> Result<Option<crate::config::NetworkSettings>, crate::startup::StartupError> {
+    let weak = ROLE_START.with(|slot| {
+        slot.borrow_mut()
+            .take()
+            .expect("resources start before resolution")
+    });
+    let shared = weak.upgrade().expect("resolution follows resource startup");
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let ready = {
+            let slot = slot_lock(&shared.slot);
+            slot.resources.as_ref().is_some_and(|r| {
+                r.endpoint.is_some()
+                    && r.ygg.as_ref().is_some_and(|y| y.bridge.is_some())
+                    && r.maintenance.is_none()
+            })
+        };
+        if ready {
+            return Err(StartupError::BootstrapUnresolved);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!("role resolution deadline exceeded");
+        }
+        tokio::task::yield_now().await;
+    }
+}

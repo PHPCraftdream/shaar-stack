@@ -76,9 +76,145 @@ fn composed_banner(identity: &Identity, server_hex: &str, fallback: &str, hint: 
     )
 }
 
+trait RetryWrap: Sized {
+    fn retrying_after_exhaustion(self) -> Self;
+
+    /// Test-only observation at the attempt/role startup boundary.
+    #[cfg(test)]
+    fn retries_observed(&self) -> Option<bool> {
+        None
+    }
+}
+
+impl RetryWrap for shaar::startup::ClientRole {
+    fn retrying_after_exhaustion(self) -> Self {
+        shaar::startup::ClientRole::retrying_after_exhaustion(self)
+    }
+
+    #[cfg(test)]
+    fn retries_observed(&self) -> Option<bool> {
+        Some(self.retries_after_exhaustion())
+    }
+}
+
+async fn retrying_start_until_shutdown<R, S>(
+    role: R,
+    exit_without_path: bool,
+    shutdown: S,
+    report: impl FnMut(String),
+) -> (R, Option<Result<(), shaar::startup::StartupError>>)
+where
+    R: RetryWrap + shaar::startup::RepeatableStart,
+    S: std::future::Future<Output = ()>,
+{
+    let mut role = if exit_without_path {
+        role
+    } else {
+        role.retrying_after_exhaustion()
+    };
+    #[cfg(test)]
+    if startup_boundary_test_hook(exit_without_path, &role) {
+        return (
+            role,
+            Some(Err(shaar::startup::StartupError::BootstrapUnresolved)),
+        );
+    }
+    let start = shaar::startup::start_repeating(&mut role, !exit_without_path, report);
+    let started = start_until_shutdown(start, shutdown).await;
+    (role, started)
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    static STARTUP_BOUNDARY: std::cell::Cell<Option<(bool, Option<bool>)>>;
+}
+
+#[cfg(test)]
+fn startup_boundary_test_hook<R: RetryWrap>(exit_without_path: bool, role: &R) -> bool {
+    STARTUP_BOUNDARY
+        .try_with(|slot| {
+            if slot.get().is_some() {
+                slot.set(Some((exit_without_path, role.retries_observed())));
+                true
+            } else {
+                false
+            }
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn connect_dispatch_forwards_exit_policy_to_composed_role_start() {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let directory = std::env::temp_dir().join(format!(
+        "shaar-client-dispatch-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&directory).unwrap();
+    let key = directory.join("client.key");
+    let seed = std::array::from_fn(|index| if index < 16 { 0xDC } else { 0x47 });
+    let text = shaar::identity::Identity::from_seed(seed)
+        .export_text()
+        .unwrap();
+    shaar::identity::Identity::import_text(&key, &text)
+        .await
+        .unwrap();
+    let config = directory.join("client.ktav");
+    let key_path = key.to_string_lossy().replace('\\', "/");
+    std::fs::write(
+        &config,
+        format!(
+            "server: d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a\n\
+             listen: 127.0.0.1:0\n\
+             key_file: {key_path}\n\
+             fallback: standby\n\
+             network: {{\n\
+             \x20   mainline: {{\n\
+             \x20       bind: 127.0.0.1:0\n\
+             \x20       bootstrap: [\n\
+             \x20           127.0.0.1:6881\n\
+             \x20       ]\n\
+             \x20   }}\n\
+             \x20   signaling: {{\n\
+             \x20       relay: 12D3KooWRhxsqdyvN1Cy4HDzPjKtdscPa9XUyqoqJwHSsGY8LQTQ\n\
+             \x20       relay_address: 127.0.0.1:4001\n\
+             \x20   }}\n\
+             \x20   ygg: {{\n\
+             \x20       peers: [\n\
+             \x20           tcp://127.0.0.1:9001\n\
+             \x20       ]\n\
+             \x20   }}\n\
+             }}\n"
+        ),
+    )
+    .unwrap();
+    for (flag, expected_retry) in [(false, true), (true, false)] {
+        let mut args = vec!["shaar-client".to_owned(), "connect".to_owned()];
+        if flag {
+            args.push("--exit-without-path".to_owned());
+        }
+        args.extend(["--config".to_owned(), config.to_string_lossy().into_owned()]);
+        // Distinct from either expected pair, so only a real hook write passes.
+        STARTUP_BOUNDARY
+            .scope(std::cell::Cell::new(Some((true, Some(true)))), async {
+                let code = cli::main_as("shaar-client", args).await;
+                assert_eq!(code, std::process::ExitCode::FAILURE);
+                assert_eq!(
+                    STARTUP_BOUNDARY.with(std::cell::Cell::get),
+                    Some((flag, Some(expected_retry)))
+                );
+            })
+            .await;
+    }
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
 /// cancel-safe: NO — dropping the binary future can abandon joined cleanup.
 async fn run_from_config(
     config_path: PathBuf,
+    exit_without_path: bool,
     program: &'static str,
 ) -> Result<(), Box<dyn Error>> {
     let config = read_config(
@@ -90,7 +226,7 @@ async fn run_from_config(
     let identity =
         shaar::identity::load_unlocked_default(config.key_file().to_path_buf(), "Key password: ")
             .await?;
-    run_configured(config, identity, None, program).await
+    run_configured(config, identity, None, exit_without_path, program).await
 }
 
 /// Shared startup tail: composed or legacy direct-only. `announce` lines are
@@ -99,6 +235,7 @@ async fn run_configured(
     config: ClientConfig,
     identity: Identity,
     announce: Option<&[String]>,
+    exit_without_path: bool,
     program: &'static str,
 ) -> Result<(), Box<dyn Error>> {
     let key_hex = peer_from_config(&config)?;
@@ -123,7 +260,7 @@ async fn run_configured(
         // swallowed, after the role future returns.
         let signal_failure = std::sync::Arc::new(std::sync::Mutex::new(None::<std::io::Error>));
         let slot = std::sync::Arc::clone(&signal_failure);
-        let mut role = shaar::startup::ClientRole::new(
+        let role = shaar::startup::ClientRole::new(
             config.clone(),
             &identity,
             limits,
@@ -142,7 +279,11 @@ async fn run_configured(
         // pending rollback in `Starting`, so the production error caller
         // still drives `role.shutdown()` instead of dropping the role into
         // the runtime-exit drop path.
-        let started = start_until_shutdown(role.start(), &mut shutdown).await;
+        let (mut role, started) =
+            retrying_start_until_shutdown(role, exit_without_path, &mut shutdown, |line| {
+                eprintln!("{line}")
+            })
+            .await;
         let mut primary: Option<shaar::startup::StartupError> = match started {
             Some(Ok(())) => {
                 // Announce the bound listener while the run loop serves.
@@ -230,7 +371,7 @@ async fn legacy_config_present(path: &std::path::Path) -> Result<bool, std::io::
 
 async fn run_auto(program: &'static str) -> Result<(), Box<dyn Error>> {
     match legacy_config_present(std::path::Path::new("client.ktav")).await {
-        Ok(true) => run_from_config(PathBuf::from("client.ktav"), program).await,
+        Ok(true) => run_from_config(PathBuf::from("client.ktav"), false, program).await,
         Ok(false) => run_first_run(None, None, program).await,
         Err(error) => Err(error.into()),
     }
@@ -356,7 +497,7 @@ async fn run_first_run(
             config,
             identity,
             block,
-        }) => run_configured(*config, *identity, Some(block.as_slice()), program).await,
+        }) => run_configured(*config, *identity, Some(block.as_slice()), false, program).await,
     }
 }
 
@@ -413,7 +554,7 @@ pub async fn run_as(program: &'static str, args: Vec<String>) -> std::process::E
         return cli::main_as(program, args).await;
     }
     let result = match parse_invocation(program, args) {
-        Ok(Invocation::Config(path)) => run_from_config(path, program).await,
+        Ok(Invocation::Config(path)) => run_from_config(path, false, program).await,
         Ok(Invocation::Auto) => run_auto(program).await,
         Ok(Invocation::FirstRun {
             server,
@@ -442,10 +583,14 @@ pub fn is_client_role_invocation(program_args: &[String]) -> bool {
 }
 
 /// The `connect` subcommand: the legacy `--config` start on the file of the chosen place.
-async fn connect_command(place: cli::Place, program: &'static str) -> std::process::ExitCode {
+async fn connect_command(
+    place: cli::Place,
+    exit_without_path: bool,
+    program: &'static str,
+) -> std::process::ExitCode {
     let result: Result<(), Box<dyn Error>> = match cli::config_path(&place) {
         Ok(path) => match tokio::fs::try_exists(&path).await {
-            Ok(true) => run_from_config(path, program).await,
+            Ok(true) => run_from_config(path, exit_without_path, program).await,
             Ok(false) => Err(missing_config_message(program, &path).into()),
             Err(error) => Err(error.into()),
         },

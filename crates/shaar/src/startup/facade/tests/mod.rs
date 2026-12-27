@@ -152,6 +152,46 @@ async fn exercise_logging(mode: &str) {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_client_without_ingress_is_refused() {
+    use super::{Client, Network, NetworkSpec, PeerKey};
+
+    let caller = wide(41);
+    let server = PeerKey::of(&wide(42));
+    let socket = tokio::net::UdpSocket::bind(direct::loopback())
+        .await
+        .unwrap();
+    let bootstrap = socket.local_addr().unwrap();
+    let seed = wide(43).transport_key().to_bytes();
+    let (transit, port) = composed::local_transit_listener_seed(seed).await;
+    let peer = format!("tcp://127.0.0.1:{port}");
+    let client = Client::builder(caller.clone(), server)
+        .network(Network::Custom(NetworkSpec::new(
+            vec![bootstrap.to_string()],
+            vec![peer],
+        )))
+        .fallback(crate::config::Fallback::Signal)
+        .build()
+        .unwrap();
+    assert_eq!(client.config().listen(), None);
+    let mut role = crate::startup::ClientRole::new(
+        client.config().clone(),
+        &caller,
+        crate::network::Limits::new(1).unwrap(),
+        crate::startup::RoleOptions::default(),
+    )
+    .unwrap();
+    role.start().await.unwrap();
+    let mut shutdown = std::pin::pin!(std::future::ready(()));
+    let result = role.run(&mut shutdown).await;
+    role.shutdown().await.unwrap();
+    transit.close().await.unwrap();
+    assert!(matches!(
+        result,
+        Err(crate::startup::StartupError::InvalidPolicy)
+    ));
+}
+
 /// Two-byte seeds: 0xE7 marks this suite, and each actor gets a distinct tag.
 fn wide(tag: u8) -> Identity {
     let mut seed = [0; 32];

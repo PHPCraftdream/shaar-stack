@@ -27,6 +27,10 @@ impl super::RuntimeOwner {
 }
 
 impl PublicationHandle {
+    pub(crate) fn observe(&self, events: super::super::publisher::fault::PublicationEvents) {
+        self.clock_fault.observe(events);
+    }
+
     /// Wait for any current signature, then release the watch before touching sinks.
     pub(crate) fn network_changed(&self, reflexive: &super::resolver::ReflexiveControl) {
         self.desired.send_replace(Desired::Ineligible);
@@ -37,6 +41,11 @@ impl PublicationHandle {
     pub(crate) fn desire(&self, snapshot: &[TransportAddr]) {
         self.desired
             .send_replace(Desired::Snapshot(snapshot.to_vec()));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn desires_for_tests(&self, snapshot: &[TransportAddr]) -> bool {
+        matches!(&*self.desired.borrow(), Desired::Snapshot(list) if list == snapshot)
     }
 
     /// cancel-safe: NO — queue admission can precede response delivery; publisher retains cleanup.

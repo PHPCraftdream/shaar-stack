@@ -66,8 +66,12 @@ pub(crate) use ygg_start::{RetainedYggStart, SameIdentityYgg, start_ygg_same_ide
 #[cfg(test)]
 mod tests;
 
+use std::future::Future;
+use std::time::Duration;
+
 use crate::config::{Fallback, ServerConfig};
 use crate::identity::Identity;
+use crate::path::PolicyConfig;
 use crate::startup::facade::{SdkError, attach_config_budget};
 
 /// Explicit direct-only notice: names the configured fallback as inactive
@@ -295,3 +299,200 @@ impl fmt::Debug for StartupError {
 }
 
 impl std::error::Error for StartupError {}
+
+impl StartupError {
+    /// Whether a later start of the same configuration can succeed where no bootstrap name
+    /// resolved.
+    fn names_may_resolve_later(&self) -> bool {
+        use BootstrapDnsFailure as Verified;
+        match self {
+            // The system stage answers every one of its classes anew.
+            Self::BootstrapUnresolved | Self::BootstrapDnsLastResort { .. } => true,
+            Self::BootstrapDns(class) => match class {
+                Verified::NoEligibleOperators
+                | Verified::Deadline
+                | Verified::NoQuorum
+                | Verified::Overloaded => true,
+                // A closed selector and a rejected catalog stay so for the whole process.
+                Verified::Closed | Verified::InvalidName | Verified::InvalidCatalog => false,
+            },
+            _ => false,
+        }
+    }
+}
+
+/// A role whose failed start can be called again. For the command-line programs.
+#[doc(hidden)]
+pub trait RepeatableStart {
+    fn attempt_start(&mut self) -> impl Future<Output = Result<(), StartupError>>;
+}
+
+impl RepeatableStart for ClientRole {
+    async fn attempt_start(&mut self) -> Result<(), StartupError> {
+        self.start().await
+    }
+}
+
+impl RepeatableStart for ServerRole {
+    async fn attempt_start(&mut self) -> Result<(), StartupError> {
+        self.start().await
+    }
+}
+
+/// Starts `role`. With `repeat`, a start that found no bootstrap name is reported as one
+/// line, waited out (the pauses of the path policy) and made again, without a limit.
+/// cancel-safe: YES — dropping it ends the attempt or the pause; the role keeps what it
+/// started, for its `shutdown`.
+#[doc(hidden)]
+pub async fn start_repeating<R: RepeatableStart>(
+    role: &mut R,
+    repeat: bool,
+    mut report: impl FnMut(String),
+) -> Result<(), StartupError> {
+    let policy = PolicyConfig::default();
+    let mut pause = 0;
+    loop {
+        match role.attempt_start().await {
+            Err(error) if repeat && error.names_may_resolve_later() => {
+                pause = policy.next_pause(pause);
+                report(format!(
+                    "shaar: no usable path, next_attempt_ms={pause} cause={error}"
+                ));
+                tokio::time::sleep(Duration::from_millis(pause)).await;
+            }
+            result => return result,
+        }
+    }
+}
+
+#[cfg(test)]
+mod start_repeating_tests {
+    use std::collections::VecDeque;
+    use std::time::Duration;
+
+    use tokio::time::{Instant, sleep, timeout};
+
+    use super::{
+        BootstrapDnsFailure, BootstrapSystemFailure, RepeatableStart, StartupError, start_repeating,
+    };
+
+    /// Answers each start after a second; with no answer left, a start never ends.
+    #[derive(Default)]
+    struct Scripted {
+        answers: VecDeque<Result<(), StartupError>>,
+        started: Vec<Instant>,
+    }
+
+    impl Scripted {
+        fn new(answers: impl IntoIterator<Item = Result<(), StartupError>>) -> Self {
+            Self {
+                answers: answers.into_iter().collect(),
+                started: Vec::new(),
+            }
+        }
+    }
+
+    impl RepeatableStart for Scripted {
+        async fn attempt_start(&mut self) -> Result<(), StartupError> {
+            self.started.push(Instant::now());
+            let Some(answer) = self.answers.pop_front() else {
+                return std::future::pending().await;
+            };
+            sleep(Duration::from_secs(1)).await;
+            answer
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_start_without_names_is_repeated_with_growing_pauses() {
+        let failures = std::iter::repeat_n(Err(StartupError::BootstrapUnresolved), 6);
+        let mut role = Scripted::new(failures.chain([Ok(())]));
+        let mut lines = Vec::new();
+        let result = start_repeating(&mut role, true, |line| lines.push(line)).await;
+        assert_eq!(result, Ok(()));
+        // Each gap is the second of the failed start and then the pause: never two at once.
+        let gaps: Vec<u64> = role
+            .started
+            .windows(2)
+            .map(|pair| pair[1].duration_since(pair[0]).as_secs())
+            .collect();
+        assert_eq!(gaps, [5, 9, 17, 33, 61, 61]);
+        let expected: Vec<String> = [4_000, 8_000, 16_000, 32_000, 60_000, 60_000]
+            .iter()
+            .map(|pause| {
+                format!(
+                    "shaar: no usable path, next_attempt_ms={pause} cause=no bootstrap host \
+                     of `network.mainline.bootstrap` could be resolved"
+                )
+            })
+            .collect();
+        assert_eq!(lines, expected);
+    }
+
+    #[test]
+    fn only_a_class_a_later_start_can_repair_is_repeated() {
+        use BootstrapDnsFailure as Verified;
+        for (class, repeats) in [
+            (Verified::NoEligibleOperators, true),
+            (Verified::Deadline, true),
+            (Verified::NoQuorum, true),
+            (Verified::Overloaded, true),
+            (Verified::Closed, false),
+            (Verified::InvalidName, false),
+            (Verified::InvalidCatalog, false),
+        ] {
+            let error = StartupError::BootstrapDns(class);
+            assert_eq!(error.names_may_resolve_later(), repeats, "{class}");
+            for system in [
+                BootstrapSystemFailure::Deadline,
+                BootstrapSystemFailure::Lookup,
+                BootstrapSystemFailure::NoAddress,
+            ] {
+                let error = StartupError::BootstrapDnsLastResort {
+                    verified: class,
+                    system,
+                };
+                assert!(error.names_may_resolve_later(), "{class}; {system}");
+            }
+        }
+        assert!(StartupError::BootstrapUnresolved.names_may_resolve_later());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn other_errors_and_a_strict_start_end_at_the_first_failure() {
+        for (repeat, error) in [
+            (true, StartupError::NativeBind),
+            (true, StartupError::RelayReserve),
+            (true, StartupError::AddressKey),
+            (
+                true,
+                StartupError::BootstrapDns(BootstrapDnsFailure::InvalidName),
+            ),
+            (false, StartupError::BootstrapUnresolved),
+        ] {
+            let mut role = Scripted::new([Err(error.clone())]);
+            let mut lines = Vec::new();
+            let result = start_repeating(&mut role, repeat, |line| lines.push(line)).await;
+            assert_eq!(result, Err(error));
+            assert_eq!(role.started.len(), 1);
+            assert!(lines.is_empty());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_repetition_ends_during_a_pause_and_during_an_attempt() {
+        // Two seconds are inside the first pause; six are inside the second attempt,
+        // which never ends.
+        for (stop_after, attempts) in [(2, 1), (6, 2)] {
+            let mut role = Scripted::new([Err(StartupError::BootstrapUnresolved)]);
+            let stopped = timeout(
+                Duration::from_secs(stop_after),
+                start_repeating(&mut role, true, |_| {}),
+            )
+            .await;
+            assert!(stopped.is_err());
+            sleep(Duration::from_secs(120)).await;
+            assert_eq!(role.started.len(), attempts);
+        }
+    }
+}

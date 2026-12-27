@@ -13,10 +13,11 @@ use tokio::time::Instant;
 
 use super::super::KrpcSocket;
 use super::pacer::{Pacer, WINDOW};
+use super::super::resources::SocketResources;
 use crate::common::{
     ErrorSpecific, Id, Message, MessageType, RequestSpecific, RequestTypeSpecific,
 };
-use crate::resource::OperationId;
+use crate::resource::{OperationId, ResourceError};
 
 const SPACING_25: Duration = Duration::from_millis(40);
 
@@ -566,4 +567,43 @@ async fn a_request_that_failed_to_leave_prints_nothing() {
     notes.note("state after the failed send", &socket.owned_test_state());
     assert!(lines.is_empty());
     assert_eq!(socket.owned_test_state().map(|state| state.2), Some(0));
+}
+
+// Deadline bookkeeping of the resource table.
+
+#[test]
+fn owned_deadline_can_be_extended_without_shortening_existing_deadlines() {
+    let mut resources = SocketResources::default();
+    let operation = OperationId::new(1);
+    let start = tokio::time::Instant::now();
+    let first = start + Duration::from_secs(10);
+    let later = start + Duration::from_secs(45);
+    resources.register_owned_deadline(operation, first).unwrap();
+    resources.extend_owned_deadline(operation, later).unwrap();
+    assert_eq!(resources.owned_deadline(operation), Some(later));
+    resources.extend_owned_deadline(operation, first).unwrap();
+    assert_eq!(resources.owned_deadline(operation), Some(later));
+}
+
+#[test]
+fn owned_put_deadline_index_is_bounded_and_reusable() {
+    let mut resources = SocketResources::default();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let targets: Vec<_> = (0..8u8).map(|value| crate::Id::from([value; 20])).collect();
+    for target in targets.iter().copied() {
+        resources
+            .register_owned_put_deadline(target, deadline)
+            .unwrap();
+    }
+    let ninth = crate::Id::from([8; 20]);
+    assert_eq!(
+        resources.register_owned_put_deadline(ninth, deadline),
+        Err(ResourceError::OperationLimit)
+    );
+    assert_eq!(resources.owned_put_deadline(ninth), None);
+    resources.retire_owned_put_deadline(targets[0]);
+    resources
+        .register_owned_put_deadline(ninth, deadline)
+        .unwrap();
+    assert_eq!(resources.owned_put_deadline(ninth), Some(deadline));
 }

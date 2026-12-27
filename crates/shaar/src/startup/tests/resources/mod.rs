@@ -27,14 +27,14 @@ use crate::network::Limits;
 use crate::startup::SharedResourcesStart;
 use crate::startup::preflight::preflight_server;
 
-pub(super) const BUDGET: Duration = Duration::from_secs(10);
+pub(in crate::startup) const BUDGET: Duration = Duration::from_secs(10);
 pub(super) const PROBE: Duration = Duration::from_secs(5);
 pub(super) const STEP: Duration = Duration::from_millis(20);
 
 /// Awaits the retained owner's publisher watch until `Published` within the
 /// budget. One condition-based wait on real publication changes; no
 /// readiness-query polling.
-pub(super) async fn published_on_watch(
+pub(in crate::startup) async fn published_on_watch(
     resources: &crate::startup::resources::SharedResources,
 ) -> PublicationStatus {
     let mut publication = resources
@@ -60,8 +60,34 @@ pub(super) async fn published_on_watch(
 /// local identity, so the relay role conflict check passes).
 const RFC8032_PUB_HEX: &str = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
 
-pub(super) fn identity(seed_byte: u8) -> Identity {
-    Identity::from_seed([seed_byte; 32])
+pub(in crate::startup) fn identity(seed: impl Seed) -> Identity {
+    Identity::from_seed(seed.bytes())
+}
+
+/// The seed of a fixture key. Keys are claimed process-wide, so two cases that run at the
+/// same time must not share one.
+pub(in crate::startup) trait Seed: Copy {
+    fn bytes(self) -> [u8; 32];
+}
+
+impl Seed for u8 {
+    fn bytes(self) -> [u8; 32] {
+        [self; 32]
+    }
+}
+
+/// A seed of two different bytes, which no one-byte seed equals. The one-byte seeds are
+/// used up across the crate: a new case takes a wide one with a first byte of its own.
+#[derive(Clone, Copy)]
+pub(in crate::startup) struct Wide(pub(in crate::startup) u8, pub(in crate::startup) u8);
+
+impl Seed for Wide {
+    fn bytes(self) -> [u8; 32] {
+        assert_ne!(self.0, self.1, "a wide seed needs two different bytes");
+        let mut bytes = [self.0; 32];
+        bytes[16..].fill(self.1);
+        bytes
+    }
 }
 
 /// Real base58btc PeerId text for the pinned relay fixture key; never
@@ -133,7 +159,7 @@ fn reserved_ports_are_unique_free_and_below_the_ephemeral_ranges() {
 /// Server config text with explicit binds; `bootstrap` 1..=4 entries.
 /// `fallback` is the raw top-level `fallback: signal|standby` selection;
 /// `None` omits the field (the schema default is `standby`).
-pub(super) fn server_config_text(
+pub(in crate::startup) fn server_config_text(
     mainline_bind: SocketAddrV4,
     bootstrap: &[SocketAddrV4],
     signaling_bind: SocketAddr,
@@ -167,7 +193,7 @@ pub(super) fn server_config_text(
 }
 
 /// Parse a fixture server config.
-pub(super) fn parse_server_config(text: &str) -> ServerConfig {
+pub(in crate::startup) fn parse_server_config(text: &str) -> ServerConfig {
     ServerConfig::from_text(text, &ServerOverrides::default()).expect("fixture config parses")
 }
 
@@ -200,7 +226,7 @@ pub(super) fn start_with_payload_fault(
 }
 
 /// Parse and preflight a server config; the plan borrows `config`.
-pub(super) fn plan_for<'a>(
+pub(in crate::startup) fn plan_for<'a>(
     config: &'a ServerConfig,
     identity: &Identity,
     app_peers: &'a [PeerKey],
@@ -211,7 +237,7 @@ pub(super) fn plan_for<'a>(
 /// Admits the retained composition: `wait()` resolving `Ok` IS the
 /// deterministic barrier (the owner task published `Status::Admitted`), and
 /// a fatal stage produces the original error instead.
-pub(super) async fn wait_admitted(
+pub(in crate::startup) async fn wait_admitted(
     start: &mut SharedResourcesStart,
 ) -> crate::startup::resources::SharedResources {
     tokio::time::timeout(BUDGET, start.wait())
@@ -223,12 +249,12 @@ pub(super) async fn wait_admitted(
 /// Real loopback Yggdrasil transit core (distinct identity + listener), the
 /// `ygg_start_tests` listener pattern: dial-out-only service cores peer
 /// against it; nothing dials any public peer.
-pub(super) async fn start_listener(seed_byte: u8) -> (YggTransport, u16) {
+pub(in crate::startup) async fn start_listener(seed: impl Seed) -> (YggTransport, u16) {
     for _ in 0..50 {
         let port = reserve_tcp_port();
         let uri = format!("tcp://127.0.0.1:{port}");
         let config = YggConfig {
-            seed: [seed_byte; 32],
+            seed: seed.bytes(),
             listen: vec![uri],
             peers: Vec::new(),
             allowed_public_keys: Vec::new(),
@@ -246,9 +272,9 @@ pub(super) async fn start_listener(seed_byte: u8) -> (YggTransport, u16) {
 /// Bounded key-claim release probe (the ygg_start_tests pattern): the
 /// dropped handle's socket teardown has no earlier observable, so the claim
 /// is observed with a bounded retry.
-pub(super) async fn probe_claim_free(seed_byte: u8, who: &str) {
+pub(in crate::startup) async fn probe_claim_free(seed: impl Seed, who: &str) {
     let config = YggConfig {
-        seed: [seed_byte; 32],
+        seed: seed.bytes(),
         listen: Vec::new(),
         peers: Vec::new(),
         allowed_public_keys: Vec::new(),

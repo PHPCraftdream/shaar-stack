@@ -8,6 +8,33 @@ use std::{
 };
 use tokio::sync::oneshot;
 
+use super::cli::Invocation;
+
+#[tokio::test]
+async fn direct_client_cli_requires_a_listen_address_before_serving() {
+    let peer = shaar::PeerKey::of(&shaar::Identity::generate());
+    let client = shaar::Client::builder(shaar::Identity::generate(), peer)
+        .server_address("127.0.0.1:9".parse().unwrap())
+        .build()
+        .unwrap();
+    let config = client.config().clone();
+    assert!(config.network().is_none());
+    assert_eq!(config.listen(), None);
+
+    let startup = super::run_configured(
+        config,
+        shaar::Identity::generate(),
+        None,
+        false,
+        "shaar-client",
+    );
+    let error = tokio::time::timeout(Duration::from_secs(5), startup)
+        .await
+        .expect("a missing listener must stop startup before serving")
+        .unwrap_err();
+    assert_eq!(error.to_string(), "missing listen address");
+}
+
 struct WaiterDrop<'a>(&'a Cell<usize>);
 impl Drop for WaiterDrop<'_> {
     fn drop(&mut self) {
@@ -76,4 +103,130 @@ async fn startup_error_is_returned_without_replacing_its_cause() {
         super::start_until_shutdown(ready(Err::<(), _>("bind failure")), pending::<()>()).await,
         Some(Err("bind failure"))
     );
+}
+
+/// A role that never finds its bootstrap names.
+struct Unnamed(u32);
+
+impl shaar::startup::RepeatableStart for Unnamed {
+    async fn attempt_start(&mut self) -> Result<(), shaar::startup::StartupError> {
+        self.0 += 1;
+        Err(shaar::startup::StartupError::BootstrapUnresolved)
+    }
+}
+
+impl super::RetryWrap for Unnamed {
+    fn retrying_after_exhaustion(self) -> Self {
+        self
+    }
+}
+
+async fn check_real_role(exit_without_path: bool, expected: bool) {
+    let config = shaar::config::ClientConfig::from_text(
+        "server: d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a\n\
+         server_address: 127.0.0.1:9\nlisten: 127.0.0.1:0\n",
+        &shaar::config::ClientOverrides::default(),
+    )
+    .expect("the real client configuration must parse");
+    let seed = std::array::from_fn(|index| {
+        if index < 16 {
+            0xDA
+        } else if exit_without_path {
+            2
+        } else {
+            1
+        }
+    });
+    let identity = shaar::identity::Identity::from_seed(seed);
+    let real_role = shaar::startup::ClientRole::new(
+        config,
+        &identity,
+        shaar::network::Limits::default(),
+        shaar::startup::RoleOptions::default(),
+    )
+    .expect("the real client role must build");
+    let (role, started) =
+        super::retrying_start_until_shutdown(real_role, exit_without_path, ready(()), |_| {}).await;
+    assert_eq!(started, None);
+    assert_eq!(role.retries_after_exhaustion(), expected);
+}
+
+#[tokio::test]
+async fn parsed_default_wraps_the_role_and_repeats_the_start() {
+    let Ok(Invocation::Connect {
+        exit_without_path, ..
+    }) = super::cli::parse(["shaar-client", "connect"].into_iter().map(String::from))
+    else {
+        panic!("connect must parse as a Connect invocation");
+    };
+    check_real_role(exit_without_path, true).await;
+    let reported = Cell::new(false);
+    let racing = super::retrying_start_until_shutdown(
+        Unnamed(0),
+        exit_without_path,
+        pending::<()>(),
+        |_| reported.set(true),
+    );
+    tokio::pin!(racing);
+    assert!(poll_fn(|cx| Poll::Ready(racing.as_mut().poll(cx).is_pending())).await);
+    assert!(reported.get());
+}
+
+#[tokio::test]
+async fn exit_without_path_keeps_the_role_unwrapped_and_returns_the_first_failure() {
+    let Ok(Invocation::Connect {
+        exit_without_path, ..
+    }) = super::cli::parse(
+        ["shaar-client", "connect", "--exit-without-path"]
+            .into_iter()
+            .map(String::from),
+    )
+    else {
+        panic!("connect with --exit-without-path must parse as a Connect invocation");
+    };
+    assert!(exit_without_path);
+    check_real_role(exit_without_path, false).await;
+    let (role, started) = tokio::time::timeout(
+        Duration::from_secs(1),
+        super::retrying_start_until_shutdown(
+            Unnamed(0),
+            exit_without_path,
+            pending::<()>(),
+            |_| {},
+        ),
+    )
+    .await
+    .expect("the unwrapped start must return without waiting for shutdown");
+    assert_eq!(
+        started,
+        Some(Err(shaar::startup::StartupError::BootstrapUnresolved))
+    );
+    assert_eq!(role.0, 1);
+}
+
+#[tokio::test]
+async fn shutdown_ends_a_repeated_start_during_its_pause() {
+    let mut role = Unnamed(0);
+    let (stop, stopped) = oneshot::channel();
+    let shutdown = async { stopped.await.expect("stop sender retained") };
+    {
+        let start = shaar::startup::start_repeating(&mut role, true, |_| {});
+        let racing = super::start_until_shutdown(start, shutdown);
+        tokio::pin!(racing);
+        assert!(poll_fn(|cx| Poll::Ready(racing.as_mut().poll(cx).is_pending())).await);
+        stop.send(()).unwrap();
+        assert_eq!(racing.await, None);
+    }
+    assert_eq!(role.0, 1);
+}
+
+#[tokio::test]
+async fn a_start_without_the_repetition_returns_its_first_failure() {
+    let mut role = Unnamed(0);
+    let start = shaar::startup::start_repeating(&mut role, false, |_| {});
+    assert_eq!(
+        super::start_until_shutdown(start, pending::<()>()).await,
+        Some(Err(shaar::startup::StartupError::BootstrapUnresolved))
+    );
+    assert_eq!(role.0, 1);
 }

@@ -1,5 +1,6 @@
 //! What a resume waiter is told and holds: an empty address list is a failure,
-//! and a caller that gave up takes no place among the bounded waiters.
+//! and a caller that gave up takes no place among the bounded waiters, whose
+//! superseded publication is retried without stalling the loop.
 
 use iroh::EndpointAddr;
 
@@ -21,8 +22,35 @@ async fn queue<F: std::future::Future>(future: &mut std::pin::Pin<Box<F>>) {
 async fn a_resume_of_an_empty_address_list_is_a_typed_failure() {
     let seed = 0xD9;
     let mut rig = rig(seed, PublishAddress::Plain, None).await;
+    use crate::{PublicationOutcome, ServerEvent};
+    let (sender, mut events) = tokio::sync::broadcast::channel(8);
+    tokio::time::timeout(BUDGET, control(&rig).observe(sender.downgrade()))
+        .await
+        .expect("the observer is installed in time")
+        .expect("maintenance installed the observer");
+    for (retry_step, delay) in [(0, 2), (1, 10)] {
+        let (source, transaction, _) = tokio::time::timeout(BUDGET, hold_next_put(&mut rig))
+            .await
+            .expect("the PUT arrives in time");
+        rig.peer.reject(source, &transaction).await;
+        assert_eq!(
+            tokio::time::timeout(BUDGET, events.recv())
+                .await
+                .expect("the failure event in time")
+                .expect("no lag or closure"),
+            ServerEvent::Publication(PublicationOutcome::Failing { retry_step })
+        );
+        advance_clock(Duration::from_secs(delay)).await;
+    }
     acknowledge_next_put(&mut rig, seed).await;
     published_generation(&rig).await;
+    assert_eq!(
+        tokio::time::timeout(BUDGET, events.recv())
+            .await
+            .expect("the first publication event in time")
+            .expect("no lag or closure"),
+        ServerEvent::Publication(PublicationOutcome::Published)
+    );
     // Answered once the publication of the empty list ended.
     let nowhere = EndpointAddr::new(endpoint_id_of(seed));
     tokio::time::timeout(
@@ -49,6 +77,10 @@ async fn a_resume_of_an_empty_address_list_is_a_typed_failure() {
         "a publication of nothing: {forced:?}"
     );
     rig.peer.assert_no_put_for(QUIET).await;
+    assert!(matches!(
+        events.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
     teardown(rig).await;
 }
 
@@ -56,7 +88,7 @@ async fn a_resume_of_an_empty_address_list_is_a_typed_failure() {
 async fn resume_callers_that_gave_up_do_not_stall_the_loop() {
     let seed = 0xDA;
     let mut rig = rig(seed, PublishAddress::Plain, None).await;
-    let _held = hold_next_put(&mut rig).await;
+    let held = hold_next_put(&mut rig).await;
     let control = control(&rig);
     let mut waiting = Vec::new();
     for _ in 0..COMMANDS {
@@ -86,5 +118,39 @@ async fn resume_callers_that_gave_up_do_not_stall_the_loop() {
         matches!(now, PublicationStatus::Pending { .. }),
         "read while the publication is still in flight: {now:?}"
     );
+    // The gave-up waiters held no slot: a superseded in-flight publication is
+    // retried with the cleared inputs and never stalls the loop.
+    let original = decode(seed, &held.2);
+    let held_sequence = sequence_of(&held.2);
+    publish_vote(&mut rig);
+    grant_barrier(&rig).await;
+    let expected = with_voted(&original, original[0].port())
+        .into_iter()
+        .map(TransportAddr::Ip)
+        .collect::<Vec<_>>();
+    assert!(rig.publisher.desires_for_tests(&expected));
+    rig.votes_tx.send_replace(None);
+    grant_barrier(&rig).await;
+    let mut resume = Box::pin(control.resume());
+    queue(&mut resume).await;
+    grant_barrier(&rig).await;
+    rig.maintenance
+        .commands
+        .send(MaintenanceCommand::Supersede)
+        .await
+        .unwrap();
+    let (source, transaction, retried) =
+        tokio::time::timeout(Duration::from_secs(1), hold_next_put(&mut rig))
+            .await
+            .unwrap();
+    assert_eq!(decode(seed, &retried), original);
+    let retried_sequence = sequence_of(&retried);
+    assert!(retried_sequence > held_sequence);
+    queue(&mut resume).await;
+    rig.peer.acknowledge(source, &transaction).await;
+    tokio::time::timeout(BUDGET, resume)
+        .await
+        .expect("the retained waiter resumes once the flight is ACKed")
+        .expect("the retained waiter reports success");
     teardown(rig).await;
 }

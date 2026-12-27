@@ -153,7 +153,7 @@ async fn binary_run_reports_an_occupied_local_listener() {
     Identity::load(parsed.key_file()).await.unwrap();
     let result = timeout(
         Duration::from_secs(10),
-        run_from_config(config_path, "shaar-client"),
+        run_from_config(config_path, false, "shaar-client"),
     )
     .await;
     std::fs::remove_dir_all(directory).unwrap();

@@ -19,48 +19,6 @@ pub(crate) fn is_remote_record_get(request: &RequestSpecific) -> bool {
     )
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn owned_deadline_can_be_extended_without_shortening_existing_deadlines() {
-        let mut resources = SocketResources::default();
-        let operation = OperationId::new(1);
-        let start = tokio::time::Instant::now();
-        let first = start + Duration::from_secs(10);
-        let later = start + Duration::from_secs(45);
-        resources.register_owned_deadline(operation, first).unwrap();
-        resources.extend_owned_deadline(operation, later).unwrap();
-        assert_eq!(resources.owned_deadline(operation), Some(later));
-        resources.extend_owned_deadline(operation, first).unwrap();
-        assert_eq!(resources.owned_deadline(operation), Some(later));
-    }
-
-    #[test]
-    fn owned_put_deadline_index_is_bounded_and_reusable() {
-        let mut resources = SocketResources::default();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        let targets: Vec<_> = (0..8u8).map(|value| crate::Id::from([value; 20])).collect();
-        for target in targets.iter().copied() {
-            resources
-                .register_owned_put_deadline(target, deadline)
-                .unwrap();
-        }
-        let ninth = crate::Id::from([8; 20]);
-        assert_eq!(
-            resources.register_owned_put_deadline(ninth, deadline),
-            Err(ResourceError::OperationLimit)
-        );
-        assert_eq!(resources.owned_put_deadline(ninth), None);
-        resources.retire_owned_put_deadline(targets[0]);
-        resources
-            .register_owned_put_deadline(ninth, deadline)
-            .unwrap();
-        assert_eq!(resources.owned_put_deadline(ninth), Some(deadline));
-    }
-}
-
 /// Most in-flight RPCs one owned operation may hold; a query round must stay within it.
 pub(crate) const OPERATION_RPC_CAP: usize = 16;
 
@@ -101,6 +59,7 @@ pub(crate) struct SocketResources {
     put_deadlines: HashMap<crate::Id, tokio::time::Instant>,
     /// GET requests of owned walks for the overlap diagnostic; `None` unless it is on.
     walks: Option<Box<crate::resource::WalkTracker>>,
+    trace_round: Option<u8>, // the diagnostic's round of the next GET, if not the admission
     next_operation: u64,
     datagrams: usize,
     bytes: usize,
@@ -226,7 +185,9 @@ impl SocketResources {
         target: [u8; 20],
         salt: Option<Box<[u8]>>,
     ) {
-        let round = self.owned_get_rounds(operation).saturating_sub(1);
+        let round = self
+            .trace_round
+            .unwrap_or_else(|| self.owned_get_rounds(operation).saturating_sub(1));
         if self.walks.is_none() {
             self.walks = crate::resource::WalkTracker::enabled().map(Box::new);
         }
@@ -483,6 +444,11 @@ impl SocketResources {
         }
     }
 
+    /// `None` while `tid` is queued or no longer held.
+    pub(crate) fn sent_at(&self, tid: u32) -> Option<Instant> {
+        self.rpc.get(&tid)?.sent_at
+    }
+
     /// Of the requests `tids`: how many left and wait for an answer, and how many still sit in
     /// the outbox. Unknown ids count nowhere.
     pub(crate) fn request_state(&self, tids: &[u32]) -> (usize, usize) {
@@ -581,6 +547,18 @@ impl super::KrpcSocket {
             timeout.max(super::MIN_OWNED_GET_TIMEOUT)
         } else {
             timeout
+        }
+    }
+
+    /// When the owned request `tid` left; `None` while it is queued or no longer held.
+    pub(crate) fn owned_request_sent_at(&self, tid: u32) -> Option<Instant> {
+        self.owned.as_ref()?.resources.sent_at(tid)
+    }
+
+    /// Sets the round that the overlap diagnostic reports for the next GET.
+    pub(crate) fn set_owned_trace_round(&mut self, round: Option<u8>) {
+        if let Some(owned) = self.owned.as_mut() {
+            owned.resources.trace_round = round;
         }
     }
 

@@ -12,6 +12,30 @@ use tokio::{
     sync::oneshot,
 };
 
+#[tokio::test]
+async fn direct_server_cli_requires_a_forward_target_before_serving() {
+    let server = shaar::Server::builder(shaar::Identity::generate())
+        .handler(|_: shaar::PeerKey, _: shaar::ServiceStream| async {})
+        .build()
+        .unwrap();
+    let config = server.config().clone();
+    assert!(config.network().is_none());
+    assert_eq!(config.forward_target(), None);
+
+    let startup = super::run_configured(
+        config,
+        shaar::Identity::generate(),
+        shaar::AllowList::empty(),
+        None,
+        "shaar-server",
+    );
+    let error = tokio::time::timeout(Duration::from_secs(5), startup)
+        .await
+        .expect("a missing target must stop startup before serving")
+        .unwrap_err();
+    assert_eq!(error, "missing target");
+}
+
 struct WaiterDrop<'a>(&'a Cell<usize>);
 impl Drop for WaiterDrop<'_> {
     fn drop(&mut self) {
@@ -134,4 +158,58 @@ async fn composed_serving_without_a_usable_total_stays_on_the_callers_runtime() 
         composed_runtime("low", "program_threads: 3\n").await,
         caller
     );
+}
+
+/// A role that never finds its bootstrap names.
+struct Unnamed(u32);
+
+impl shaar::startup::RepeatableStart for Unnamed {
+    async fn attempt_start(&mut self) -> Result<(), shaar::startup::StartupError> {
+        self.0 += 1;
+        Err(shaar::startup::StartupError::BootstrapUnresolved)
+    }
+}
+
+#[tokio::test]
+async fn configured_inner_uses_shared_repeated_start_and_returns_terminal_error() {
+    let config = shaar::config::ServerConfig::from_text(
+        "target: 127.0.0.1:8080\nnetwork: {\n    mainline: {\n        bootstrap: [\n            127.0.0.1:6881\n        ]\n    }\n    signaling: {}\n    ygg: {\n        peers: [\n            tcp://127.0.0.1:9001\n        ]\n    }\n}\n",
+        &ServerOverrides::default(),
+    )
+    .expect("composed test configuration");
+    let (result, count) = super::START_ATTEMPTS
+        .scope(Cell::new(0), async {
+            let result = super::run_configured_inner(
+                config,
+                shaar::identity::Identity::from_seed(std::array::from_fn(|byte| {
+                    if byte < 16 { 0xD7 } else { 0x41 }
+                })),
+                shaar::AllowList::empty(),
+                None,
+                "shaar-server-test",
+            )
+            .await;
+            (result, super::START_ATTEMPTS.with(Cell::get))
+        })
+        .await;
+    assert_eq!(count, 2);
+    assert_eq!(
+        result,
+        Err("composed startup: server requires a target or handler".into())
+    );
+}
+
+#[tokio::test]
+async fn shutdown_ends_a_repeated_start_during_its_pause() {
+    let mut role = Unnamed(0);
+    let (stop, stopped) = oneshot::channel();
+    let shutdown = async { stopped.await.expect("stop sender retained") };
+    {
+        let racing = super::start_role_until_shutdown(&mut role, |_| {}, shutdown);
+        tokio::pin!(racing);
+        assert!(poll_fn(|cx| Poll::Ready(racing.as_mut().poll(cx).is_pending())).await);
+        stop.send(()).unwrap();
+        assert_eq!(racing.await, None);
+    }
+    assert_eq!(role.0, 1);
 }

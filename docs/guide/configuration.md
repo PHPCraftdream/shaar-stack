@@ -115,8 +115,10 @@ in the system stage keeps its downgrade marker, unanswered):
 
 `shaar: bootstrap-dns-given-up stage=<encrypted|system> role=<role>`
 
-The DHT may therefore begin with a single bootstrap node. Direct socket, Yggdrasil and the other
-parts of the role still start after the resolution.
+The DHT may therefore begin with a single bootstrap node. The direct socket and Yggdrasil do not
+wait for the resolution: they start while the names are pending. The DHT starts when it ends, and the
+role is ready only after that, so no dial or publication happens earlier. A failed resolution closes
+what was started before the start returns its error.
 
 When no name resolves and there is no numeric entry, `auto` and `system` start the DHT from up to
 four nodes of the warm cache (`dht-warm-v1.ktav` in the data directory: public addresses verified
@@ -155,6 +157,8 @@ bound. When BOTH stages leave no usable endpoint (and there is no warm node), st
 (`verified bootstrap DNS: <class>`; `system bootstrap DNS: <class>`). In the explicit `system`
 mode startup fails with ``no bootstrap host of `network.mainline.bootstrap` could be resolved``
 when no usable endpoint remains and there is no warm node.
+The command-line Client and Server do not exit on such a failure: they wait and start again
+(see *Start without internet* in [operations.md](operations.md)); a library caller receives the error.
 
 The configuration parser provides no default relay, bootstrap node or Yggdrasil peer and
 contacts nothing. Files written by `init` (SDK: `identity::provision_with` with

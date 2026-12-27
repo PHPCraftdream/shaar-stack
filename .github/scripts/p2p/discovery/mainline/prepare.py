@@ -48,6 +48,7 @@ SOCKET_RESOURCE_TESTS = "src/actor/socket/resource_tests.rs"
 PUBLICATION_OBSERVER = "src/publication_observer.rs"
 SILENT_ROUND = "src/core/iterative_query/silent_round.rs"
 EARLY_RECORD = "src/core/iterative_query/early_record.rs"
+STEADY_WALK = "src/core/iterative_query/steady_walk.rs"
 OVERLAP = "src/overlap.rs"
 OVERLAP_SOURCE = OVERLAP
 OVERLAP_TESTS = "src/overlap_tests.rs"
@@ -146,6 +147,8 @@ def recipe() -> dict[str, str]:
         "ci/resources/actor/warm.rs", "tests/reseed_tests/warm_tests.rs",
         "ci/resources/actor/silent_round.rs", "tests/reseed_tests/silent_tests.rs",
         "ci/resources/actor/early_record.rs", "tests/reseed_tests/early_tests.rs",
+        "ci/resources/actor/steady_walk.rs", "tests/reseed_tests/steady_tests.rs",
+        "tests/reseed_tests/trace_capture.rs",
         "tests/ingress_tests.rs", "tests/udp_ingress_tests.rs", "tests/owned_api.rs",
     )
     return {name: digest((HERE / name).read_bytes()) for name in names}
@@ -256,6 +259,7 @@ def generated_sources() -> dict[str, bytes]:
         PUBLICATION_OBSERVER: (HERE / "ci/resources/socket/publication_observer.rs").read_bytes(),
         SILENT_ROUND: (HERE / "ci/resources/actor/silent_round.rs").read_bytes(),
         EARLY_RECORD: (HERE / "ci/resources/actor/early_record.rs").read_bytes(),
+        STEADY_WALK: (HERE / "ci/resources/actor/steady_walk.rs").read_bytes(),
         OVERLAP: (HERE / "ci/resources/socket/overlap.rs").read_bytes(),
         OVERLAP_HOOKS: (HERE / "ci/resources/socket/overlap_hooks.rs").read_bytes(),
         OVERLAP_TESTS: (HERE / "ci/resources/tests/overlap_tests.rs").read_bytes(),
@@ -277,6 +281,8 @@ def generated_sources() -> dict[str, bytes]:
         "src/actor/reseed_tests/warm_tests.rs": (TESTS / "reseed_tests/warm_tests.rs").read_bytes(),
         "src/actor/reseed_tests/silent_tests.rs": (TESTS / "reseed_tests/silent_tests.rs").read_bytes(),
         "src/actor/reseed_tests/early_tests.rs": (TESTS / "reseed_tests/early_tests.rs").read_bytes(),
+        "src/actor/reseed_tests/steady_tests.rs": (TESTS / "reseed_tests/steady_tests.rs").read_bytes(),
+        "src/actor/reseed_tests/trace_capture.rs": (TESTS / "reseed_tests/trace_capture.rs").read_bytes(),
         "src/owned/warm.rs": (HERE / "ci/resources/actor/warm.rs").read_bytes(),
         RESEED_RELEASE_TESTS: (HERE / "ci/resources/actor/reseed_release_tests.rs").read_bytes(),
         ACTOR_LIFECYCLE_TESTS: (HERE / "ci/resources/tests/lifecycle/mod.rs").read_bytes(),

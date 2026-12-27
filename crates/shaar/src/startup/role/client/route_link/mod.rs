@@ -20,7 +20,7 @@ use crate::network::signaling::punch::{
 };
 use crate::network::{
     DialSlot, ForwardError, ForwardStats, LocalForward, NativeDial, NetworkError, ProbeHandle,
-    Session, SignaledEndpoint, YggDial, YggEndpoint,
+    Session, SignaledEndpoint, YggEndpoint,
 };
 use crate::path::{DialError, Dialer, PathKind, Route, StandbyError, StandbyOwner};
 use crate::startup::role::client::spray::{Real, SprayDial};
@@ -33,7 +33,7 @@ mod relay;
 mod trial;
 pub(in crate::startup) use denial::Denial;
 pub(in crate::startup::role) use held::{HELD_SESSIONS, Held, LaneLink, LaneStream, state_of};
-pub(crate) use lane::{LaneAddresses, LaneDial, PhaseRefusals, Refreshes};
+pub(crate) use lane::{LaneAddresses, LaneDial, LaneYgg, PhaseRefusals, Refreshes};
 pub(in crate::startup::role) use relay::{negotiated, reserve_once};
 pub(in crate::startup) use trial::{LaneOffers, LaneTrials, TrialKit};
 
@@ -360,6 +360,13 @@ pub(crate) trait RouteLink: Send + Sync + 'static {
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<ForwardStats, ForwardError>> + Send + '_>,
     >;
+
+    /// Whether the peer ended the held session with its access denial: a
+    /// synchronous, level-triggered fact read at the shutdown of the role.
+    /// The `()` placeholder is never routed, so the default is `false`.
+    fn reports_denial(&self) -> bool {
+        false
+    }
 }
 
 impl RouteLink for Session {
@@ -370,6 +377,10 @@ impl RouteLink for Session {
         Box<dyn std::future::Future<Output = Result<ForwardStats, ForwardError>> + Send + '_>,
     > {
         Box::pin(self.forward_input(input))
+    }
+
+    fn reports_denial(&self) -> bool {
+        Session::is_denied(self)
     }
 }
 
@@ -409,13 +420,33 @@ where
 pub(crate) trait ErasedClientOwner {
     /// One policy advance; all state lives in the owner, so this is
     /// cancel-safe.
+    #[cfg(test)]
     fn follow<'a>(
         &'a mut self,
         lease: &'a mut Option<(PathKind, Arc<dyn RouteLink>)>,
         client_idle: Option<&'a tokio::sync::watch::Sender<bool>>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<PathKind, StandbyError>> + 'a>>
+    {
+        self.follow_with_path(lease, client_idle, None)
+    }
+    fn follow_with_path<'a>(
+        &'a mut self,
+        lease: &'a mut Option<(PathKind, Arc<dyn RouteLink>)>,
+        client_idle: Option<&'a tokio::sync::watch::Sender<bool>>,
+        observe: Option<&'a dyn Fn(Option<PathKind>)>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<PathKind, StandbyError>> + 'a>>;
+    /// [`StandbyOwner::wait_for_ready`]: resolves once the pause is over, so a
+    /// fresh budget round can start immediately; returns the kind of a route
+    /// installed along the way, if any.
+    fn wait_for_ready(
+        &mut self,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Option<PathKind>, StandbyError>> + '_>,
+    >;
     /// [`StandbyOwner::stream_opened`].
     fn stream_opened(&mut self);
+    /// [`StandbyOwner::new_round`].
+    fn new_round(&mut self);
     /// A lease on the active route, erased into a shared handle.
     fn route(&self) -> Option<std::sync::Arc<dyn RouteLink>>;
     /// Joined close of both dial sides; the native dialer releases its owned
@@ -432,14 +463,18 @@ where
     F: Dialer + 'static,
     F::Link: RouteLink,
 {
-    fn follow<'a>(
+    fn follow_with_path<'a>(
         &'a mut self,
         lease: &'a mut Option<(PathKind, Arc<dyn RouteLink>)>,
         client_idle: Option<&'a tokio::sync::watch::Sender<bool>>,
+        observe: Option<&'a dyn Fn(Option<PathKind>)>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<PathKind, StandbyError>> + 'a>>
     {
         // Keep the full waiter alive: its owned timers must survive Pending polls.
         Box::pin(self.follow_observing_dials(move |route, dialing| {
+            if let Some(observe) = observe {
+                observe(route);
+            }
             // The lease still names the native link when that link goes away.
             let lost =
                 matches!(lease, Some((PathKind::Native, _))) && route != Some(PathKind::Native);
@@ -463,8 +498,20 @@ where
         }))
     }
 
+    fn wait_for_ready(
+        &mut self,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Option<PathKind>, StandbyError>> + '_>,
+    > {
+        Box::pin(StandbyOwner::wait_for_ready(self))
+    }
+
     fn stream_opened(&mut self) {
         StandbyOwner::stream_opened(self);
+    }
+
+    fn new_round(&mut self) {
+        StandbyOwner::new_round(self);
     }
 
     fn route(&self) -> Option<std::sync::Arc<dyn RouteLink>> {
@@ -547,95 +594,6 @@ impl Dialer for YggDialer {
     }
 
     /// The endpoint is closed by the role; nothing is owned here.
-    async fn close(&mut self) -> Result<(), DialError> {
-        Ok(())
-    }
-}
-
-/// The Yggdrasil fallback of a lane: its peer over the payload binding of the live Server's
-/// endpoint. Without a dial side it is the fallback of a signal-mode lane and is never dialed.
-pub(crate) struct LaneYgg {
-    dial: Option<YggDial>,
-    peer: PublicKey,
-    /// Where the peer's denial is told.
-    refusals: tokio::sync::watch::Sender<Option<NetworkError>>,
-    /// The peer ended a link of this dialer with its access denial: it dials no more.
-    denied: bool,
-}
-
-impl LaneYgg {
-    pub(crate) fn new(
-        dial: Option<YggDial>,
-        peer: PublicKey,
-        refusals: tokio::sync::watch::Sender<Option<NetworkError>>,
-    ) -> Self {
-        Self {
-            dial,
-            peer,
-            refusals,
-            denied: false,
-        }
-    }
-}
-
-impl Dialer for LaneYgg {
-    type Link = Session;
-
-    /// A free slot beside the one of this dial, for the native attempt.
-    fn spare(&self) -> bool {
-        self.dial.as_ref().is_some_and(|dial| dial.free_slots() > 1)
-    }
-
-    /// One bounded dial, which also waits for the binding of the key. A key that this Server
-    /// does not admit fails at once. cancel-safe: NO — the handshake may complete after
-    /// cancellation; the abandoned session closes on drop.
-    async fn dial(&mut self, deadline: Instant) -> Result<Session, DialError> {
-        let Some(dial) = self.dial.as_ref().filter(|_| !self.denied) else {
-            return Err(DialError);
-        };
-        let started = std::time::Instant::now();
-        match timeout_at(deadline, dial.connect(self.peer)).await {
-            Ok(Ok(session)) => {
-                // A lane keeps no resolve observation for this line.
-                emit(client_route(
-                    RoutePath::YggStandby,
-                    ResolveObservation::cached(0, 0),
-                    elapsed_ms(started),
-                ));
-                Ok(session)
-            }
-            // The peer's denial only: a key that this Server does not admit is refused here.
-            Ok(Err(NetworkError::AccessDenied)) if dial.admits(PeerKey::from_iroh(self.peer)) => {
-                self.denied = true;
-                Err(DialError)
-            }
-            Ok(Err(_)) | Err(_) => Err(DialError),
-        }
-    }
-
-    fn denied(&self) -> bool {
-        self.denied
-    }
-
-    /// Also lost once the Server no longer admits the key: the link takes no new stream, and
-    /// what runs on it goes on until a `CloseLive` removal closes it.
-    /// cancel-safe: yes — both observations are level-triggered.
-    async fn lost(&mut self, link: &Session) {
-        let Some(dial) = self.dial.as_ref() else {
-            return std::future::pending().await;
-        };
-        tokio::select! {
-            biased;
-            _ = link.closed() => {}
-            () = dial.unadmitted(self.peer) => {}
-        }
-        if link.is_denied() {
-            self.denied = true;
-            self.refusals.send_replace(Some(NetworkError::AccessDenied));
-        }
-    }
-
-    /// Nothing is owned here: the endpoint stays with the Server.
     async fn close(&mut self) -> Result<(), DialError> {
         Ok(())
     }
