@@ -22,8 +22,35 @@ async fn queue<F: std::future::Future>(future: &mut std::pin::Pin<Box<F>>) {
 async fn a_resume_of_an_empty_address_list_is_a_typed_failure() {
     let seed = 0xD9;
     let mut rig = rig(seed, PublishAddress::Plain, None).await;
+    use crate::{PublicationOutcome, ServerEvent};
+    let (sender, mut events) = tokio::sync::broadcast::channel(8);
+    tokio::time::timeout(BUDGET, control(&rig).observe(sender.downgrade()))
+        .await
+        .expect("the observer is installed in time")
+        .expect("maintenance installed the observer");
+    for (retry_step, delay) in [(0, 2), (1, 10)] {
+        let (source, transaction, _) = tokio::time::timeout(BUDGET, hold_next_put(&mut rig))
+            .await
+            .expect("the PUT arrives in time");
+        rig.peer.reject(source, &transaction).await;
+        assert_eq!(
+            tokio::time::timeout(BUDGET, events.recv())
+                .await
+                .expect("the failure event in time")
+                .expect("no lag or closure"),
+            ServerEvent::Publication(PublicationOutcome::Failing { retry_step })
+        );
+        advance_clock(Duration::from_secs(delay)).await;
+    }
     acknowledge_next_put(&mut rig, seed).await;
     published_generation(&rig).await;
+    assert_eq!(
+        tokio::time::timeout(BUDGET, events.recv())
+            .await
+            .expect("the first publication event in time")
+            .expect("no lag or closure"),
+        ServerEvent::Publication(PublicationOutcome::Published)
+    );
     // Answered once the publication of the empty list ended.
     let nowhere = EndpointAddr::new(endpoint_id_of(seed));
     tokio::time::timeout(
@@ -50,6 +77,10 @@ async fn a_resume_of_an_empty_address_list_is_a_typed_failure() {
         "a publication of nothing: {forced:?}"
     );
     rig.peer.assert_no_put_for(QUIET).await;
+    assert!(matches!(
+        events.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
     teardown(rig).await;
 }
 

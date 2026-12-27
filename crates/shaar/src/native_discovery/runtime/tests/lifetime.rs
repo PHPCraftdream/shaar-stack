@@ -409,10 +409,11 @@ async fn wall_clock_rollback_remains_terminal_after_wall_time_catches_up() {
         .await
         .expect("publisher and DHT joins observed");
 }
-
 /// The periodic refresh finds the fault with no caller waiting; later calls still learn it.
 #[tokio::test]
 async fn a_fault_found_by_the_refresh_answers_the_clock_error_and_not_closed() {
+    use crate::native_discovery::runtime::publisher::fault::PublicationEvents;
+    use crate::{PublicationOutcome, ServerEvent};
     let mut peer = LoopbackPeer::bind().await;
     let std::net::SocketAddr::V4(bootstrap) = peer.address else {
         panic!("peer must bind IPv4 loopback");
@@ -426,12 +427,15 @@ async fn a_fault_found_by_the_refresh_answers_the_clock_error_and_not_closed() {
     )
     .await
     .expect("owned DHT");
-    let list = || {
-        vec![TransportAddr::Ip(
-            "127.0.0.1:9017".parse().expect("address"),
-        )]
-    };
-    let (result, _) = tokio::join!(owner.replace(list()), peer.serve_until_put());
+    let (sender, mut events) = tokio::sync::broadcast::channel(8);
+    owner
+        .publication_handle()
+        .observe(PublicationEvents(Some(sender.downgrade())));
+    let address = "127.0.0.1:9017".parse().expect("address");
+    let (result, _) = tokio::join!(
+        owner.replace(vec![TransportAddr::Ip(address)]),
+        peer.serve_until_put()
+    );
     result.expect("initial publication acknowledged");
     clock.set(1_699_999_999_999_999);
     let mut fault = owner.clock_fault_watch();
@@ -446,14 +450,15 @@ async fn a_fault_found_by_the_refresh_answers_the_clock_error_and_not_closed() {
     .expect("the refresh finds the fault")
     .expect("the owner lives");
     assert!(matches!(
-        owner.replace(list()).await,
+        owner.replace(vec![TransportAddr::Ip(address)]).await,
         Err(super::super::RuntimeError::Publish(
             crate::native_discovery::runtime::publisher::PublishError::ClockFault
         ))
     ));
     owner.close().await.expect("publisher and DHT joined");
+    assert!(events.try_recv() == Ok(ServerEvent::Publication(PublicationOutcome::ClockFault)));
+    assert!(events.try_recv() == Err(tokio::sync::broadcast::error::TryRecvError::Empty));
 }
-
 #[tokio::test]
 async fn invalid_replacement_revokes_held_generation_before_validation() {
     use crate::native_discovery::address::SnapshotError;

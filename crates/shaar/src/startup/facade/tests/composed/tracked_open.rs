@@ -109,6 +109,7 @@ async fn connect_with_path_composed_target_failure_returns_no_path() {
             path: Some(StreamPath::Native),
         }
     );
+    assert!(!client.status().has_changed().expect("Client still running"));
     assert_eq!(opened.path().to_string(), "native");
     let (mut read, mut write) = tokio::io::split(opened.into_stream());
     let exchange = async {
