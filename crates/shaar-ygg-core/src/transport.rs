@@ -114,6 +114,26 @@ fn map_core_error(error: ironwood::Error) -> YggError {
     }
 }
 
+/// The longest wait between two dials of a peer that stays unreachable, in seconds. The core's
+/// default is 4096 s and nothing wakes its reconnect loops, so after a long outage the peering
+/// would sleep that long after the network came back.
+const PEER_MAX_BACKOFF_SECS: u32 = 60;
+
+/// The peer URI with the default backoff limit; a URI that names its own limit keeps it.
+fn bounded_peer_uri(uri: &str) -> String {
+    let query = uri.split_once('?').map(|(_, query)| query);
+    let named = query.is_some_and(|query| {
+        query
+            .split('&')
+            .any(|pair| pair.split('=').next() == Some("maxbackoff"))
+    });
+    if named {
+        return uri.to_owned();
+    }
+    let separator = if query.is_some() { '&' } else { '?' };
+    format!("{uri}{separator}maxbackoff={PEER_MAX_BACKOFF_SECS}")
+}
+
 fn hex_key(key: &[u8; 32]) -> String {
     key.iter().map(|byte| format!("{byte:02x}")).collect()
 }
@@ -147,11 +167,17 @@ impl YggTransport {
         };
         let core = Core::new(signing_key, core_config);
         core.init_links().await;
+        // The links are watched by these same texts, so the dialled form is the stored one.
+        let peers: Arc<[String]> = config
+            .peers
+            .iter()
+            .map(|uri| bounded_peer_uri(uri))
+            .collect();
         let transport = Self {
             core,
             claim,
             closed: AtomicBool::new(false),
-            peers: Arc::from(config.peers.as_slice()),
+            peers: Arc::clone(&peers),
             phases,
         };
         for uri in &config.listen {
@@ -160,7 +186,7 @@ impl YggTransport {
                 return Err(YggError::Start { stage: "listen" });
             }
         }
-        for uri in &config.peers {
+        for uri in peers.iter() {
             if transport.core.add_peer(uri).await.is_err() {
                 let _ = transport.close().await;
                 return Err(YggError::Start { stage: "peer" });

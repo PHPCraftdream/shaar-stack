@@ -90,7 +90,7 @@ If `network` is present, **all three sections are required** and are checked in 
 | `network.signaling.bind` | no | `0.0.0.0:0` | Socket address of the libp2p signaling TCP listener, opened only with a relay. Without the relay pair the field is still accepted and validated but has no effect: no libp2p carrier runs and nothing listens. |
 | `network.signaling.relay` | no (together with `relay_address`) | none | libp2p PeerId (base58, usually starting `12D3KooW`) of the pinned relay node. The pair is optional: **both fields together or neither**; exactly one present fails validation naming the missing field. |
 | `network.signaling.relay_address` | no (together with `relay`) | none | Numeric socket address of that relay (same rules as `server_address`). |
-| `network.ygg.peers` | yes | none | 1 to 4 Yggdrasil peer URIs, scheme `tcp` or `tls`, non-empty host and an explicit nonzero port. Query options such as `key`, `priority`, `password`, `maxbackoff`, `sni` are checked structurally. Never echoed in diagnostics; they may carry secrets. |
+| `network.ygg.peers` | yes | none | 1 to 4 Yggdrasil peer URIs, scheme `tcp` or `tls`, non-empty host and an explicit nonzero port. Query options such as `key`, `priority`, `password`, `maxbackoff`, `sni` are checked structurally. A URI that names no `maxbackoff` is dialled with `maxbackoff=60`, so a peer that was unreachable is tried again within about a minute. Never echoed in diagnostics; they may carry secrets. |
 
 Bootstrap name resolution (`network.bootstrap_dns`): `auto`, the default, resolves each host name
 through the compiler-emitted catalog of encrypted resolvers (DoT/DoH), requiring two independent

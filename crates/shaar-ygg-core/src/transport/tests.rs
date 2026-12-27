@@ -179,3 +179,50 @@ async fn a_dead_peer_never_counts_as_a_link() {
     drop(watch);
     dialer.close().await.expect("dialer closes");
 }
+
+#[test]
+fn a_peer_uri_gets_the_backoff_limit_unless_it_names_one() {
+    for (given, dialled) in [
+        ("tcp://127.0.0.1:9001", "tcp://127.0.0.1:9001?maxbackoff=60"),
+        (
+            "tls://example.test:443?priority=1",
+            "tls://example.test:443?priority=1&maxbackoff=60",
+        ),
+        (
+            "tcp://127.0.0.1:9001?maxbackoff=5m",
+            "tcp://127.0.0.1:9001?maxbackoff=5m",
+        ),
+        (
+            "tcp://127.0.0.1:9001?priority=1&maxbackoff=10",
+            "tcp://127.0.0.1:9001?priority=1&maxbackoff=10",
+        ),
+    ] {
+        assert_eq!(super::bounded_peer_uri(given), dialled);
+    }
+}
+
+/// The limit is on the link that the core really dials, and the link watch still finds it.
+#[tokio::test]
+async fn a_started_node_dials_its_peers_with_the_backoff_limit() {
+    let (listener, port) = start_listener([0x7C; 32]).await;
+    let uri = format!("tcp://127.0.0.1:{port}");
+    let dialer = YggTransport::start(config([0x7D; 32], vec![], vec![uri.clone()]))
+        .await
+        .expect("dialer starts");
+    let watch = dialer.link_watch();
+    let up = tokio::time::timeout(BUDGET, watch.next(LinksUp::default()))
+        .await
+        .expect("the peer connects");
+    assert!(up.contains(0) && up.count() == 1, "peer 0 is up");
+    let dialled: Vec<String> = dialer
+        .core
+        .get_peers()
+        .await
+        .into_iter()
+        .map(|peer| peer.uri)
+        .collect();
+    assert_eq!(dialled, [format!("{uri}?maxbackoff=60")]);
+    drop(watch);
+    dialer.close().await.expect("dialer closes");
+    listener.close().await.expect("listener closes");
+}
