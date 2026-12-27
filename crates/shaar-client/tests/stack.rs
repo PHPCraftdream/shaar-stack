@@ -29,7 +29,8 @@ fn stack_reserve(path: &str) -> u64 {
 
 #[test]
 fn the_executables_reserve_an_8_mib_main_thread_stack() {
-    for path in [env!("CARGO_BIN_EXE_shaar-client")] {
+    let executables: &[&str] = &[env!("CARGO_BIN_EXE_shaar-client")];
+    for path in executables {
         assert!(stack_reserve(path) >= 8 * 1024 * 1024, "{path}");
     }
 }
