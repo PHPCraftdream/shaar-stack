@@ -155,5 +155,23 @@ direct path. One pair, not a rate. Two observations:
    The drop of a punched session detaches its socket before the close frame has left. That order is
    older than this move; whether 1.7 loses the frame more often is not established. Not repaired here.
 
-Open before the merge: a green full run of the head, the controlled network, and a new resource budget
-dispatch (the accepted one measured the old engine).
+## 8. Merged on 2026-12-27
+
+Upstream `main` is `5a25d8ff` (full CI run 52104074491, Ubuntu and Windows green).
+
+1. Two more full runs failed on the way, for CI reasons (the header order of the four stack files) and
+   for a test that expected a real disk read inside the 250 ms warm cache bound (run 52090286511).
+2. Controlled network on `5a25d8ff`: base, nat, shifted, chain and peer passed (52112363616,
+   52112369538, 52112391112, 52112396382, 52112400725). Faults, punch and mapped failed (52112375663,
+   52112380688, 52112385441), each with the same problems as on `e7c41d26`, the main before this move
+   (52114359689, 52114365010, 52114370122). They are not from this move and are not repaired here.
+3. Resource budget on `5a25d8ff` (52112405974): every limit met; composed peak memory 29.3 MiB
+   (Server) and 31.2 MiB (Client).
+4. Test names against the run of the fourth train (52037259769): 183 added, 26 gone on both systems.
+   Nine moved or were replaced (the pure cases of the pending set, the first packet cases, the Retry
+   token case, now `retry_token_state_stays_inside_the_initial_budget`); fifteen left with the memory
+   limits that 1.7 has itself; two are changes of engine tests, one of them our deterministic variant
+   `open_path_validation_fails_server_side_key_discard_first`, which the move dropped.
+5. Phone series: the first exchange started about as early as on 1.3.0 (median 5.0 s and 4.9 s after
+   the launch), but went over the direct path first in one run of five, against three of five. Five
+   runs of one pair do not decide this.
