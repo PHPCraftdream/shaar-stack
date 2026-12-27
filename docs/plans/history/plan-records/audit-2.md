@@ -64,3 +64,33 @@ key is encrypted anew at its export; two old workflow files with `sudo` are dele
 (their probes stay, the controlled network uses them). The seven older
 questions stay open; the one about the dependency proof also decides a part of CI-SELECTION-GAPS and
 the last proof of QUIC 1.7.
+
+## The lost close of a punched session (design of 2026-12-27, not implemented)
+
+**Defect** (older than QUIC 1.7): `Session::drop` and `ControlConnection::drop` request the application close and
+detach the hit socket at once, so the frame may not leave. The peer learns by its idle timeout, logs `timed-out`, tries a
+resume and reports the session as failed. No data is lost. Seen once in five live runs on 1.7, never in 32 on 1.3.0.
+
+**Design** (three patches failed review before it):
+
+1. Each reusable hit socket carries one permit (a semaphore of one). An attachment takes it before it publishes the
+   socket and gives it back when the transport has detached **and** the last started poll has dropped its socket clone:
+   the bridge (`shaar-p2p/src/bridge/hit.rs`, `poll_recv`, `poll_send`) reads the socket outside its lock, so an endpoint
+   permit alone cannot keep two readers apart. A resume snapshot holds no permit.
+2. A healthy session hands its endpoint to a bounded attached flush (8 at once, 250 ms proposed, not measured); a failed
+   or stopped handover still detaches at once.
+3. The wait for the predecessor, the bind and the handshake share one absolute deadline.
+4. No mark of a taken resume: the live Client takes one before it waits for the loss.
+
+**Open, found by the review:** the command line Client runs on a current thread runtime and returns right after
+`shutdown()`, while the route lease still holds the session; a spawned flush may never be polled, and the cleanup queue
+of the facade is not there. The flush must be joined for directly built roles too. Also not traced: the attached lane's
+kept sessions (`server/dispatch/attached_role`, `client/route_link/held.rs`), trial cancellation, the serve guard of
+forwarding.
+
+**Order of the leaves:** the bridge permit with its two in-flight cases; then the joined flush with a current thread
+shutdown case; then the deadline. Each with a run of its own and the eight controlled network groups.
+
+**Why it waits:** it changes socket ownership in the bridge and about twenty tests for a report that reads wrong on the
+peer's side. It is below the work that changes whether or how fast a path opens.
+
