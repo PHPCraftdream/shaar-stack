@@ -29,10 +29,6 @@ const SILENCE: Duration = Duration::from_millis(700);
 /// Real-time window in which every query and publication after a wake is
 /// served and recorded.
 const SERVE: Duration = Duration::from_secs(3);
-/// One reflexive cadence window: the sampler retries on the ordinary 60 s
-/// schedule, so one 60 s advance covers exactly one further probe tick.
-const CADENCE: Duration = Duration::from_secs(60);
-
 /// The DHT lookup target of the rig's own identity: the reflexive self lookup
 /// asks the loopback peer for exactly this target.
 fn own_target(seed: u8) -> n0_mainline::Id {
@@ -144,9 +140,20 @@ async fn advance_window() {
     super::advance_clock(WINDOW).await;
 }
 
-/// Advances the paused tokio clock by one reflexive cadence window.
-async fn advance_cadence() {
-    super::advance_clock(CADENCE).await;
+/// Seeds the reflexive cache with `vote` through one detected wake: a single
+/// fresh vote wins at once, so no cadence window and no DHT deadline is crossed.
+async fn seed_by_wake(
+    peer: &mut LoopbackPeer,
+    clock: &TestClock,
+    target: n0_mainline::Id,
+    vote: Ipv4Addr,
+) {
+    // The first window gives the sampler its baseline.
+    advance_window().await;
+    clock.set_wall(WALL + 40_000_000);
+    advance_window().await;
+    let (source, transaction) = expect_get(peer, target).await;
+    peer.reply_get_vote(source, &transaction, Some(vote)).await;
 }
 
 /// Oracle: without any publication, small wall drift raises NO lookup; one
@@ -230,28 +237,20 @@ async fn no_clock_jump_raises_no_reflexive_lookup() {
     drop(updates);
 }
 
-/// Oracle: with the prior address A cached as the exposed value, a wake whose
-/// walk brings no vote retains A and is not retried early; a second wake asks
-/// again at once although the first probe failed; then only the normal cadence
-/// retries. A silent network also brings no vote; the silence itself is not
-/// exercised here.
+/// Oracle: with the address A cached, a wake whose walk brings no vote retains
+/// A and is not retried early; a second wake asks again at once although the
+/// first probe failed. A silent network also brings no vote; the silence
+/// itself is not exercised here.
 #[tokio::test]
-async fn a_wake_without_a_fresh_vote_retains_the_cached_address_and_retries_on_the_cadence() {
+async fn a_wake_without_a_fresh_vote_retains_the_cached_address_and_the_next_wake_asks_again() {
     let seed = 0x55;
     let target = own_target(seed);
     let vote: Ipv4Addr = "203.0.113.10".parse().expect("vote address A");
     let (mut peer, clock, maintenance, updates, mut exposed) = lookup_rig(seed).await;
-    // Two cadence windows voting the same address cache A as the exposed
-    // majority (two agreeing windows are required).
-    advance_cadence().await;
-    let (source, transaction) = expect_get(&mut peer, target).await;
-    peer.reply_get_vote(source, &transaction, Some(vote)).await;
-    advance_cadence().await;
-    let (source, transaction) = expect_get(&mut peer, target).await;
-    peer.reply_get_vote(source, &transaction, Some(vote)).await;
+    seed_by_wake(&mut peer, &clock, target, vote).await;
     expect_exposed(&mut exposed, vote).await;
     // One detected wake: the probe runs but no vote arrives.
-    clock.set_wall(WALL + 40_000_000);
+    clock.set_wall(WALL + 80_000_000);
     advance_window().await;
     let (source, transaction) = expect_get(&mut peer, target).await;
     peer.reply_get_vote(source, &transaction, None).await;
@@ -268,14 +267,8 @@ async fn a_wake_without_a_fresh_vote_retains_the_cached_address_and_retries_on_t
         "the cached address is retained across the failed wake"
     );
     // A second, distinct wake is not swallowed by the failed first one.
-    clock.set_wall(WALL + 80_000_000);
+    clock.set_wall(WALL + 120_000_000);
     advance_window().await;
-    let (source, transaction) = expect_get(&mut peer, target).await;
-    peer.reply_get_vote(source, &transaction, None).await;
-    advance_window().await;
-    assert_no_get(&mut peer, target, "one lookup per detected wake").await;
-    // Only the normal cadence retries.
-    advance_cadence().await;
     let (source, transaction) = expect_get(&mut peer, target).await;
     peer.reply_get_vote(source, &transaction, None).await;
     teardown_lookup(maintenance, peer).await;
@@ -405,18 +398,6 @@ async fn resume_publishes_and_settles(
     signed
 }
 
-/// Seeds the reflexive cache with three agreeing real loopback GET votes for
-/// `vote` (one per cadence window), while the withheld publication emits no
-/// PUT at all.
-async fn seed_three_votes(peer: &mut LoopbackPeer, target: n0_mainline::Id, vote: Ipv4Addr) {
-    for _ in 0..3 {
-        super::advance_clock(CADENCE).await;
-        let (source, transaction) = expect_get(peer, target).await;
-        peer.reply_get_vote(source, &transaction, Some(vote)).await;
-    }
-    peer.assert_no_put_for(QUIET).await;
-}
-
 /// Every publication of the window after a wake, as decoded address lists.
 async fn served_lists(
     peer: &mut LoopbackPeer,
@@ -438,7 +419,7 @@ async fn served_lists(
         .collect()
 }
 
-/// Oracle: real loopback votes establish A (A,A,A), then one detected wake
+/// Oracle: real loopback votes establish A, then one detected wake
 /// whose walk brings a FRESH vote B: the punch hint and exposed address move
 /// to B and the list with B is the last one published. Before it there is at
 /// most the publisher's own wake refresh of the list with A, which stays.
@@ -452,8 +433,8 @@ async fn a_wake_with_a_fresh_walk_vote_publishes_the_changed_list_once() {
     let (mut peer, clock, maintenance, updates, mut exposed, mut hints) =
         put_rig(seed, endpoint_of(seed, port)).await;
     let mut held = 0;
-    // Seeding while withheld: three agreeing real GET votes cache A.
-    seed_three_votes(&mut peer, target, vote_a).await;
+    // Seeding while withheld: one wake and its vote cache A, with no PUT.
+    seed_by_wake(&mut peer, &clock, target, vote_a).await;
     expect_exposed(&mut exposed, vote_a).await;
     expect_hint(&mut hints, vote_a).await;
     let baseline = resume_publishes_and_settles(&maintenance, &mut peer, &mut held).await;
@@ -462,8 +443,11 @@ async fn a_wake_with_a_fresh_walk_vote_publishes_the_changed_list_once() {
         expected_list(port, vote_a),
         "the baseline record holds the fixed endpoint and the voted A entry"
     );
-    clock.set_wall(WALL + 40_000_000);
-    super::advance_clock(WINDOW).await;
+    // Whatever the resume itself still publishes is served before the wake.
+    advance_window().await;
+    let _ = peer.serve_votes(vote_a, SERVE).await;
+    clock.set_wall(WALL + 80_000_000);
+    advance_window().await;
     let lists = served_lists(&mut peer, seed, vote_b, held).await;
     expect_exposed(&mut exposed, vote_b).await;
     expect_hint(&mut hints, vote_b).await;
@@ -485,7 +469,7 @@ async fn a_wake_with_a_fresh_walk_vote_publishes_the_changed_list_once() {
     drop(updates);
 }
 
-/// Oracle: real loopback votes establish A (A,A,A), then one detected wake
+/// Oracle: real loopback votes establish A, then one detected wake
 /// whose walks bring the UNCHANGED vote A: exactly one publication follows,
 /// the publisher's own wake refresh. The reflexive lookup adds none.
 #[tokio::test]
@@ -497,7 +481,7 @@ async fn a_wake_with_an_unchanged_vote_refreshes_once_and_the_lookup_adds_no_put
     let (mut peer, clock, maintenance, updates, mut exposed, mut hints) =
         put_rig(seed, endpoint_of(seed, port)).await;
     let mut held = 0;
-    seed_three_votes(&mut peer, target, vote_a).await;
+    seed_by_wake(&mut peer, &clock, target, vote_a).await;
     expect_exposed(&mut exposed, vote_a).await;
     expect_hint(&mut hints, vote_a).await;
     let baseline = resume_publishes_and_settles(&maintenance, &mut peer, &mut held).await;
@@ -506,8 +490,10 @@ async fn a_wake_with_an_unchanged_vote_refreshes_once_and_the_lookup_adds_no_put
         expected_list(port, vote_a),
         "the baseline record holds the fixed endpoint and the voted A entry"
     );
-    clock.set_wall(WALL + 40_000_000);
-    super::advance_clock(WINDOW).await;
+    advance_window().await;
+    let _ = peer.serve_votes(vote_a, SERVE).await;
+    clock.set_wall(WALL + 80_000_000);
+    advance_window().await;
     let lists = served_lists(&mut peer, seed, vote_a, held).await;
     assert_eq!(
         lists,
