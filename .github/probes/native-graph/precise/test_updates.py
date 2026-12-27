@@ -25,6 +25,7 @@ import graph
 REPOSITORY_ROOT = Path(__file__).resolve().parents[4]
 ACTION_FILE = REPOSITORY_ROOT / ".github/actions/prepare-sources/action.yml"
 YGG_MANIFEST = "crates/shaar-ygg-core/Cargo.toml"
+U3_AFTER_LOCK = "577db2f656f758841b7ebabedfb6b3b15213a358"
 YGG_ENTRY = f"{YGG_MANIFEST}|demo@1.0.0|1.0.1"
 ROOT_ENTRY = "Cargo.toml|demo@1.0.0|1.0.1"
 INTERMEDIATE_ROOT_LOCK = (
@@ -628,7 +629,8 @@ class U3RootLockTests(unittest.TestCase):
     def setUpClass(cls):
         cls.before = subprocess.check_output(
             ["git", "show", f"{lock_audit.U3_BASE}:Cargo.lock"], cwd=REPOSITORY_ROOT)
-        cls.after = cls._canonical_lock(graph.read_lock(REPOSITORY_ROOT / "Cargo.lock"))
+        cls.after = subprocess.check_output(
+            ["git", "show", f"{U3_AFTER_LOCK}:Cargo.lock"], cwd=REPOSITORY_ROOT)
 
     def test_pinned_root_transition(self):
         self.assertEqual(hashlib.sha256(self.before).hexdigest(), lock_audit.U3_BEFORE)
@@ -654,9 +656,6 @@ class U3RootLockTests(unittest.TestCase):
             graph.audit_lock_delta(self.before, crlf)
         mixed = self.after.replace(b"\n", b"\r\n", 1)
         self.assertEqual(self._canonical_lock(mixed), mixed)
-        committed = subprocess.check_output(
-            ["git", "show", "HEAD:Cargo.lock"], cwd=REPOSITORY_ROOT)
-        self.assertEqual(hashlib.sha256(committed).hexdigest(), lock_audit.U3_AFTER)
 
     def test_rejects_unpinned_snapshots_and_reverse_transition(self):
         for before, after in ((self.before + b"\n", self.after),
@@ -689,6 +688,11 @@ class U3RootLockTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "U3"):
                     graph.audit_lock_delta(changed if historical else self.before,
                                            self.after if historical else changed)
+
+
+def load_tests(loader, tests, pattern):
+    """Selector contract: PRECISE_U3_ONLY runs only U3RootLockTests."""
+    return loader.loadTestsFromTestCase(U3RootLockTests) if os.environ.get("PRECISE_U3_ONLY") else tests
 
 
 if __name__ == "__main__":

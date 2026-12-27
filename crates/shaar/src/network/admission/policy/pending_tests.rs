@@ -6,6 +6,9 @@ use super::*;
 use crate::identity::{Identity, PeerKey};
 use crate::network::{Accepted, Allowlist, CONTROL_CONNECTIONS, Endpoint, Limits, Session};
 
+#[path = "pending_history_tests.rs"]
+mod history;
+
 /// Seed tags: the established single-byte tags 90 and 91, and wide two-byte
 /// tags in the unused 0x61xx range for the later cases.
 const SERVER: u16 = 90;

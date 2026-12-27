@@ -19,6 +19,26 @@ pub struct YggPump {
     task: Option<JoinHandle<io::Result<()>>>,
     finished: bool,
     outcome: Option<io::ErrorKind>,
+    /// Test-only handle that lets a test hold the spawned writer right after
+    /// its first dequeue. Always `None` outside `cfg(test)`.
+    #[cfg(test)]
+    gate: Option<Arc<TestCloseGate>>,
+}
+
+/// A deterministic close-race gate: the writer signals `dequeued` once it has
+/// taken a datagram off the queue and parks on `release` until the test lets
+/// it send. Lives in the writer task's task-local scope, so production builds
+/// never touch it.
+#[cfg(test)]
+struct TestCloseGate {
+    dequeued: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+    parked: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    static TEST_CLOSE_GATE: Option<Arc<TestCloseGate>>;
 }
 
 impl std::fmt::Debug for YggPump {
@@ -34,6 +54,8 @@ impl YggPump {
             task: None,
             finished: false,
             outcome: None,
+            #[cfg(test)]
+            gate: None,
         }
     }
 
@@ -46,7 +68,14 @@ impl YggPump {
         }
         if self.task.is_none() && !self.shared.is_closed() {
             let shared = Arc::clone(&self.shared);
+            #[cfg(test)]
+            let gate = self.gate.take();
             self.task = Some(tokio::spawn(async move {
+                #[cfg(test)]
+                let result = TEST_CLOSE_GATE
+                    .scope(gate, writer(Arc::clone(&shared)))
+                    .await;
+                #[cfg(not(test))]
                 let result = writer(Arc::clone(&shared)).await;
                 if let Err(error) = &result {
                     eprintln!("{}", ended_line(error, shared.dropped()));
@@ -87,8 +116,28 @@ impl Drop for YggPump {
 }
 
 async fn writer(shared: Arc<Shared>) -> io::Result<()> {
+    #[cfg(test)]
+    let gated = TEST_CLOSE_GATE
+        .try_with(|gate| gate.is_some())
+        .unwrap_or(false);
     write_all(&shared, |outgoing| async move {
-        outgoing.sender.send(&outgoing.bytes, SEND_BUDGET).await
+        // Test gate: the first datagram taken off the queue signals the test
+        // and parks in front of its send until the test releases it.
+        #[cfg(test)]
+        if gated {
+            let gate = TEST_CLOSE_GATE
+                .with(|gate| Arc::clone(gate.as_ref().expect("gated scope checked above")));
+            if !gate.parked.swap(true, Ordering::SeqCst) {
+                gate.dequeued.notify_one();
+                gate.release.notified().await;
+            }
+        }
+        let result = outgoing.sender.send(&outgoing.bytes, SEND_BUDGET).await;
+        #[cfg(test)]
+        if gated {
+            assert_eq!(result, Err(DatagramError::Revoked));
+        }
+        result
     })
     .await
 }
@@ -439,6 +488,61 @@ mod tests {
             "a retired revoke is not counted as a drop"
         );
         assert!(shared.is_closed());
+        bridge.close().await.unwrap();
+    }
+
+    /// The real pump, parked by a test gate between the dequeue and the send,
+    /// is closed underneath it and still ends cleanly with nothing counted as
+    /// dropped.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_close_racing_a_parked_pump_ends_it_cleanly_with_no_drops() {
+        // Two-byte wide identity: no other fixture seed starts with 0xF2 0x01.
+        let mut seed = [0_u8; 32];
+        seed[..2].copy_from_slice(&[0xF2, 1]);
+        let transport = crate::YggTransport::start(crate::YggConfig {
+            seed,
+            listen: Vec::new(),
+            peers: Vec::new(),
+            allowed_public_keys: Vec::new(),
+            group_password: None,
+        })
+        .await
+        .expect("transport starts");
+        let bridge = crate::YggBridge::new(transport, []);
+        let peer = [0xB9; 32];
+        let capability = bridge.open_datagrams(peer, BUDGET).await.unwrap();
+        let shared = Arc::new(Shared::new(vec![(peer, capability.sender())]).unwrap());
+        let address = shared.peer_address(&peer).unwrap();
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(matches!(
+            shared.poll_send(&mut cx, &address, b"parked"),
+            Poll::Ready(Ok(()))
+        ));
+        let gate = Arc::new(TestCloseGate {
+            dequeued: Arc::new(tokio::sync::Notify::new()),
+            release: Arc::new(tokio::sync::Notify::new()),
+            parked: std::sync::atomic::AtomicBool::new(false),
+        });
+        let mut pump = YggPump::new(Arc::clone(&shared));
+        pump.gate = Some(Arc::clone(&gate));
+        // The real close retires and revokes the binding while the writer sits
+        // parked in front of its send.
+        let (result, ()) = tokio::time::timeout(BUDGET, async {
+            tokio::join!(pump.run(), async {
+                gate.dequeued.notified().await;
+                shared.close();
+                gate.release.notify_one();
+            })
+        })
+        .await
+        .expect("pump completion deadline");
+        result.expect("the close-race pump ends cleanly");
+        assert!(shared.is_closed());
+        assert_eq!(
+            shared.dropped(),
+            0,
+            "the revoked send of a retired binding is not a drop"
+        );
         bridge.close().await.unwrap();
     }
 
