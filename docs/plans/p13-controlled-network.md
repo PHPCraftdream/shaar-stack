@@ -614,3 +614,17 @@ An oracle changes only after a preserved failed run, never to force green. Unpri
 **Bounds.** Two product cases, each with 2 MiB on each of two routers, plus the two live cleanup controls on the normal products: 2\*2\*2 MiB + 2\*2\*2 MiB = **16 MiB**, under the 64 MiB maximum. Each case keeps 150 s with at most 90 s of active work; every wait is inside that window. The group at its ceilings (three controls of 60 s, two cases of 150 s) is 480 s of the 1200 s phase.
 
 **Non-goals.** The messenger, more than two peers, symmetric NAT, IPv6, relay, birthday trial, port mapping, a block that starts in the middle of a session or of a stream, a block of TCP, both ends dialing at once, streams that survive a path change, the failover time (no bound of it is asserted here), performance.
+
+## Amendment of 2026-12-27: evidence and two repaired cases
+
+No case, bound or oracle changed.
+
+1. **Packet capture.** Each router namespace of a case records UDP headers (time, side, direction, addresses, ports,
+   length; never payload) with an owned Python worker: the first 16 and the last 16 datagrams, at most 8,000 bytes per
+   router. Datagrams of the helper node and of router discovery are counted and not kept. What lies between the two
+   halves is lost and only counted (`overflow`), so the absence of a datagram there proves nothing. The capture is
+   diagnostic: its faults do not fail a case.
+2. **`ipv6-*`.** The IPv4 block now really stays for the whole case; its drop counters are read and the table goes with
+   the namespaces.
+3. **`dnat-mapped-refused-signal`.** The Client again starts only on a record that names the router, like the granted
+   cases, so the closed gateway is tried.

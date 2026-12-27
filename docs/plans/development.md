@@ -359,6 +359,26 @@ Windows step that died without output. A full run now takes 44 minutes, and two 
     tasks, because their work (the run, the comparison of the counts, the merge, the removal) is real; `in
     progress` is only what has a live executor. This replaces the second sentence of item 7.
 
+#### Lane pipeline, fifth review (2026-12-27)
+
+Measured that day: four merges, and four full runs lost, two of them to rules that a local reader can check, two to
+tests that depended on the speed of a loaded runner. One change was merged and had to be reverted.
+
+1. **The controlled network is part of the acceptance, not an archive.** All eight groups run on the green SHA of every
+   train that changes `network/`, `startup/` or the fixture (about ten minutes, in parallel). Three groups had been
+   broken for five to six weeks because nobody ran them.
+2. **A change whose proof is a privileged run is merged after that run, not beside it.** `7cea4fe4` was merged on its
+   green CI while its group was still running; the group then failed.
+3. **A claim about traffic is a measurement.** It names the router counters of a case where the peer can be reached and
+   of one where it cannot. "One more datagram" was a whole flight, because iroh dials every address it knows.
+4. **A failed case is first made to show its packets or timings, then repaired.** Reading alone left two of the three
+   groups unexplained; the capture explained each in one run.
+5. **After two failed reviews of one leaf the next round is a design, not a patch.** The lost close of a punched
+   session took three implementations that failed for the same reason, the ownership of the socket.
+6. A lane prompt says that the owner's order covers the lane's internal workers; one lane found the cause and refused
+   to write the repair without it.
+7. Before a push run the local reader of limits, first lines and new test binaries on the branch.
+
 ### 6.4. Bounded delivery commitment after the second process review
 
 The immediate outcome and the D1 sequencing of the second process review (items 1 and 2) are archived in [the development plan records](history/plan-records/development.md). Rules carried forward: a new proof mechanism is justified only by a specific unmet case, and source integration and accepted process acceptance are separate milestones.

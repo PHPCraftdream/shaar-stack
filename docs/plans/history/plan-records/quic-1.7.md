@@ -164,7 +164,8 @@ Upstream `main` is `5a25d8ff` (full CI run 52104074491, Ubuntu and Windows green
 2. Controlled network on `5a25d8ff`: base, nat, shifted, chain and peer passed (52112363616,
    52112369538, 52112391112, 52112396382, 52112400725). Faults, punch and mapped failed (52112375663,
    52112380688, 52112385441), each with the same problems as on `e7c41d26`, the main before this move
-   (52114359689, 52114365010, 52114370122). They are not from this move and are not repaired here.
+   (52114359689, 52114365010, 52114370122). They are not from this move. Faults and mapped were
+   repaired the same day; punch is open (section 13 of `docs/verification/scenarios.md`).
 3. Resource budget on `5a25d8ff` (52112405974): every limit met; composed peak memory 29.3 MiB
    (Server) and 31.2 MiB (Client).
 4. Test names against the run of the fourth train (52037259769): 183 added, 26 gone on both systems.
