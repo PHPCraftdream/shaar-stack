@@ -12,8 +12,10 @@ mod desk;
 pub(in crate::startup) use book::{Offer, TrialBook};
 pub(in crate::startup) use desk::{DeskClaim, DeskHandle, DeskLink};
 
+use std::future::poll_fn;
 use std::net::{SocketAddr, SocketAddrV4};
 use std::pin::Pin;
+use std::task::Poll;
 use std::time::Duration;
 
 use futures::future::{Either, Ready, ready, select_all};
@@ -502,7 +504,8 @@ pub(super) async fn drive_workers<L, P, G, F, Fut>(
 /// STILL ANSWERED — only the burst handover is suppressed. Malformed or
 /// hostile input is silently discarded; a closed link ends the worker (peer
 /// punching disabled), while a refused Answer is left to the peer's next Offer
-/// copy.
+/// copy. The batch is handed over once the carrier has taken the Answer, not
+/// once the peer has acknowledged it.
 #[cfg(test)]
 async fn serve_peer<L, P>(
     peer: [u8; 32],
@@ -569,22 +572,31 @@ pub(super) async fn serve_peer_with<L, P, G>(
             .copied()
             .filter(|candidate| punch::peer_claimed_probe_allowed(*candidate))
             .collect();
-        match channel.send(&answer, punch::EXCHANGE_BUDGET).await {
+        let mut sending = std::pin::pin!(channel.send(&answer, punch::EXCHANGE_BUDGET));
+        // The first poll gives the Answer to the carrier. The send ends only
+        // when the peer's carrier has it, so a flight started then comes after
+        // the peer's and meets a closed mapping (issue 958). A refusal known
+        // at once spends nothing; a later one may still have been delivered.
+        let first = poll_fn(|cx| Poll::Ready(sending.as_mut().poll(cx))).await;
+        if !matches!(first, Poll::Ready(Err(_))) {
+            hand_over(
+                &mut memory.lock().pace,
+                peer,
+                offer.epoch,
+                batch_candidates,
+                &batches,
+            );
+        }
+        let sent = match first {
+            Poll::Ready(sent) => sent,
+            Poll::Pending => sending.await,
+        };
+        match sent {
             Ok(()) => punch::trace_offer(offer.candidates.len(), "sent"),
-            // Transient: epoch and burst state stay untouched for the retry.
-            Err(SendError::Refused) => {
-                punch::trace_offer(offer.candidates.len(), "refused");
-                continue;
-            }
+            // Transient: the next Offer copy is answered again.
+            Err(SendError::Refused) => punch::trace_offer(offer.candidates.len(), "refused"),
             Err(SendError::Closed) => return,
         }
-        hand_over(
-            &mut memory.lock().pace,
-            peer,
-            offer.epoch,
-            batch_candidates,
-            &batches,
-        );
     }
 }
 

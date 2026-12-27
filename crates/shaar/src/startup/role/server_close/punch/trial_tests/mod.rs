@@ -29,6 +29,9 @@ use crate::startup::role::client::spray::{Ground, Opening, SprayDial};
 
 mod gate;
 mod glare;
+// Responder order contract of the Answer release (issue 958), kept beside the
+// other live responder tests to respect the directory size limit.
+mod order;
 
 /// The own key of a scripted device: each has a gate of its own.
 const OWN: [u8; 32] = [0; 32];
