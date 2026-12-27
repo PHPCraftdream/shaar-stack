@@ -148,8 +148,11 @@ async fn seed_by_wake(
     target: n0_mainline::Id,
     vote: Ipv4Addr,
 ) {
-    // The first window gives the sampler its baseline.
+    // The first window gives the sampler its baseline. `advance` wakes it but
+    // does not wait for it: the real wait of the quiet check lets it sample
+    // before the clock moves.
     advance_window().await;
+    assert_no_get(peer, target, "the baseline window is quiet").await;
     clock.set_wall(WALL + 40_000_000);
     advance_window().await;
     let (source, transaction) = expect_get(peer, target).await;
