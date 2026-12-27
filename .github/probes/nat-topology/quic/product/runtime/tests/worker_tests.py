@@ -82,6 +82,9 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         request, reply = worker.payloads(NONCE)
         for gave_up, passes in ((1, True), (2, False)):
             with self.subTest(gave_up=gave_up):
+                # The receipts of the previous subtest are still queued.
+                while not self.events.empty():
+                    self.events.get_nowait()
                 bound, reader = self.bind(), asyncio.StreamReader(limit=64)
                 port = bound.getsockname()[1]
                 target = self.start(worker.target(NONCE, False, bound, reader, 1, abandoned=1))
