@@ -31,6 +31,8 @@ struct Rig {
     queued_lines: mpsc::Receiver<String>,
     queue_events: Arc<AtomicUsize>,
     native: SignaledEndpoint,
+    /// The signed sequence of the PUT held unanswered, or 0.
+    held: u64,
 }
 
 async fn rig(seed: u8, publish: PublishAddress, seal: Option<AddressKey>) -> Rig {
@@ -90,6 +92,7 @@ async fn rig(seed: u8, publish: PublishAddress, seal: Option<AddressKey>) -> Rig
         queued_lines,
         queue_events,
         native,
+        held: 0,
     }
 }
 
@@ -151,7 +154,7 @@ fn sequence_of(signed: &iroh_dns::pkarr::SignedPacket) -> u64 {
 /// and the signed sequence of the record.
 async fn acknowledge_next_put(rig: &mut Rig, seed: u8) -> (Vec<SocketAddr>, u64) {
     let (source, transaction, signed, _item) =
-        tokio::time::timeout(BUDGET, rig.peer.capture_put_record())
+        tokio::time::timeout(BUDGET, rig.peer.capture_put_record_after(rig.held))
             .await
             .expect("the PUT arrived within the bounded window");
     rig.peer.acknowledge(source, &transaction).await;
@@ -161,9 +164,10 @@ async fn acknowledge_next_put(rig: &mut Rig, seed: u8) -> (Vec<SocketAddr>, u64)
 /// Captures the next real PUT WITHOUT acknowledging it: the flight stays held.
 async fn hold_next_put(rig: &mut Rig) -> (SocketAddr, Vec<u8>, iroh_dns::pkarr::SignedPacket) {
     let (source, transaction, signed, _item) =
-        tokio::time::timeout(BUDGET, rig.peer.capture_put_record())
+        tokio::time::timeout(BUDGET, rig.peer.capture_put_record_after(rig.held))
             .await
             .expect("the held PUT arrived within the bounded window");
+    rig.held = sequence_of(&signed);
     (source, transaction, signed)
 }
 
@@ -468,7 +472,7 @@ async fn a_withdrawal_during_an_in_flight_put_queues_the_fallback_before_the_ack
 /// Captures the next real PUT, ACKs it, and returns the signed record.
 async fn acknowledge_next_signed(rig: &mut Rig) -> iroh_dns::pkarr::SignedPacket {
     let (source, transaction, signed, _item) =
-        tokio::time::timeout(BUDGET, rig.peer.capture_put_record())
+        tokio::time::timeout(BUDGET, rig.peer.capture_put_record_after(rig.held))
             .await
             .expect("the PUT arrived within the bounded window");
     rig.peer.acknowledge(source, &transaction).await;

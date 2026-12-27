@@ -101,6 +101,7 @@ async fn rig_withheld(seed: u8, publish: PublishAddress, seal: Option<AddressKey
         queued_lines,
         queue_events,
         native,
+        held: 0,
     }
 }
 
@@ -111,7 +112,7 @@ async fn resume_and_acknowledge(rig: &mut Rig, seed: u8) -> (Vec<SocketAddr>, u6
     let resumed = control.resume();
     let capture = async {
         let (source, transaction, signed, _item) =
-            tokio::time::timeout(BUDGET, rig.peer.capture_put_record())
+            tokio::time::timeout(BUDGET, rig.peer.capture_put_record_after(rig.held))
                 .await
                 .expect("the resume PUT arrives within the budget");
         rig.peer.acknowledge(source, &transaction).await;
@@ -266,7 +267,7 @@ async fn concurrent_pauses_produce_one_withdraw_and_concurrent_resumes_one_put()
     let ((_source, _transaction, signed, _item), ()) = tokio::join!(
         async {
             let (source, transaction, signed, _item) =
-                tokio::time::timeout(BUDGET, rig.peer.capture_put_record())
+                tokio::time::timeout(BUDGET, rig.peer.capture_put_record_after(rig.held))
                     .await
                     .expect("the resumed PUT arrives within the budget");
             rig.peer.acknowledge(source, &transaction).await;
@@ -551,7 +552,8 @@ async fn wake_during_endpoint_recomposition_cannot_sign_the_old_snapshot() {
     publisher.desire(&successor);
     let (result, ()) = tokio::time::timeout(BUDGET, async {
         tokio::join!(owner.replace(successor), async {
-            let (source, tx, packet, _) = peer.capture_put_record().await;
+            let held = 1_700_000_000_000_000;
+            let (source, tx, packet, _) = peer.capture_put_record_after(held).await;
             assert_eq!(sequence_of(&packet), 1_700_000_600_000_000);
             let record = EndpointInfo::from_pkarr_signed_packet(&packet).expect("record");
             assert_eq!(record.ip_addrs().copied().collect::<Vec<_>>(), [next]);
@@ -633,9 +635,11 @@ async fn wake_after_queued_endpoint_change_signs_only_the_new_endpoint() {
     };
     clock.set_wall(wall + 600_000_000);
     advance_clock(Duration::from_secs(6)).await;
-    let (source, tx, fresh, _) = tokio::time::timeout(BUDGET, peer.capture_put_record())
-        .await
-        .expect("wake replacement");
+    let retried = sequence_of(&held);
+    let (source, tx, fresh, _) =
+        tokio::time::timeout(BUDGET, peer.capture_put_record_after(retried))
+            .await
+            .expect("wake replacement");
     assert_eq!(sequence_of(&fresh), 1_700_000_600_000_000);
     let record = EndpointInfo::from_pkarr_signed_packet(&fresh).expect("fresh record");
     assert_eq!(record.endpoint_id, id);
