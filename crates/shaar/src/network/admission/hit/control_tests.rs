@@ -183,6 +183,76 @@ async fn hit_refusal_survives_the_next_accept_when_capacity_returns() {
     .expect("hit refusal deadline");
 }
 
+/// A bound hit endpoint starts every accept from the configured initial RTT:
+/// the client's first datagram is relayed to the hit socket exactly once and
+/// no reply is relayed back, so the server never samples an RTT and the
+/// estimate on the zero path stays at the transport's 100 ms default.
+#[tokio::test]
+async fn bound_hit_endpoint_uses_the_configured_initial_rtt() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let client_id = Wide(0xF1, 0x04).identity();
+        let server_id = Wide(0xF1, 0x03).identity();
+        let client_key = PeerKey::from_iroh(client_id.transport_key().public());
+        let server_key = PeerKey::from_iroh(server_id.transport_key().public());
+        let mut server = HitEndpoint::bind(
+            &server_id,
+            Allowlist::new(&[client_key]).unwrap(),
+            Limits::new(1).unwrap(),
+            AdmissionSlots::of(1),
+        )
+        .await
+        .unwrap();
+        let client = crate::network::Endpoint::bind(
+            &client_id,
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            Allowlist::new(&[server_key]).unwrap(),
+            Limits::new(1).unwrap(),
+        )
+        .await
+        .unwrap();
+        let (relay, relay_addr) = socket().await;
+        let (hit_socket, server_addr) = socket().await;
+        server.attach(hit_socket, relay_addr, never).unwrap();
+
+        let remote = EndpointAddr::from_parts(
+            server_key.to_iroh(),
+            [TransportAddr::Ip(SocketAddr::from(relay_addr))],
+        );
+        let mut dial = Box::pin(
+            client
+                .raw_endpoint()
+                .connect_with_opts(remote, ALPN, Default::default())
+                .await
+                .unwrap(),
+        );
+        let mut packet = [0; 2048];
+        let (len, from) = tokio::select! {
+            _ = &mut dial => panic!("no datagram yet"),
+            received = relay.recv_from(&mut packet) => received.unwrap(),
+        };
+        assert_ne!(from, SocketAddr::V4(server_addr));
+        relay.send_to(&packet[..len], server_addr).await.unwrap();
+        drop(dial);
+        let connection = server
+            .inner
+            .accept()
+            .await
+            .unwrap()
+            .accept()
+            .unwrap()
+            .into_0rtt();
+        assert_eq!(
+            connection.rtt(iroh::endpoint::PathId::ZERO),
+            Some(Duration::from_millis(100)),
+            "the initial RTT estimate stays at the configured value"
+        );
+        drop(connection);
+        tokio::join!(client.close(), server.close());
+    })
+    .await
+    .expect("hit initial-rtt deadline");
+}
+
 /// Dials the hit peer's control ALPN straight over the endpoint's attached
 /// hit transport: the same path [`crate::network::exchange`] takes on a
 /// native endpoint, built here by hand because the hit endpoint has no

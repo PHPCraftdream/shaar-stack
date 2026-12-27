@@ -55,6 +55,12 @@ runs:
       if: fromJSON(inputs.selection).native_graph && !cancelled() && steps.python.outcome == 'success' && steps.toolchain.outcome != 'failure' && steps.prepare_sources.outcome != 'failure'
       shell: ${{ runner.os == 'Windows' && 'pwsh' || 'bash' }}
       run: python -I .github/ci/workspace.py counted python -I -m unittest discover -s .github/probes/native-graph/fixture/baseline -t .github/probes/native-graph/fixture -p 'test_*.py'
+    - name: Run pinned U3 root lock fixture suite
+      if: fromJSON(inputs.selection).native_graph && !cancelled() && steps.python.outcome == 'success' && steps.toolchain.outcome != 'failure' && steps.prepare_sources.outcome != 'failure'
+      shell: ${{ runner.os == 'Windows' && 'pwsh' || 'bash' }}
+      env:
+        PRECISE_U3_ONLY: "1"
+      run: python -I .github/ci/workspace.py counted python -I -m unittest discover -s .github/probes/native-graph/precise -t .github/probes/native-graph -p 'test_updates.py'
     - name: Preserve native graph verification receipt
       if: always() && fromJSON(inputs.selection).native_graph
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9

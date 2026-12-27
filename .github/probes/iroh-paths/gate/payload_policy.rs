@@ -283,6 +283,70 @@ fn payload_policy_resumed_client_zero_rtt() {
 }
 
 #[test]
+fn payload_policy_rejected_zero_rtt_retry_resend_stays_denied() {
+    for (permitted, filter) in [(true, allow as fn(FourTuple) -> bool), (false, deny)] {
+        let mut builder = ConnPairBuilder::default().with_latency(Duration::ZERO);
+        builder.client_transport_cfg.application_data_filter(filter);
+        builder.server_transport_cfg.application_data_filter(filter);
+        let (mut pair, config) = builder.build_pair();
+        // The server statelessly retries the first, still-unvalidated incoming attempt.
+        pair.server.handle_incoming = Box::new(super::util::validate_incoming);
+        let first = pair.begin_connect(config.clone());
+        assert!(!pair.drive_bounded(100));
+        let _ = pair.server.assert_accept();
+        assert!(!pair.client_conn_mut(first).is_handshaking());
+        let now = pair.time;
+        pair.client_conn_mut(first)
+            .close(now, 0u8.into(), Bytes::new());
+        assert!(!pair.drive_bounded(100));
+
+        // The resumed connection starts on a new local address and requires validation again.
+        pair.routes.as_basic_mut().passive_migration(Side::Client);
+        let resumed = pair.begin_connect(config);
+        assert!(pair.client_conn_mut(resumed).has_0rtt());
+        let stream = pair
+            .client_conn_mut(resumed)
+            .streams()
+            .open(Dir::Uni)
+            .expect("stream allowance");
+        assert_eq!(
+            pair.client_conn_mut(resumed)
+                .send_stream(stream)
+                .write(b"payload")
+                .unwrap(),
+            7
+        );
+        pair.client_conn_mut(resumed)
+            .send_stream(stream)
+            .finish()
+            .unwrap();
+        pair.drive_client();
+        let initial = pair.client_conn_mut(resumed).stats().frame_tx;
+        pair.drive_server();
+        // The client consumes the Retry, resets keys and requeues the early data.
+        pair.drive_client();
+        let resent = pair.client_conn_mut(resumed).stats();
+        assert!(
+            resent.frame_tx.crypto > initial.crypto,
+            "ClientHello must be retransmitted after Retry"
+        );
+        assert_eq!(
+            resent.frame_tx.stream > initial.stream,
+            permitted,
+            "requeued 0-RTT STREAM policy after Retry"
+        );
+
+        assert!(!pair.drive_bounded(100));
+        assert!(!pair.client_conn_mut(resumed).is_handshaking());
+        assert!(pair.client_conn_mut(resumed).accepted_0rtt());
+        let server = pair.server.assert_accept();
+        let received = pair.server_conn_mut(server).stats();
+        assert_eq!(received.frame_rx.stream > 0, permitted);
+        assert!(received.frame_rx.crypto > 0);
+    }
+}
+
+#[test]
 fn payload_policy_server_half_rtt_before_client_finished() {
     let cases: [(bool, fn(FourTuple) -> bool); 2] = [(true, allow), (false, deny)];
     for (permitted, filter) in cases {

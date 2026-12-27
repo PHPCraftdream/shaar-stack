@@ -481,3 +481,66 @@ async fn native_readiness_waits_past_a_live_control_connection_until_a_real_ip_p
     .await
     .expect("bounded real Native readiness fixture");
 }
+
+/// The configured endpoint transport (a 100 ms initial RTT) is the one the bound
+/// native socket actually uses: the relayed datagram carries no peer RTT sample,
+/// so the server's path RTT is still exactly the configured initial value.
+#[tokio::test(flavor = "multi_thread")]
+async fn bound_native_endpoint_uses_the_configured_initial_rtt() {
+    let seed = |value: u16| {
+        let mut bytes = [0u8; 32];
+        bytes[..2].copy_from_slice(&value.to_be_bytes());
+        Identity::from_seed(bytes)
+    };
+    let server_id = seed(0xF101);
+    let client_id = seed(0xF102);
+    tokio::time::timeout(Duration::from_secs(25), async {
+        let server = Endpoint::bind(
+            &server_id,
+            loopback(),
+            Allowlist::default(),
+            Limits::new(1).unwrap(),
+        )
+        .await
+        .unwrap();
+        let client = Endpoint::bind(
+            &client_id,
+            loopback(),
+            Allowlist::default(),
+            Limits::new(1).unwrap(),
+        )
+        .await
+        .unwrap();
+        let relay = UdpSocket::bind(loopback()).await.unwrap();
+        let mut packet = [0u8; 2048];
+        let mut attempt =
+            Box::pin(client.connect(PeerKey::of(&server_id), relay.local_addr().unwrap()));
+        let size = tokio::select! {
+            result = &mut attempt => panic!("handshake completed through the relay: {result:?}"),
+            packet = relay.recv_from(&mut packet) => packet.unwrap().0,
+        };
+        // Forward the first datagram only: no response ever reaches the client,
+        // so no RTT sample can be produced on the server side either.
+        relay
+            .send_to(&packet[..size], server.local_addr())
+            .await
+            .unwrap();
+        let connection = server
+            .inner
+            .accept()
+            .await
+            .unwrap()
+            .accept()
+            .unwrap()
+            .into_0rtt();
+        assert_eq!(
+            connection.rtt(iroh::endpoint::PathId::ZERO),
+            Some(Duration::from_millis(100)),
+        );
+        drop(connection);
+        drop(attempt);
+        tokio::join!(server.close(), client.close());
+    })
+    .await
+    .expect("bounded configured initial RTT fixture");
+}
