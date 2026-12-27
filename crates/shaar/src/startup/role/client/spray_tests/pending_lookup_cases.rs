@@ -20,6 +20,12 @@ use crate::startup::role::RoleEventLog;
 use crate::startup::role::client::route_link::ScriptedLink;
 use crate::startup::tests::resources::{Seed, Wide};
 
+#[path = "pending_lookup_cases/continuation.rs"]
+mod continuation;
+
+#[path = "pending_lookup_cases/easy_boundary.rs"]
+mod easy_boundary;
+
 const BUDGET: Duration = Duration::from_secs(3);
 
 type Answer = Result<Vec<SocketAddr>, RuntimeError>;
@@ -121,6 +127,159 @@ async fn dialer_with_keys(
         dialer.punch = Some(DialLink::Scripted(scripted));
     }
     dialer
+}
+
+/// The real slice that `scan_then_connect` misses on a scripted candidate: the probe stub of
+/// the punch round keeps the slice's I/O pending, so the miss is paid by the clock alone,
+/// and the answer delay delays only the reply.
+const SCAN: Duration = Duration::from_millis(300);
+const ANSWER_DELAY: Duration = Duration::from_millis(310);
+
+/// The punch Offers and spray Offers the scripted punch sent at or after `begin`, as
+/// `(is_spray, epoch, offset from `begin`)` triples.
+fn outgoing(dialer: &mut NativeDialer, begin: Instant) -> Vec<(bool, u32, Duration)> {
+    match dialer.punch.as_mut().expect("the scripted punch") {
+        DialLink::Scripted(script) => script
+            .outgoing
+            .lock()
+            .expect("the log")
+            .iter()
+            .filter_map(|(spray, epoch, at)| {
+                at.checked_duration_since(begin)
+                    .map(|offset| (*spray, *epoch, offset))
+            })
+            .collect(),
+        _ => panic!("the scripted punch"),
+    }
+}
+
+/// A hard world beside the dialer.
+async fn hard_world(dialer: &NativeDialer) -> Arc<TrialWorld> {
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("loopback bind");
+    let world = TrialWorld::new(Role::Hard, socket, None);
+    dialer.resources.set_trial_world(Arc::clone(&world));
+    world
+}
+
+/// The second-copy case driven through the standby owner: a delayed answering punch loses
+/// the first Offer copy and answers the second after 310 ms; the scripted candidate pays
+/// the real `scan_then_connect` slice, so the trial of the same epoch starts at
+/// 500 + 310 + 300 ms — before the ordinary retry of the 2 s attempt policy.
+#[tokio::test]
+async fn a_second_copy_punch_offers_the_trial_of_its_epoch_before_the_retry() {
+    let mut dialer = dialer(&RoleEventLog::new(), Link::Answering).await;
+    let world = hard_world(&dialer).await;
+    let log = match dialer.punch.as_mut().expect("the scripted punch") {
+        DialLink::Scripted(script) => {
+            script.delay = Some(ANSWER_DELAY);
+            script.outgoing.clone()
+        }
+        _ => panic!("the scripted punch"),
+    };
+    let mut owner = StandbyOwner::new(
+        dialer,
+        MissingYggDialer,
+        Mode::Signal,
+        PolicyConfig {
+            attempt_timeout: 2_000,
+            ..PolicyConfig::default()
+        },
+    )
+    .expect("the policy is valid");
+    tokio::time::pause();
+    let begin = Instant::now();
+    tokio::select! {
+        _ = world.started.notified() => {}
+        outcome = owner.follow() => panic!("unexpected owner result: {outcome:?}"),
+        () = tokio::time::sleep(Duration::from_millis(1400)) => {
+            panic!("the trial did not start before the retry")
+        }
+    }
+    assert_at(
+        begin.elapsed(),
+        Duration::from_millis(500) + ANSWER_DELAY + SCAN,
+    );
+    let sent = log
+        .lock()
+        .expect("the log")
+        .iter()
+        .filter_map(|(spray, epoch, at)| {
+            at.checked_duration_since(begin)
+                .map(|offset| (*spray, *epoch, offset))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(sent.len(), 3, "two punch copies and one spray Offer");
+    assert!(!sent[0].0 && !sent[1].0 && sent[2].0, "punch, punch, spray");
+    assert_eq!(sent[0].1, sent[1].1, "one punch epoch");
+    assert_eq!(sent[2].1, sent[0].1, "the spray of the same epoch");
+    assert_at(sent[0].2, Duration::ZERO);
+    assert_at(sent[1].2, Duration::from_millis(500));
+    assert_at(sent[2].2, Duration::from_millis(500) + ANSWER_DELAY + SCAN);
+    // The per-dial cap: a timeout on the 2 s follow, with the later punch present but no
+    // second spray Offer.
+    let later = timeout(Duration::from_secs(2), owner.follow()).await;
+    let (punches, sprays) = {
+        let sent = log.lock().expect("the log");
+        let sprays = sent.iter().filter(|sent| sent.0).count();
+        (sent.len() - sprays, sprays)
+    };
+    assert!(later.is_err(), "the follow times out on the retry policy");
+    assert!(punches > 2, "the later punch ran");
+    assert_eq!(sprays, 1, "one spray Offer across the subsequent punches");
+    tokio::time::resume();
+    owner.close().await.expect("the owner closes");
+}
+
+/// An early round beside a hard world whose answering punch loses nothing: the Answer comes
+/// at once, the spray Offer of the same epoch goes out with it, and the record is kept.
+#[tokio::test]
+async fn an_early_answering_round_offers_at_once() {
+    let (release, lookup) = gated();
+    let mut dialer = dialer(&RoleEventLog::new(), Link::Answering).await;
+    let world = hard_world(&dialer).await;
+    dialer.pending_resolve = Some(lookup);
+    tokio::time::pause();
+    let begin = Instant::now();
+    assert!(dialer.dial(begin + BUDGET).await.is_err());
+    let sent = outgoing(&mut dialer, begin);
+    assert_eq!(sent.len(), 2, "one punch Offer and one spray Offer");
+    assert!(!sent[0].0 && sent[1].0, "punch, spray");
+    assert_eq!(sent[0].1, sent[1].1, "the spray of the punch epoch");
+    assert!(
+        sent[0].2 < Duration::from_millis(100) && sent[1].2 < Duration::from_millis(100),
+        "the punch and the spray went out at once"
+    );
+    timeout(Duration::from_secs(5), world.started.notified())
+        .await
+        .expect("the trial started");
+    assert!(dialer.pending_resolve.is_some(), "the record is kept");
+    tokio::time::resume();
+    drop(release);
+}
+
+/// A silent round beside a hard world sends punch Offers and no spray: the whole exchange
+/// window and the record wait are paid, nothing wakes the owner, and the record is kept.
+#[tokio::test]
+async fn a_silent_round_beside_a_hard_world_sends_no_spray() {
+    let (release, lookup) = gated();
+    let mut dialer = dialer(&RoleEventLog::new(), Link::Silent).await;
+    let _world = hard_world(&dialer).await;
+    dialer.pending_resolve = Some(lookup);
+    tokio::time::pause();
+    let begin = Instant::now();
+    assert!(dialer.dial(begin + BUDGET).await.is_err());
+    assert_at(begin.elapsed(), Duration::from_millis(2500));
+    let sent = outgoing(&mut dialer, begin);
+    assert!(sent.len() >= 2, "the punch round ran");
+    assert!(sent.iter().all(|sent| !sent.0), "no spray went out");
+    timeout(Duration::from_secs(1), dialer.ready())
+        .await
+        .expect_err("nothing wakes the owner");
+    assert!(dialer.pending_resolve.is_some(), "the record is kept");
+    tokio::time::resume();
+    drop(release);
 }
 
 async fn dialer(events: &RoleEventLog, link: Link) -> NativeDialer {

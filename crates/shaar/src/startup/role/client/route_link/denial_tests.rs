@@ -154,6 +154,7 @@ async fn a_denied_punched_dial_is_noted_and_a_closed_one_is_not() {
             Instant::now() + BOUND,
             None,
             &denial,
+            false,
         )
         .await;
         assert!(session.is_none());

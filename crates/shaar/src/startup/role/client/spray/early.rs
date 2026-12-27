@@ -43,6 +43,14 @@ pub(super) struct Early<P> {
     spent: bool,
 }
 
+/// The one seam of the live-dialer cases (leaf #960): a dial whose discovery never ends.
+#[cfg(test)]
+impl super::SprayDial<super::Real> {
+    pub(in crate::startup::role) fn install_running_discovery(&mut self) {
+        self.early.start(Box::pin(std::future::pending()), None);
+    }
+}
+
 impl<P: Send + 'static> Early<P> {
     pub(super) fn new() -> Self {
         Self {

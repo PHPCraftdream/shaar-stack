@@ -138,31 +138,86 @@ pub(in crate::startup::role) enum DialLink {
     Scripted(ScriptedLink),
 }
 
-/// The punch link of the paused-clock cases: it says nothing, or answers every Offer at once,
-/// a punch with no candidates and a birthday trial as an Easy side.
+/// The punch link of the paused-clock cases: silent, instantly answering, or losing the
+/// first punch Offer copy and answering later ones after a delay; offers observed in `outgoing`.
 #[cfg(test)]
 pub(in crate::startup::role) struct ScriptedLink {
     answers: bool,
+    /// When `Some`, the first punch Offer copy is lost; later copies answer after this delay.
+    pub(in crate::startup::role) delay: Option<Duration>,
+    /// Every Offer seen go out: `(is_spray, epoch, Instant::now())`, clonable
+    /// before the dialer is moved into an owner.
+    pub(in crate::startup::role) outgoing: Arc<std::sync::Mutex<Vec<(bool, u32, Instant)>>>,
     sent: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
     inbox: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
 }
 
 #[cfg(test)]
 impl ScriptedLink {
+    /// A silent (`answers == false`) or instantly answering link.
     pub(in crate::startup::role) fn new(answers: bool) -> Self {
         let (sent, inbox) = tokio::sync::mpsc::unbounded_channel();
         Self {
             answers,
+            delay: None,
+            outgoing: Arc::new(std::sync::Mutex::new(Vec::new())),
             sent,
             inbox,
         }
+    }
+
+    /// Records a decoded Offer in `outgoing` and reports it; no lock across an `await`.
+    fn observe_raw(&self, bytes: &[u8]) -> Option<(bool, u32)> {
+        let decoded = punch::decode(bytes)
+            .map(|message| (false, message.epoch))
+            .or_else(|| {
+                crate::network::signaling::spray::decode(bytes).map(|message| (true, message.epoch))
+            });
+        if let Some((is_spray, epoch)) = decoded {
+            let mut outgoing = self
+                .outgoing
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            outgoing.push((is_spray, epoch, Instant::now()));
+        }
+        decoded
+    }
+
+    /// The scripted reply to one decoded Offer: a punch Offer is dropped when it is the
+    /// first copy and a delay is staged; any answered Offer is replied after `delay`
+    /// (punch only — the trial exchange must not wait on a spray answer). The copy count
+    /// is read off `outgoing`, extended by `observe_raw` before this is called.
+    async fn reply(&self, offer: (bool, u32), bytes: &[u8]) {
+        if !offer.0 && self.delay.is_some() {
+            let punch_seen = self
+                .outgoing
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .filter(|(is_spray, ..)| !*is_spray)
+                .count();
+            if punch_seen == 1 {
+                return; // the first copy is lost: nothing comes back.
+            }
+            tokio::time::sleep(self.delay.unwrap_or_default()).await;
+        }
+        self.answer(bytes);
+    }
+
+    /// The allowed public centre of a delayed scripted punch Answer (TEST-NET-3).
+    fn scripted_centre() -> std::net::SocketAddr {
+        std::net::SocketAddr::from(([203, 0, 113, 9], 40_000))
     }
 
     fn answer(&self, offer: &[u8]) {
         use crate::network::signaling::spray;
         let answer = if let Some(mut message) = punch::decode(offer) {
             message.kind = punch::Kind::Answer;
+            // Only the delayed (second-copy) link answers with the scripted centre.
             message.candidates.clear();
+            if self.delay.is_some() {
+                message.candidates.push(Self::scripted_centre());
+            }
             punch::encode(&message)
         } else {
             spray::decode(offer).and_then(|mut message| {
@@ -231,8 +286,10 @@ impl PunchLink for DialLink {
             Self::Desk(link) => link.send_raw(bytes, budget).await,
             #[cfg(test)]
             Self::Scripted(link) => {
-                if link.answers {
-                    link.answer(bytes);
+                if let Some(offer) = link.observe_raw(bytes)
+                    && link.answers
+                {
+                    link.reply(offer, bytes).await;
                 }
                 Ok(())
             }
@@ -256,9 +313,8 @@ impl PunchLink for DialLink {
     }
 }
 
-/// One punch attempt over `link` (leaf L4): the exchange, then the probes and the dial of
-/// what answered. A refused dial is noted, and a lane's is told like that of a direct
-/// candidate.
+/// One punch attempt over `link` (leaf L4): the exchange, then the probes and the dial
+/// of what answered. A refused dial is noted, and a lane's is told like a direct one.
 /// cancel-safe: NO — handshakes may complete after cancellation.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::startup::role) async fn punch_round<P: NativePort, L: PunchLink>(
@@ -271,6 +327,7 @@ pub(in crate::startup::role) async fn punch_round<P: NativePort, L: PunchLink>(
     deadline: Instant,
     refusals: Option<&PhaseRefusals>,
     denial: &Denial,
+    #[cfg(test)] scripted: bool,
 ) -> (Option<Session>, EndReason) {
     let candidates = punch::local_candidates(endpoint.bound(), reflexive);
     let told = refusals.cloned();
@@ -284,15 +341,33 @@ pub(in crate::startup::role) async fn punch_round<P: NativePort, L: PunchLink>(
             let told = told.clone();
             let denial = denial.clone();
             async move {
+                let endpoint = &endpoint;
                 let connected = punch::scan_then_connect(
                     address,
                     peer.as_bytes(),
                     scan.ring(epoch),
                     |probe_addresses| {
                         let probes = endpoint.probes();
-                        async move { probes.probe_any(peer, probe_addresses).await }
+                        async move {
+                            // cfg(test): only the scripted link's own centre is
+                            // stubbed; other cfg(test) links dial it for real.
+                            #[cfg(test)]
+                            if scripted
+                                && probe_addresses.first() == Some(&ScriptedLink::scripted_centre())
+                            {
+                                return std::future::pending().await;
+                            }
+                            probes.probe_any(peer, probe_addresses).await
+                        }
                     },
-                    |dial_address| endpoint.dial_native(&slot, peer, dial_address),
+                    |dial_address| async move {
+                        // cfg(test): the scripted centre is never connected to.
+                        #[cfg(test)]
+                        if scripted && dial_address == ScriptedLink::scripted_centre() {
+                            return Err(NetworkError::Deadline);
+                        }
+                        endpoint.dial_native(&slot, peer, dial_address).await
+                    },
                 )
                 .await;
                 if let Err(error) = &connected {

@@ -119,6 +119,13 @@ impl LaneOffers {
         self.gate.is_open() && self.members.contains_bytes(&peer)
     }
 
+    /// Whether an Offer to `peer` could be booked now: the Server serves and admits the key,
+    /// and the book has the slot for it ([`TrialBook::could_offer`]); nothing is taken, so a
+    /// slot this dialer holds itself counts against it.
+    pub(in crate::startup::role) fn could_offer(&self, peer: [u8; 32]) -> bool {
+        self.serves(peer) && self.book.could_offer(peer, tokio::time::Instant::now())
+    }
+
     /// Resolves once the Server pauses or no longer admits `peer`.
     /// cancel-safe: YES — it only watches.
     pub(in crate::startup::role) fn revoked(
