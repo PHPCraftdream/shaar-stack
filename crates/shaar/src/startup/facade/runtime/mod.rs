@@ -59,6 +59,12 @@ mod tests;
 
 use generation::{Lease, RoleLease, RoleTask};
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static JOINED_SHUTDOWNS: std::cell::Cell<usize>;
+    pub(super) static BEGUN_SHUTDOWNS: std::cell::Cell<usize>;
+}
+
 /// Installs (or re-validates) the shared-runtime thread total before the
 /// first generation; used by the process budget install while it holds the
 /// budget singleton mutex. Typed: a conflicting total is
@@ -157,8 +163,15 @@ impl<R> Running<R> {
     /// Signals the role to stop and waits for its joined shutdown.
     /// cancel-safe: YES — the signal is sent once; a later call only waits.
     pub(super) async fn shutdown(&mut self) -> Result<(), SdkError> {
+        #[cfg(test)]
+        let _ = BEGUN_SHUTDOWNS.try_with(|count| count.set(count.get() + 1));
         self.request_stop();
-        self.wait().await
+        let result = self.wait().await;
+        #[cfg(test)]
+        if result.is_ok() {
+            let _ = JOINED_SHUTDOWNS.try_with(|count| count.set(count.get() + 1));
+        }
+        result
     }
 
     /// Keeps the role outcome in `self` once it is received; `false` when no

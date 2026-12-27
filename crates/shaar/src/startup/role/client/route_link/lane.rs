@@ -9,11 +9,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use iroh_base::PublicKey;
 use tokio::sync::{Mutex, Semaphore, watch};
 use tokio::time::{Instant, timeout_at};
 
+use crate::identity::PeerKey;
 use crate::native_discovery::runtime::owner::RuntimeError;
-use crate::network::NetworkError;
+use crate::network::observe::{ResolveObservation, RoutePath, client_route, elapsed_ms, emit};
+use crate::network::{NetworkError, Session, YggDial};
+use crate::path::{DialError, Dialer};
 
 /// How long a link must have lasted for its loss to start the pause between lookups over.
 const STABLE_LINK: Duration = Duration::from_secs(5);
@@ -351,5 +355,94 @@ impl PhaseRefusals {
         if !connected && self.seen.full.load(Ordering::Acquire) {
             self.refusals.send_replace(Some(NetworkError::Capacity));
         }
+    }
+}
+
+/// The Yggdrasil fallback of a lane: its peer over the payload binding of the live Server's
+/// endpoint. Without a dial side it is the fallback of a signal-mode lane and is never dialed.
+pub(crate) struct LaneYgg {
+    dial: Option<YggDial>,
+    peer: PublicKey,
+    /// Where the peer's denial is told.
+    refusals: tokio::sync::watch::Sender<Option<NetworkError>>,
+    /// The peer ended a link of this dialer with its access denial: it dials no more.
+    denied: bool,
+}
+
+impl LaneYgg {
+    pub(crate) fn new(
+        dial: Option<YggDial>,
+        peer: PublicKey,
+        refusals: tokio::sync::watch::Sender<Option<NetworkError>>,
+    ) -> Self {
+        Self {
+            dial,
+            peer,
+            refusals,
+            denied: false,
+        }
+    }
+}
+
+impl Dialer for LaneYgg {
+    type Link = Session;
+
+    /// A free slot beside the one of this dial, for the native attempt.
+    fn spare(&self) -> bool {
+        self.dial.as_ref().is_some_and(|dial| dial.free_slots() > 1)
+    }
+
+    /// One bounded dial, which also waits for the binding of the key. A key that this Server
+    /// does not admit fails at once. cancel-safe: NO — the handshake may complete after
+    /// cancellation; the abandoned session closes on drop.
+    async fn dial(&mut self, deadline: Instant) -> Result<Session, DialError> {
+        let Some(dial) = self.dial.as_ref().filter(|_| !self.denied) else {
+            return Err(DialError);
+        };
+        let started = std::time::Instant::now();
+        match timeout_at(deadline, dial.connect(self.peer)).await {
+            Ok(Ok(session)) => {
+                // A lane keeps no resolve observation for this line.
+                emit(client_route(
+                    RoutePath::YggStandby,
+                    ResolveObservation::cached(0, 0),
+                    elapsed_ms(started),
+                ));
+                Ok(session)
+            }
+            // The peer's denial only: a key that this Server does not admit is refused here.
+            Ok(Err(NetworkError::AccessDenied)) if dial.admits(PeerKey::from_iroh(self.peer)) => {
+                self.denied = true;
+                Err(DialError)
+            }
+            Ok(Err(_)) | Err(_) => Err(DialError),
+        }
+    }
+
+    fn denied(&self) -> bool {
+        self.denied
+    }
+
+    /// Also lost once the Server no longer admits the key: the link takes no new stream, and
+    /// what runs on it goes on until a `CloseLive` removal closes it.
+    /// cancel-safe: yes — both observations are level-triggered.
+    async fn lost(&mut self, link: &Session) {
+        let Some(dial) = self.dial.as_ref() else {
+            return std::future::pending().await;
+        };
+        tokio::select! {
+            biased;
+            _ = link.closed() => {}
+            () = dial.unadmitted(self.peer) => {}
+        }
+        if link.is_denied() {
+            self.denied = true;
+            self.refusals.send_replace(Some(NetworkError::AccessDenied));
+        }
+    }
+
+    /// Nothing is owned here: the endpoint stays with the Server.
+    async fn close(&mut self) -> Result<(), DialError> {
+        Ok(())
     }
 }

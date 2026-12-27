@@ -34,16 +34,20 @@ use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinSet;
 
 use crate::config::{ConfigError, MainlineFile, NetworkFile, SignalingFile, YggFile};
 use crate::identity::{IdentityError, public_network_text};
 use crate::network::observe::SinkHandle;
-use crate::network::{ForwardError, NetworkError, ServiceStream};
+use crate::network::{ForwardError, NetworkError, ServiceStream, Session};
 use crate::path::PathKind;
 use crate::startup::StartupError;
+use client::Open;
 
 pub use crate::identity::{KeyError, PeerKey, ShareCodeError};
 pub use crate::network::observe::LogSink;
@@ -174,6 +178,93 @@ impl std::fmt::Debug for NetworkSpec {
             .field("relay_present", &self.relay.is_some())
             .finish()
     }
+}
+
+/// The facade-level reclassification of a Direct open answer: the ordinary
+/// refusal classes read as access denied once the redacted sampler heard the
+/// denial, while the budget and target classes keep their own classification.
+fn denied_open(
+    opened: Result<ServiceStream, ForwardError>,
+    denied: bool,
+) -> Result<ServiceStream, ForwardError> {
+    match opened {
+        Err(
+            ForwardError::PeerClosed
+            | ForwardError::PathUnavailable
+            | ForwardError::Deadline
+            | ForwardError::Io(_)
+            | ForwardError::StreamReset
+            | ForwardError::Protocol,
+        ) if denied => Err(ForwardError::AccessDenied),
+        opened => opened,
+    }
+}
+
+async fn answer_open(
+    reply: oneshot::Sender<Result<ServiceStream, ForwardError>>,
+    denied: &AtomicBool,
+    open: impl std::future::Future<Output = Result<ServiceStream, ForwardError>>,
+    observed: impl FnOnce() -> bool,
+) {
+    let opened = open.await;
+    let heard = matches!(&opened, Err(ForwardError::AccessDenied)) || observed();
+    let _ = reply.send(denied_open(opened, publish_denial(denied, heard)));
+}
+
+async fn finish_direct(
+    outcome: Result<(), SdkError>,
+    workers: &mut JoinSet<()>,
+    denied: &AtomicBool,
+    observed: impl Fn() -> bool,
+) -> Result<(), SdkError> {
+    let outcome = keep_denial(outcome, publish_denial(denied, observed()));
+    workers.abort_all();
+    while workers.join_next().await.is_some() {}
+    keep_denial(outcome, publish_denial(denied, observed()))
+}
+
+async fn finish_session(
+    outcome: Result<(), SdkError>,
+    workers: &mut JoinSet<()>,
+    denied: &AtomicBool,
+    session: &Session,
+) -> Result<(), SdkError> {
+    finish_direct(outcome, workers, denied, || session.sample_denial()).await
+}
+
+fn publish_denial(flag: &AtomicBool, heard: bool) -> bool {
+    if heard {
+        flag.store(true, Ordering::SeqCst);
+    }
+    flag.load(Ordering::SeqCst)
+}
+
+fn keep_denial(outcome: Result<(), SdkError>, denied: bool) -> Result<(), SdkError> {
+    match outcome {
+        Ok(()) if denied => Err(SdkError::AccessDenied),
+        outcome => outcome,
+    }
+}
+
+async fn direct_open(
+    opener: &mpsc::Sender<Open>,
+    denied: &AtomicBool,
+) -> Result<OpenedStream, SdkError> {
+    let ended = || {
+        if denied.load(Ordering::SeqCst) {
+            SdkError::AccessDenied
+        } else {
+            SdkError::Closed
+        }
+    };
+    let (reply, answer) = oneshot::channel();
+    opener.send(Open { reply }).await.map_err(|_| ended())?;
+    let opened = answer.await.map_err(|_| ended())?;
+    let stream = denied_open(opened, denied.load(Ordering::SeqCst))?;
+    Ok(OpenedStream {
+        stream,
+        path: StreamPath::Native,
+    })
 }
 
 /// The `network` object of a typed shape, in the raw form of the configuration

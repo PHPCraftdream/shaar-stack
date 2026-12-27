@@ -521,13 +521,16 @@ impl ClientRole {
         &mut self,
         shutdown: &mut std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
     ) -> Result<(), StartupError> {
-        self.run_with_openings(None, shutdown).await
+        self.run_with_openings(None, None, shutdown).await
     }
 
-    /// [`ClientRole::run`] with the optional tracked-open ingress; `None` preserves plain behavior.
+    /// [`ClientRole::run`] with the optional tracked-open ingress; `None` preserves plain
+    /// behavior. `denied` is stored before the open queues close, so a composed caller
+    /// observes the refusal without racing the facade's own store after the run returns.
     pub(crate) async fn run_with_openings(
         &mut self,
         openings: Option<tokio::sync::mpsc::Receiver<OpenReply>>,
+        denied: Option<&std::sync::atomic::AtomicBool>,
         shutdown: &mut std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
     ) -> Result<(), StartupError> {
         match std::mem::replace(&mut self.phase, ClientPhase::Done(Ok(()))) {
@@ -568,6 +571,7 @@ impl ClientRole {
             &self.listening,
             rounds,
             client_idle,
+            denied,
             shutdown,
         )
         .await

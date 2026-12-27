@@ -126,6 +126,16 @@ pub enum ForwardError {
 }
 
 impl ForwardError {
+    fn classify_open_error(
+        error: Self,
+        close_reason: impl FnOnce() -> Option<iroh::endpoint::ConnectionError>,
+    ) -> Self {
+        match error {
+            Self::TargetUnavailable | Self::LimitReached => error,
+            error => close_reason().map_or(error, Self::from_connection_error),
+        }
+    }
+
     pub(super) fn from_io(error: io::Error) -> Self {
         use iroh::endpoint::{ReadError, WriteError};
         let source = error.get_ref();
@@ -471,13 +481,15 @@ impl Session {
                     pump::pump(stream, tcp).await
                 }
                 .await;
-                self.classified(result)
+                Self::classified(result, || self.connection.close_reason())
             }
             LocalForward::Tracked { kind, mut reply } => {
-                // A failed permit is classified for the caller, never `Closed`.
                 let _permit = match self.streams.try_acquire() {
                     Ok(permit) => permit,
-                    Err(_) => return self.failed_tracked(reply, ForwardError::Capacity),
+                    Err(_) => {
+                        // A failed permit is classified for the caller, never `Closed`.
+                        return Self::failed_tracked(reply, ForwardError::Capacity, || None);
+                    }
                 };
                 // Caller disappearance during setup is selected against
                 // `open`; the vanished caller's guarded stream is dropped.
@@ -491,11 +503,12 @@ impl Session {
                 };
                 let stream = match opened {
                     Ok(stream) => stream,
-                    // Every classified setup failure (including the
-                    // close-reason mapping) reaches the caller unchanged.
                     Err(error) => {
-                        let error = self.classified(Err(error)).unwrap_err();
-                        return self.failed_tracked(reply, error);
+                        // Every classified setup failure (including the
+                        // close-reason mapping) reaches the caller unchanged.
+                        return Self::failed_tracked(reply, error, || {
+                            self.connection.close_reason()
+                        });
                     }
                 };
                 let (app, worker_half) = tokio::io::duplex(8192);
@@ -503,38 +516,36 @@ impl Session {
                     .send(Ok((ServiceStream::from_duplex(app), kind)))
                     .is_err()
                 {
-                    // Losing this race drops both duplex halves and the
-                    // guarded QUIC stream; nothing is pumped or retried, and
-                    // the abandoned request is not a path failure.
                     return Ok(ForwardStats {
                         to_peer: 0,
                         from_peer: 0,
                     });
                 }
                 let (read, write) = tokio::io::split(worker_half);
-                self.classified(pump::copy_halves(stream, read, write).await)
+                Self::classified(pump::copy_halves(stream, read, write).await, || {
+                    self.connection.close_reason()
+                })
             }
         }
     }
 
-    /// The single close-reason classification of one worker result; the TCP
-    /// path and the tracked path share it unchanged.
+    /// The single close-reason classification of one worker result.
     fn classified(
-        &self,
         result: Result<ForwardStats, ForwardError>,
+        close_reason: impl FnOnce() -> Option<iroh::endpoint::ConnectionError>,
     ) -> Result<ForwardStats, ForwardError> {
         result.map_err(|error| {
-            // A decoded budget refusal is a typed outcome: it is never
-            // replaced by a subsequently observed connection close reason.
             if matches!(error, ForwardError::LimitReached) {
                 return error;
             }
-            match self.connection.close_reason() {
-                // Denied and clean-close classification flows through the shared
-                // mapping; without a close reason the original error stays.
+            match close_reason() {
                 Some(reason) => {
                     observe::emit(observe::forward_lost_line(observe::close_cause(&reason)));
-                    ForwardError::from_connection_error(reason)
+                    if matches!(error, ForwardError::TargetUnavailable) {
+                        error
+                    } else {
+                        ForwardError::from_connection_error(reason)
+                    }
                 }
                 None => {
                     if matches!(error, ForwardError::PathUnavailable) {
@@ -546,13 +557,13 @@ impl Session {
         })
     }
 
-    /// Delivers one classified failure to the tracked caller through the
-    /// oneshot and returns the same error as the worker result.
+    /// Delivers one classified failure to the tracked caller via the oneshot.
     fn failed_tracked(
-        &self,
         reply: oneshot::Sender<Result<(ServiceStream, PathKind), ForwardError>>,
         error: ForwardError,
+        close_reason: impl FnOnce() -> Option<iroh::endpoint::ConnectionError>,
     ) -> Result<ForwardStats, ForwardError> {
+        let error = Self::classified(Err(error), close_reason).unwrap_err();
         let _ = reply.send(Err(error));
         Err(error)
     }

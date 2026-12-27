@@ -46,6 +46,26 @@ fn gated() -> (oneshot::Sender<Answer>, HeldLookup<ResolvedAddresses>) {
     (release, lookup)
 }
 
+/// A lookup published at `sequence` that stays pending until the case sends its answer.
+fn gated_at(sequence: i64) -> (oneshot::Sender<Answer>, HeldLookup<ResolvedAddresses>) {
+    let (release, gate) = oneshot::channel::<Answer>();
+    let lookup = HeldLookup::spawn(
+        async move {
+            match gate.await {
+                Ok(answer) => {
+                    answer.map(|a| ResolvedAddresses::for_tests_with_sequence(a, sequence))
+                }
+                Err(_) => std::future::pending().await,
+            }
+        },
+        |answer| {
+            let listed = answer.as_ref().map_or(0, |found| found.addresses().len());
+            lookup_outcome(listed, answer.as_ref().err())
+        },
+    );
+    (release, lookup)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Link {
     None,
@@ -202,13 +222,37 @@ async fn a_record_that_arrives_in_an_attempt_is_dialed_in_it() {
     // Bound and never read: a candidate that stays silent.
     let silent = std::net::UdpSocket::bind("127.0.0.1:0").expect("loopback bind");
     let address = silent.local_addr().expect("local address");
-    // The answer, the dial of it and whether the dial counts.
-    for (answer, dialed, counts) in [(100, 1500, true), (1800, 1800, true), (2400, 2400, false)] {
+    // The answer, the dial of it, whether the dial counts and whether a prior attempt has
+    // already failed the address at sequence 2 (the retry record arrives at sequence 3).
+    for (answer, dialed, counts, retry) in [
+        (100, 1500, true, false),
+        (1800, 1800, true, false),
+        (2400, 2400, false, false),
+        (1800, 1800, true, true),
+    ] {
         let events = RoleEventLog::new();
         let mut dialer = dialer(&events, Link::Silent).await;
-        let (release, lookup) = gated();
-        dialer.pending_resolve = Some(lookup);
         tokio::time::pause();
+        let (release, lookup) = if retry {
+            // The failed record of the earlier attempt.
+            dialer.pending_resolve = Some(HeldLookup::spawn(
+                async move { Ok(ResolvedAddresses::for_tests_with_sequence(vec![address], 2)) },
+                |_| ("found".to_owned(), 1),
+            ));
+            timeout(BUDGET, dialer.ready())
+                .await
+                .expect("the failed record");
+            dialer
+                .resolve_candidates(Instant::now() + BUDGET)
+                .await
+                .expect("record");
+            dialer.candidates.clear();
+            dialer.failed.push(address);
+            gated_at(3)
+        } else {
+            gated()
+        };
+        dialer.pending_resolve = Some(lookup);
         let begin = Instant::now();
         let answered = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(answer)).await;

@@ -91,6 +91,16 @@ async fn a_denied_candidate_ends_the_attempts_and_a_closed_one_does_not() {
             lane,
             None,
         );
+        // A failed set from an earlier record, pinned by its sequence: the lane's listing
+        // clears both, so the record of this attempt is judged afresh.
+        dialer.failed = vec![candidate()];
+        dialer.failed_sequence = Some(3);
+        dialer
+            .resolve_candidates(Instant::now() + BOUND)
+            .await
+            .expect("the lane lists its candidates");
+        assert!(dialer.failed.is_empty());
+        assert_eq!(dialer.failed_sequence, None);
         for _ in 0..2 {
             assert!(dialer.dial(Instant::now() + BOUND).await.is_err());
         }

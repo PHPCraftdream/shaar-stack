@@ -3,6 +3,16 @@
 use super::*;
 
 #[test]
+fn key_encrypt_help_states_the_write_minimums() {
+    let ParseError::Clap(help) = refused(&["key", "encrypt", "--help"]) else {
+        panic!("expected command help");
+    };
+    let help = help.to_string();
+    assert!(help.contains("minimum 19456,"));
+    assert!(help.contains("minimum 2,"));
+}
+
+#[test]
 fn key_subcommands_parse_and_never_take_the_text_from_an_argument() {
     let place = |dir: Option<&str>| Place {
         config: None,

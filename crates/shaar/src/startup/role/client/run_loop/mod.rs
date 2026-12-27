@@ -221,6 +221,7 @@ pub(super) async fn run_parts(
     listening: &tokio::sync::watch::Sender<Option<SocketAddr>>,
     mut rounds: Option<&mut Rounds>,
     client_idle: Option<tokio::sync::watch::Sender<bool>>,
+    denied: Option<&std::sync::atomic::AtomicBool>,
     shutdown: &mut std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
 ) -> Result<(), StartupError> {
     // The loop runs inside the role's own poll scope, so this is the role's context.
@@ -299,6 +300,7 @@ pub(super) async fn run_parts(
             biased;
             () = &mut *shutdown => break,
             advanced = async {
+                // Deferred: the stop wins without polling the owner.
                 let owner = parts.owner.as_mut().expect("live parts retain the path owner");
                 if paused {
                     owner.wait_for_ready().await.transpose()
@@ -341,6 +343,9 @@ pub(super) async fn run_parts(
                 Some(Err(StandbyError::Closed)) => break,
                 // The denial is the answer of every open that waits.
                 Some(Err(StandbyError::Denied)) => {
+                    if let Some(denied) = denied {
+                        denied.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
                     refuse_openings(&mut parts.openings, ForwardError::AccessDenied);
                     let error = StartupError::AccessDenied;
                     parts.outcome = Some(error.clone());
@@ -470,6 +475,21 @@ pub(super) async fn run_parts(
                 }
             },
         }
+    }
+    // A denial the held session already received stays the answer, whichever
+    // break ended the loop; no lease stays an ambiguous loss.
+    if parts
+        .lease
+        .as_ref()
+        .is_some_and(|(_, link)| link.reports_denial())
+    {
+        if let Some(denied) = denied {
+            denied.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        refuse_openings(&mut parts.openings, ForwardError::AccessDenied);
+        let error = StartupError::AccessDenied;
+        parts.outcome = Some(error.clone());
+        return Err(error);
     }
     Ok(())
 }
@@ -652,3 +672,10 @@ mod accept_backoff_tests {
         assert_eq!(backoff.failed(), Duration::from_secs(1));
     }
 }
+
+/// The answer channel of one tracked open, as the test reads it.
+#[cfg(test)]
+type OpenAnswer = tokio::sync::oneshot::Receiver<Result<(ServiceStream, PathKind), ForwardError>>;
+
+#[cfg(test)]
+mod shutdown_denial_tests;

@@ -25,6 +25,15 @@ fn frame_error(error: io::Error) -> ForwardError {
     }
 }
 
+pub(super) fn decode_status(status: u8) -> Result<(), ForwardError> {
+    match status {
+        READY => Ok(()),
+        TARGET_FAILED => Err(ForwardError::TargetUnavailable),
+        LIMIT_REACHED => Err(ForwardError::LimitReached),
+        _ => Err(ForwardError::Protocol),
+    }
+}
+
 /// cancel-safe: NO — any allocated stream is reset by its ownership guard.
 pub(super) async fn open(connection: &Connection) -> Result<Stream, ForwardError> {
     tokio::time::timeout(SETUP_TIMEOUT, async {
@@ -40,12 +49,8 @@ pub(super) async fn open(connection: &Connection) -> Result<Stream, ForwardError
         AsyncReadExt::read_exact(&mut stream.recv, &mut status)
             .await
             .map_err(frame_error)?;
-        match status[0] {
-            READY => Ok(stream),
-            TARGET_FAILED => Err(ForwardError::TargetUnavailable),
-            LIMIT_REACHED => Err(ForwardError::LimitReached),
-            _ => Err(ForwardError::Protocol),
-        }
+        decode_status(status[0])?;
+        Ok(stream)
     })
     .await
     .map_err(|_| ForwardError::Deadline)?

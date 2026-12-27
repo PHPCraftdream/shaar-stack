@@ -11,10 +11,13 @@ use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
+#[cfg(test)]
+pub(super) use super::finish_direct;
 use super::runtime::{self, Ready, Running};
 use super::{Network, SdkLog, network_file};
 use super::{OpenedStream, StreamPath};
 use super::{PeerKey, SdkError, WorkLane, WorkRole};
+pub(super) use super::{answer_open, direct_open, finish_session, keep_denial};
 use crate::config::{ClientConfig, ClientOverrides, ClientParts, Fallback, load_client};
 use crate::identity::{AddressKey, Identity};
 use crate::network::observe::{LogSink, SinkContext, SinkHandle};
@@ -320,8 +323,8 @@ struct Up {
     denied: Arc<AtomicBool>,
 }
 
-struct Open {
-    reply: oneshot::Sender<Result<ServiceStream, ForwardError>>,
+pub(super) struct Open {
+    pub(super) reply: oneshot::Sender<Result<ServiceStream, ForwardError>>,
 }
 
 impl std::fmt::Debug for Open {
@@ -365,7 +368,8 @@ async fn composed(
                 status.send_if_modified(|current| std::mem::replace(current, next) != next);
             });
             let mut listening = std::pin::pin!(role.listening());
-            let mut run = std::pin::pin!(role.run_with_openings(Some(composed_rx), shutdown));
+            let mut run =
+                std::pin::pin!(role.run_with_openings(Some(composed_rx), Some(&denied), shutdown));
             let mut announced = !listener;
             // Moved into the ready announcement once; the loop re-enters the arm.
             let mut composed_tx = Some(composed_tx);
@@ -413,6 +417,12 @@ async fn dial(
 ) -> Result<Session, NetworkError> {
     let mut retry = 0u32;
     loop {
+        #[cfg(feature = "peer-probe")]
+        crate::network::refusal_probe::record(
+            endpoint.id(),
+            key,
+            format_args!("direct attempt {}", retry + 1),
+        );
         match tokio::time::timeout(CONNECT_TIMEOUT, endpoint.connect(key, address)).await {
             Ok(Ok(session)) => return Ok(session),
             Ok(Err(error @ (NetworkError::AccessDenied | NetworkError::PeerMismatch))) => {
@@ -486,10 +496,12 @@ async fn direct(
             request = open_rx.recv(), if workers.len() < MAX_FORWARDS => {
                 if let Some(Open { reply }) = request {
                     let session = Arc::clone(&session);
+                    let denied = Arc::clone(&denied);
                     let context = SinkContext::capture();
                     workers.spawn(context.wrap_gated(
                         async move {
-                            let _ = reply.send(session.open_stream().await);
+                            answer_open(reply, &denied, session.open_stream(), || session.is_denied())
+                                .await;
                         },
                         WorkLane::Worker,
                     ));
@@ -511,23 +523,10 @@ async fn direct(
             _ = workers.join_next(), if !workers.is_empty() => {}
         }
     };
-    // Before the queued and running opens lose their replies.
-    denied.store(session.is_denied(), Ordering::SeqCst);
-    workers.abort_all();
-    while workers.join_next().await.is_some() {}
-    let outcome = keep_denial(outcome, session.is_denied());
+    let outcome = finish_session(outcome, &mut workers, &denied, &session).await;
     drop(session);
     endpoint.close().await;
     outcome
-}
-
-/// A denial the session already heard stays the outcome: a stop that won the
-/// race against the close does not turn it into a clean end.
-pub(super) fn keep_denial(outcome: Result<(), SdkError>, denied: bool) -> Result<(), SdkError> {
-    match outcome {
-        Ok(()) if denied => Err(SdkError::AccessDenied),
-        outcome => outcome,
-    }
 }
 
 /// Current state of a started Client. Use [`RunningClient::wait`] for the joined outcome.
@@ -623,16 +622,7 @@ impl RunningClient {
             return Ok(OpenedStream { stream, path });
         }
         let opener = up.opener.as_ref().ok_or_else(|| self.ended())?;
-        let (reply, answer) = oneshot::channel();
-        opener
-            .send(Open { reply })
-            .await
-            .map_err(|_| self.ended())?;
-        let stream = answer.await.map_err(|_| self.ended())??;
-        Ok(OpenedStream {
-            stream,
-            path: StreamPath::Native,
-        })
+        direct_open(opener, &up.denied).await
     }
 
     /// [`RunningClient::connect_with_path`] without the path: the same
@@ -651,6 +641,9 @@ impl RunningClient {
         }
     }
 
+    pub(super) fn denial_evidence(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.running.ready.denied)
+    }
     /// Stops the Client and waits for its ordered shutdown.
     ///
     /// Because this consumes `self`, a cancelled `shutdown` future loses the

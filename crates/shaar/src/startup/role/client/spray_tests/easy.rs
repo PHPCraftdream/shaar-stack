@@ -1,6 +1,5 @@
-//! Contract of the Client's easy side of the birthday trial (leaf BDAY-1b-4b, slice 4b-2): an easy
-//! Client opens a spray socket, offers its endpoint, starts its side on a hard Answer, and a peer
-//! that would refuse the Offer anyway costs it no socket.
+//! Contract of the Client's easy side of the birthday trial (leaf BDAY-1b-4b, slice 4b-2): an easy Client opens a spray socket,
+//! offers its endpoint, starts its side on a hard Answer, and a peer that would refuse the Offer anyway costs it no socket.
 
 use std::net::SocketAddrV4;
 use std::sync::Arc;
@@ -654,6 +653,7 @@ mod pause_tests {
             &listening,
             Some(&mut rounds),
             Some(client_idle),
+            None,
             &mut shutdown,
         )))
         .await;

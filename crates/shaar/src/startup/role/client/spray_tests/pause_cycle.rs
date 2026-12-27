@@ -21,6 +21,7 @@ async fn a_ready_dialer_ends_the_fifth_pause_and_settles_the_route() {
             &listening,
             Some(&mut rounds),
             Some(client_idle.clone()),
+            None,
             &mut shutdown,
         ));
         tokio::select! {
@@ -47,6 +48,7 @@ async fn a_ready_dialer_ends_the_fifth_pause_and_settles_the_route() {
             &listening,
             Some(&mut rounds),
             Some(client_idle.clone()),
+            None,
             &mut shutdown,
         ));
         tokio::select! {
@@ -87,6 +89,7 @@ async fn a_route_lost_before_it_stood_keeps_the_grown_pause() {
             &listening,
             Some(&mut rounds),
             Some(client_idle.clone()),
+            None,
             &mut shutdown,
         ));
         tokio::select! {
@@ -115,6 +118,7 @@ async fn a_route_lost_before_it_stood_keeps_the_grown_pause() {
             &listening,
             Some(&mut rounds),
             Some(client_idle.clone()),
+            None,
             &mut shutdown,
         ));
         tokio::select! {
@@ -176,6 +180,7 @@ async fn an_exhausted_renewed_round_closes_eligible_parked_tcp_before_the_next_p
             &listening,
             Some(&mut rounds),
             Some(client_idle.clone()),
+            None,
             &mut shutdown,
         ));
         tokio::select! {
@@ -205,6 +210,7 @@ async fn an_exhausted_renewed_round_closes_eligible_parked_tcp_before_the_next_p
             &listening,
             Some(&mut rounds),
             Some(client_idle),
+            None,
             &mut shutdown,
         ));
         tokio::select! {
@@ -269,6 +275,7 @@ async fn tracked_open_during_a_pause_is_refused_without_renewing_the_round() {
             None,
             &listening,
             Some(&mut rounds),
+            None,
             None,
             &mut shutdown
         ));
@@ -341,6 +348,7 @@ async fn shutdown_closes_parked_tcp_before_teardown_finishes() {
         &listening,
         Some(&mut rounds),
         Some(client_idle),
+        None,
         &mut shutdown,
     )))
     .await
