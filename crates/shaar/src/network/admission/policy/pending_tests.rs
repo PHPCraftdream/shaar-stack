@@ -266,8 +266,8 @@ async fn a_repeated_initial_gets_the_retry_again() {
         let client = bind(ALLOWED, &[], 1).await;
         let address = server.local_addr();
         let mut held = Vec::new();
-        for seed in 120..120 + (CAP / 2) as u8 {
-            held.push(silent(seed, address).await);
+        for seed in 120..120 + (CAP / 2) as u16 {
+            held.push(silent(seed, address, key(SERVER)).await);
         }
         drive(&mut server, Duration::from_millis(500)).await;
         assert_eq!(server.pending.len(), CAP / 2);
