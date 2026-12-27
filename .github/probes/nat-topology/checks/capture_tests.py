@@ -211,6 +211,18 @@ class SnifferChildTests(unittest.TestCase):
         self.assertEqual([item["sp"] for item in kept],
                          list(range(kernel.SNIFF_RING)) + list(range(total - kernel.SNIFF_RING, total)))
 
+    def test_helper_and_discovery_traffic_is_counted_and_never_displaces_the_ends(self):
+        helper = "203.0.113.10"
+        noise = [frame4(A4, helper, 40000, 6881), frame4(helper, A4, 6881, 40000),
+                 frame4(A4, B4, 40000, 5351), frame4(A4, B4, 40000, 1900)] * 20
+        ends = [frame4(A4, B4, 1, 2), frame4(B4, A4, 2, 1)]
+        frames = [(data, ("snabc123ra0", 0, 0)) for data in noise + ends + noise]
+        _, _, lines = self.run_sniffer(frames, ["rtr_a", str(kernel.SNIFF_SNAP), str(kernel.SNIFF_RING),
+                                             str(kernel.SNIFF_RESULT_BUDGET)])
+        payload = self.payload(lines, "rtr_a")
+        self.assertEqual((payload["udp"], payload["service"], payload["overflow"]), (2, 2 * len(noise), 0))
+        self.assertEqual([(item["sp"], item["dp"]) for item in payload["records"]], [(1, 2), (2, 1)])
+
     def test_result_budget_is_hard_on_the_serialized_line(self):
         total = 100
         frames = [(frame4(A4, B4, index, index + 1), ("snabc123rb0", 0, 0)) for index in range(total)]

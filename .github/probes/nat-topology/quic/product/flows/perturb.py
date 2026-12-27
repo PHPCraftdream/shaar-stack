@@ -69,8 +69,10 @@ def ipv6(run):
     contract.require(budget >= 10, "active budget exhausted before the APP campaign")
     ready, result, _ = run.app_once("app", budget, alive(run), denied=False)
     run.ev["observations"]["app_ready"], run.ev["observations"]["app"] = ready, result
-    drops, _ = dynamic.remove(run.cfg, run.tools, "v4", run.limit(10))
-    run.ev["observations"]["ipv6"]["v4_block_drops"] = drops
+    # The block stays for the whole case (its table goes with the namespaces): lifted here, the IPv4 traffic that
+    # the products start right after was counted against the case (controlled network run 52139460254).
+    run.ev["observations"]["ipv6"]["v4_block_drops"] = {
+        router: dynamic.read(run.cfg, run.tools, router, "v4", run.limit(10)) for router in dynamic.ROUTERS}
 
 
 def outage_recovery(run):

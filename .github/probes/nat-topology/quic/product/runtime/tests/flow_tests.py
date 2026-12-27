@@ -368,10 +368,12 @@ class PerturbTests(unittest.TestCase):
     def test_ipv6_only_case_runs_one_campaign_and_reads_the_block_that_was_active_the_whole_case(self):
         run = FakeRun("ipv6-signal")
         run.ev["observations"]["ipv6"] = {"hint": "[2001:db8:13::2]:40001"}
-        removals = []
-        with mock.patch.object(perturb.dynamic, "remove", lambda cfg, tools, kind, deadline: removals.append(kind) or DROPS):
+        removals, reads = [], []
+        with mock.patch.object(perturb.dynamic, "remove", lambda cfg, tools, kind, deadline: removals.append(kind) or DROPS), \
+                mock.patch.object(perturb.dynamic, "read", lambda cfg, tools, router, kind, deadline:
+                                  reads.append((router, kind)) or DROPS[0][router]):
             perturb.ipv6(run)
-        self.assertEqual(removals, ["v4"])
+        self.assertEqual((removals, reads), ([], [("rtr_a", "v4"), ("rtr_b", "v4")]), "the block is read, never lifted")
         self.assertEqual([(item[0], item[3], item[2]) for item in run.apps], [("app", False, ("server", "client"))])
         self.assertTrue(10 <= run.apps[0][1] <= worker.MAX_DEADLINE)
         observed = run.ev["observations"]

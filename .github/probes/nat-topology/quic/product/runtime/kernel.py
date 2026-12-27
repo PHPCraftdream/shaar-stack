@@ -205,6 +205,16 @@ def _stop(_signum, _frame):
     stop = True
 
 
+# The helper node (DHT, relay, observation) and router discovery: their datagrams would fill the kept records
+# and push out the traffic between the two ends, which is what a failed case is read for.
+HELPER = "203.0.113.10"
+DISCOVERY_PORTS = (1900, 5351)
+
+
+def is_service(record):
+    return HELPER in (record["sa"], record["da"]) or record["sp"] in DISCOVERY_PORTS or record["dp"] in DISCOVERY_PORTS
+
+
 def parse_udp(data, offset, source, target, bound, direction):
     if len(data) < offset + 8:
         return None, "truncated"
@@ -280,6 +290,8 @@ def collect(sock, snap, ring, records, recent, summary):
             summary["non_udp"] += 1
         elif error == "truncated":
             summary["truncated"] += 1
+        elif is_service(record):
+            summary["service"] += 1
         else:
             summary["udp"] += 1
             record.update({"t": time.monotonic(), "unix": time.time(), "if": address[0]})
@@ -302,7 +314,7 @@ def main():
                                           separators=(",", ":")), flush=True)
     started = time.monotonic()
     records, recent = [], deque(maxlen=ring)
-    summary = {"udp": 0, "non_udp": 0, "truncated": 0}
+    summary = {"udp": 0, "non_udp": 0, "truncated": 0, "service": 0}
     collect(sock, snap, ring, records, recent, summary)
     sock.close()
     line = ""
@@ -386,7 +398,7 @@ class Capture:
     def _validated(payload, name):
         contract.require(type(payload) is dict and payload.get("router") == name
                          and all(type(payload.get(key)) is int and payload[key] >= 0
-                                 for key in ("udp", "non_udp", "truncated", "overflow", "kept"))
+                                 for key in ("udp", "non_udp", "truncated", "service", "overflow", "kept"))
                          and type(payload.get("seconds")) is float
                          and type(payload.get("records")) is list
                          and len(payload["records"]) <= 2 * SNIFF_RING,
@@ -405,7 +417,7 @@ class Capture:
                 payload = self._validated(self.supervisor.event(child["owned"], "SHAAR_NAT_RESULT", deadline), name)
                 evidence["routers"][name] = {key: payload[key] for key in
                                              ("seconds", "kept", "udp", "non_udp", "truncated",
-                                              "overflow", "records", "unix")}
+                                              "service", "overflow", "records", "unix")}
             except Exception as error:
                 faults.append(name + ": " + str(error)[:120])
         if faults:
