@@ -126,6 +126,22 @@ class ItemLimitTests(unittest.TestCase):
         counted = cs.check_item_limits(paths + [b"p/sub8/f.rs"])
         self.assertEqual(len(counted), 1)
 
+    def test_only_root_readme_regular_file_is_exempt(self):
+        # 7 root items are at the boundary; the README.md regular file is the
+        # only eighth item allowed there.
+        root = [b".gitignore", b".github/workflows/ci.yml", b"CLAUDE.md", b"Cargo.toml",
+                b"Cargo.lock", b"crates/shaar/src/lib.rs", b"docs/guide/README.md"]
+        self.assertEqual(cs.check_item_limits(root), [])
+        self.assertEqual(cs.check_item_limits(root + [b"README.md"]), [])
+        # Regression: a broader exception is rejected. README.md plus another
+        # root file, a nested README.md under a full docs directory, and a
+        # README.md directory all still count.
+        self.assertEqual(len(cs.check_item_limits(root + [b"README.md", b"NOTES.md"])), 1)
+        docs = [f"docs/page{i}.md".encode() for i in range(7)]
+        self.assertEqual(cs.check_item_limits(docs), [])
+        self.assertEqual(len(cs.check_item_limits(docs + [b"docs/README.md"])), 1)
+        self.assertEqual(len(cs.check_item_limits(root + [b"README.md/intro.md"])), 1)
+
     def test_only_direct_checkpoint_markdown_is_exempt(self):
         snapshots = [f"docs/checkpoints/{i}.md".encode() for i in range(10)]
         self.assertEqual(cs.check_item_limits(snapshots), [])

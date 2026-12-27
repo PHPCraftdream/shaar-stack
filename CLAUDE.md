@@ -75,6 +75,8 @@ written in English. The directory `docs/checkpoints/` may remain in Russian.
   subdirectories combined. Hidden project items count too.
 - The rule applies to the repository root as well as to test and
   documentation directories.
+- The one root exception is the file `README.md` (2026-12-27): it is not
+  counted. Nothing else at the root is exempt.
 - Direct Markdown snapshots in `docs/checkpoints/` are exempt from the item
   count. The directory itself, its subdirectories, and non-Markdown files
   remain subject to the limit.

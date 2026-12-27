@@ -355,12 +355,13 @@ async fn positional_target_overrides_a_configured_target_line() {
 #[tokio::test]
 async fn init_guidance_lines_name_the_invocation_program_exactly() {
     use super::cli::init;
+    use shaar::identity::NetworkChoice;
     for (program, prefix) in [
         ("shaar-server", "shaar-server"),
         ("shaar server", "shaar server"),
     ] {
         let dir = FixtureDir::new();
-        let lines = init(Some(dir.0.clone()), false, None, program)
+        let lines = init(Some(dir.0.clone()), NetworkChoice::Public, None, program)
             .await
             .unwrap();
         let public_key = lines
@@ -380,7 +381,7 @@ async fn init_guidance_lines_name_the_invocation_program_exactly() {
             lines[lines.len() - 1],
             format!("clients connect with this address: {public_key}")
         );
-        let again = init(Some(dir.0.clone()), false, None, program)
+        let again = init(Some(dir.0.clone()), NetworkChoice::Public, None, program)
             .await
             .unwrap();
         assert_eq!(
