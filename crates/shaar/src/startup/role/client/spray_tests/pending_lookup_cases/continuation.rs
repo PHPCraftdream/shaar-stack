@@ -160,6 +160,8 @@ async fn a_started_deferred_trial_does_not_leave_an_arrived_record_undialed() {
     );
     assert!(first_trace(&events, "candidate").is_none(), "no record yet");
     assert!(release.send(Ok(vec![address])).is_ok());
+    // The held lookup is its own task: let it take the answer before the next dial.
+    tokio::time::sleep(Duration::from_millis(10)).await;
     let next = Instant::now() + Duration::from_secs(3);
     assert!(dialer.dial(next).await.is_err(), "the address is silent");
     timeout(Duration::from_secs(1), world.started.notified())
