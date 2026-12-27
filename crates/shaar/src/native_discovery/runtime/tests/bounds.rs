@@ -162,7 +162,17 @@ async fn wake_restarts_held_initial_and_refresh_puts_and_advances_idle_refresh()
     let (source, tx, initial) = tokio::select! {
         biased;
         result = &mut replace => panic!("reply before fresh PUT: {result:?}"),
-        held = tokio::time::timeout(Duration::from_secs(5), peer.capture_put()) => {
+        // The held request can time out under the advanced clock and be sent
+        // again before the wake is sampled: that copy of the old record is not
+        // the PUT of the wake.
+        held = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let put = peer.capture_put().await;
+                if put.2.sequence != old.sequence {
+                    break put;
+                }
+            }
+        }) => {
             held.expect("prompt initial wake PUT")
         }
     };
@@ -196,10 +206,17 @@ async fn wake_restarts_held_initial_and_refresh_puts_and_advances_idle_refresh()
     clock.set(wall + 1_210_000_000);
     tokio::time::advance(Duration::from_secs(6)).await;
     tokio::time::resume();
-    let (fresh_source, fresh_tx, early) =
-        tokio::time::timeout(Duration::from_secs(5), peer.capture_put())
-            .await
-            .expect("prompt refresh wake PUT");
+    let (fresh_source, fresh_tx, early) = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            // As above: a repeat of the held record is skipped.
+            let put = peer.capture_put().await;
+            if put.2.sequence != held.sequence {
+                break put;
+            }
+        }
+    })
+    .await
+    .expect("prompt refresh wake PUT");
     assert_eq!(early.sequence, wall + 1_210_000_000);
     assert_ne!(early.signature, held.signature);
     assert_eq!(early.value, initial.value);
