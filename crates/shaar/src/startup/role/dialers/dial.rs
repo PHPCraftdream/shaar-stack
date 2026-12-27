@@ -150,6 +150,51 @@ impl<P: NativePort> NativeDialer<P> {
             }
             return Ok(session);
         }
+        // A deferred Offer of an answered Probe goes out here, before the resolve and the
+        // candidates of this attempt (leaf #960): the same epoch, no new punch round. A sent
+        // Offer ends this attempt once a record that has arrived is dialed — its hit is
+        // taken by the next dial; a failed admission lets the ordinary search go on.
+        let mut deferred_failed = false;
+        if let Some(link) = self.punch.as_mut()
+            && let Some(spray) = self.spray.as_mut()
+            && let Some(epoch) = spray.defer.take()
+        {
+            let started = spray
+                .attempt(
+                    link,
+                    *self.peer.as_bytes(),
+                    epoch,
+                    deadline,
+                    punch::EndReason::Probe,
+                )
+                .await;
+            // This consumption must not arm another attempt (no loop).
+            spray.defer = None;
+            // A started trial ends this attempt; its hit is taken by the next dial. A failed
+            // admission falls through to the ordinary search, without a second punch round.
+            if started {
+                // As after an ordinary Offer: a record that is already here is not left
+                // undialed, this may be the last attempt.
+                let began = std::time::Instant::now();
+                if self.has_record()
+                    && let Ok(slot) = self.endpoint.reserve()
+                    && let Some((observation, session)) = self.late_record(&slot, deadline).await?
+                {
+                    #[cfg(test)]
+                    if let Some(events) = &self.events {
+                        events.capture_native(&session);
+                    }
+                    emit(client_route(
+                        RoutePath::Native,
+                        observation,
+                        elapsed_ms(began),
+                    ));
+                    return Ok(session);
+                }
+                return Err(DialError);
+            }
+            deferred_failed = true;
+        }
         // A hit session that was just lost may come back over its own socket (leaf RESUME-1): one
         // bounded dial, before any new search; a failure drops what was kept. The dial ends short
         // of the attempt's deadline and always leaves one line, even if it is cancelled (RESUME-2).
@@ -217,7 +262,7 @@ impl<P: NativePort> NativeDialer<P> {
             }
         };
         let refusals = self.lane.as_ref().map(LaneDial::phase);
-        let punching = self.punch.is_some() || self.carrier_punch.is_some();
+        let punching = (!deferred_failed && self.punch.is_some()) || self.carrier_punch.is_some();
         let connected = self
             .direct_phase(&slot, deadline, punching, refusals.as_ref())
             .await;
@@ -241,6 +286,7 @@ impl<P: NativePort> NativeDialer<P> {
         let mut offered = false;
         let peer = self.peer;
         if let Some(link) = self.punch.as_mut()
+            && !deferred_failed
             && (self.lane.is_none() || Instant::now() < deadline)
         {
             #[cfg(test)]
@@ -250,6 +296,8 @@ impl<P: NativePort> NativeDialer<P> {
             }
             let turn = link.next_round(&mut self.punch_epoch, &self.scan_epoch);
             let epoch = turn.0;
+            #[cfg(test)]
+            let scripted = matches!(link, super::DialLink::Scripted(_));
             if self.spray.is_none() {
                 self.spray = link.lane_spray(peer);
             }
@@ -263,6 +311,8 @@ impl<P: NativePort> NativeDialer<P> {
                 deadline,
                 refusals.as_ref(),
                 &self.denial,
+                #[cfg(test)]
+                scripted,
             );
             // The trial socket is discovered while the round runs.
             let (punched, reason) = match self.spray.as_mut() {
@@ -385,10 +435,23 @@ impl<P: NativePort> Dialer for NativeDialer<P> {
         if let Some(spray) = &mut self.spray {
             spray.new_dial();
         }
-        let session = self.search(deadline).await?;
+        let session = match self.search(deadline).await {
+            Ok(session) => session,
+            Err(error) => {
+                // A denial ends the dial: a deferred Offer is stale with it.
+                if self.denied()
+                    && let Some(spray) = &mut self.spray
+                {
+                    spray.defer = None;
+                }
+                return Err(error);
+            }
+        };
         // With a link in hand the trial socket is not needed.
         if let Some(spray) = &mut self.spray {
             spray.discard_early();
+            // A deferred epoch is stale once a session is in hand.
+            spray.defer = None;
         }
         Ok(session)
     }

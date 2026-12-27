@@ -17,19 +17,16 @@ use tokio::sync::{OwnedSemaphorePermit, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
-use crate::network::observe::SinkContext;
-use crate::startup::facade::WorkLane;
-
-use crate::network::signaling::punch::{EndReason, PunchLink};
+use crate::network::signaling::punch::EndReason;
 use crate::network::signaling::spray::{
-    self, Admit, Agreement, Cooldown, DEFAULT_PROBES, DEFAULT_SOCKETS, Found, HardRight,
-    MIN_EXCHANGE, OverPunch, Rng, Role, Side, UdpOpener,
+    self, Admit, Agreement, Cooldown, Found, HardRight, MIN_EXCHANGE, Rng, Role, UdpOpener,
 };
 use crate::network::{Handover, HitDenial, HitDirection, HitSink, Session};
 use crate::startup::resources::SharedResources;
 use crate::startup::role::client::route_link::LaneOffers;
 
 mod early;
+mod offer;
 
 /// How long a round that ended with a probe waits for a discovery whose role is unknown.
 const UNKNOWN_ROLE_WAIT: std::time::Duration = std::time::Duration::from_millis(700);
@@ -162,10 +159,6 @@ pub(in crate::startup::role) const RETRY_GAP: Duration = Duration::from_secs(15)
 /// Offers in a row that nobody answered, after which the pause of ten minutes holds as before.
 pub(in crate::startup::role) const MAX_SILENT: u8 = 4;
 
-/// The line of an answered Offer whose trial does not start: the pair already had one, the
-/// lane has ended, or the Server paused or stopped admitting the key during the exchange.
-const NOT_STARTED: &str = "shaar: spray offer outcome=not-started";
-
 /// What holds an Offer back.
 enum Bounds {
     /// The Client's one dialer: the cooldown per peer, and the Offers in a row that nobody
@@ -188,6 +181,8 @@ pub(in crate::startup::role) struct SprayDial<G: Ground> {
     mailbox: Option<tokio::sync::mpsc::Receiver<Session>>,
     /// A session that [`Self::ready`] took off the mailbox and the next dial has not taken yet.
     held: Option<Session>,
+    /// Epoch of an answered Probe skipped only for time; the next dial offers it (leaf #960).
+    pub(in crate::startup::role) defer: Option<u32>,
     /// Where the Client's own trial says that the peer denied it; a lane's is with its bounds.
     denial: HitDenial,
     noted: Option<&'static str>,
@@ -255,6 +250,7 @@ impl<G: Ground> SprayDial<G> {
             bounds,
             mailbox: None,
             held: None,
+            defer: None,
             denial: HitDenial::default(),
             noted: None,
             early: Early::new(),
@@ -333,10 +329,11 @@ impl<G: Ground> SprayDial<G> {
     }
 
     /// Drops the denials that nobody read, with the ended sessions that wait; an open one is
-    /// kept for the next dial. For a new dialer and for the end of a held link: what was
-    /// reported before says nothing about the next dial.
+    /// kept for the next dial; a deferred Offer is dropped (a loss or a new dialer is a reset):
+    /// what was reported before says nothing about the next dial.
     pub(in crate::startup::role) fn forget_denials(&mut self) {
         self.held = self.take_session();
+        self.defer = None;
         self.denial().take();
     }
 
@@ -359,12 +356,11 @@ impl<G: Ground> SprayDial<G> {
         None
     }
 
-    /// Resolves once a session of a hit waits for the next dial (leaf BDAY-6b), which is kept in
-    /// the dial for [`Self::take_session`], or while a denial of a hit is not taken. Without
-    /// either it never resolves.
-    /// cancel-safe: yes — a received session is stored in the same poll, nothing is awaited between.
+    /// Resolves once a session of a hit waits for the next dial (leaf BDAY-6b), while a denial
+    /// of a hit is not taken, or while a deferred Offer (leaf #960) waits: it wakes the owner at
+    /// once. cancel-safe: yes — a received session is stored in the same poll, nothing is awaited.
     pub(in crate::startup::role) async fn ready(&mut self) {
-        if self.held.as_ref().is_some_and(Session::is_open) {
+        if self.held.as_ref().is_some_and(Session::is_open) || self.defer.is_some() {
             return;
         }
         let denial = self.denial();
@@ -453,239 +449,6 @@ impl<G: Ground> SprayDial<G> {
             }
             // The Offer's own slot is not taken here: that would turn other lanes away.
             Bounds::Lane(lane) => lane.early_right(peer).map(Some),
-        }
-    }
-
-    /// Offers the trial over `link` and starts this side when it is answered. An easy side takes
-    /// the socket that [`Self::beside`] prepared, or prepares one here if this dial has had no
-    /// discovery yet; it waits for it only while an Offer can still follow.
-    /// `reason` is why the honest punch round that just failed ended: the Offer goes out only
-    /// after `Probe`, the round in which an Answer came back, so the control link carries both
-    /// ways (leaf BDAY-1c); after any other reason nothing is sent, nothing is waited for and
-    /// nothing is booked. It also goes out only when at least [`MIN_EXCHANGE`] is left to
-    /// `deadline`: the Server starts its trial on
-    /// the first copy of the Offer, and the dial is cut at `deadline`, so an Offer sent into less
-    /// would leave the Server spraying alone and the cooldown booked (leaf BDAY-5a); nothing is
-    /// sent or booked then, and the next round tries again. `false` when no trial started: that
-    /// reason, the role is not hard or unknown, no public address is known, too little time is
-    /// left, an Offer that nobody answered is less than [`RETRY_GAP`] old, the peer had an Offer
-    /// lately, the peer did not answer inside the window or `deadline`, or its Answer does not fit.
-    /// The cooldown is booked with the Offer; when nobody answers it is forgotten, so the next
-    /// Offer may follow after [`RETRY_GAP`] (the Server may not have known its role yet), and only
-    /// the [`MAX_SILENT`]th silent Offer in a row keeps it for ten minutes, so a silent peer costs
-    /// the dial its window four times and then once in ten minutes, not at every dial (leaf
-    /// BDAY-5c). One operator line says how a round that could have offered ended.
-    pub(in crate::startup::role) async fn attempt<L: PunchLink + Send>(
-        &mut self,
-        link: &mut L,
-        peer: [u8; 32],
-        epoch: u32,
-        deadline: Instant,
-        reason: EndReason,
-    ) -> bool {
-        if reason != EndReason::Probe {
-            return false;
-        }
-        self.early.settle();
-        let left = deadline.saturating_duration_since(Instant::now());
-        let Some(role) = self.role() else {
-            self.skip("role", left);
-            return false;
-        };
-        let ip = match (role, self.ground.public_ip()) {
-            (Role::Hard, None) => {
-                self.skip("address", left);
-                return false;
-            }
-            (_, ip) => ip,
-        };
-        if left < MIN_EXCHANGE {
-            self.skip("time", left);
-            return false;
-        }
-        // Taken before the Offer, so that the peer never runs against a side that cannot start.
-        // An easy side has one socket and needs no right.
-        let right = match role {
-            Role::Hard => match self.ground.offer_right(peer) {
-                Some(right) => Some(right),
-                None => {
-                    self.skip("busy", left);
-                    return false;
-                }
-            },
-            Role::Easy => None,
-        };
-        // A lane takes its composition's one slot here, before an easy side costs anything.
-        let offer = match &self.bounds {
-            Bounds::Own { retry_at, .. } => {
-                if retry_at.is_some_and(|at| Instant::now() < at) {
-                    self.skip("retry", left);
-                    return false;
-                }
-                None
-            }
-            Bounds::Lane(lane) => match lane.begin(peer) {
-                Ok(offer) => Some(offer),
-                Err(reason) => {
-                    self.skip(reason, left);
-                    return false;
-                }
-            },
-        };
-        // An easy side opens a socket and pings for its endpoint first, so a peer that would refuse
-        // the Offer anyway is checked before that costs anything.
-        let mut port = None;
-        if role == Role::Easy {
-            if let Bounds::Own { cooldown, .. } = &self.bounds
-                && cooldown.check(peer, epoch, Instant::now()) != Admit::Fresh
-            {
-                return false;
-            }
-            if !self.early.holds() && !self.early.spent() {
-                let opening = self.ground.open();
-                self.early.start(opening, None);
-                self.early.spend();
-            }
-            if let Some(until) = deadline.checked_sub(MIN_EXCHANGE) {
-                self.early.wait(until).await;
-            }
-            if deadline.saturating_duration_since(Instant::now()) < MIN_EXCHANGE {
-                self.skip("time", left);
-                return false;
-            }
-            let Some(opened) = self.early.take() else {
-                // A discovery still running goes on for a later round.
-                let reason = if self.early.running() {
-                    "time"
-                } else {
-                    "endpoint"
-                };
-                self.skip(reason, left);
-                return false;
-            };
-            port = Some(opened);
-        }
-        if let Bounds::Own { cooldown, .. } = &mut self.bounds
-            && cooldown.admit(peer, epoch, Instant::now()) != Admit::Fresh
-        {
-            return false;
-        }
-        let (side, port) = match (port, ip) {
-            (Some((socket, endpoint)), _) => (
-                Side {
-                    role: Role::Easy,
-                    address: endpoint,
-                    planned: DEFAULT_PROBES,
-                },
-                Some(socket),
-            ),
-            (None, Some(ip)) => (
-                Side {
-                    role: Role::Hard,
-                    address: SocketAddrV4::new(ip, 0),
-                    planned: DEFAULT_SOCKETS,
-                },
-                None,
-            ),
-            (None, None) => return false,
-        };
-        let token = Rng::from_os().token();
-        let began = Instant::now();
-        let agreement = spray::initiate(&mut OverPunch(link), side, epoch, token, deadline).await;
-        self.noted = None;
-        let outcome = if agreement.is_some() {
-            "answered"
-        } else {
-            "no-answer"
-        };
-        crate::network::observe::emit(offer_line(outcome, left, began.elapsed(), Some(role)));
-        let Some(agreement) = agreement else {
-            if let Some(offer) = offer {
-                offer.unanswered();
-            } else if let Bounds::Own {
-                cooldown,
-                silent,
-                retry_at,
-            } = &mut self.bounds
-            {
-                *silent += 1;
-                if *silent < MAX_SILENT {
-                    // Nobody answered, so no trial started and none is held against the peer:
-                    // the next Offer may go out after the gap.
-                    cooldown.forget(peer);
-                    *retry_at = Some(Instant::now() + RETRY_GAP);
-                } else {
-                    *silent = 0;
-                    *retry_at = None;
-                }
-            }
-            return false;
-        };
-        if let Bounds::Own {
-            silent, retry_at, ..
-        } = &mut self.bounds
-        {
-            *silent = 0;
-            *retry_at = None;
-        }
-        // A lane's slot first: the trial is built only if it starts.
-        let held = match &self.bounds {
-            Bounds::Own { .. } => None,
-            Bounds::Lane(lane) => {
-                let slot = offer.and_then(|offer| offer.answered());
-                let Some(slot) = slot.filter(|_| lane.serves(peer)) else {
-                    crate::network::observe::emit(NOT_STARTED.to_owned());
-                    return false;
-                };
-                Some((lane, slot))
-            }
-        };
-        if right.as_ref().is_some_and(|right| !right.start()) {
-            crate::network::observe::emit(NOT_STARTED.to_owned());
-            return false;
-        }
-        // The captured sink context routes the hit-delivery line to this role.
-        let context = SinkContext::capture();
-        let run = match port {
-            Some(port) => self.ground.run_easy(agreement, port),
-            None => self.ground.run(agreement),
-        };
-        let run = async move {
-            let _right = right;
-            run.await;
-        };
-        match held {
-            // The dialer's task: the dial never joins it, the dialer's close ends it.
-            None => {
-                while self.own.try_join_next().is_some() {}
-                self.own.spawn(context.wrap_gated(run, WorkLane::Worker));
-            }
-            // The lane's task: it holds the slot and ends with the lane, the pause or
-            // the removal of the key.
-            Some((lane, slot)) => {
-                let revoked = lane.revoked(peer);
-                let trial = async move {
-                    let _slot = slot;
-                    tokio::select! {
-                        biased;
-                        () = revoked => {}
-                        () = run => {}
-                    }
-                };
-                let trial = context.wrap_gated(trial, WorkLane::Worker);
-                if !lane.trials.spawn(trial) {
-                    crate::network::observe::emit(NOT_STARTED.to_owned());
-                    return false;
-                }
-            }
-        }
-        true
-    }
-
-    /// Prints the line of a skipped Offer unless its reason was already printed.
-    fn skip(&mut self, reason: &'static str, left: Duration) {
-        if let Some(line) = self.note_skip(reason, left) {
-            crate::network::observe::emit(line);
         }
     }
 }
