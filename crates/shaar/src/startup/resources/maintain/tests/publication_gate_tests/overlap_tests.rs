@@ -26,7 +26,7 @@ fn decode_for(seed: [u8; 32], signed: &iroh_dns::pkarr::SignedPacket) -> Vec<Soc
 /// Captures the next real PUT, ACKs it, and returns the decoded confirmation.
 async fn acknowledge_overlap_put(rig: &mut Rig, seed: [u8; 32]) -> (Vec<SocketAddr>, u64) {
     let (source, transaction, signed, _item) =
-        tokio::time::timeout(BUDGET, rig.peer.capture_put_record())
+        tokio::time::timeout(BUDGET, rig.peer.capture_put_record_after(rig.held))
             .await
             .expect("the PUT arrived within the bounded window");
     rig.peer.acknowledge(source, &transaction).await;
@@ -116,6 +116,7 @@ async fn rig_with_observer(
             queue_events,
             native,
             publisher,
+            held: 0,
         },
         observer,
     )
@@ -167,7 +168,7 @@ async fn a_pause_after_an_overlapping_resume_withdraws_the_resumed_record() {
         .expect("the first pause resolves within the budget");
     first_pause.expect("the first pause resolves after the released withdraw");
     let (source, transaction, resumed_signed, _item) =
-        tokio::time::timeout(BUDGET, rig.peer.capture_put_record())
+        tokio::time::timeout(BUDGET, rig.peer.capture_put_record_after(rig.held))
             .await
             .expect("the resumed PUT arrives within the budget");
     tokio::time::timeout(BUDGET, rig.peer.acknowledge(source, &transaction))
@@ -225,7 +226,7 @@ async fn a_pause_overtaking_a_held_resume_supersedes_it_at_the_published_arm() {
             result = &mut resume => {
                 panic!("the resume resolved before its PUT was held: {result:?}")
             }
-            held = rig.peer.capture_put_record() => held,
+            held = rig.peer.capture_put_record_after(rig.held) => held,
         }
     })
     .await
