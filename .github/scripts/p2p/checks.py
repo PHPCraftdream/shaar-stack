@@ -105,8 +105,8 @@ class GraphChecks(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     replace(source, "anchor", "new")
 
-    def repository_fixture(self, adopted):
-        repository = Path(self.temporary.name) / ("adopted" if adopted else "scaffold")
+    def repository_fixture(self, adopted, name=None):
+        repository = Path(self.temporary.name) / (name or ("adopted" if adopted else "scaffold"))
         sdk = repository / "crates/shaar-p2p"
         sdk.mkdir(parents=True)
         root = '[workspace]\nmembers = ["crates/shaar-p2p"]\n[patch.crates-io]\n'
@@ -178,8 +178,9 @@ version = "=0.4.79"\n''', encoding="utf-8")
         graph.create(repository, destination, self.relay, self.swarm, self.kad, self.dns, self.resolver, self.simple_dns)
         self.assertEqual((destination / "crates/shaar-p2p/Cargo.toml").read_text(encoding="utf-8"), manifest.read_text(encoding="utf-8"))
         self.assertEqual((destination / "baseline.lock").read_bytes(), original_lock)
-        for old, new in (("=0.57.1", "0.57.*"), ("=0.30.0", "0.30.*"), ("=0.57.1", "0.57.2"), ("=0.30.0", "0.30.1"), ("=0.48.0", "0.48"), ("=0.22.0", "0.22")):
-            repository = self.repository_fixture(True)
+        rejected = (("=0.57.1", "0.57.*"), ("=0.30.0", "0.30.*"), ("=0.57.1", "0.57.2"), ("=0.30.0", "0.30.1"), ("=0.48.0", "0.48"), ("=0.22.0", "0.22"))
+        for index, (old, new) in enumerate(rejected):
+            repository = self.repository_fixture(True, f"rejected-{index}")
             manifest = repository / "crates/shaar-p2p/Cargo.toml"
             manifest.write_text(manifest.read_text().replace(old, new), encoding="utf-8")
             destination = repository / "candidate-reject"
