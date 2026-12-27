@@ -3,11 +3,13 @@
 
 use shaar::identity::PeerKey;
 use shaar::{
-    ClientStatus, PublicationOutcome, RunningClient, ServerEvent,
+    AllowList, Client, ClientStatus, PublicationOutcome, RunningClient, Server, ServerEvent,
+    ServiceStream,
     identity::{Identity, IdentityError},
     network::{Allowlist, Endpoint, ForwardError, ForwardStats, Limits, NetworkError, Session},
 };
 use std::{
+    net::SocketAddr,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -299,6 +301,93 @@ async fn all_sixteen_stream_slots_are_bounded_and_joined_before_resource_release
     })
     .await
     .expect("public sixteen-stream resource deadline");
+}
+
+// The built executables reserve an 8 MiB main thread stack through their build scripts; a program
+// that EMBEDS the SDK gets the platform default (1 MiB on Windows), so the public facade must fit
+// there. This case serves the Server through the sink-free `Server::run`, which drives bind,
+// admission, sessions and the handler on the CALLER's runtime: `Server::start` would serve the
+// role on the shared generation's own workers with bigger stacks, and the case would prove
+// nothing. Everything the embedding program drives — the serve loop, the handler, the exchange
+// and both shutdowns — is polled on the one mebibyte thread by the current-thread runtime; only
+// the Client's own role task runs on the shared generation, as every facade `Client::start` does.
+// An overflow is not a failed assertion: the process aborts and names this thread
+// ("thread 'embedded-sdk' has overflowed its stack").
+const EMBEDDED_PAYLOAD: &[u8] = b"embedded on a one mebibyte stack";
+
+/// cancel-safe: NO — the outer deadline drops the serving run mid-round into
+/// a best-effort drop; the deadline is the hang guard, not a completion oracle.
+async fn embedded_round(address: SocketAddr) {
+    let server_key = key(0x95);
+    let client_key = key(0x96);
+    let (stop, stop_signal) = oneshot::channel();
+    let server = Server::builder(identity(0x95))
+        .allow(AllowList::new([client_key]).expect("the allowlist builds"))
+        .bind(address)
+        .handler(|_peer, mut stream: ServiceStream| async move {
+            let mut request = Vec::new();
+            stream.read_to_end(&mut request).await.unwrap();
+            stream.write_all(&request).await.unwrap();
+            stream.shutdown().await.unwrap();
+        })
+        .build()
+        .expect("the Server builds");
+    let serving = server.run(async {
+        stop_signal
+            .await
+            .expect("the exact exchange releases the run");
+    });
+    let exchange = async {
+        let client = Client::builder(identity(0x96), server_key)
+            .server_address(address)
+            .build()
+            .expect("the Client builds")
+            .start()
+            .await
+            .expect("the Client starts");
+        let mut stream = client.connect().await.expect("the stream opens");
+        stream.write_all(EMBEDDED_PAYLOAD).await.unwrap();
+        stream.shutdown().await.unwrap();
+        let mut reply = Vec::new();
+        stream.read_to_end(&mut reply).await.unwrap();
+        assert_eq!(reply, EMBEDDED_PAYLOAD, "the handler echoes exactly");
+        drop(stream);
+        client.shutdown().await.expect("the Client stops");
+        stop.send(()).expect("the Server is still serving");
+    };
+    let (served, ()) = tokio::join!(serving, exchange);
+    served.expect("the sink-free run serves and joins its shutdown");
+    let _released = UdpSocket::bind(address)
+        .await
+        .expect("the joined Server released its socket");
+}
+
+#[test]
+fn an_embedded_program_runs_the_sdk_on_a_one_mib_main_thread() {
+    // The sink-free run has no handle that reports the bound address, so a port-0 bind would leave
+    // the Client without a destination: reserve a free UDP port and hold the socket until
+    // immediately before the run's bind, the same last-moment boundary the sink-free round uses.
+    let reserved = std::net::UdpSocket::bind("127.0.0.1:0").expect("a free loopback UDP port");
+    let address = reserved.local_addr().expect("the reserved port");
+    let embedded = std::thread::Builder::new()
+        .name("embedded-sdk".to_owned())
+        // Exactly 1 MiB: the Windows main thread default an embedded program gets.
+        .stack_size(1024 * 1024)
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("the caller runtime builds");
+            drop(reserved);
+            // A timer can only be built inside the runtime.
+            runtime
+                .block_on(async {
+                    tokio::time::timeout(Duration::from_secs(90), embedded_round(address)).await
+                })
+                .expect("the embedded round deadline");
+        })
+        .expect("the one mebibyte thread spawns");
+    embedded.join().expect("the embedded round ends cleanly");
 }
 
 fn scratch_dir(tag: &str) -> std::path::PathBuf {
