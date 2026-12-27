@@ -402,8 +402,10 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(hashlib.sha256("".join(lines[3:]).encode()).hexdigest(), digest)
             from test_plan import POLICY
             impact = POLICY.select([relative])
-            self.assertTrue(impact["selection"]["ci_policy"])
-            self.assertFalse(any(impact["selection"][owner] for owner in POLICY.DOMAINS))
+            self.assertEqual(impact["selection"]["backend"], script == "protocol_close.sh")
+            self.assertEqual(impact["selection"]["ci_policy"], script != "protocol_close.sh")
+            others = set(POLICY.DOMAINS) - {"backend", "ci_policy"}
+            self.assertFalse(any(impact["selection"][owner] for owner in others))
             self.assertEqual(impact["targets"], [])
         self.assertIn("runner.os == 'Windows' && fromJSON(inputs.selection).full",
                       steps["Diagnose native-after-signaling path lifecycle (Windows only)"])

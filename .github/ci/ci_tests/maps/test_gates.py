@@ -50,6 +50,19 @@ class BackendGateTests(unittest.TestCase):
                 self.assertTrue(POLICY.select([path])["selection"]["backend"])
         self.assertTrue(POLICY.select([], full=True)["selection"]["backend"])
 
+    def test_the_protocol_close_negative_control_alone_sets_the_backend_flag(self):
+        # ci.yml runs this script under the backend flag; its owner must select backend alone.
+        self.assertIn("bash .github/probes/iroh-paths/ci/protocol_close.sh",
+                      CI.split("\n      - name: Verify high-PTO shutdown negative control", 1)[1]
+                        .split("\n      - name:", 1)[0])
+        self.assertTrue(POLICY.select([".github/probes/iroh-paths/ci/protocol_close.sh"])
+                        ["selection"]["backend"])
+
+    def test_native_graph_action_selects_its_baseline_regressions(self):
+        path = ".github/actions/native-graph-proof/action.yml"
+        self.assertTrue(POLICY.select([path])["selection"]["native_graph"])
+        self.assertIn("workspace.py counted python -I -m unittest discover -s .github/probes/native-graph/fixture/baseline", text(path))
+
     def test_the_gate_cases_must_run(self):
         self.assertEqual(GATE.count("workspace.py counted cargo test "), 2)
 
