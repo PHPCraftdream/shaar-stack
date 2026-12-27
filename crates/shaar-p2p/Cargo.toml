@@ -13,24 +13,24 @@ relay-search = []
 
 [dependencies]
 hickory-resolver = { version = "=0.26.3", default-features = false, features = ["tokio"] }
-libp2p = { version = "=0.57.1", default-features = false, features = ["ed25519", "tokio", "tcp", "dns", "noise", "yamux", "kad", "identify", "relay", "request-response", "macros"] }
+libp2p = { version = "0.57.1", default-features = false, features = ["ed25519", "tokio", "tcp", "dns", "noise", "yamux", "kad", "identify", "relay", "request-response", "macros"] }
 libp2p-swarm = "=0.48.0"
 libp2p-relay = "=0.22.0"
-libp2p-request-response = "=0.30.0"
+libp2p-request-response = "0.30.0"
 # QUIC 1.7 (2026-12-25): iroh, iroh-base and noq-udp 1.7.0 (published 2026-12-09/10) and n0-watcher 1.0.1
 # (2026-10-20), the versions iroh 1.7.0 requires; all past the 7-day quarantine.
 iroh = { version = "=1.7.0", default-features = false, features = ["tls-ring", "unstable-custom-transports"] }
-iroh-base = { version = "=1.7.0", default-features = false, features = ["key"] }
-n0-watcher = "=1.0.1"
-noq-udp = "=1.7.0"
-futures = "=0.3.34"
-tokio = { version = "=1.54.1", features = ["rt", "net", "sync", "time", "macros"] }
+iroh-base = { version = "1.7.0", default-features = false, features = ["key"] }
+n0-watcher = "1.0.1"
+noq-udp = "1.7.0"
+futures = "0.3.34"
+tokio = { version = "1.54.1", features = ["rt", "net", "sync", "time", "macros"] }
 
 [dev-dependencies]
-asynchronous-codec = "=0.7.0"
-prost = "=0.14.4"
-prost-codec = "=0.4.0"
-tokio = { version = "=1.54.1", features = ["test-util"] }
+asynchronous-codec = "0.7.0"
+prost = "0.14.4"
+prost-codec = "0.4.0"
+tokio = { version = "1.54.1", features = ["test-util"] }
 
 [[example]]
 name = "relay_measure"

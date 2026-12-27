@@ -43,7 +43,7 @@ This repair requires fresh CI; authored regressions are not passing test evidenc
 
 The n0-future 0.3.2 archive is pinned to SHA-256 e2ab99dfb861450e68853d34ae665243a88b8c493d01ba957321a1e9b2312bbe. Historical BASE retains the registry source; approved-route and candidate use the prepared source. Only Cargo.toml changes: native Tokio retains requirement 1.28 and normal rt/time/macros, while test-util is dev-only. All other archive bytes stay unchanged, with exact inventory and reversal provenance.
 
-The N0future feature comparison is an isolated development proof using the unchanged archived `Cargo.lock`, including its Tokio 1.48.0 registry checksum, with `--locked` metadata, library tests, and documentation checks. This is separate from the product Tokio 1.54.1 pin; Tokio 1.28 is the manifest requirement, not the resolved version. CI must fail rather than refresh the lockfile if an adjustment is needed. Any lock adjustment must be generated separately and reviewed by the parent as an exact delta. No execution claims are made.
+The N0future feature comparison is an isolated development proof using the unchanged archived `Cargo.lock`, including its Tokio 1.48.0 registry checksum, with `--locked` metadata, library tests, and documentation checks. This is separate from the product's locked Tokio 1.54.1; Tokio 1.28 is the manifest requirement, not the resolved version. CI must fail rather than refresh the lockfile if an adjustment is needed. Any lock adjustment must be generated separately and reviewed by the parent as an exact delta. No execution claims are made.
 
 
 ## Preparation contract

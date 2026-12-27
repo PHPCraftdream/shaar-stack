@@ -2,7 +2,7 @@
 # Verified dependency versions (see report):
 # - iroh / iroh-base: https://github.com/n0-computer/iroh/tree/v1.7.0 (crates.io 1.7.0, published 2026-12-10)
 # - n0-watcher: https://crates.io/api/v1/crates/n0-watcher (1.0.1, published 2026-10-20, matches iroh v1.7.0 lock)
-# - noq/noq-proto/noq-udp: exact 1.7.0 family (published 2026-12-09), matching iroh v1.7.0's tested source set
+# - noq/noq-proto: exact 1.7.0 (published 2026-12-09), matching iroh v1.7.0's tested source set; noq-udp floored at 1.7.0
 # - tokio: https://crates.io/api/v1/crates/tokio (1.54.1)
 # - serde_json: https://crates.io/api/v1/crates/serde_json (1.0.157)
 # - n0-error: https://crates.io/api/v1/crates/n0-error (1.0.1, unchanged by QUIC 1.7)
@@ -21,21 +21,21 @@ iroh = { version = "=1.7.0", default-features = false, features = [
     "unstable-custom-transports",
     "qlog",
 ] }
-iroh-base = { version = "=1.7.0", default-features = false, features = [
+iroh-base = { version = "1.7.0", default-features = false, features = [
     "key",
     "relay",
 ] }
-n0-error = "=1.0.1"
-n0-watcher = "=1.0.1"
+n0-error = "1.0.1"
+n0-watcher = "1.0.1"
 noq = { version = "=1.7.0", default-features = false }
 noq-proto = { version = "=1.7.0", default-features = false }
-noq-udp = { version = "=1.7.0", default-features = false }
-serde_json = "=1.0.157"
-tracing-subscriber = { version = "=0.3.20", default-features = false, features = [
+noq-udp = { version = "1.7.0", default-features = false }
+serde_json = "1.0.157"
+tracing-subscriber = { version = "0.3.20", default-features = false, features = [
     "fmt",
     "env-filter",
 ] }
-tokio = { version = "=1.54.1", features = [
+tokio = { version = "1.54.1", features = [
     "rt-multi-thread",
     "macros",
     "time",
