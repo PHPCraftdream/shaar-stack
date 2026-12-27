@@ -66,10 +66,16 @@ async def exact_eof(stream, expected):
             raise ValueError("APP stream returned wrong or extra bytes")
 
 
-async def exchange_target(stream, request, reply):
+async def exchange_target(stream, request, reply, tolerate_empty=False):
+    """One admitted stream; None for a tolerated one that ended before its first byte."""
     try:
         async with asyncio.timeout(IO_SECONDS):
-            count = await exact_eof(stream, request)
+            try:
+                count = await exact_eof(stream, request)
+            except ConnectionResetError:
+                if tolerate_empty:
+                    return None
+                raise
             await asyncio.get_running_loop().sock_sendall(stream, reply)
             stream.shutdown(socket.SHUT_WR)
             return {"request_bytes": count, "reply_bytes": len(reply)}
@@ -90,15 +96,18 @@ async def stop_frame(reader, nonce):
         raise ValueError("target stop frame must be nonce-bound and terminal")
 
 
-async def target(nonce, denied, bound, control, expected=None, announce=False):
+async def target(nonce, denied, bound, control, expected=None, announce=False, abandoned=0):
     """expected: exact number of APP streams to accept (default 1, or 0 when denied); a further admission is a failure.
-    announce: every admission also prints ADMITTED on stderr, so the controller sees it before STOP."""
+    announce: every admission also prints ADMITTED on stderr, so the controller sees it before STOP.
+    abandoned: how many further admissions may end without one byte: the server opens the target before
+    a client that gives up on a dropping path has sent anything, and the APP then retries. They are not
+    counted; an admission that carries bytes is counted and checked as before."""
     if expected is None:
         expected = 0 if denied else 1
     request, reply = payloads(nonce)
     loop = asyncio.get_running_loop()
     accept, stop, active = None, None, set()
-    accepted, completed = 0, None
+    accepted, completed, empty = 0, None, 0
     try:
         stop = asyncio.create_task(stop_frame(control, nonce))
         accept = asyncio.create_task(loop.sock_accept(bound))
@@ -111,18 +120,24 @@ async def target(nonce, denied, bound, control, expected=None, announce=False):
                     accepted += 1
                     if announce:
                         print(ADMITTED, file=sys.stderr, flush=True)
-                    if address[0] != "127.0.0.1" or denied or accepted > expected:
+                    if address[0] != "127.0.0.1" or denied or accepted > expected + abandoned:
                         stream.close()
                         raise ValueError("unexpected fixed-target TCP admission")
                     stream.setblocking(False)
-                    active.add(asyncio.create_task(exchange_target(stream, request, reply)))
+                    active.add(asyncio.create_task(exchange_target(stream, request, reply, abandoned > 0)))
                     accept = asyncio.create_task(loop.sock_accept(bound))
                 for task in done & active:
                     active.remove(task)
-                    completed = merge_receipts(completed, task.result())
+                    receipt = task.result()
+                    if receipt is None:
+                        empty += 1
+                        if empty > abandoned:
+                            raise ValueError("unexpected fixed-target TCP admission")
+                    else:
+                        completed = merge_receipts(completed, receipt)
                 if stop in done:
                     stop.result()
-                    if active or accepted != expected or (expected and completed is None):
+                    if active or accepted - empty != expected or (expected and completed is None):
                         raise ValueError("target stopped before its required APP outcome")
                     # Products must already be reaped before the controller sends STOP.
                     accept.cancel()
@@ -142,7 +157,7 @@ async def target(nonce, denied, bound, control, expected=None, announce=False):
                         late.close()
                         raise ValueError("late target admission at terminal cleanup boundary")
                     bound.close()
-                    result = {"accepts": accepted, "request_bytes": 0, "reply_bytes": 0}
+                    result = {"accepts": accepted - empty, "request_bytes": 0, "reply_bytes": 0}
                     if completed is not None:
                         result.update(completed)
                     emit("SHAAR_NAT_RESULT", nonce, "target", **result)
@@ -239,11 +254,14 @@ async def main(args):
         return
     if not 0 <= args.accepts <= MAX_ATTEMPTS:
         raise ValueError("target accept budget outside the bounded window")
+    if not 0 <= args.abandoned <= 2 * MAX_ATTEMPTS:
+        raise ValueError("target abandoned budget outside the bounded window")
     control = asyncio.StreamReader(limit=64)
     transport, _ = await asyncio.get_running_loop().connect_read_pipe(
         lambda: asyncio.StreamReaderProtocol(control), sys.stdin.buffer)
     try:
-        await target(args.nonce, args.deny, listener(TARGET_PORT), control, 0 if args.deny else args.accepts, args.announce)
+        await target(args.nonce, args.deny, listener(TARGET_PORT), control, 0 if args.deny else args.accepts,
+                     args.announce, args.abandoned)
     finally:
         transport.close()
 
@@ -259,4 +277,5 @@ if __name__ == "__main__":
     parser.add_argument("--pause", type=float, default=None)
     parser.add_argument("--accepts", type=int, default=1)
     parser.add_argument("--announce", action="store_true")
+    parser.add_argument("--abandoned", type=int, default=0)
     asyncio.run(main(parser.parse_args()))
