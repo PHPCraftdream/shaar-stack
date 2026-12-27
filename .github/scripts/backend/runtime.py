@@ -441,3 +441,74 @@ def native_packet_gate(root: Path):
     for relative, text in transformed.items():
         (root / relative).write_text(text, encoding="utf-8", newline="\n")
     module.write_text(NATIVE_GATE_MODULE, encoding="utf-8", newline="\n")
+
+
+ADMISSION_TOKEN_LIB = """
+
+std::thread_local! {
+    static SHAAR_ADMISSION: std::cell::RefCell<Option<std::sync::Arc<()>>> =
+        std::cell::RefCell::new(None);
+}
+
+/// Runs `f` with `token` installed as the connection admission token, restoring the
+/// previously installed token afterwards (RAII, also on panic or early return).
+pub fn shaar_with_admission<R>(token: &std::sync::Arc<()>, f: impl FnOnce() -> R) -> R {
+    let previous = shaar_admission();
+    SHAAR_ADMISSION.with(|slot| *slot.borrow_mut() = Some(token.clone()));
+    struct Restore(Option<std::sync::Arc<()>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SHAAR_ADMISSION.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let _restore = Restore(previous);
+    f()
+}
+
+/// The currently installed connection admission token, if any.
+pub fn shaar_admission() -> Option<std::sync::Arc<()>> {
+    SHAAR_ADMISSION.with(|slot| slot.borrow().clone())
+}
+"""
+
+CONNECTION_META_FIELD = "    _shaar_admission: Option<std::sync::Arc<()>>,\n"
+
+def admission_bridge(proto: Path, iroh: Path):
+    """Bridges the SDK admission token through noq-proto into iroh connections."""
+    library = proto / "src/lib.rs"
+    text = library.read_text(encoding="utf-8")
+    if "shaar_with_admission" in text:
+        raise ValueError("admission bridge already applied to noq-proto")
+    library.write_text(text + ADMISSION_TOKEN_LIB, encoding="utf-8", newline="\n")
+
+    wrapper = iroh / "src/lib.rs"
+    text = wrapper.read_text(encoding="utf-8")
+    if "pub use noq_proto::shaar_with_admission;" in text:
+        raise ValueError("admission bridge already applied to iroh")
+    wrapper.write_text(text.rstrip("\n") + "\n\npub use noq_proto::shaar_with_admission;\n",
+                       encoding="utf-8", newline="\n")
+
+    endpoint_meta = proto / "src/endpoint.rs"
+    # Only the endpoint ConnectionMeta carries the admission token; the
+    # connection module needs no admission-side edit.
+    endpoint_meta.write_text(admission_source("src/endpoint.rs", endpoint_meta.read_text(encoding="utf-8")),
+                             encoding="utf-8", newline="\n")
+
+
+def admission_source(relative: str, text: str) -> str:
+    """Applies the admission transform to one clean noq-proto source text."""
+    if relative == "src/endpoint.rs":
+        if "_shaar_admission" in text:
+            raise ValueError("admission bridge already applied to the endpoint meta")
+        text = replace(text, "struct ConnectionMeta {", "struct ConnectionMeta {\n" + CONNECTION_META_FIELD.rstrip("\n"))
+        literal_anchor = "let id = self.connections.insert(ConnectionMeta {"
+        head, tail = text.split(literal_anchor, 1)
+        line = head[head.rfind("\n") + 1:]
+        indent = line[:len(line) - len(line.lstrip())] + "    "
+        return head + literal_anchor + "\n" + indent + "_shaar_admission: crate::shaar_admission()," + tail
+    if relative == "src/connection/mod.rs":
+        # 1.7.0's handle_first_packet already closes, arms the close timer and skips
+        # coalesced packets for a connection the first packet closes, so no
+        # admission-side injection is needed here.
+        return text
+    raise ValueError(f"unsupported admission source: {relative}")

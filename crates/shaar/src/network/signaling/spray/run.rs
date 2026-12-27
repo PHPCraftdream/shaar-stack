@@ -436,6 +436,8 @@ pub(crate) async fn run_easy_agreed<P: Datagrams>(
     }
 }
 
+const _: () = assert!(DATAGRAM_LEN <= RECV_BUFFER);
+
 #[cfg(all(test, windows))]
 mod windows_lost_datagram_cases {
     use std::time::Duration;
@@ -508,5 +510,74 @@ mod windows_lost_datagram_cases {
         assert_eq!(counters.report().recv_datagrams, 2);
     }
 }
+#[cfg(test)]
+mod loopback_cases {
+    use std::time::Duration;
 
-const _: () = assert!(DATAGRAM_LEN <= RECV_BUFFER);
+    use tokio::net::UdpSocket;
+    use tokio::time::Instant;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn oversized_then_valid_over_real_loopback_drive_and_run_easy() {
+        let mut rng = Rng::seeded(11);
+        let token = rng.token();
+        let ack = datagram(&token, Mark::Ack);
+        let counters = Arc::new(Counters::new());
+        let easy_counters = Arc::new(Counters::new());
+        let (_keep_easy, cancel_easy) = watch::channel(false);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let sender = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let easy = sender.local_addr().unwrap();
+        let easy = match easy {
+            SocketAddr::V4(easy) => easy,
+            SocketAddr::V6(_) => unreachable!(),
+        };
+        let hard = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let hard_endpoint = hard.local_addr().unwrap();
+        let mut easy_port = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        sender
+            .send_to(&[0_u8; RECV_BUFFER + 1], hard_endpoint)
+            .await
+            .unwrap();
+        sender.send_to(&ack, hard_endpoint).await.unwrap();
+        let hit = drive(hard, easy, token, Arc::clone(&counters), deadline)
+            .await
+            .expect("the hit after the oversized datagram");
+        assert_eq!(hit.peer, easy);
+        assert_eq!(
+            counters.report().recv_datagrams,
+            if cfg!(windows) { 1 } else { 2 }
+        );
+        sender
+            .send_to(&[0_u8; RECV_BUFFER + 1], easy_port.local_addr().unwrap())
+            .await
+            .unwrap();
+        sender
+            .send_to(&ack, easy_port.local_addr().unwrap())
+            .await
+            .unwrap();
+        let trial = Trial {
+            token,
+            counters: Arc::clone(&easy_counters),
+            deadline,
+            cancel: cancel_easy,
+        };
+        assert_eq!(
+            run_easy(
+                &mut easy_port,
+                *easy.ip(),
+                EasyPlan::new(0),
+                &mut rng,
+                trial
+            )
+            .await,
+            Some(easy)
+        );
+        assert_eq!(
+            easy_counters.report().recv_datagrams,
+            if cfg!(windows) { 1 } else { 2 }
+        );
+    }
+}

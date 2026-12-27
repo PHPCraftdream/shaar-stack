@@ -24,3 +24,7 @@ print("Protocol archive test lock SHA256:", hashlib.sha256(original_lock).hexdig
 PY
 log="$RUNNER_TEMP/shaar-native-retention.log"
 bash .github/scripts/p2p/discovery/owned_dns/cargo.sh tests::native_retention:: native-retention "$log" noq_proto target/native-retention/noq-proto-1.7.0/src/lib.rs target/native-retention/noq-proto-1.7.0/target normal --locked --manifest-path target/native-retention/noq-proto-1.7.0/Cargo.toml --lib
+# The Initial packet capacity regression cases live in the initial_cases test
+# module. A zero-case selection fails through the existing owned-DNS verifier.
+output=$(bash .github/scripts/p2p/discovery/owned_dns/cargo.sh connection::initial_cases:: proto-limits "$RUNNER_TEMP/shaar-proto-limits.log" noq_proto target/native-retention/noq-proto-1.7.0/src/lib.rs target/native-retention/noq-proto-1.7.0/target normal --locked --manifest-path target/native-retention/noq-proto-1.7.0/Cargo.toml --lib) || exit $?
+printf '%s\n' "$output"

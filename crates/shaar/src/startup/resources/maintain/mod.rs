@@ -4,7 +4,9 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
-use iroh::{EndpointAddr, TransportAddr, Watcher};
+#[cfg(test)]
+use iroh::TransportAddr;
+use iroh::{EndpointAddr, Watcher};
 use iroh_base::EndpointId;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -32,7 +34,7 @@ use held_lookup::{resolve_owned, resolve_result};
 #[cfg(test)]
 use publication::RETRIES;
 use publication::{
-    Publication, SnapshotAction, chain_update, keeper_snapshot, mapping_update,
+    Event, Publication, SnapshotAction, chain_update, keeper_snapshot, mapping_update,
     publication_control_error, publish_result, recompose, retry, snapshot, status_future,
     status_query_result, withdraw_result,
 };
@@ -59,10 +61,11 @@ type PublishFuture = Pin<Box<dyn Future<Output = Result<(), RuntimeError>> + Sen
 type WithdrawFuture =
     Pin<Box<dyn Future<Output = Result<(), PublicationControlError>> + Send + 'static>>;
 type StatusFuture = Pin<Box<dyn Future<Output = Option<PublicationStatus>> + Send + 'static>>;
-/// The keeper-state handoff channels: single-gateway mapping and chain.
+/// Keeper watches and the client's route-idle signal.
 type Installs = (
     watch::Receiver<Option<watch::Receiver<State>>>,
     watch::Receiver<Option<watch::Receiver<ChainState>>>,
+    watch::Receiver<bool>,
 );
 #[cfg(test)]
 type TestReply = oneshot::Sender<Result<(), RuntimeError>>;
@@ -80,6 +83,7 @@ pub(crate) enum MaintenanceCommand {
     Pause(ControlReply, Option<Withheld>),
     /// Resume publication: force a fresh publish from the current inputs.
     Resume(ControlReply, Option<Withheld>),
+    Endpoint(EndpointAddr),
     #[cfg(test)]
     Submit(EndpointAddr, oneshot::Sender<Result<(), RuntimeError>>),
     #[cfg(test)]
@@ -100,6 +104,7 @@ pub(crate) struct Maintenance {
     pub(super) mapping_watch: watch::Sender<Option<watch::Receiver<State>>>,
     /// Nested chain-keeper state watch (PORT-CHAIN C3b); installed by the chain starter.
     pub(super) chain_watch: watch::Sender<Option<watch::Receiver<ChainState>>>,
+    pub(super) client_idle: watch::Sender<bool>,
     pub(super) stop: Option<oneshot::Sender<()>>,
     pub(super) task: Option<JoinHandle<MaintenanceExit>>,
     pub(super) watcher_stopped: Option<oneshot::Receiver<()>>,
@@ -119,23 +124,19 @@ pub(crate) async fn maintain(
     publish_mode: PublishAddress,
     mut commands: mpsc::Receiver<MaintenanceCommand>,
     mut stop: oneshot::Receiver<()>,
-    (mut install, mut chain_install): Installs,
+    (mut install, mut chain_install, mut client_idle): Installs,
     mut votes: Option<watch::Receiver<Option<std::net::IpAddr>>>,
     (mut withheld, publishes): (bool, bool),
     (restart, renewed): (Option<Restart>, watch::Sender<Option<Reflexive>>),
 ) {
     let mut publisher: PublicationHandle = owner.publication_handle();
     let mut replacement = Replacement::new(restart, renewed, owner);
-    // Opt-in `plain` and `encrypted` modes: the DHT-voted public IP joins the endpoint
-    // snapshot in the published list (`compose_published`); `off` never reads the vote.
-    // The exclusive owner access is a MOVED `&mut` lease: while a resolver
-    // future is active the lease lives inside that future, the slot below is
-    // empty, and a second reborrow cannot even be constructed. Completion,
-    // cancellation and the stop drain each move the lease back before reuse;
-    // on fault unwind only the reference drops — the owner object itself
-    // stays in the spawning frame for the joined close.
+    // The control stays available while a resolver or replacement holds the owner lease.
+    let mut reflexive = owner.reflexive_control();
+    // Moving only the reference leaves the owner in the spawning frame for joined close.
     let mut owner_lease: Option<&mut RuntimeOwner> = Some(owner);
-    let mut base = snapshot(watcher.get());
+    let mut endpoint = watcher.get();
+    let mut base = snapshot(&endpoint);
     let mut mapping: Option<watch::Receiver<State>> = None;
     let mut chain: Option<watch::Receiver<ChainState>> = None;
     let mut publication = Publication::new(recompose(
@@ -186,6 +187,7 @@ pub(crate) async fn maintain(
             {
                 active_reply = waiting_reply.take();
             }
+            publisher.desire(&next);
             let replace_publisher = publisher.clone();
             let query_publisher = publisher.clone();
             let (admitted, admission) = oneshot::channel();
@@ -208,10 +210,7 @@ pub(crate) async fn maintain(
             biased;
             _ = &mut stop => Event::Stop,
             update = watcher.updated() => match update {
-                Ok(address) => {
-                    base = snapshot(address);
-                    Event::Snapshot(recompose(&base, &votes, mapping.as_ref(), chain.as_ref(), publish_mode))
-                }
+                Ok(address) => Event::Command(Some(MaintenanceCommand::Endpoint(address))),
                 Err(_) => Event::Stop,
             },
             alive = publication::vote_changed(&mut votes), if votes.is_some() => {
@@ -230,6 +229,10 @@ pub(crate) async fn maintain(
                         Event::Snapshot(next)
                     }
                 }
+            },
+            Ok(()) = client_idle.changed() => {
+                reflexive.set_idle(*client_idle.borrow_and_update());
+                continue;
             },
             _ = install.changed() => {
                 mapping = install.borrow_and_update().clone();
@@ -280,6 +283,21 @@ pub(crate) async fn maintain(
             }
         };
 
+        let event = match event {
+            Event::Command(Some(MaintenanceCommand::Endpoint(address))) => {
+                base = publication::endpoint_update(&mut endpoint, address, || {
+                    publisher.network_changed(&reflexive);
+                });
+                Event::Snapshot(recompose(
+                    &base,
+                    &votes,
+                    mapping.as_ref(),
+                    chain.as_ref(),
+                    publish_mode,
+                ))
+            }
+            other => other,
+        };
         match event {
             Event::Stop => break,
             Event::Command(Some(MaintenanceCommand::Status(reply))) => {
@@ -374,7 +392,7 @@ pub(crate) async fn maintain(
             }
             #[cfg(test)]
             Event::Command(Some(MaintenanceCommand::Submit(address, reply))) => {
-                base = snapshot(address);
+                base = snapshot(&address);
                 let next = recompose(
                     &base,
                     &votes,
@@ -418,8 +436,9 @@ pub(crate) async fn maintain(
                 }
             }
             Event::Command(None) => break,
+            Event::Command(Some(MaintenanceCommand::Endpoint(_))) => unreachable!(),
             Event::Snapshot(next) => {
-                // Remember the processed composition even while idle (PORT-1-3D).
+                publisher.desire(&next);
                 publication.record_composition(&next);
                 if !withheld {
                     // A publication in flight keeps running and the newest list waits behind it (leaf
@@ -463,6 +482,12 @@ pub(crate) async fn maintain(
                     }
                     for reply in resume_waiters.drain(..) {
                         let _ = reply.send(Err(PublicationControlError::Superseded));
+                    }
+                } else if matches!(result, Err(RuntimeError::Superseded)) {
+                    publication.superseded();
+                    #[cfg(test)]
+                    if let Some(reply) = active_reply.take() {
+                        let _ = reply.send(result);
                     }
                 } else {
                     let outcome = match &result {
@@ -517,6 +542,10 @@ pub(crate) async fn maintain(
                 replacing = None;
                 let (leased, replaced) = replaced_output.take().expect("replacement recorded");
                 if replaced {
+                    reflexive = leased.reflexive_control();
+                    if *client_idle.borrow_and_update() {
+                        reflexive.set_idle(true);
+                    }
                     replacement.adopt(leased);
                     publisher = leased.publication_handle();
                     if publish_mode != PublishAddress::Off {
@@ -665,26 +694,6 @@ pub(crate) async fn maintain(
             let _ = reply.send(Err(RuntimeError::Closed));
         }
     }
-}
-
-enum Event {
-    Stop,
-    Command(Option<MaintenanceCommand>),
-    Snapshot(Vec<TransportAddr>),
-    /// A vote change that leaves the composed list as it is.
-    VoteIgnored,
-    /// A resume caller gave up while the waiters were at their bound.
-    Abandoned,
-    /// A pause or resume was answered on receipt: its opposite overtook it.
-    Overtaken,
-    Retry,
-    Published(Result<(), RuntimeError>),
-    Withdrawn(Result<(), PublicationControlError>),
-    StatusQueried(Option<PublicationStatus>),
-    ResolveCanceled,
-    Resolved,
-    Replacement(Step),
-    Replaced,
 }
 
 #[cfg(test)]

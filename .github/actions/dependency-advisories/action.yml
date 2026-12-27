@@ -17,14 +17,22 @@ runs:
       run: |
         db="$RUNNER_TEMP/advisory-db"
         report="$RUNNER_TEMP/advisories.txt"
-        if timeout 120s git clone --depth 1 https://github.com/rustsec/advisory-db "$db"; then
-          if python -I .github/actions/dependency-advisories/advisories.py --lock Cargo.lock --database "$db" >"$report"; then
-            cat "$report"
-            python -I .github/actions/dependency-advisories/gate.py --report "$report" \
-              --accepted .github/actions/dependency-advisories/accepted.toml --full "$FULL"
-          else
-            echo "::warning::the advisory report could not read the database"
+        report_failure() {
+          if [[ "$FULL" == "true" ]]; then
+            echo "::error::$1"
+            exit 1
           fi
-        else
-          echo "::warning::the advisory database was unreachable, no advisory report for this run"
+          echo "::warning::$1"
+          exit 0
+        }
+        if ! timeout 120s git clone --depth 1 https://github.com/rustsec/advisory-db "$db"; then
+          report_failure "Could not clone the advisory database"
         fi
+        for lock in Cargo.lock crates/shaar-ygg-core/Cargo.lock; do
+          if ! python -I .github/actions/dependency-advisories/advisories.py --lock "$lock" --database "$db"; then
+            report_failure "Could not scan $lock" >&2
+          fi
+        done >"$report"
+        cat "$report"
+        python -I .github/actions/dependency-advisories/gate.py --report "$report" \
+          --accepted .github/actions/dependency-advisories/accepted.toml --full "$FULL"

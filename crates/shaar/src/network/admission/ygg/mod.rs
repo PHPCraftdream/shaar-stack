@@ -10,7 +10,8 @@ use fallback::Bindings;
 
 #[cfg(test)]
 use super::PendingHandshake;
-use super::{AdmissionPermit, Pending, park_handshake};
+use super::policy::pending::{park_keyed_handshake, per_source};
+use super::{AdmissionPermit, Pending};
 use crate::network::{
     ALPN, Accepted, AdmissionSlots, Allowlist, CONTROL_ALPN, CONTROL_CONNECTIONS, ControlContext,
     ControlPort, FailureKind, Limits, NetworkError, Offer, RefusalLines, STREAM_TRANSPORT_LIMIT,
@@ -39,6 +40,9 @@ pub(crate) struct YggEndpoint {
     /// parked handshake awaits the release before its completion is polled.
     #[cfg(test)]
     gate: Option<tokio::sync::watch::Receiver<bool>>,
+    /// Test-only signal of a per-key refusal: the exact refused key.
+    #[cfg(test)]
+    refused_key: Option<tokio::sync::oneshot::Sender<[u8; 32]>>,
     closed: bool,
     /// A stranger drives the parked line: it is printed before the allowlist check.
     parked_lines: RefusalLines,
@@ -112,6 +116,8 @@ impl YggEndpoint {
                 parked: Arc::new(tokio::sync::watch::channel(0_usize).0),
                 #[cfg(test)]
                 gate: None,
+                #[cfg(test)]
+                refused_key: None,
                 closed: false,
                 parked_lines: RefusalLines::of("ygg accept parked"),
             },
@@ -197,6 +203,16 @@ impl YggEndpoint {
         self.gate = Some(gate);
     }
 
+    /// Installs the per-key-refusal signal: the next per-key refusal sends
+    /// the exact refused key through the returned receiver. Purely test
+    /// state; no production behavior changes.
+    #[cfg(test)]
+    pub(crate) fn refused_key_for_tests(&mut self) -> tokio::sync::oneshot::Receiver<[u8; 32]> {
+        let (signal, receiver) = tokio::sync::oneshot::channel();
+        self.refused_key = Some(signal);
+        receiver
+    }
+
     /// Accepts the next handshake (data or control by ALPN) and returns it
     /// unauthenticated-route-classified. See [`Self::accept_any`].
     ///
@@ -229,7 +245,7 @@ impl YggEndpoint {
             }
             tokio::select! {
                 biased;
-                completed = self.pending.next(), if !self.pending.is_empty() => {
+                completed = self.pending.next(), if !self.pending.none_running() => {
                     // The arm is disabled while the set is empty, so `None` cannot occur.
                     let Some(outcome) = completed else { continue };
                     #[cfg(test)]
@@ -257,7 +273,30 @@ impl YggEndpoint {
                             self.pending.refuse(incoming);
                             continue;
                         }
-                        let handshake = park_handshake(incoming, offer);
+                        // Only a Custom source with a carrier-authenticated key parks; any other
+                        // transport or an unauthenticated address is refused outright.
+                        let Some(key) = (match &incoming.remote_addr() {
+                            IncomingAddr::Custom(address) => {
+                                self.carrier.authenticated_peer(address).ok()
+                            }
+                            _ => None,
+                        }) else {
+                            incoming.refuse();
+                            continue;
+                        };
+                        // Fairness: a carrier-authenticated key holds at most
+                        // the shared per-source share of the pending places;
+                        // beyond it the attempt is refused, however free the
+                        // set is.
+                        if self.pending.holds(key) >= per_source(self.pending_cap) {
+                            incoming.refuse();
+                            #[cfg(test)]
+                            if let Some(signal) = self.refused_key.take() {
+                                let _ = signal.send(key);
+                            }
+                            continue;
+                        }
+                        let handshake = park_keyed_handshake(incoming, offer, key);
                         // Test gate: the parked future awaits the release
                         // (receiver cloned per accepted handshake) before
                         // polling its completion; while gated, the handshake
@@ -274,7 +313,8 @@ impl YggEndpoint {
                             }
                             None => handshake,
                         };
-                        self.pending.push(handshake);
+                        self.pending.push_keyed(handshake, key);
+
                         #[cfg(test)]
                         self.note_pending_change();
                         self.parked_lines.refused("shaar: ygg accept parked");

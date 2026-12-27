@@ -12,7 +12,7 @@ import tomllib
 SOURCE_LESS_PATCHES = {("n0-future", "0.3.2"), ("serde_bencode", "0.2.4"), ("noq", "1.7.0")}
 NOQ_FEATURES = ["rustls"]
 NOQ_GATE_FEATURE = "shaar-native-gate"
-NOQ_RECIPE = ("actor_shutdown.rs", "limits/ingress_budget.rs",
+NOQ_RECIPE = ("actor_shutdown.rs", "limits/ingress_budget.rs", "limits/initial_cases.rs",
               "policy/__init__.py", "policy/budgets.py", "policy/common.py",
               "policy/native_path.py", "policy/payload.py", "policy/shutdown.py", "runtime.py")
 

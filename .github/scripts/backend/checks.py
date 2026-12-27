@@ -54,6 +54,12 @@ class PreparationChecks(unittest.TestCase):
                 production = policy.replace(production, policy.NATIVE_CID_FIRST, "")
                 production = policy.replace(production, policy.NATIVE_CID_READY, "")
                 production = policy.strip_native_path_retention(production)
+            if relative == "src/endpoint.rs":
+                gate = prepare.runtime.admission_source(relative, gate)
+            if relative == "src/connection/mod.rs":
+                # The helper is forward-only; the production side keeps the
+                # initial packet capacity edits, so the clean gate gets them.
+                gate = policy.initial_connection(gate)
             self.assertEqual(production, gate)
 
     def test_production_has_no_spike_or_ciphertext_instrumentation(self):
@@ -85,6 +91,8 @@ class PreparationChecks(unittest.TestCase):
                     actual = (ROOTS[package] / relative).read_bytes()
                     if package == "iroh" and relative in prepare.runtime.NATIVE_GATE_SWAPS:
                         actual = prepare.runtime.native_gate_text(relative, actual.decode("utf-8"), reverse=True).encode("utf-8")
+                    if package == "noq-proto" and relative == "src/connection/packet_builder.rs":
+                        actual = policy.initial_builder(actual.decode("utf-8"), reverse=True).encode("utf-8")
                     if package == "iroh" and relative == "src/endpoint/connection.rs":
                         actual = policy.replace(actual.decode("utf-8"), policy.NATIVE_PATH_API, "")
                         actual = policy.replace(actual, policy.ATTEMPT_ID_API, "").encode("utf-8")
@@ -307,6 +315,7 @@ class PreparationChecks(unittest.TestCase):
                     runtime.native_path_retention(root)
                 else:
                     policy.apply(root)
+                    policy.initial_packet_capacity(root)
                     policy.native_cid_events(root)
                     policy.native_path_retention(root)
                 baseline = [(root / name).read_text(encoding="utf-8") for name in names]

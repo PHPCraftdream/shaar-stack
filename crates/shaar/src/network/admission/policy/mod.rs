@@ -545,7 +545,7 @@ impl Endpoint {
     /// Accepts one fully handshaken, allowlisted peer.
     ///
     /// Inbound handshakes are driven concurrently and bounded by their own cap
-    /// (`pending_cap`, the configured session limit kept separate from the slot
+    /// (`pending_cap`, the session limit but at least 8, kept separate from the slot
     /// pool): a silent or unauthenticated Initial parks without a session slot,
     /// so it never delays or displaces another peer's admission and cannot
     /// exhaust the authenticated session pool. From half of the cap upward an
@@ -581,7 +581,7 @@ impl Endpoint {
             }
             tokio::select! {
                 biased;
-                completed = self.pending.next(), if !self.pending.is_empty() => {
+                completed = self.pending.next(), if !self.pending.none_running() => {
                     // The arm is disabled while the set is empty, so `None` cannot occur.
                     let Some(outcome) = completed else { continue };
                     return self.finish_inbound(outcome);

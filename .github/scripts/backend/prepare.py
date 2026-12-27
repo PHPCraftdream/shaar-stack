@@ -55,6 +55,7 @@ def prepare(archives, lock_path, destination):
     runtime.native_cid_events(roots["noq"])
     runtime.native_path_retention(roots["noq"])
     policy.apply(roots["noq-proto"])
+    policy.initial_packet_capacity(roots["noq-proto"])
     policy.native_cid_events(roots["noq-proto"])
     policy.native_path_retention(roots["noq-proto"])
     policy.endpoint_capacity(roots["noq-proto"])
@@ -63,6 +64,7 @@ def prepare(archives, lock_path, destination):
     policy.joined_actor_shutdown(roots["iroh"])
     policy.native_path_bridge(roots["iroh"])
     policy.native_path_retention_bridge(roots["iroh"])
+    runtime.admission_bridge(roots["noq-proto"], roots["iroh"])
     wrapper = roots["iroh"] / "src/endpoint/quic.rs"
     wrapper.write_text(policy.forwarder(wrapper.read_text(encoding="utf-8")), encoding="utf-8", newline="\n")
     for root in roots.values():
@@ -77,7 +79,7 @@ def prepare(archives, lock_path, destination):
                                     for name in ("policy/__init__.py", "policy/budgets.py", "policy/common.py",
                                                  "policy/native_path.py", "policy/payload.py",
                                                  "policy/shutdown.py", "runtime.py", "actor_shutdown.rs",
-                                                 "limits/ingress_budget.rs")},
+                                                 "limits/ingress_budget.rs", "limits/initial_cases.rs")},
                   "fixture_instrumentation": True,
                   "fixture_feature": runtime.NATIVE_GATE_FEATURE,
                   "fixture_feature_default_enabled": False,

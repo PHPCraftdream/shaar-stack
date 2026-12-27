@@ -15,6 +15,15 @@ use std::sync::{Arc, PoisonError};
 use tokio::net::UdpSocket;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 
+#[cfg(test)]
+pub(crate) type IdleWatch = watch::Receiver<(u64, bool, u64, Option<tokio::time::Instant>)>;
+
+#[cfg(test)]
+pub(crate) struct OwnerWatches {
+    pub(crate) publication: watch::Receiver<PublicationStatus>,
+    pub(crate) idle: IdleWatch,
+}
+
 /// The detached shared state behind [`SharedResources::detached_for_tests`] and
 /// `SharedResourcesStart::detached_start_for_tests`: an empty slot and live watch channels.
 #[cfg(test)]
@@ -315,7 +324,18 @@ impl SharedResources {
             .publication_watch_for_tests
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+            .as_ref()
+            .map(|w| w.publication.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn resolver_idle_for_tests(&self) -> Option<IdleWatch> {
+        self.shared
+            .publication_watch_for_tests
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(|w| w.idle.clone())
     }
 }
 
@@ -338,6 +358,7 @@ impl Maintenance {
             renewed: watch::channel(None).1,
             mapping_watch: watch::channel(None).0,
             chain_watch: watch::channel(None).0,
+            client_idle: watch::channel(false).0,
             stop: Some(stop),
             task: Some(task),
             watcher_stopped: Some(watcher_stopped),
@@ -365,6 +386,7 @@ impl Maintenance {
         let (watcher_stopped_tx, watcher_stopped) = oneshot::channel();
         let (mapping_watch, install) = watch::channel(None);
         let (chain_watch, chain_install) = watch::channel(None);
+        let (client_idle, idle) = watch::channel(false);
         // The loop gets a CLONE of the injected receiver; the original stays
         // in the returned handle, never moved and never duplicated elsewhere.
         let loop_votes = votes.clone();
@@ -378,7 +400,7 @@ impl Maintenance {
                 publish,
                 rx,
                 stopped,
-                (install, chain_install),
+                (install, chain_install, idle),
                 Some(loop_votes),
                 (withheld, true),
                 (None, watch::channel(None).0),
@@ -397,6 +419,7 @@ impl Maintenance {
             renewed: watch::channel(None).1,
             mapping_watch,
             chain_watch,
+            client_idle,
             stop: Some(stop),
             task: Some(task),
             watcher_stopped: Some(watcher_stopped),
@@ -436,7 +459,10 @@ pub(super) async fn register_owner_for_tests(shared: &super::SharedState, owner:
     *shared
         .publication_watch_for_tests
         .lock()
-        .unwrap_or_else(PoisonError::into_inner) = Some(owner.publication_watch());
+        .unwrap_or_else(PoisonError::into_inner) = Some(OwnerWatches {
+        publication: owner.publication_watch(),
+        idle: owner.reflexive_control().idle_watch_for_tests(),
+    });
     let actor_id: n0_mainline::Id = *owner
         .dht_handle()
         .expect("owned mainline DHT handle")
