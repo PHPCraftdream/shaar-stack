@@ -35,7 +35,7 @@ fn own_target(seed: u16) -> n0_mainline::Id {
 }
 
 /// Spawns one answering task: loop `capture_get(own_target)`, count target
-/// GETs, reply with the peer's vote (`None` = reply without `ip`).
+/// GETs, reply with the vote (`None` = reply without `ip`).
 fn spawn_voter(
     peer: LoopbackPeer,
     target: n0_mainline::Id,
@@ -240,8 +240,8 @@ fn tally_eviction_surfaces_change_after_two_agreeing_windows() {
 }
 
 // Fixture: three peers vote A, A, B -> two windows expose A; exactly one
-// bounded self-lookup per window per peer (the publisher is idle without a
-// replace command, so every target GET counted belongs to the reflexive task).
+// bounded self-lookup per window per peer, and every target GET counted
+// belongs to the reflexive task (the publisher is idle).
 #[tokio::test]
 async fn fixture_majority_exposes_after_two_agreeing_windows() {
     let votes = [
@@ -263,14 +263,12 @@ async fn fixture_majority_exposes_after_two_agreeing_windows() {
     }
     let (mut owner, mut watch) = start_owner(0x52, &peers).await;
     assert_eq!(owner.public_address(), None);
-    // Subscribe before window 1 so the hint publication cannot be missed.
     let mut hint_watch = owner.punch_hint_watch();
 
     // Window 1: single observation, no majority yet; the punch-only hint already holds it.
     drive_window_until_gets(&counters, 1).await;
     let ip_a: IpAddr = "203.0.113.5".parse().expect("ip A");
     expect_hint_value(&mut hint_watch, Some(ip_a)).await;
-    // The window-1 tally is done once the hint is out: the majority must not be exposed yet.
     assert_eq!(owner.public_address(), None);
     assert_eq!(
         owner.punch_hint(),
@@ -324,8 +322,8 @@ async fn fixture_majority_exposes_after_two_agreeing_windows() {
 }
 
 // Fixture: 2 peers vote A and B -> a single ambiguous window is never
-// exposed (crate-internal per-query ties are unobservable here; see
-// iterative_query.rs:129-141 for the nondeterministic tie source).
+// exposed (crate-internal per-query ties are unobservable; see
+// iterative_query.rs:129-141 for the tie source).
 #[tokio::test]
 async fn fixture_conflicting_tie_never_exposes() {
     let votes = [
@@ -396,8 +394,8 @@ async fn advance(seconds: u64) {
     tokio::time::resume();
 }
 
-// A walk of the same owner stands in for the self-lookup: it is a window of its own,
-// the next lookup is put off, and without further walks the lookups come back.
+// A walk of the same owner stands in for the self-lookup: it is a window of
+// its own, the next lookup is put off, and it returns without further walks.
 #[tokio::test]
 async fn fixture_another_walk_stands_in_for_the_self_lookup() {
     let target = own_target(0x5C);
@@ -407,7 +405,6 @@ async fn fixture_another_walk_stands_in_for_the_self_lookup() {
     let (votes, rx) = tokio::sync::watch::channel(Some(vote));
     let address = spawn_live_voter(peer, target, rx, Arc::clone(&gets));
     let (mut owner, _watch) = start_owner(0x5C, &[address]).await;
-    // Replace the owner's watcher by one whose walk signal the test drives.
     owner.reflexive.take().expect("watcher").abort();
     let handle = owner.dht.as_ref().expect("actor").handle();
     let (walks, walk_receiver) = tokio::sync::watch::channel(());
@@ -422,8 +419,8 @@ async fn fixture_another_walk_stands_in_for_the_self_lookup() {
         rx,
         sinks,
         stop_receiver,
-        false,
         walk_receiver,
+        (false, TestClock::new(WALL).clock()),
     ));
     tokio::task::yield_now().await;
     let counters = std::slice::from_ref(&gets);
@@ -434,7 +431,6 @@ async fn fixture_another_walk_stands_in_for_the_self_lookup() {
     assert_eq!(gets.load(Ordering::Relaxed), 1);
     assert_eq!(*watch.borrow(), None, "one window is no majority");
 
-    // Another walk: the second agreeing observation, without a lookup.
     advance(50).await;
     walks.send_replace(());
     expect_watch_change(&mut watch).await;
@@ -444,12 +440,10 @@ async fn fixture_another_walk_stands_in_for_the_self_lookup() {
     // Past the old boundary and a whole window after the walk: still none.
     advance(65).await;
     assert_get_limit(counters, 1).await;
-    // The window and its grace passed without a walk: the lookup is back.
     let b = Ipv4Addr::new(203, 0, 113, 6);
     votes.send_replace(Some(b));
     advance(15).await;
     expect_gets(counters, 2).await;
-    // The majority still holds A. The actor records B when the lookup finishes.
     let actor = owner.dht.as_ref().expect("actor").handle();
     tokio::time::timeout(Duration::from_secs(5), async {
         let mut poll = tokio::time::interval(Duration::from_millis(10));
@@ -465,7 +459,6 @@ async fn fixture_another_walk_stands_in_for_the_self_lookup() {
     .expect("second lookup recorded B");
     drop(actor);
     assert_eq!(gets.load(Ordering::Relaxed), 2);
-    // And keeps the plain rhythm afterwards.
     drive_window_until_gets(counters, 3).await;
     expect_watch_change(&mut watch).await;
     assert_eq!(*watch.borrow(), Some(IpAddr::V4(b)));
@@ -541,7 +534,15 @@ async fn fixture_delayed_walk_and_empty_replies_cannot_restore_cached_address() 
     let (control, rx) = super::super::resolver::ReflexiveControl::new(&sinks);
     let (stop, end) = tokio::sync::oneshot::channel();
     let handle = owner.dht.as_ref().expect("actor").handle();
-    let mut watcher = Box::pin(reflexive_loop(handle, target, rx, sinks, end, false, walks));
+    let mut watcher = Box::pin(reflexive_loop(
+        handle,
+        target,
+        rx,
+        sinks,
+        end,
+        walks,
+        (false, TestClock::new(WALL).clock()),
+    ));
     let a = Ipv4Addr::new(203, 0, 113, 5);
     let b = Ipv4Addr::new(203, 0, 113, 6);
     let deadline = Duration::from_secs(8);
@@ -558,8 +559,8 @@ async fn fixture_delayed_walk_and_empty_replies_cannot_restore_cached_address() 
     assert_eq!(*watch.borrow_and_update(), None);
     assert_eq!(*hints.borrow_and_update(), None);
     let mut joined = Box::pin(actor.resolve_mutable(target));
-    // Arm the reset deadline, then drive the watcher and the independent waiter
-    // before the FIFO Info barrier (three requests, eight result slots).
+    // Arm the reset deadline, then drive the watcher and the waiter before
+    // the FIFO Info barrier (three requests, eight result slots).
     tokio::select! {
         biased;
         _ = &mut watcher => panic!("watcher stopped"),
@@ -611,8 +612,8 @@ async fn fixture_delayed_walk_and_empty_replies_cannot_restore_cached_address() 
     owner.close().await.expect("bounded close");
 }
 
-// Fixture: a peer captures but never answers; shutdown cancels the in-flight
-// lookup without retry and the close contract stays bounded.
+// Fixture: a silent peer — shutdown cancels the in-flight lookup without
+// retry and the close contract stays bounded.
 #[tokio::test]
 async fn fixture_shutdown_cancels_inflight_lookup() {
     let target = own_target(0x58);
@@ -641,9 +642,9 @@ async fn fixture_shutdown_cancels_inflight_lookup() {
     assert!(!owner.has_pending_cleanup());
 }
 
-// Fast start (production schedule): three peers vote A, A, B; the lookups run at
-// once and every 5 s, so the majority is exposed after the second agreeing lookup
-// within seconds. The windowed schedule needs two 60 s windows.
+// Fast start (production schedule): three peers vote A, A, B; the lookups run
+// at once and every 5 s, so the majority is exposed after the second agreeing
+// lookup. The windowed schedule needs two 60 s windows.
 #[tokio::test]
 async fn fixture_fast_start_exposes_the_majority_within_seconds() {
     let votes = [
@@ -681,8 +682,8 @@ async fn fixture_fast_start_exposes_the_majority_within_seconds() {
     owner.close().await.expect("bounded close");
 }
 
-// Fast start without any vote never exposes and stays bounded: one lookup at
-// start, then one per 5 s inside the 30 s fast window.
+// Fast start without any vote never exposes: one lookup at start, then one
+// per 5 s inside the 30 s fast window.
 #[tokio::test]
 async fn fixture_fast_start_without_votes_stays_none_and_is_bounded() {
     let target = own_target(0x5B);
