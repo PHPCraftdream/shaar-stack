@@ -44,10 +44,10 @@ def listener(port):
         raise
 
 
-async def exact_eof(stream, expected):
+async def exact_eof(stream, expected, received=None):
     """Reject wrong/extra/partial bytes; an empty stream is a typed transient only at the caller."""
     loop = asyncio.get_running_loop()
-    received = bytearray()
+    received = bytearray() if received is None else received
     while True:
         try:
             block = await loop.sock_recv(stream, min(4096, len(expected) + 1 - len(received)))
@@ -67,18 +67,18 @@ async def exact_eof(stream, expected):
 
 
 async def exchange_target(stream, request, reply, tolerate_empty=False):
-    """One admitted stream; None for a tolerated one that ended before its first byte."""
+    """One admitted stream; None for a tolerated one that gave no byte before it ended or timed out."""
+    received = bytearray()
     try:
         async with asyncio.timeout(IO_SECONDS):
-            try:
-                count = await exact_eof(stream, request)
-            except ConnectionResetError:
-                if tolerate_empty:
-                    return None
-                raise
+            count = await exact_eof(stream, request, received)
             await asyncio.get_running_loop().sock_sendall(stream, reply)
             stream.shutdown(socket.SHUT_WR)
             return {"request_bytes": count, "reply_bytes": len(reply)}
+    except (ConnectionResetError, TimeoutError):
+        if tolerate_empty and not received:
+            return None
+        raise
     finally:
         stream.close()
 
