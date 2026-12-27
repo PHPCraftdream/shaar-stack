@@ -3,6 +3,7 @@
 
 use shaar::identity::PeerKey;
 use shaar::{
+    ClientStatus, PublicationOutcome, RunningClient, ServerEvent,
     identity::{Identity, IdentityError},
     network::{Allowlist, Endpoint, ForwardError, ForwardStats, Limits, NetworkError, Session},
 };
@@ -360,4 +361,17 @@ async fn guide_keygen_show_rejects_missing_and_malformed_files() {
 
     std::fs::remove_file(&short).unwrap();
     std::fs::remove_dir(&dir).unwrap();
+}
+
+/// Downstream compile contract for the root SDK exports: naming
+/// `RunningClient`, `ClientStatus`, `ServerEvent` and `PublicationOutcome`
+/// must keep compiling for consumers.
+#[test]
+fn root_exports_compile_contract() {
+    let _: fn(&RunningClient) -> tokio::sync::watch::Receiver<ClientStatus> = RunningClient::status;
+    let event = ServerEvent::Publication(PublicationOutcome::Published);
+    assert!(matches!(
+        event,
+        ServerEvent::Publication(PublicationOutcome::Published)
+    ));
 }

@@ -37,6 +37,7 @@ pub(crate) struct ClockLatch {
 pub(in crate::native_discovery::runtime) enum RefreshFailure {
     Admission,
     MissingOperation,
+    Signing,
     WakeCleanup,
 }
 

@@ -405,6 +405,11 @@ pub(super) async fn abandoned<T>(waiters: &mut [oneshot::Sender<T>]) {
     .await;
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static OBSERVE_ACK_SUPPRESSED: bool;
+}
+
 impl PublicationControl {
     pub(crate) async fn observe(
         &self,
@@ -414,11 +419,30 @@ impl PublicationControl {
 
         let observer = PublicationEvents(Some(sender));
         let (installed, ready) = oneshot::channel();
+        #[cfg(test)]
+        let installed = if OBSERVE_ACK_SUPPRESSED
+            .try_with(|value| *value)
+            .unwrap_or(false)
+        {
+            drop(installed);
+            oneshot::channel().0
+        } else {
+            installed
+        };
         self.commands
             .send(MaintenanceCommand::Observe(observer, installed))
             .await
             .map_err(|_| PublicationControlError::Closed)?;
         ready.await.map_err(|_| PublicationControlError::Closed)
+    }
+
+    /// Runs `future` with [`OBSERVE_ACK_SUPPRESSED`] set to `value`.
+    #[cfg(test)]
+    pub(crate) fn suppressed_ack_scope<T: std::future::Future>(
+        value: bool,
+        future: T,
+    ) -> impl std::future::Future<Output = T::Output> {
+        OBSERVE_ACK_SUPPRESSED.scope(value, future)
     }
 
     pub(crate) fn from_commands(commands: mpsc::Sender<MaintenanceCommand>) -> Self {

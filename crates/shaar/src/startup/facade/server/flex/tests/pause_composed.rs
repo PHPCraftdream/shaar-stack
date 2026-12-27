@@ -549,3 +549,35 @@ async fn a_dropped_overtaken_pause_leaves_the_record_published() {
     clean_shutdown(server).await;
     close.await;
 }
+
+/// Startup refuses to serve when the publication observer receipt is lost.
+#[tokio::test]
+async fn server_start_refuses_a_lost_publication_observer_receipt() {
+    use crate::startup::tests::resources::{Seed, Wide, identity};
+    let bootstrap = LoopbackPeer::bind().await;
+    let SocketAddr::V4(address) = bootstrap.address else {
+        unreachable!("IPv4 fixture");
+    };
+    let (transit, port) = local_transit_listener_seed(Wide(0x7C, 0x41).bytes()).await;
+    let build = || {
+        composed_server(
+            identity(Wide(0x7C, 0x40)),
+            &[],
+            address,
+            port,
+            Arc::new(AtomicUsize::new(0)),
+        )
+        .build()
+        .unwrap()
+    };
+    let outcome = timeout(
+        WAIT * 4,
+        PublicationControl::suppressed_ack_scope(true, build().start()),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(outcome, Err(crate::SdkError::Closed)));
+    let server = timeout(WAIT * 4, build().start()).await.unwrap().unwrap();
+    clean_shutdown(server).await;
+    timeout(WAIT, transit.close()).await.unwrap().unwrap();
+}

@@ -142,3 +142,67 @@ mod preflight_tests;
 pub(super) mod resources;
 mod role_tests;
 mod ygg_start_tests;
+
+/// cfg(test) route probe for `ClientRole::observe_path`: a test registers the
+/// receiving end of a bounded channel under one Client key; the probe task
+/// then owns the exact registered callback, serves the scripted `PathKind`
+/// commands through it and acknowledges each. The probe never touches the
+/// status watch itself.
+pub(crate) mod path_probe {
+    use std::collections::HashMap;
+    use std::rc::Rc;
+    use std::sync::{LazyLock, Mutex};
+
+    use tokio::sync::{mpsc, oneshot};
+
+    use crate::identity::Identity;
+    use crate::path::PathKind;
+
+    /// One scripted command: the path kind to report and the acknowledgement.
+    pub(crate) type Script = (PathKind, oneshot::Sender<()>);
+
+    static SCRIPTS: LazyLock<Mutex<HashMap<[u8; 32], mpsc::Receiver<Script>>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    /// Registers the receiving end of this Client key's command channel.
+    pub(crate) fn install(key: [u8; 32], rx: mpsc::Receiver<Script>) {
+        SCRIPTS.lock().expect("path probe lock").insert(key, rx);
+    }
+
+    /// Aborts the probe task when the role's observer is dropped.
+    struct ProbeGuard(tokio::task::JoinHandle<()>);
+
+    impl Drop for ProbeGuard {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+
+    /// Keeps the production observer for unregistered keys; for a registered
+    /// key, spawns a probe task owning the same callback and returns a closure
+    /// that holds it, so the role's behavior stays identical.
+    pub(crate) fn attach(
+        identity: &Identity,
+        observe: impl Fn(Option<PathKind>) + 'static,
+    ) -> impl Fn(Option<PathKind>) + 'static {
+        let rx = SCRIPTS
+            .lock()
+            .expect("path probe lock")
+            .remove(&identity.public_key_bytes());
+        let scripted = Rc::new(observe);
+        let driven = Rc::clone(&scripted);
+        let guard = rx.map(|mut rx| {
+            ProbeGuard(tokio::task::spawn_local(async move {
+                while let Some((kind, ack)) = rx.recv().await {
+                    driven(Some(kind));
+                    let _ = ack.send(());
+                }
+            }))
+        });
+        move |kind| {
+            if guard.is_none() {
+                scripted(kind);
+            }
+        }
+    }
+}

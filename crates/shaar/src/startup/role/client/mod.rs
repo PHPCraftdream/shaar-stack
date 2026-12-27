@@ -211,6 +211,10 @@ pub struct ClientRole {
 
 impl ClientRole {
     pub(crate) fn observe_path(&mut self, observe: impl Fn(Option<PathKind>) + 'static) {
+        // cfg(test) callback probe: a registered Client key gets a local task
+        // that owns the same callback and serves scripted, acknowledged kinds.
+        #[cfg(test)]
+        let observe = crate::startup::tests::path_probe::attach(&self.identity, observe);
         if let ClientPhase::Live(parts) = &mut self.phase {
             parts.live.path_observer = Some(Box::new(observe));
         }
