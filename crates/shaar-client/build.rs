@@ -1,6 +1,6 @@
+#![forbid(unsafe_code)]
 // Copyright 2026 PHPCraftdream
 // SPDX-License-Identifier: MIT OR Apache-2.0
-#![forbid(unsafe_code)]
 
 //! Windows gives a main thread 1 MiB, an eighth of what Linux and Android give. The composed
 //! startup of a debug build needs more than that (seen on QUIC 1.7, 2026-12-27: the Server died

@@ -1,6 +1,6 @@
+#![forbid(unsafe_code)]
 // Copyright 2026 PHPCraftdream
 // SPDX-License-Identifier: MIT OR Apache-2.0
-#![forbid(unsafe_code)]
 
 //! The built executables reserve the main thread stack that the other systems give by default.
 //! Windows only: the reservation is a field of the executable's header.
