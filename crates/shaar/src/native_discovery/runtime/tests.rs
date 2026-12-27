@@ -8,10 +8,8 @@ mod bounds;
 pub(super) mod fixture;
 #[path = "tests/lifetime.rs"]
 mod lifetime;
-#[path = "tests/publication.rs"]
+#[path = "tests/publication/mod.rs"]
 mod publication;
-#[path = "tests/publication_signing.rs"]
-mod publication_signing;
 #[path = "tests/resolution.rs"]
 mod resolution;
 

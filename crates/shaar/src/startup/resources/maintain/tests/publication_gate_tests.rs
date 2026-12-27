@@ -1,5 +1,4 @@
-//! Publication pause/resume gate cases: the maintenance-owned pause and
-//! resume commands, the withheld-at-birth start, and a failed withdraw.
+//! Publication pause/resume gate cases: maintenance pause and resume, the withheld-at-birth start, and a failed withdraw.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;

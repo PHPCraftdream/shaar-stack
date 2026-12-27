@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #![forbid(unsafe_code)]
 
-use super::fixture::LoopbackPeer;
+use super::super::fixture::LoopbackPeer;
 use crate::identity::Identity;
 use crate::native_discovery::runtime::clock::TestClock;
 use crate::native_discovery::runtime::owner::RuntimeOwner;

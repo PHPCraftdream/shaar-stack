@@ -1,6 +1,7 @@
 // Copyright 2026 PHPCraftdream
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #![forbid(unsafe_code)]
+mod signing;
 
 use super::fixture::LoopbackPeer;
 use crate::identity::Identity;
