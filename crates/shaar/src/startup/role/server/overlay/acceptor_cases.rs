@@ -27,7 +27,9 @@ use tokio::time::Instant;
 use tokio::time::timeout;
 
 use crate::identity::PeerKey;
-use crate::network::{Allowlist, Limits};
+use crate::network::{
+    Allowlist, Limits, arm_native_accept_probe_for_tests, native_accept_probe_report_for_tests,
+};
 use crate::path::{
     AdapterError, AdapterRegistryBuilder, AdmissionSlots, BackupId, Bearer, OverlayAdapter,
 };
@@ -37,14 +39,54 @@ use crate::startup::role::RoleOptions;
 use crate::startup::role::server::ServerRole;
 
 use super::tests::{
-    AlwaysReadyAdapter, ScriptedAdapter, WAIT, client_endpoint, echo_target, exchange, marked,
-    pong_handler, shared_endpoint, standby_role_config, stop_echo_target, transit_listener,
-    yielding_handshake,
+    AlwaysReadyAdapter, RuntimeTicker, ScriptedAdapter, WAIT, client_endpoint, echo_target,
+    exchange, marked, pong_handler, shared_endpoint, standby_role_config, stop_echo_target,
+    transit_listener, yielding_handshake,
 };
 use super::{AcceptorMessage, returned_adapters, spawn_acceptors};
 
 /// Hard bound for one whole live-role case.
 const CASE: Duration = Duration::from_secs(120);
+
+/// Compact failure-only rendering (Task 959): consecutive identical event
+/// variants collapse into `Debug xN` runs, keeping the flood a bounded summary.
+fn compact_events(events: &[RoleEvent]) -> String {
+    let mut runs: Vec<(RoleEvent, usize)> = Vec::new();
+    for event in events {
+        match runs.last_mut() {
+            Some((last, count)) if *last == *event => *count += 1,
+            _ => runs.push((*event, 1)),
+        }
+    }
+    runs.iter()
+        .map(|(name, count)| format!("{name:?} x{count}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The failure-only diagnostic bundle of the flood case (Task 959): dial
+/// elapsed, sweeps before/after, native accept progress (with pending before
+/// admission), compact role events, ticker gaps. Panic paths only.
+fn flood_failure_report(
+    events: &RoleEventLog,
+    sweeps_before: usize,
+    sweeps: &AtomicUsize,
+    dial_started: Instant,
+    ticker: &RuntimeTicker,
+    native_address: SocketAddr,
+) -> String {
+    let (dial_elapsed, initial, max_gap, ticks) = ticker.snapshot(dial_started);
+    let sweeps_after = sweeps.load(Ordering::SeqCst);
+    let native_progress = native_accept_probe_report_for_tests(native_address);
+    let events_compact = compact_events(&events.snapshot());
+    format!(
+        "diagnostics: dial elapsed={dial_elapsed:?}; \
+         sweeps before/after={sweeps_before}/{sweeps_after}; \
+         native accept progress [{native_progress}]; \
+         events=[{events_compact}]; \
+         runtime ticker [ticks={ticks} initial={initial:?} max_gap={max_gap:?}]"
+    )
+}
 
 /// A purpose-built START probe adapter (ADAPTER-B4 FOLLOW-UP-3): the FIRST
 /// `accept` sends the `accepted` oneshot — positive proof that a tracked
@@ -201,12 +243,11 @@ async fn acceptor_flood_native_fairness() {
     role.with_overlay_adapter(Box::new(adapter3))
         .expect("adapter 3 registers");
     role.start().await.expect("the real role starts");
-    let native_address = SocketAddr::from((
-        [127, 0, 0, 1],
-        role.native_addr()
-            .expect("the live role holds the native endpoint")
-            .port(),
-    ));
+    let native_listen = role
+        .native_addr()
+        .expect("the live role holds the native endpoint");
+    let native_address = SocketAddr::from(([127, 0, 0, 1], native_listen.port()));
+    let _probe = arm_native_accept_probe_for_tests(native_listen);
     let client = client_endpoint(&client_identity, &[server_key], limits).await;
 
     let (stop_tx, stop_rx) = oneshot::channel::<()>();
@@ -238,19 +279,38 @@ async fn acceptor_flood_native_fairness() {
         // session completes, proving the acceptor really produced DURING the
         // native completion rather than only before it.
         let sweeps_before_native_dial = sweeps.load(Ordering::SeqCst);
-        // The native dial completes despite the continuous acceptor flood.
+        // The dial must complete despite the flood; on failure the Task 959
+        // diagnostics bundle is reported in the panic (failure-only).
+        let dial_started = Instant::now();
+        let ticker = RuntimeTicker::start();
+        let report = || {
+            flood_failure_report(
+                &events,
+                sweeps_before_native_dial,
+                &sweeps,
+                dial_started,
+                &ticker,
+                native_listen,
+            )
+        };
         let mut client_session = timeout(WAIT, async {
             tokio::select! {
-                session = client.connect(server_key, native_address) => {
-                    session.expect("the native dial connects")
-                }
+                session = client.connect(server_key, native_address) => match session {
+                    Ok(session) => session,
+                    Err(error) => panic!("the native dial failed: {error:?}; {}", report()),
+                },
                 outcome = &mut run => {
-                    panic!("the loop ended under the flood: {outcome:?}")
+                    panic!("the loop ended under the flood: {outcome:?}; {}", report())
                 }
             }
         })
         .await
-        .expect("the native dial completes in time despite the flood");
+        .unwrap_or_else(|_| {
+            panic!(
+                "the native dial did not complete in time despite the flood; {}",
+                report()
+            )
+        });
         // The native session is ADMITTED while the acceptor keeps flooding:
         // the unbiased select must still serve the native arm.
         timeout(WAIT, async {

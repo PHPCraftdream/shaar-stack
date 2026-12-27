@@ -132,6 +132,10 @@ pub struct Endpoint {
 mod preflight_oracle;
 #[cfg(test)]
 use preflight_oracle::count_admit_for_tests;
+#[cfg(test)]
+pub(crate) use preflight_oracle::{
+    arm_native_accept_probe_for_tests, native_accept_probe_report_for_tests,
+};
 
 /// The fewest pending places of a native endpoint. A failed attempt keeps its place until the
 /// engine lets its connection go, so a smaller set would let one refused stranger shut every

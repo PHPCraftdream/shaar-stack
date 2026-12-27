@@ -584,6 +584,13 @@ impl Endpoint {
                 completed = self.pending.next(), if !self.pending.none_running() => {
                     // The arm is disabled while the set is empty, so `None` cannot occur.
                     let Some(outcome) = completed else { continue };
+                    // Task 959 diagnostics: this handshake completed; the
+                    // pending set is NOT read here (`len` mutates via reap).
+                    #[cfg(test)]
+                    super::preflight_oracle::note_completed_for_tests(
+                        self.address,
+                        outcome.connection.is_ok(),
+                    );
                     return self.finish_inbound(outcome);
                 }
                 incoming = self.inner.accept() => match incoming {
@@ -591,20 +598,37 @@ impl Endpoint {
                         let Some(incoming) = self.pending.fresh(incoming) else {
                             continue;
                         };
+                        // Task 959 diagnostics: one attempt reached the loop.
+                        #[cfg(test)]
+                        super::preflight_oracle::note_incoming_for_tests(self.address);
                         // A saturated pool refuses before any handshake work, as before;
                         // the check is read-only, so it takes and drops no permit and
                         // parked handshakes still hold none.
                         let Some(offer) = self.offer() else {
+                            #[cfg(test)]
+                            super::preflight_oracle::note_no_offer_for_tests(self.address);
                             self.pending.refuse(incoming);
                             return Err(NetworkError::Capacity);
                         };
                         #[cfg(test)]
                         signal_preflight_probe_for_tests(self.address);
                         match self.pending.verdict(self.pending_cap, &incoming) {
-                            Verdict::Park => self.pending.park(incoming, offer),
+                            Verdict::Park => {
+                                #[cfg(test)]
+                                super::preflight_oracle::note_park_for_tests(self.address);
+                                self.pending.park(incoming, offer)
+                            }
                             // A Retry is refused only for a source that one has proven.
-                            Verdict::Retry => self.pending.retry(incoming),
-                            Verdict::Refuse => self.pending.refuse(incoming),
+                            Verdict::Retry => {
+                                #[cfg(test)]
+                                super::preflight_oracle::note_retry_for_tests(self.address);
+                                self.pending.retry(incoming)
+                            }
+                            Verdict::Refuse => {
+                                #[cfg(test)]
+                                super::preflight_oracle::note_refuse_for_tests(self.address);
+                                self.pending.refuse(incoming)
+                            }
                         }
                     }
                     None => return Err(NetworkError::Closed),

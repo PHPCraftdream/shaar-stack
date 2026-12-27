@@ -28,6 +28,12 @@ pub(crate) use admission::ygg::{YggClaim, YggDial};
 // The native packet gate that the lane standby cases block and open.
 #[cfg(test)]
 pub(crate) use admission::ygg::NativeGate;
+// The failure-only native accept-progress probe of the acceptor fairness
+// diagnostics (Task 959): armed per endpoint address by the live-role case.
+#[cfg(test)]
+pub(crate) use admission::{
+    arm_native_accept_probe_for_tests, native_accept_probe_report_for_tests,
+};
 // The slotless punch probe capability the server-side responders drive and
 // the native dial handle of a live Server (MES-1a): both live with the
 // endpoint family in the signaling subtree.

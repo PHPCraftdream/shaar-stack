@@ -642,3 +642,59 @@ fn adapters_require_standby_and_reject_reserved_ids() {
         "a non-reserved id registers on a standby role"
     );
 }
+
+const TICKER_PERIOD: Duration = Duration::from_millis(50);
+/// `(last wake, first-tick delay, largest gap, ticks)`; `None` delay = not scheduled yet.
+type TickerState = Arc<std::sync::Mutex<(Instant, Option<Duration>, Duration, usize)>>;
+/// Scheduling-gap gauge for failure reports (task #959); dropping it aborts the ticker.
+pub(super) struct RuntimeTicker {
+    state: TickerState,
+    handle: JoinHandle<()>,
+}
+
+impl RuntimeTicker {
+    pub(super) fn start() -> Self {
+        let state: TickerState = Arc::new(std::sync::Mutex::new((
+            Instant::now(),
+            None,
+            Duration::ZERO,
+            0,
+        )));
+        let handle = tokio::spawn({
+            let state = Arc::clone(&state);
+            async move {
+                {
+                    let now = Instant::now();
+                    let mut stats = state.lock().expect("the ticker state locks");
+                    stats.1 = Some(now - stats.0);
+                    stats.2 = now - stats.0; // the largest gap starts as this one
+                    stats.0 = now;
+                }
+                let mut ticker = tokio::time::interval(TICKER_PERIOD);
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                ticker.tick().await; // the immediate first tick
+                loop {
+                    ticker.tick().await;
+                    let now = Instant::now();
+                    let mut stats = state.lock().expect("the ticker state locks");
+                    stats.2 = stats.2.max(now - stats.0);
+                    stats.0 = now;
+                    stats.3 += 1;
+                }
+            }
+        });
+        Self { state, handle }
+    }
+
+    /// `(elapsed, initial, max_gap, ticks)` since `start`; the unfinished gap counts too.
+    pub(super) fn snapshot(&self, start: Instant) -> (Duration, Option<Duration>, Duration, usize) {
+        let stats = self.state.lock().expect("the ticker state locks");
+        let now = Instant::now(); // stamped after the lock: never precedes a committed tick
+        (now - start, stats.1, stats.2.max(now - stats.0), stats.3)
+    }
+}
+impl Drop for RuntimeTicker {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}

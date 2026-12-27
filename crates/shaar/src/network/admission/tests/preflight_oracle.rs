@@ -73,3 +73,120 @@ pub(super) fn count_admit_for_tests(address: SocketAddr) {
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
+
+/// Failure-only counters of ONE native endpoint's accept-loop progress
+/// (Task 959): transport attempts, their verdicts (park/retry/refuse),
+/// offer-less capacity refusals, and completed parked handshakes with the
+/// handshake result. Guard-scoped: armed for one address at a time, counted
+/// only while the guard lives; plain counters under the module mutex.
+struct ProbeCounters {
+    incoming: usize,
+    park: usize,
+    retry: usize,
+    refuse: usize,
+    no_offer: usize,
+    completed_ok: usize,
+    completed_err: usize,
+}
+
+static NATIVE_ACCEPT_PROBE_FOR_TESTS: std::sync::Mutex<Option<(SocketAddr, ProbeCounters)>> =
+    std::sync::Mutex::new(None);
+
+/// Scoped RAII guard: the probe is armed on creation and disarmed on drop.
+pub(crate) struct NativeAcceptProbeGuard;
+
+impl Drop for NativeAcceptProbeGuard {
+    fn drop(&mut self) {
+        *NATIVE_ACCEPT_PROBE_FOR_TESTS
+            .lock()
+            .expect("native accept probe lock") = None;
+    }
+}
+
+fn with_probe_for_tests(address: SocketAddr, note: impl FnOnce(&mut ProbeCounters)) {
+    let mut probe = NATIVE_ACCEPT_PROBE_FOR_TESTS
+        .lock()
+        .expect("native accept probe lock");
+    if let Some((armed, counters)) = probe.as_mut()
+        && *armed == address
+    {
+        note(counters);
+    }
+}
+
+/// Test seam: arms the probe for one endpoint address until the guard drops.
+pub(crate) fn arm_native_accept_probe_for_tests(address: SocketAddr) -> NativeAcceptProbeGuard {
+    *NATIVE_ACCEPT_PROBE_FOR_TESTS
+        .lock()
+        .expect("native accept probe lock") = Some((
+        address,
+        ProbeCounters {
+            incoming: 0,
+            park: 0,
+            retry: 0,
+            refuse: 0,
+            no_offer: 0,
+            completed_ok: 0,
+            completed_err: 0,
+        },
+    ));
+    NativeAcceptProbeGuard
+}
+
+/// Test seam: counts one transport attempt delivered to `address`'s loop.
+pub(super) fn note_incoming_for_tests(address: SocketAddr) {
+    with_probe_for_tests(address, |counters| counters.incoming += 1);
+}
+
+/// Test seam: counts one `Verdict::Park` of the accept loop of `address`.
+pub(super) fn note_park_for_tests(address: SocketAddr) {
+    with_probe_for_tests(address, |counters| counters.park += 1);
+}
+
+/// Test seam: counts one `Verdict::Retry` of the accept loop of `address`.
+pub(super) fn note_retry_for_tests(address: SocketAddr) {
+    with_probe_for_tests(address, |counters| counters.retry += 1);
+}
+
+/// Test seam: counts one `Verdict::Refuse` of the accept loop of `address`.
+pub(super) fn note_refuse_for_tests(address: SocketAddr) {
+    with_probe_for_tests(address, |counters| counters.refuse += 1);
+}
+
+/// Test seam: counts one offer-less capacity refusal of `address`'s loop.
+pub(super) fn note_no_offer_for_tests(address: SocketAddr) {
+    with_probe_for_tests(address, |counters| counters.no_offer += 1);
+}
+
+/// Test seam: counts one completed parked handshake of `address` and its
+/// handshake result (the pending set is NOT read: `len` mutates via reap).
+pub(super) fn note_completed_for_tests(address: SocketAddr, handshake_ok: bool) {
+    with_probe_for_tests(address, |counters| {
+        if handshake_ok {
+            counters.completed_ok += 1;
+        } else {
+            counters.completed_err += 1;
+        }
+    });
+}
+
+/// Test seam: the failure-only progress report of the probe armed for
+/// `address`; `disarmed` when none is armed for it.
+pub(crate) fn native_accept_probe_report_for_tests(address: SocketAddr) -> String {
+    let probe = NATIVE_ACCEPT_PROBE_FOR_TESTS
+        .lock()
+        .expect("native accept probe lock");
+    match probe.as_ref().filter(|(armed, _)| *armed == address) {
+        Some((_, counters)) => format!(
+            "incoming={} park={} retry={} refuse={} no_offer={} completed ok/err={}/{}",
+            counters.incoming,
+            counters.park,
+            counters.retry,
+            counters.refuse,
+            counters.no_offer,
+            counters.completed_ok,
+            counters.completed_err,
+        ),
+        None => "disarmed".to_owned(),
+    }
+}
