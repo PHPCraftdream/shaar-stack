@@ -354,7 +354,16 @@ pub(crate) async fn execute(
             dir,
             private,
             encrypt,
-        } => init(server, address, dir, private, encrypt, program).await,
+        } => {
+            // Asked here and not in `init`, so that a test of `init` never
+            // waits at a terminal.
+            let choice = if private {
+                NetworkChoice::Private
+            } else {
+                NetworkChoice::interactive_public_async().await
+            };
+            init(server, address, dir, choice, encrypt, program).await
+        }
         Invocation::Address(place) => {
             let identity = load_unlocked_default(key_file(&place).await?, "Key password: ")
                 .await
@@ -374,16 +383,11 @@ async fn init(
     server: PeerKey,
     address: Option<SocketAddr>,
     dir: Option<PathBuf>,
-    private: bool,
+    choice: NetworkChoice,
     encrypt: Option<PasswordArgs>,
     program: &'static str,
 ) -> Result<Vec<String>, String> {
     let base = base_dir(&dir)?;
-    let choice = if private {
-        NetworkChoice::Private
-    } else {
-        NetworkChoice::Public
-    };
     let address_text = address.map(|address| address.to_string());
     let server_text = server.to_string();
     let (pin, address_pin) = (Some(server_text.as_str()), address_text.as_deref());
@@ -411,7 +415,7 @@ async fn init(
         "shaar-server"
     };
     lines.push(
-        match (provisioned.report.config, private) {
+        match (provisioned.report.config, choice == NetworkChoice::Private) {
             (FileState::Kept, _) => {
                 "network: unchanged, the existing configuration was kept (the server key and address of this call were not applied)"
                     .to_owned()

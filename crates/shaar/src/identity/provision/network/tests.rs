@@ -2,6 +2,7 @@
 //! shape and pass the composed preflight; `Private` stays direct-only; an
 //! existing file is never rewritten by a different choice.
 
+use std::io::Cursor;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -10,6 +11,7 @@ use iroh_base::PublicKey;
 use super::super::*;
 use crate::config::{ClientConfig, ClientOverrides, ServerConfig, ServerOverrides};
 use crate::identity::PeerKey;
+use crate::native_discovery::runtime::publisher::relay::RelayUrl;
 use crate::startup::preflight::{preflight_client, preflight_server};
 
 // RFC 8032 section 7.1 test-vector 1 public key.
@@ -147,4 +149,133 @@ async fn an_existing_file_is_kept_whatever_the_choice() {
         second.identity.public_key_bytes(),
         first.identity.public_key_bytes()
     );
+}
+
+// `prompt` never consents by default: EOF, a blank line and a truncated line
+// (no newline) are all a no, like `n`, `no` and garbage.
+#[test]
+fn prompt_defaults_to_no_and_needs_a_completed_line() {
+    for answer in ["", "\n", "n\n", "no\n", "garbage\n", "yes"] {
+        let mut input = Cursor::new(answer.as_bytes());
+        let mut output = Vec::new();
+        assert!(!super::prompt(&mut input, &mut output), "{answer:?}");
+    }
+}
+
+// Only an explicit `y`/`yes` in any casing consents.
+#[test]
+fn prompt_consents_only_to_explicit_yes() {
+    for answer in ["y\n", "yes\n", "Y\n", "YES\n", "  yes  \n"] {
+        let mut input = Cursor::new(answer.as_bytes());
+        let mut output = Vec::new();
+        assert!(super::prompt(&mut input, &mut output), "{answer:?}");
+    }
+}
+
+// The question is written before reading and spells out the privacy stakes.
+#[test]
+fn prompt_shows_the_question_with_the_privacy_wording() {
+    let mut input = Cursor::new(b"y\n".to_vec());
+    let mut output = Vec::new();
+    assert!(super::prompt(&mut input, &mut output));
+    let question = String::from_utf8(output).unwrap();
+    assert!(question.contains("[y/N]"), "{question:?}");
+    assert!(question.contains("one operator"), "{question:?}");
+    assert!(question.contains("somebody else's server"), "{question:?}");
+    assert!(question.contains("sees the record"), "{question:?}");
+}
+
+// A consented init provisions both roles with exactly the two public pkarr
+// mirrors; the ordinary public file carries none.
+#[tokio::test]
+async fn public_with_mirrors_provisions_both_roles_with_the_two_exact_relays() {
+    const APP: &str = "https://pkarr.pubky.app";
+    const ORG: &str = "https://pkarr.pubky.org";
+    let expected = [RelayUrl::parse(APP).unwrap(), RelayUrl::parse(ORG).unwrap()];
+    let server_dir = FixtureDir::new();
+    let server = provision_with(
+        Role::Server,
+        &server_dir.0,
+        None,
+        None,
+        NetworkChoice::PublicWithMirrors,
+    )
+    .await
+    .unwrap();
+    let server_text = std::fs::read_to_string(&server.report.paths.config).unwrap();
+    assert!(server_text.contains(APP), "{server_text}");
+    assert!(server_text.contains(ORG), "{server_text}");
+    let server_config = ServerConfig::from_text(&server_text, &server_overrides()).unwrap();
+    let server_mainline = server_config
+        .network()
+        .expect("public mirrors file carries a network object")
+        .mainline()
+        .expect("mainline section");
+    assert_eq!(server_mainline.pkarr_relays(), expected);
+
+    let client_dir = FixtureDir::new();
+    let client = provision_with(
+        Role::Client,
+        &client_dir.0,
+        Some(SERVER_HEX),
+        None,
+        NetworkChoice::PublicWithMirrors,
+    )
+    .await
+    .unwrap();
+    let client_text = std::fs::read_to_string(&client.report.paths.config).unwrap();
+    let client_config = ClientConfig::from_text(&client_text, &ClientOverrides::default()).unwrap();
+    let client_mainline = client_config
+        .network()
+        .expect("client mirrors file carries a network object")
+        .mainline()
+        .expect("mainline section");
+    assert_eq!(client_mainline.pkarr_relays(), expected);
+}
+
+// The ordinary public file parses with no pkarr relays at all.
+#[tokio::test]
+async fn plain_public_provision_carries_no_relays() {
+    let dir = FixtureDir::new();
+    let provisioned = provision_with(Role::Server, &dir.0, None, None, NetworkChoice::Public)
+        .await
+        .unwrap();
+    let text = std::fs::read_to_string(&provisioned.report.paths.config).unwrap();
+    assert!(!text.contains("pkarr_relays"), "{text}");
+    let config = ServerConfig::from_text(&text, &server_overrides()).unwrap();
+    let mainline = config
+        .network()
+        .expect("public file carries a network object")
+        .mainline()
+        .expect("mainline section");
+    assert!(mainline.pkarr_relays().is_empty());
+}
+
+// `config network` writes the mirrors it is given, the plain public choice
+// takes them out, and `private` removes them with the whole object.
+#[tokio::test]
+async fn config_network_applies_the_mirrors_choice_and_takes_it_back() {
+    let dir = FixtureDir::new();
+    let provisioned = provision_with(Role::Server, &dir.0, None, None, NetworkChoice::Private)
+        .await
+        .unwrap();
+    let base = std::fs::read_to_string(&provisioned.report.paths.config).unwrap();
+    let relays = |text: &str| {
+        let config = ServerConfig::from_text(text, &server_overrides()).unwrap();
+        let network = config.network().expect("a network object");
+        network
+            .mainline()
+            .expect("mainline section")
+            .pkarr_relays()
+            .len()
+    };
+    let mirrored =
+        set_config_network(Role::Server, &base, NetworkChoice::PublicWithMirrors).unwrap();
+    assert_eq!(relays(&mirrored), 2);
+    let plain = set_config_network(Role::Server, &mirrored, NetworkChoice::Public).unwrap();
+    assert_eq!(relays(&plain), 0);
+    let private = set_config_network(Role::Server, &mirrored, NetworkChoice::Private).unwrap();
+    assert!(!private.contains("pkarr"), "{private}");
+    let config = ServerConfig::from_text(&private, &server_overrides()).unwrap();
+    assert!(config.network().is_none());
 }

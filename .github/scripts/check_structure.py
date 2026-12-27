@@ -3,7 +3,8 @@
 Rules (CLAUDE.md):
 1. At most 700 lines per code file.
 2. At most 7 directly nested items (files + subdirectories) in each
-   directory, per git tracked paths.
+   directory, per git tracked paths; the ONLY root exception is the exact
+   path README.md (a README.md directory is not exempt).
 3. unsafe policy: every workspace-package target (all kinds: lib, bin,
    test, example, bench, custom-build, proc-macro) must have EXACTLY
    #![forbid(unsafe_code)] as its FIRST physical line, except explicitly
@@ -88,6 +89,7 @@ CODE_EXTS = frozenset(
 )
 DOC_EXTS = frozenset((b".md",))
 SHAAR_LIB = b"crates/shaar/src/lib.rs"
+ROOT_README = b"README.md"
 ROOT_LIB = "crates/shaar/src/lib.rs"
 SDK_GUIDE = b"docs/guide/sdk-api.md"
 ROOT_GUIDE = "docs/guide/sdk-api.md"
@@ -210,6 +212,9 @@ def check_item_limits(paths: list[bytes]) -> list[str]:
             parent = b"/".join(parts[:i])
             # Only direct Markdown snapshots have the agreed checkpoint exemption.
             if parent == b"docs/checkpoints" and i == len(parts) - 1 and ext(path) in DOC_EXTS:
+                continue
+            # The root README.md file is the only root item exception.
+            if parent == b"" and i == len(parts) - 1 and path == ROOT_README:
                 continue
             children[parent].add(parts[i])
     errors: list[str] = []

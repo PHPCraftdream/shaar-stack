@@ -447,7 +447,16 @@ pub(crate) async fn execute(
             dir,
             private,
             encrypt,
-        } => init(dir, private, encrypt, program).await,
+        } => {
+            // Asked here and not in `init`, so that a test of `init` never
+            // waits at a terminal.
+            let choice = if private {
+                NetworkChoice::Private
+            } else {
+                NetworkChoice::interactive_public_async().await
+            };
+            init(dir, choice, encrypt, program).await
+        }
         Invocation::Address(place) => {
             let (key_file, _) = file_paths(&place).await?;
             let identity = load_unlocked_default(key_file, "Key password: ")
@@ -544,16 +553,11 @@ async fn mainline_of(place: &Place) -> Result<MainlineNetwork, String> {
 
 pub(super) async fn init(
     dir: Option<PathBuf>,
-    private: bool,
+    choice: NetworkChoice,
     encrypt: Option<PasswordArgs>,
     program: &'static str,
 ) -> Result<Vec<String>, String> {
     let base = base_dir(&dir)?;
-    let choice = if private {
-        NetworkChoice::Private
-    } else {
-        NetworkChoice::Public
-    };
     let provisioned = match encrypt {
         Some(passwords) => {
             let sources = passwords.sources();
@@ -568,7 +572,7 @@ pub(super) async fn init(
     lines.push(format!("peer_id={}", key.peer_id()));
     lines.push(format!("ygg_ip={}", key.ygg_ip()));
     lines.push(
-        match (provisioned.report.config, private) {
+        match (provisioned.report.config, choice == NetworkChoice::Private) {
             (shaar::identity::FileState::Kept, _) => format!(
                 "network: unchanged, the existing configuration was kept (see `{program} config network`)"
             ),

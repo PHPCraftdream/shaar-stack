@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::Role;
-use super::network::{NetworkChoice, public_network_text};
+use super::network::{NetworkChoice, public_network_mirrors_text, public_network_text};
 use crate::config::{
     ClientConfig, ClientOverrides, ConfigError, ServerConfig, ServerOverrides, ValidationKind,
 };
@@ -231,7 +231,10 @@ pub fn set_config_network(
 ) -> Result<String, ConfigEditError> {
     let before = ktav::parse(text).map_err(|e| parse_error(&e))?;
     let out = match choice {
-        NetworkChoice::Public => public_network(text, &before)?,
+        NetworkChoice::Public => public_network(text, &before, public_network_text())?,
+        NetworkChoice::PublicWithMirrors => {
+            public_network(text, &before, public_network_mirrors_text())?
+        }
         NetworkChoice::Private => private_network(text, &before)?,
     };
     check_config_text(role, &out, false).map_err(ConfigEditError::Invalid)?;
@@ -239,8 +242,12 @@ pub fn set_config_network(
 }
 
 /// Replaces the `network` object in place, or appends it with the generated header.
-fn public_network(text: &str, before: &ktav::Value) -> Result<String, ConfigEditError> {
-    let parsed = ktav::parse(public_network_text()).map_err(|e| parse_error(&e))?;
+fn public_network(
+    text: &str,
+    before: &ktav::Value,
+    template: &str,
+) -> Result<String, ConfigEditError> {
+    let parsed = ktav::parse(template).map_err(|e| parse_error(&e))?;
     let network = parsed
         .as_object()
         .and_then(|map| map.get("network"))
