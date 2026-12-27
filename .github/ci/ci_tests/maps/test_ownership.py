@@ -183,6 +183,9 @@ class OwnershipTests(unittest.TestCase):
             "crates/shaar-p2p/src/executor.rs",
             "crates/shaar-platform/src/lib.rs",
             "crates/shaar-ygg-core/src/lib.rs",
+            # A build script of an executable is the one source of its `stack` case.
+            "crates/shaar-server/build.rs",
+            "crates/shaar-client/build.rs",
         )
         reached = set()
         per_source = {}
