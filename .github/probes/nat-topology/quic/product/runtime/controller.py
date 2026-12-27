@@ -83,7 +83,9 @@ def child_report(supervisor, spec, passed):
         expected = {"client": spec["client_exit"], "client2": spec.get("client2_exit", 0),
                     "server": spec.get("server_exit", 0)}.get(child.name, 0)
         failure = None
-        if passed and (child.returncode != expected or child.signals):
+        # Capture children are diagnostic evidence: their untidy end is recorded but never
+        # converts a case verdict, while reaping failures above stay binding for every child.
+        if not getattr(child, "capture", False) and passed and (child.returncode != expected or child.signals):
             failure = f"unexpected exit {child.returncode} or escalation {child.signals}"
         entries.append({"name": child.name, "rc": child.returncode, "error": failure, "signals": child.signals})
         if failure:

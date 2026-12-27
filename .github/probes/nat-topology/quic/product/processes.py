@@ -11,7 +11,8 @@ import signal
 import subprocess
 import time
 
-MAX_CHILDREN = 16
+MAX_CHILDREN = 16  # product roles only; capture sniffers draw on their own constrained allowance
+CAPTURE_MAX_CHILDREN = 3  # diagnostic capture only: one sniffer per used router (at most three: rtr_a, rtr_b, rtr_c)
 # The closed shape of a child log identity (it names the child's log files).
 CHILD_NAME = re.compile(r"[a-z][a-z0-9-]{0,31}")
 MAX_LINE = 8192
@@ -78,6 +79,7 @@ class Child:
     sizes: dict = field(default_factory=lambda: {"stdout": 0, "stderr": 0})
     events: deque = field(default_factory=deque)
     open_streams: int = 2
+    capture: bool = False
     exited: bool = False
     returncode: object = None
     signals: list = field(default_factory=list)
@@ -98,10 +100,11 @@ class Supervisor:
         self.children = []
         self.closed = False
 
-    def spawn(self, name, argv, environment, markers=()):
+    def spawn(self, name, argv, environment, markers=(), capture=False):
         if self.closed or time.monotonic() >= self.deadline:
             raise TimeoutError("child admission deadline")
-        if len(self.children) >= MAX_CHILDREN:
+        used = sum(1 for item in self.children if getattr(item, "capture", False) == capture)
+        if used >= (CAPTURE_MAX_CHILDREN if capture else MAX_CHILDREN):
             raise ValueError("owned child admission budget exhausted")
         if CHILD_NAME.fullmatch(name) is None or any(c.name == name for c in self.children):
             raise ValueError("child log identity must be unique and closed")
@@ -113,7 +116,8 @@ class Supervisor:
             process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                        stderr=subprocess.PIPE, env=environment, close_fds=True)
             pidfd = os.pidfd_open(process.pid)
-            child = Child(name, process, pidfd, logs, markers={bytes(item): None for item in markers})
+            child = Child(name, process, pidfd, logs, capture=capture,
+                          markers={bytes(item): None for item in markers})
             self.selector.register(pidfd, selectors.EVENT_READ, (child, "exit"))
             for channel in ("stdout", "stderr"):
                 stream = getattr(process, channel)

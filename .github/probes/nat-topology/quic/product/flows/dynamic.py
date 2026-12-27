@@ -56,10 +56,14 @@ def drops(document, prefix, kind):
 def install(cfg, tools, kind, ports, deadline):
     """Insert the block in both routers; returns the monotonic time at which the last commit completed."""
     text = rules(cfg["prefix"], kind, ports).encode("ascii")
+    at = time.monotonic()
     for router in ROUTERS:
         kernel.checked(kernel.ns_argv(tools, cfg, router, tools["nft"], "--file", "-"), deadline, text,
                        f"dynamic {kind} block install")
-    return time.monotonic()
+        at = time.monotonic()
+        if kind == "v4":  # only the IPv6-fault segment block gets timing evidence
+            kernel.note_block(kind, "install", router, at)
+    return at
 
 
 def read(cfg, tools, router, kind, deadline):
@@ -70,8 +74,12 @@ def read(cfg, tools, router, kind, deadline):
 def remove(cfg, tools, kind, deadline):
     """Read each router's drop counter, then delete the table; returns the counters and the removal time."""
     seen = {}
+    at = time.monotonic()
     for router in ROUTERS:
         seen[router] = read(cfg, tools, router, kind, deadline)
         kernel.checked(kernel.ns_argv(tools, cfg, router, tools["nft"], "delete", "table", "inet", table_name(cfg["prefix"], kind)),
                        deadline, what=f"dynamic {kind} block removal")
-    return seen, time.monotonic()
+        at = time.monotonic()
+        if kind == "v4":
+            kernel.note_block(kind, "remove", router, at)
+    return seen, at

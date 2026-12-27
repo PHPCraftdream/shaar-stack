@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import time
@@ -14,6 +15,12 @@ import ctparse  # noqa: E402
 import network  # noqa: E402
 
 MAX_OUTPUT = 1024 * 1024
+# Bounded per-router capture: one unbound AF_PACKET socket per router namespace (ETH_P_ALL,
+# every device of that namespace via sockaddr_ll), header-only snap, hard counted bounds.
+SNIFF_SNAP = 96  # one VLAN tag + IPv6 (40) + UDP (8) fits; payload bytes are never captured
+SNIFF_RING = 16  # first + last kept records per router embedded into the case evidence
+SNIFF_RESULT_BUDGET = 8000  # serialized SHAAR_NAT_RESULT payload bound, inside MAX_LINE (8192)
+SNIFF_MAX_BLOCKS = 64
 PROBE_LIMIT = 1024
 PROBE_DATAGRAMS = 24
 PROBE_PORT = 9
@@ -175,6 +182,246 @@ def native_candidates(addresses, dht_port):
         if host == contract.IPS["wan"] and port.isdigit() and int(port) != dht_port:
             result.append(int(port))
     return result
+
+
+# Per-router-namespace sniffer child (standard-library AF_PACKET, the fixture's
+# python-in-namespace pattern): ONE unbound socket per router (ETH_P_ALL sees every device
+# of the namespace; sockaddr_ll names the actual receiving interface), header-only records,
+# hard counted bounds, and a single supervisor-protocol RESULT line (never a file).
+SNIFFER_SOURCE = '''from collections import deque
+import ipaddress
+import json
+import os
+import signal
+import socket
+import sys
+import time
+
+stop = False
+
+
+def _stop(_signum, _frame):
+    global stop
+    stop = True
+
+
+def parse_udp(data, offset, source, target, bound, direction):
+    if len(data) < offset + 8:
+        return None, "truncated"
+    length = int.from_bytes(data[offset + 4:offset + 6], "big")
+    if length < 8 or length > bound:
+        return None, "truncated"
+    return ({"dir": direction, "sa": source, "da": target,
+             "sp": int.from_bytes(data[offset:offset + 2], "big"),
+             "dp": int.from_bytes(data[offset + 2:offset + 4], "big"), "len": length}), None
+
+
+def parse_ipv4(data, offset, direction):
+    if len(data) < offset + 20 or data[offset] >> 4 != 4:
+        return None, "truncated" if len(data) < offset + 20 else "non_udp"
+    ihl = (data[offset] & 0x0F) * 4
+    if ihl < 20:
+        return None, "truncated"
+    total = int.from_bytes(data[offset + 2:offset + 4], "big")
+    if int.from_bytes(data[offset + 6:offset + 8], "big") & 0x1FFF:
+        return None, "non_udp"
+    if data[offset + 9] != 17:
+        return None, "non_udp"
+    return parse_udp(data, offset + ihl, ".".join(str(item) for item in data[offset + 12:offset + 16]),
+                     ".".join(str(item) for item in data[offset + 16:offset + 20]), total - ihl, direction)
+
+
+def parse_ipv6(data, offset, direction):
+    if len(data) < offset + 40 or data[offset] >> 4 != 6:
+        return None, "truncated" if len(data) < offset + 40 else "non_udp"
+    remaining = int.from_bytes(data[offset + 4:offset + 6], "big")
+    header, nxt = offset + 40, data[offset + 6]
+    while nxt in (0, 43, 60):
+        if len(data) < header + 8:
+            return None, "truncated"
+        step = (data[header + 1] + 1) * 8
+        nxt = data[header]
+        header += step
+        remaining -= step
+    if nxt != 17:
+        return None, "non_udp"
+    return parse_udp(data, header, str(ipaddress.IPv6Address(bytes(data[offset + 8:offset + 24]))),
+                     str(ipaddress.IPv6Address(bytes(data[offset + 24:offset + 40]))), remaining, direction)
+
+
+def parse_frame(data, pkttype):
+    if len(data) < 14:
+        return None, "truncated"
+    ethertype = int.from_bytes(data[12:14], "big")
+    offset = 14
+    while ethertype == 0x8100:
+        if len(data) < offset + 4:
+            return None, "truncated"
+        ethertype = int.from_bytes(data[offset + 2:offset + 4], "big")
+        offset += 4
+    if ethertype == 0x0800:
+        return parse_ipv4(data, offset, "out" if pkttype == 4 else "in")
+    if ethertype == 0x86DD:
+        return parse_ipv6(data, offset, "out" if pkttype == 4 else "in")
+    return None, "non_udp"
+
+
+def collect(sock, snap, ring, records, recent, summary):
+    """Read frames until the controlled stop: all UDP counted, first ring kept in order, last ring rolling."""
+    while not stop:
+        try:
+            data, address = sock.recvfrom(snap)
+        except socket.timeout:
+            continue
+        # sockaddr_ll: (ifname, protocol, pkttype, hatype, halen, address); the actual
+        # receiving interface of this namespace is recorded, never a presumed device map.
+        record, error = parse_frame(data, address[2])
+        if error == "non_udp":
+            summary["non_udp"] += 1
+        elif error == "truncated":
+            summary["truncated"] += 1
+        else:
+            summary["udp"] += 1
+            record.update({"t": time.monotonic(), "unix": time.time(), "if": address[0]})
+            if len(records) < ring:
+                records.append(record)
+            else:
+                recent.append(record)
+
+
+def main():
+    global stop
+    router, snap, ring, budget = sys.argv[1:5]
+    ring, budget = int(ring), int(budget)
+    snap = int(snap)
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+    sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.ntohs(0x0003))
+    sock.settimeout(0.2)
+    print("SHAAR_NAT_READY " + json.dumps({"pid": os.getpid(), "router": router},
+                                          separators=(",", ":")), flush=True)
+    started = time.monotonic()
+    records, recent = [], deque(maxlen=ring)
+    summary = {"udp": 0, "non_udp": 0, "truncated": 0}
+    collect(sock, snap, ring, records, recent, summary)
+    sock.close()
+    line = ""
+    kept = records + list(recent)
+    while True:
+        payload = {"router": router, "seconds": time.monotonic() - started,
+                   "unix": time.time(), "kept": len(kept),
+                   "overflow": summary["udp"] - len(kept), **summary}
+        line = "SHAAR_NAT_RESULT " + json.dumps(dict(payload, records=kept), separators=(",", ":"))
+        if len(line.encode("utf-8")) <= budget or not kept:
+            break
+        kept.pop(len(kept) // 2)
+    print(line, flush=True)
+
+
+if __name__ == "__main__":
+    main()
+'''
+
+
+class Capture:
+    """One bounded UDP-header-only sniffer per used router namespace (unbound AF_PACKET,
+    ETH_P_ALL: both sides and every device of that namespace through one socket).
+
+    Children are spawned through the case supervisor with its capture allowance, so their
+    startup failures and exit statuses join the controller's joined cleanup report; the
+    case starts the capture before any traffic and stops it after the flow, on pass and
+    on failure, so timing and source diagnosis stay possible from the evidence alone."""
+
+    def __init__(self, cfg, tools, routers, supervisor, deadline):
+        self.supervisor, self.blocks, self.started = supervisor, [], time.monotonic()
+        self.blocks_overflow, self.children = 0, {}
+        try:
+            for router in routers:
+                name = "capture-" + router.replace("_", "-")
+                argv = ns_argv(tools, cfg, router, tools["python"], "-I", "-c", SNIFFER_SOURCE, router,
+                               str(SNIFF_SNAP), str(SNIFF_RING), str(SNIFF_RESULT_BUDGET))
+                owned = supervisor.spawn(name, argv, {}, capture=True)
+                self.children[router] = {"router": router, "owned": owned}
+        except BaseException:
+            self.stop(deadline)
+            raise
+
+    def ready(self, deadline):
+        """Wait for every sniffer's SHAAR_NAT_READY protocol event (never a readiness file)."""
+        for name, child in self.children.items():
+            while "ready" not in child:
+                try:
+                    child["ready"] = self.supervisor.event(child["owned"], "SHAAR_NAT_READY", deadline)
+                except TimeoutError as error:
+                    raise TimeoutError("capture readiness deadline") from error
+
+    def note_block(self, kind, phase, router, at):
+        """One dynamic block's per-router completion time, for IPv6 fault correlation."""
+        contract.require(type(at) is float and type(router) is str, "block-event evidence invalid")
+        if len(self.blocks) >= SNIFF_MAX_BLOCKS:
+            self.blocks_overflow += 1
+            return
+        self.blocks.append({"kind": kind, "phase": phase, "router": router, "t": at,
+                            "unix": time.time()})
+
+    def stop(self, deadline):
+        """SIGTERM every sniffer through the exact pidfd and join it; returns its faults."""
+        faults = []
+        for name, child in self.children.items():
+            try:
+                if not child["owned"].exited:
+                    self.supervisor.signal(child["owned"], signal.SIGTERM)
+            except Exception as error:
+                faults.append(name + ": " + str(error)[:120])
+        for name, child in self.children.items():
+            try:
+                code = self.supervisor.wait(child["owned"], deadline)
+                if code != 0:
+                    faults.append(f"{name}: exit status {code}")
+            except Exception as error:
+                faults.append(name + ": " + str(error)[:120])
+        return faults
+
+    @staticmethod
+    def _validated(payload, name):
+        contract.require(type(payload) is dict and payload.get("router") == name
+                         and all(type(payload.get(key)) is int and payload[key] >= 0
+                                 for key in ("udp", "non_udp", "truncated", "overflow", "kept"))
+                         and type(payload.get("seconds")) is float
+                         and type(payload.get("records")) is list
+                         and len(payload["records"]) <= 2 * SNIFF_RING,
+                         "capture result line is malformed or over its bound: " + name)
+        return payload
+
+    def finish(self, deadline):
+        """Stop the children and read their bounded RESULT evidence; partial results survive faults."""
+        faults = self.stop(deadline)
+        evidence = {"status": "pass", "started": self.started, "blocks": self.blocks,
+                    "blocks_overflow": self.blocks_overflow, "routers": {}}
+        for name, child in self.children.items():
+            try:
+                if "ready" not in child:  # a failed wait for another router left this event queued
+                    child["ready"] = self.supervisor.event(child["owned"], "SHAAR_NAT_READY", deadline)
+                payload = self._validated(self.supervisor.event(child["owned"], "SHAAR_NAT_RESULT", deadline), name)
+                evidence["routers"][name] = {key: payload[key] for key in
+                                             ("seconds", "kept", "udp", "non_udp", "truncated",
+                                              "overflow", "records", "unix")}
+            except Exception as error:
+                faults.append(name + ": " + str(error)[:120])
+        if faults:
+            evidence["status"] = "fail"
+            evidence["errors"] = faults
+        return evidence
+
+
+# Set by the case to the live capture's recorder while the case runs; the IPv4 segment block
+# reports its per-router install/remove completion times through it.
+BLOCK_RECORDER = None
+
+
+def note_block(kind, phase, router, at):
+    if BLOCK_RECORDER is not None:
+        BLOCK_RECORDER(kind, phase, router, at)
 
 
 def nat_observation(lines, source_ip, router_wan, ports):

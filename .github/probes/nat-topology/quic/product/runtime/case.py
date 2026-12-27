@@ -71,6 +71,7 @@ class Run:
         self.client_ns = contract.client_ns(self.spec)
         self.live = {}
         self.client, self.fillers, self.gateway, self.gateways = None, [], None, {}
+        self.capture = None
         self.ev = {"case": case, "purpose": purpose, "identities": {}, "observations": {}, "markers": {}}
 
     def limit(self, seconds):
@@ -468,6 +469,11 @@ class Run:
         self.ports = {"dht": ready["dht_port"], "relay": ready["relay_port"], "transit": ready["transit_port"]}
         ev["wan"] = {**self.ports, "control_port": ready["control_port"], "relay_peer": ready["relay_peer"]}
         self.before = self.calibrate_and_install(self.ports)
+        try:
+            self.start_capture()
+        except Exception as error:
+            self.capture_error = f"{type(error).__name__}: {error}"[:200]
+            ev["capture"] = {"status": "fail", "error": self.capture_error}
         return keys, wan_started
 
     def live_hook(self, after_live, **live):
@@ -548,16 +554,41 @@ class Run:
                          "Client must be configured with the Server key only (plus the IPv6 hint of the IPv6 cases)")
         self.live_hook(after_live, wan=self.wan, target=self.target, server=self.server, client=self.client)
 
+    def start_capture(self):
+        """Bounded per-router observation started before any case traffic; purely
+        diagnostic evidence: a capture fault is recorded and never changes the case verdict."""
+        self.capture = kernel.Capture(self.cfg, self.tools, network.routers(self.case), self.sup, self.limit(2))
+        kernel.BLOCK_RECORDER = self.capture.note_block
+        self.capture.ready(self.limit(2))
+
+    def stop_capture(self):
+        """Joins every spawned sniffer on pass and failure; never raises."""
+        kernel.BLOCK_RECORDER = None
+        capture, self.capture = self.capture, None
+        if capture is None:
+            return
+        try:
+            result = capture.finish(self.limit(2))
+        except Exception as error:
+            result = {"status": "fail", "error": f"{type(error).__name__}: {error}"[:200]}
+        if getattr(self, "capture_error", None):
+            result["status"] = "fail"
+            result["startup_error"] = self.capture_error
+        self.ev["capture"] = result
+
     def run(self, after_live):
         spec, ev = self.spec, self.ev
-        self.bring_up(after_live)
-        scenarios.FLOWS[spec.get("flow", "single")](self)
-        self.collect_client_lines()
-        self.collect_server_lines()
-        ev["active_seconds"] = time.monotonic() - self.active_start
-        self.observe_nat()
-        ev["client_exit"] = self.stop_all()
-        contract.require(self.sup.wait(self.wan, self.limit(20)) == 0, "WAN helper did not stop gracefully")
-        self.verify_kernel(self.before)
-        contract.require(set(ev["identities"]) == set(contract.identity_roles(spec)), "verified identity set differs from the contract")
+        try:
+            self.bring_up(after_live)
+            scenarios.FLOWS[spec.get("flow", "single")](self)
+            self.collect_client_lines()
+            self.collect_server_lines()
+            ev["active_seconds"] = time.monotonic() - self.active_start
+            self.observe_nat()
+            ev["client_exit"] = self.stop_all()
+            contract.require(self.sup.wait(self.wan, self.limit(20)) == 0, "WAN helper did not stop gracefully")
+            self.verify_kernel(self.before)
+            contract.require(set(ev["identities"]) == set(contract.identity_roles(spec)), "verified identity set differs from the contract")
+        finally:
+            self.stop_capture()
         return ev
