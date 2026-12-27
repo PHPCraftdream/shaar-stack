@@ -66,7 +66,7 @@ mod hybrid_tests;
 mod tests;
 
 #[cfg(test)]
-#[path = "tests/native_path.rs"]
+#[path = "tests/native_path/mod.rs"]
 mod native_path_tests;
 #[cfg(test)]
 pub(crate) mod negotiation_frames;

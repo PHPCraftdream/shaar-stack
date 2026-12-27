@@ -438,3 +438,48 @@ async fn an_unoffered_alpn_cannot_produce_an_sdk_session() {
     .await
     .expect("SDK ALPN rejection deadline");
 }
+
+/// An allowlist-ABSENT caller (identity 68, the allowlist holds only 69) that
+/// dials with the CORRECT server pin (67) but only the classical X25519 group
+/// fails the handshake on both sides — the same typed server oracle as the
+/// incompatible-group direction A above. The refusal observer must stay
+/// silent for a FAILED auth: no record, no overflow, and the admission slot
+/// is returned.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_absent_classical_caller_fails_the_handshake_without_a_record() {
+    tokio::time::timeout(Duration::from_secs(40), async {
+        let mut server = bind_hybrid_server(67, key(69)).await;
+        let receiver = server.allowlist().install_refusal_observer();
+        let address = server.local_addr();
+        let classical = classical_builder(68)
+            .alpns(vec![ALPN.to_vec()])
+            .clear_ip_transports()
+            .bind_addr(loopback())
+            .unwrap()
+            .portmapper_config(PortmapperConfig::Disabled)
+            .net_report_config(NetReportConfig::minimal())
+            .bind()
+            .await
+            .unwrap();
+        let remote = EndpointAddr::from_parts(key(67).to_iroh(), [TransportAddr::Ip(address)]);
+        let (accepted, connected) = tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::join!(server.accept(), classical.connect(remote, ALPN))
+        })
+        .await
+        .expect("the absent classical handshake must fail, not stall");
+        assert!(connected.is_err(), "the classical dial must not succeed");
+        assert!(
+            matches!(accepted, Err(NetworkError::Handshake { .. })),
+            "the server must report its typed handshake-stage failure: {accepted:?}"
+        );
+        assert!(
+            receiver.take().is_empty(),
+            "a failed auth must not be recorded as an unlisted refusal"
+        );
+        assert_eq!(receiver.overflow_count(), 0);
+        assert_eq!(server.slots.available_permits(), 1);
+        tokio::join!(server.close(), classical.close());
+    })
+    .await
+    .expect("absent classical caller deadline");
+}

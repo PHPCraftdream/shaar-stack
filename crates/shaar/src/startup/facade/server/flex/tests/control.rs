@@ -2,9 +2,6 @@
 //! requests over the Direct and composed loopback fixtures.
 
 use std::net::SocketAddr;
-use std::sync::Arc;
-
-use crate::identity::{Identity, PeerKey};
 
 use tokio::net::UdpSocket;
 use tokio::sync::broadcast::error::TryRecvError;
@@ -441,33 +438,4 @@ async fn a_composed_peer_control_reports_the_same_lifecycle() {
         .expect("the transit closes in time")
         .expect("the transit closes");
     drop(bootstrap);
-}
-
-/// One peer key from a fixed seed, distinct per byte.
-fn observer_key(byte: u8) -> PeerKey {
-    PeerKey::of(&Identity::from_seed([byte; 32]))
-}
-
-#[test]
-fn repeated_refusal_observer_installation_reads_the_one_live_table_log() {
-    let (listed, unlisted) = (observer_key(1), observer_key(2));
-    let table = Allowlist::new(&[listed]).expect("the live table builds");
-    let control = ServerControl::from_cell(Arc::new(ControlCell::new(
-        AdmissionGate::new(),
-        table.clone(),
-    )));
-    assert!(table.contains(&listed) && !table.contains(&unlisted));
-    let first = control.refusal_observer();
-    table.record_unlisted(unlisted);
-    let again = control.refusal_observer();
-    // The record taken before the reinstall is drained via the second
-    // receiver; the first sees the same log, already drained.
-    assert_eq!(again.take().len(), 1);
-    assert!(first.take().is_empty());
-    // Vice versa: the same key denied again coalesces into one queued record
-    // that the first receiver drains and the second does not see twice.
-    table.record_unlisted(unlisted);
-    table.record_unlisted(unlisted);
-    assert_eq!(first.take().len(), 1);
-    assert!(again.take().is_empty());
 }

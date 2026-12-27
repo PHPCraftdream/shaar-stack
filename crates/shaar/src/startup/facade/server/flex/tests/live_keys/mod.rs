@@ -216,6 +216,7 @@ async fn removed_refused_and_never_listed_keys_give_the_same_typed_client_error(
     let never_identity = live_identity(0x13);
     let removed_key = PeerKey::of(&removed_identity);
     let refused_key = PeerKey::of(&refused_identity);
+    let never_key = PeerKey::of(&never_identity);
     let calls = Arc::new(AtomicUsize::new(0));
     let server = start_server(
         live_identity(0x10),
@@ -230,9 +231,11 @@ async fn removed_refused_and_never_listed_keys_give_the_same_typed_client_error(
     control
         .set_access(refused_key, KeyAccess::Refused)
         .expect("a present key can be refused");
+    let first = control.refusal_observer();
     let removed = refusal_error(removed_identity, &server).await;
     let refused = refusal_error(refused_identity, &server).await;
     let never = refusal_error(never_identity, &server).await;
+    let again = control.refusal_observer();
     for error in [&removed, &refused, &never] {
         assert!(
             matches!(error, SdkError::AccessDenied),
@@ -249,6 +252,18 @@ async fn removed_refused_and_never_listed_keys_give_the_same_typed_client_error(
         0,
         "no refused client reached the handler"
     );
+    assert_eq!(
+        again
+            .take()
+            .iter()
+            .map(|record| record.key)
+            .collect::<Vec<_>>(),
+        [removed_key, never_key],
+        "the log holds the removed then never-listed keys, FIFO"
+    );
+    assert!(first.take().is_empty(), "the log is shared and was drained");
+    assert_eq!(first.overflow_count(), 0);
+    assert_eq!(again.overflow_count(), 0);
     timeout(WAIT, server.shutdown())
         .await
         .expect("the Server shuts down in time")

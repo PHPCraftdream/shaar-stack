@@ -164,14 +164,21 @@ async fn denied_peer_never_receives_an_inbound_session_and_releases_slot() {
 #[tokio::test(flavor = "multi_thread")]
 async fn wrong_pinned_key_cannot_authenticate_the_real_server() {
     tokio::time::timeout(Duration::from_secs(30), async {
-        let mut server = bind(67, &[key(68)], 1).await;
+        let mut server = bind(67, &[key(69)], 1).await;
         let client = bind(68, &[], 1).await;
         let receiver = server.allowlist().install_refusal_observer();
         let address = server.local_addr();
         let (accepted, connected) = tokio::join!(server.accept(), client.connect(key(69), address));
         assert!(connected.is_err());
-        assert!(accepted.is_err());
-        assert!(receiver.take().is_empty());
+        assert!(
+            matches!(accepted, Err(NetworkError::Handshake { .. })),
+            "the server must report a typed handshake-stage failure: {accepted:?}"
+        );
+        assert!(
+            receiver.take().is_empty(),
+            "a failed auth must not be recorded as an unlisted refusal"
+        );
+        assert_eq!(receiver.overflow_count(), 0);
         assert_eq!(client.slots.available_permits(), 1);
         assert_eq!(server.slots.available_permits(), 1);
         tokio::join!(server.close(), client.close());
