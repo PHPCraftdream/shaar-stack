@@ -4,7 +4,7 @@
 use super::*;
 
 /// A live-key seed tag spread over TWO bytes ("wide"), in the unused 0x60xx range.
-fn wide_seed(tag: u16) -> [u8; 32] {
+pub(super) fn wide_seed(tag: u16) -> [u8; 32] {
     let mut seed = live_seed(0x60);
     seed[4] = tag as u8;
     seed[5] = (tag >> 8) as u8;
