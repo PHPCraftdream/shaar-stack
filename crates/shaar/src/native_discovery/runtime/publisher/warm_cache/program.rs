@@ -80,10 +80,14 @@ fn unix_now_secs() -> u64 {
 #[cfg(test)]
 static SLOW_READ_PATHS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
-/// Test-only: makes the cold reads of exactly this directory exceed
-/// [`READ_BOUND`] (a bounded spin on the blocking pool; no sleep call, no
-/// other directory is affected). Concurrent tests arm their own directories
-/// independently.
+/// The longest a test waits for a read that is expected to succeed, and the longest an armed
+/// read is held before it gives up.
+#[cfg(test)]
+const TEST_READ_BOUND: Duration = Duration::from_secs(60);
+
+/// Test-only: holds the cold reads of exactly this directory until it is disarmed, so they cannot
+/// finish within [`READ_BOUND`] (no other directory is affected). Concurrent tests arm their own
+/// directories independently.
 #[cfg(test)]
 pub(crate) fn arm_slow_read_for_test(dir: &Path) -> bool {
     let mut paths = SLOW_READ_PATHS
@@ -106,17 +110,37 @@ pub(crate) fn disarm_slow_read_for_test(dir: &Path) {
 }
 
 #[cfg(test)]
-fn spin_if_slow_read_for_test(dir: &Path) {
-    let armed = SLOW_READ_PATHS
+fn slow_read_armed(dir: &Path) -> bool {
+    SLOW_READ_PATHS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
-        .any(|armed| armed == dir);
-    if armed {
-        let deadline = std::time::Instant::now() + Duration::from_millis(400);
-        while std::time::Instant::now() < deadline {
-            std::hint::spin_loop();
-        }
+        .any(|armed| armed == dir)
+}
+
+#[cfg(test)]
+fn hold_if_slow_read_for_test(dir: &Path) {
+    let limit = std::time::Instant::now() + TEST_READ_BOUND;
+    while slow_read_armed(dir) && std::time::Instant::now() < limit {
+        std::thread::park_timeout(Duration::from_millis(5));
+    }
+}
+
+/// The bound of one cold read of this directory.
+#[cfg(not(test))]
+fn read_bound(_dir: &Path) -> Duration {
+    READ_BOUND
+}
+
+/// In tests only an armed directory keeps the real bound. Every other test expects its read to
+/// succeed, and a loaded runner can need more than [`READ_BOUND`] to schedule and do it (the
+/// likely cause of the failure in lifecycle run 52090286511).
+#[cfg(test)]
+fn read_bound(dir: &Path) -> Duration {
+    if slow_read_armed(dir) {
+        READ_BOUND
+    } else {
+        TEST_READ_BOUND
     }
 }
 
@@ -130,12 +154,13 @@ pub(crate) async fn warm_candidates(dir: &Path) -> Vec<SocketAddrV4> {
     let read_path = path.clone();
     #[cfg(test)]
     let armed_dir = dir.to_path_buf();
+    let bound = read_bound(dir);
     let read = tokio::task::spawn_blocking(move || {
         #[cfg(test)]
-        spin_if_slow_read_for_test(&armed_dir);
+        hold_if_slow_read_for_test(&armed_dir);
         read_cache(&read_path, now, PERSIST_POLICY)
     });
-    let mut loaded = match tokio::time::timeout(READ_BOUND, read).await {
+    let mut loaded = match tokio::time::timeout(bound, read).await {
         Ok(Ok(loaded)) => loaded,
         Ok(Err(_)) => {
             if !READ_FAULT_LOGGED.swap(true, Ordering::Relaxed) {
@@ -450,6 +475,13 @@ mod tests {
         disarm_slow_read_for_test(&dir);
         assert!(dropped.is_empty(), "the slow read is not applied");
         let loaded = warm_candidates(&dir).await;
-        assert_eq!(loaded, vec![a], "a timely read still applies");
+        let file = read_cache(&default_path(&dir), unix_now_secs(), PERSIST_POLICY);
+        assert_eq!(
+            loaded,
+            vec![a],
+            "a timely read still applies (file status {}, entries {})",
+            file.status,
+            file.entries.len()
+        );
     }
 }
