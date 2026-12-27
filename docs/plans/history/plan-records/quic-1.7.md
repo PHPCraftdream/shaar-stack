@@ -125,3 +125,18 @@ The first run of the tests on 1.7.0. Of the `shaar` library, 2755 tests passed o
    and a poll needs a started work cycle (four ingress tests); the tests of noq-proto have no standard
    prelude any more (path retention); aligning the lock of an existing application needs more rounds.
 3. **Expected:** the graph comparison with its 1.3.0 control (section 5, point 4).
+
+## 7. State on 2026-12-27
+
+Steps 1 to 5 of section 5 are done: the branch holds the upstream main with the fourth train, the source
+pins come from a fresh preparation, the reviews of the RustSec entries name the 1.7.0 forks, and full CI
+run 52054575950 was green on Ubuntu and Windows (`4b4483fe`).
+
+**Found by the phone series, not by CI:** the debug Server built from that commit died at start on
+Windows with a main thread stack overflow: about 1.01 MiB of nested command line frames against the
+1 MiB that Windows gives a main thread; 1.25 MiB was enough. The executables now reserve 8 MiB
+(`build.rs` of `shaar-server` and `shaar-client`, read back by `tests/stack.rs`). Not covered: a program
+that embeds the SDK and serves on its own main thread, and release builds.
+
+Open before the merge: a full run of the head, the phone series with both ends on 1.7, the controlled
+network, and a new resource budget dispatch (the accepted one measured the old engine).

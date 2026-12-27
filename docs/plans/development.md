@@ -217,6 +217,14 @@ must stand AFTER `clippy`: the clippy driver starts its own cargo and forwards o
 the subcommand. The local toolchain may be older than CI's, so a clean local run is a strong
 pre-check, not proof; CI stays the acceptance.
 
+Two local checks follow from the move to QUIC 1.7 (2026-12-27), where three compile errors of engine
+test modules and one start failure were first seen in CI or on the phone:
+
+1. After a change of an engine recipe or probe, run `cargo clippy --lib --tests` on the prepared engine
+   test trees (the backend one with the retention cases, the gate one of `gate/prepare.py`): the
+   workspace clippy does not compile them, and they have no standard prelude.
+2. Before a live series, start each built executable on the computer and see it pass startup.
+
 #### Lane pipeline (process review of 2026-12-21)
 
 Measured in the FLEX sprint of 2026-12-21 (FLEX-L1, the room move, L2a, L2b): a lane writes code it
