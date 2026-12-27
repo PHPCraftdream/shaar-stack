@@ -166,49 +166,57 @@ class GateTests(unittest.TestCase):
         for identifier, _, _, _ in entries:
             self.assertRegex(identifier, AUDIT.ID_RE)
         reviewed = {
-            ("quinn", "noq@1.3.0"): {"accepted": ("2021-0035",)},
-            ("quinn-proto", "noq-proto@1.3.0"): {
+            ("quinn", "noq@1.7.0"): {
+                "accepted": ("2021-0035",),
+            },
+            ("quinn-proto", "noq-proto@1.7.0"): {
                 "accepted": ("2023-0063", "2024-0373", "2026-0037", "2026-0185", "2026-0338",
                              "2026-0339", "2026-0340", "2026-0341", "2026-0342", "2026-0343",
                              "2026-0523", "2026-0524"),
             },
-            ("quinn-udp", "noq-udp@1.3.0"): {"accepted": ("2026-0538",)},
+            ("quinn-udp", "noq-udp@1.7.0"): {"accepted": ("2026-0538",)},
         }
         for (parent, token), groups in reviewed.items():
-            for disposition, ids in groups.items():
+            for _, ids in groups.items():
                 for suffix in ids:
                     identifier = f"RUSTSEC-{suffix}"
                     prefix = f"advisory id={identifier} package={parent}"
-                    with self.subTest(identifier=identifier, expected=disposition):
+                    with self.subTest(identifier=identifier):
                         line = f"{prefix} version={token} kind=fork-parent"
                         status, _, summary = self.run_gate(line, "true", TODAY, text)
-                        if disposition == "blocked":
-                            self.assertEqual(status, 1)
-                            item = entries[identifier, parent, "fork-parent", token]
-                            self.assertIn(f"{token} (fork-parent): BLOCKED: {item['reason']}", summary)
-                        else:
-                            self.assertEqual(status, 0)
-                            self.assertIn(f"{token} (fork-parent): accepted until {TODAY}", summary)
+                        self.assertEqual(status, 0)
+                        self.assertIn(f"{token} (fork-parent): accepted until {TODAY}", summary)
                     with self.subTest(identifier=identifier, scope="direct"):
                         direct = f"{prefix} version=1.0.0 kind=vulnerability"
                         status, _, summary = self.run_gate(direct, "true", TODAY, text)
                         self.assertEqual(status, 1)
                         self.assertIn("(vulnerability): NOT ACCEPTED", summary)
 
-    def test_required_initial_packet_guarantees_and_udp_scope(self):
+    def test_fork_rows_cite_their_source_evidence(self):
         text = Path(__file__).with_name("accepted.toml").read_text(encoding="utf-8")
         entries = GATE.load_accepted(text)
-        initial = entries["RUSTSEC-2026-0524", "quinn-proto", "fork-parent", "noq-proto@1.3.0"]
-        for requirement in ("Repaired here", "a Retry or cached token leaves no room",
-                            "keeps room for CONNECTION_CLOSE before ACKs", "proto-limits"):
-            self.assertIn(requirement, initial["reason"])
+        ack = entries["RUSTSEC-2026-0340", "quinn-proto", "fork-parent", "noq-proto@1.7.0"]
+        for requirement in ("Repaired", "budgets.py", "upper = rtt.max(MIN_AUTOMATIC_ACK_DELAY).max(min_ack_delay)",
+                            "clamp", "initial_cases.rs", "native_retention.sh:29"):
+            self.assertIn(requirement, ack["reason"])
 
-        udp = entries["RUSTSEC-2026-0538", "quinn-udp", "fork-parent", "noq-udp@1.3.0"]
-        for requirement in ("Windows, Linux and Android only", "Both QUIC and Mainline DHT",
-                            "n0-mainline", "MTU+1 in ingress.py", "recvmmsg on Linux and Android",
-                            "separate Windows receive path", "No macOS product run is in scope",
-                            "backport is required before macOS use"):
+        udp = entries["RUSTSEC-2026-0538", "quinn-udp", "fork-parent", "noq-udp@1.7.0"]
+        for requirement in ("Repaired", "prepare_recv", "MSG_TRUNC", "EAGAIN"):
             self.assertIn(requirement, udp["reason"])
+
+        quinn = entries["RUSTSEC-2021-0035", "quinn", "fork-parent", "noq@1.7.0"]
+        for requirement in ("UdpSocketState", "decode_socket_addr", "ss_family"):
+            self.assertIn(requirement, quinn["reason"])
+
+    def test_the_initial_packet_capacity_recipe_is_cited(self):
+        text = Path(__file__).with_name("accepted.toml").read_text(encoding="utf-8")
+        entries = GATE.load_accepted(text)
+        initial = entries["RUSTSEC-2026-0524", "quinn-proto", "fork-parent", "noq-proto@1.7.0"]
+        for requirement in ("prepare.py:58", "initial_packet_capacity",
+                            "packet_builder.rs", "PROTOCOL_VIOLATION",
+                            "write_acked", "CONNECTION_CLOSE",
+                            "initial_cases", "proto-limits", "native_retention.sh:29"):
+            self.assertIn(requirement, initial["reason"])
 
 
 class ReportingStepTests(unittest.TestCase):

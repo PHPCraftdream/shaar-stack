@@ -250,6 +250,7 @@ def initial_packet_capacity(root: Path):
     CONNECTION_CLOSE."""
     builder_path = root / "src/connection/packet_builder.rs"
     mod_path = root / "src/connection/mod.rs"
+    ack_path = root / "src/connection/ack_frequency.rs"
     cases_path = root / "src/connection/initial_cases.rs"
     raw_builder = builder_path.read_text(encoding="utf-8")
     if "Initial token too large" in raw_builder:
@@ -259,6 +260,17 @@ def initial_packet_capacity(root: Path):
     if "fn write_acked(" in mod:
         raise ValueError("initial packet capacity source already modified")
     mod = initial_connection(mod)
+    ack = ack_path.read_text(encoding="utf-8")
+    if "let upper = rtt.max(" in ack:
+        raise ValueError("initial packet capacity source already modified")
+    ack = replace(ack, """        config
+            .max_ack_delay
+            .unwrap_or(self.peer_max_ack_delay)
+            .clamp(min_ack_delay, rtt.max(MIN_AUTOMATIC_ACK_DELAY))""", """        let upper = rtt.max(MIN_AUTOMATIC_ACK_DELAY).max(min_ack_delay);
+        config
+            .max_ack_delay
+            .unwrap_or(self.peer_max_ack_delay)
+            .clamp(min_ack_delay, upper)""")
     # Defensive regression cases live beside the connection they exercise; the
     # limits fixture itself is never edited.
     cases = (Path(__file__).resolve().parents[1].joinpath("limits", "initial_cases.rs")
@@ -266,3 +278,4 @@ def initial_packet_capacity(root: Path):
     cases_path.write_text(cases, encoding="utf-8", newline="\n")
     builder_path.write_text(builder, encoding="utf-8", newline="\n")
     mod_path.write_text(mod, encoding="utf-8", newline="\n")
+    ack_path.write_text(ack, encoding="utf-8", newline="\n")

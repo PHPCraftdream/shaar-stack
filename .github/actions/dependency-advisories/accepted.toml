@@ -1,117 +1,118 @@
 # Reviewed RustSec entries. A full run fails on an entry that is not listed here or whose date has passed.
 # `expires` is the last day of the acceptance. Review the reason again before extending it.
 # Entries default to direct advisories. Fork reviews name the parent and never cover direct findings.
-
-[[accepted]]
-id = "RUSTSEC-2021-0035"
-package = "quinn"
-fork = "noq@1.3.0"
-kind = "fork-parent"
-reason = "runtime/tokio.rs and runtime/smol.rs delegate to UdpSocketState. In noq-udp, unix.rs uses socket2::SockAddr and decode_socket_addr constructs Rust addresses by field; windows.rs uses SockAddr conversions too."
-expires = 2027-03-31
+# Line references are relative to target/backend/<crate>/<crate>-<version>/src/.
 
 [[accepted]]
 id = "RUSTSEC-2023-0063"
 package = "quinn-proto"
-fork = "noq-proto@1.3.0"
+fork = "noq-proto@1.7.0"
 kind = "fork-parent"
-reason = "In frame.rs, MaybeFrame preserves unknown IDs and Iter::try_next returns InvalidFrameId rather than requiring a known frame type."
+reason = "frame.rs:143-157 defines InvalidFrameId and frame.rs:1529-1534 Iter::try_next returns Err(InvalidFrameId) for MaybeFrame::Unknown instead of matching a known frame type."
 expires = 2027-03-31
 
 [[accepted]]
 id = "RUSTSEC-2024-0373"
 package = "quinn-proto"
-fork = "noq-proto@1.3.0"
+fork = "noq-proto@1.7.0"
 kind = "fork-parent"
-reason = "In endpoint.rs, Endpoint::retry calls clean_up_incoming, which removes the same packet header dst_cid used by insert_initial_incoming, not the token's original ID."
+reason = "endpoint.rs:750,768-779,828 route Endpoint::retry and incoming cleanup through clean_up_incoming (endpoint.rs:835), which removes the same packet header dst_cid that insert_initial_incoming recorded."
 expires = 2027-03-31
 
 [[accepted]]
 id = "RUSTSEC-2026-0037"
 package = "quinn-proto"
-fork = "noq-proto@1.3.0"
+fork = "noq-proto@1.7.0"
 kind = "fork-parent"
-reason = "In transport_parameters.rs, TransportParameters::read checks remaining length before casting, propagates VarInt and role conversion errors, and rejects a zero traversal count with IllegalValue."
+reason = "transport_parameters.rs:471 checks the remaining length before casting, transport_parameters.rs:558 rejects a zero nat-traversal count with NonZeroU8::ok_or(Error::IllegalValue), and VarInt and role conversions propagate their errors."
 expires = 2027-03-31
 
 [[accepted]]
 id = "RUSTSEC-2026-0185"
 package = "quinn-proto"
-fork = "noq-proto@1.3.0"
+fork = "noq-proto@1.7.0"
 kind = "fork-parent"
-reason = "The limits/proto_memory.py backport makes connection/assembler.rs compact above 2048 chunks and reject more than 1024 remaining spans. streams/recv.rs ingest propagates failure as a transport error."
+reason = "connection/assembler.rs:404,416 cap chunks at MAX_CHUNKS 1024 with COMPACT_THRESHOLD 2048; assembler.rs:243-250 compacts above the threshold and rejects when compaction cannot get back under MAX_CHUNKS; streams/recv.rs:87-90 maps the failure to a transport error."
 expires = 2027-03-31
 
 [[accepted]]
 id = "RUSTSEC-2026-0338"
 package = "quinn-proto"
-fork = "noq-proto@1.3.0"
+fork = "noq-proto@1.7.0"
 kind = "fork-parent"
-reason = "Unordered Assembler::insert in connection/assembler.rs records ranges through ArrayRangeSet::insert, which skips empty ranges in range_set/array_range_set.rs. No replace iterator is involved."
+reason = "range_set/array_range_set.rs:122-125 ArrayRangeSet::insert returns before recording an empty range, so the unordered dedup loop never stores an empty range and no replace iterator Drop path exists."
 expires = 2027-03-31
 
 [[accepted]]
 id = "RUSTSEC-2026-0339"
 package = "quinn-proto"
-fork = "noq-proto@1.3.0"
+fork = "noq-proto@1.7.0"
 kind = "fork-parent"
-reason = "The limits/proto_memory.py backport routes both new and already retired IDs through connection/mod.rs queue_retired, checking the combined count against ten times CidQueue::LEN before extending the queue."
-expires = 2027-03-31
-
-[[accepted]]
-id = "RUSTSEC-2026-0341"
-package = "quinn-proto"
-fork = "noq-proto@1.3.0"
-kind = "fork-parent"
-reason = "In connection/assembler.rs, limits/proto_memory.py places the Assembler::insert count check outside the allocation heuristic. Even unordered inserts with no trailing bytes reach merge_spans when over COMPACT_THRESHOLD."
-expires = 2027-03-31
-
-[[accepted]]
-id = "RUSTSEC-2026-0342"
-package = "quinn-proto"
-fork = "noq-proto@1.3.0"
-kind = "fork-parent"
-reason = "The policy.py datagrams patch uses queued_len in connection/datagrams.rs to charge at least one unit per item against both receive and send budgets, including batch sends."
-expires = 2027-03-31
-
-[[accepted]]
-id = "RUSTSEC-2026-0343"
-package = "quinn-proto"
-fork = "noq-proto@1.3.0"
-kind = "fork-parent"
-reason = "In connection/datagrams.rs, make_space_for debits each eviction once. Both admission/mod.rs bind_endpoint and admission/ygg/mod.rs custom_only_builder disable reception and set zero send capacity, so send and send_many exit before eviction."
-expires = 2027-03-31
-
-[[accepted]]
-id = "RUSTSEC-2026-0523"
-package = "quinn-proto"
-fork = "noq-proto@1.3.0"
-kind = "fork-parent"
-reason = "In connection/streams/state.rs, received_max_stream_data delegates opening to ensure_remote, which returns before creating streams or advancing next_remote when the index reaches max_remote."
+reason = "connection/mod.rs:5296-5327 routes NEW_CONNECTION_ID through CidQueue::insert: the normal path over the limit closes with CONNECTION_ID_LIMIT_ERROR (cid_queue.rs:70-71), and both retired-CID responses, the retire_prior_to range (mod.rs:5308-5312) and the already-retired path (mod.rs:5320-5327), queue through spaces.rs:615-631 retire_cids bounded at ten times CidQueue::LEN."
 expires = 2027-03-31
 
 [[accepted]]
 id = "RUSTSEC-2026-0340"
 package = "quinn-proto"
-fork = "noq-proto@1.3.0"
+fork = "noq-proto@1.7.0"
 kind = "fork-parent"
-reason = "noq-proto src/config/transport.rs:585 defaults ACK frequency to None and connection/mod.rs:1091 guards its use. iroh 1.3.0 endpoint/quic.rs:155-163 preserves that default and lines 354-355 only forward the setter. No code under crates/ calls it."
+reason = "Repaired: budgets.py:266-273 exactly replaces the clamp ceiling in connection/ack_frequency.rs with upper = rtt.max(MIN_AUTOMATIC_ACK_DELAY).max(min_ack_delay), so the ceiling is never below the peer minimum and ordinary ordered selections are unchanged; the named case a_peer_min_ack_delay_above_the_rtt_ceiling_stays_ordered (initial_cases.rs:234-256) runs in the connection::initial_cases proto-limits step of native_retention.sh:29."
+expires = 2027-03-31
+
+[[accepted]]
+id = "RUSTSEC-2026-0341"
+package = "quinn-proto"
+fork = "noq-proto@1.7.0"
+kind = "fork-parent"
+reason = "connection/assembler.rs:222 documents no early return for empty unordered inserts and assembler.rs:243-250 evaluates the chunk count for every insert, compacting and rejecting above MAX_CHUNKS regardless of the over-allocation heuristic."
+expires = 2027-03-31
+
+[[accepted]]
+id = "RUSTSEC-2026-0342"
+package = "quinn-proto"
+fork = "noq-proto@1.7.0"
+kind = "fork-parent"
+reason = "connection/datagrams.rs:196-205 charges datagram length plus size_of::<Datagram>() against the receive window and evicts the oldest entry, and datagrams.rs:318-321 includes one unit per queued item in memory_used, which send and send_many check before queueing."
+expires = 2027-03-31
+
+[[accepted]]
+id = "RUSTSEC-2026-0343"
+package = "quinn-proto"
+fork = "noq-proto@1.7.0"
+kind = "fork-parent"
+reason = "connection/datagrams.rs:212-219 make_space_for evicts once per item through DatagramBuffer::pop_front (datagrams.rs:303-309), which decrements the counter exactly once; send (datagrams.rs:42-47) and send_many (datagrams.rs:97-102) check has_send_buffer_space before queueing."
+expires = 2027-03-31
+
+[[accepted]]
+id = "RUSTSEC-2026-0523"
+package = "quinn-proto"
+fork = "noq-proto@1.7.0"
+kind = "fork-parent"
+reason = "connection/streams/state.rs:716-729 received_max_stream_data delegates opening to ensure_remote, which at state.rs:888-899 returns before creating streams or advancing next_remote when id.index() >= max_remote."
 expires = 2027-03-31
 
 [[accepted]]
 id = "RUSTSEC-2026-0524"
 package = "quinn-proto"
+fork = "noq-proto@1.7.0"
 kind = "fork-parent"
-fork = "noq-proto@1.3.0"
-reason = "Repaired here: the noq-proto patch recipe closes with PROTOCOL_VIOLATION when a Retry or cached token leaves no room in an Initial and keeps room for CONNECTION_CLOSE before ACKs; its engine cases run in the proto-limits step."
+reason = "Repaired by the tracked recipe: .github/scripts/backend/prepare.py:58 applies policy.initial_packet_capacity, whose preflight in connection/packet_builder.rs kills the connection with PROTOCOL_VIOLATION when an Initial token leaves no room for frames or for frame::ConnectionClose::SIZE_BOUND, and .github/scripts/backend/policy/budgets.py write_acked (applied to connection/mod.rs) writes ACKs only when exact room for CONNECTION_CLOSE is reserved; the connection::initial_cases engine cases run in the proto-limits step of .github/probes/iroh-paths/ci/native_retention.sh:29."
+expires = 2027-03-31
+
+[[accepted]]
+id = "RUSTSEC-2021-0035"
+package = "quinn"
+fork = "noq@1.7.0"
+kind = "fork-parent"
+reason = "runtime/tokio.rs:34,56 and runtime/smol.rs:47,53 delegate address conversion to noq-udp UdpSocketState, which never pointer-casts std SocketAddr: sends build SockAddr from fields via socket2 (unix.rs:464,542; apple_fast.rs:37; posix_minimal.rs:154; windows.rs:453,481-493) and receives decode through decode_socket_addr (unix.rs:849-875), which dispatches on ss_family and constructs SocketAddrV4/SocketAddrV6 field by field; the windows receive path uses SockAddr::try_init (windows.rs:318)."
 expires = 2027-03-31
 
 [[accepted]]
 id = "RUSTSEC-2026-0538"
 package = "quinn-udp"
-fork = "noq-udp@1.3.0"
+fork = "noq-udp@1.7.0"
 kind = "fork-parent"
-reason = "Acceptance covers Windows, Linux and Android only. Both QUIC and Mainline DHT (n0-mainline, MTU+1 in ingress.py) use noq-udp: unix.rs:229-243 selects recvmmsg on Linux and Android, while windows.rs provides a separate Windows receive path. No macOS product run is in scope. A backport is required before macOS use."
+reason = "Repaired: recv_single (unix.rs:609-628) rebuilds the msghdr through prepare_recv inside the loop (unix.rs:619) clearing msg_flags (unix.rs:738) and returns the receive error (unix.rs:621,956-967) before checking MSG_TRUNC (unix.rs:622-624), so EAGAIN cannot be masked by a stale truncation flag; only the single-recvmsg branch (unix.rs:276-291 and the apple fallback at unix.rs:262-274) is affected, the recvmmsg (unix.rs:567-597), apple recvmsg_x (apple_fast.rs:149-178) and windows paths error before decoding."
 expires = 2027-03-31
 
 [[accepted]]
@@ -136,12 +137,4 @@ expires = 2027-03-31
 id = "RUSTSEC-2026-0543"
 package = "chrono"
 reason = "Unmaintained, no known defect; a transitive dependency."
-expires = 2027-03-31
-
-[[accepted]]
-id = "RUSTSEC-2026-0524"
-package = "quinn-proto"
-fork = "noq-proto@1.7.0"
-kind = "fork-parent"
-reason = "The prepared backend recipe checks Initial packet capacity and reserves CONNECTION_CLOSE space before writing ACKs; the engine cases run in the proto-limits step."
 expires = 2027-03-31

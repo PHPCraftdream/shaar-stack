@@ -8,9 +8,10 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use bytes::Bytes;
 
 use super::*;
+use crate::transport_parameters::TransportParameters;
 use crate::{
-    ClientConfig, ConnectionError, Endpoint, EndpointConfig, Event,
-    Instant, PathId, TokenStore, TransportErrorCode,
+    AckFrequencyConfig, ClientConfig, ConnectionError, Duration, Endpoint, EndpointConfig, Event,
+    Instant, PathId, TokenStore, TransportErrorCode, VarInt,
 };
 
 use crate::crypto::rustls::{QuicClientConfig, configured_provider};
@@ -105,6 +106,78 @@ fn a_fitting_cached_token_leaves_a_normal_initial() {
 }
 
 #[test]
+fn retry_token_state_stays_inside_the_initial_budget() {
+    // A Retry token reaches the same client-side state as a cached token: the
+    // Retry handler stores it in `ConnectionSide::Client::token`, and every
+    // later Initial must carry it. This case writes that state directly through
+    // the same field the Retry handler writes and drives a real Initial build,
+    // so a regression that lets the builder emit an oversized Retry-token
+    // Initial, or skips the preflight for this path, fails here.
+    const MAX_SIZE: usize = 1200 - 16;
+    // The same reserved CONNECTION_CLOSE room the exact-close case below uses.
+    const RESERVE: usize = 25;
+    assert_eq!(crate::frame::Crypto::SIZE_BOUND, 17);
+    let (cert, _) = own_cert_key();
+    // Probe the local CID length on a seeded endpoint: both connections use the
+    // same generator, and the remote Initial CID length is pinned below.
+    let mut probe_config = client_config_trusting(&cert);
+    probe_config
+        .initial_dst_cid_provider(Arc::new(|| crate::ConnectionId::new(&[0x44; MAX_CID_SIZE])));
+    let mut endpoint = seeded_endpoint();
+    let (_probe_ch, probe_conn) = endpoint
+        .connect(Instant::now(), probe_config, ADDRESS, "localhost")
+        .unwrap();
+    // Header bytes beside the two CID lengths and the token, as in the exact
+    // close case: flags, version, two length bytes, token width, payload
+    // length, packet number.
+    let overhead = 12 + MAX_CID_SIZE + probe_conn.handshake_cid.len();
+    // One byte past the fit boundary leaves less than the reserved room, so the
+    // preflight must reject it.
+    let over_token_len = MAX_SIZE - RESERVE - overhead + 1;
+
+    for (token_len, expect_packet) in [(16usize, true), (over_token_len, false)] {
+        let mut config = client_config_trusting(&cert);
+        config
+            .initial_dst_cid_provider(Arc::new(|| crate::ConnectionId::new(&[0x44; MAX_CID_SIZE])));
+        let mut endpoint = seeded_endpoint();
+        let (_ch, mut conn) = endpoint
+            .connect(Instant::now(), config, ADDRESS, "localhost")
+            .unwrap();
+        assert_eq!(conn.initial_dst_cid.len(), MAX_CID_SIZE);
+        assert_eq!(conn.handshake_cid.len(), probe_conn.handshake_cid.len());
+        // Exactly the write the Retry handler performs once a valid Retry is
+        // accepted, so the builder sees the post-Retry token state.
+        let ConnectionSide::Client { token, .. } = &mut conn.side else {
+            unreachable!("the client side carries the Retry token state");
+        };
+        *token = Bytes::from(vec![0xcd; token_len]);
+
+        let mut buf = Vec::new();
+        assert_eq!(
+            conn.poll_transmit(Instant::now(), NonZeroUsize::MIN, &mut buf)
+                .is_some(),
+            expect_packet,
+            "token length {token_len}"
+        );
+        if expect_packet {
+            // The ClientHello fits beside the token, so the pending Crypto
+            // frame must actually be on the wire, and the client Initial is
+            // padded to the minimum datagram size inside the budget.
+            assert!(conn.stats().frame_tx.crypto > 0);
+            assert_eq!(buf.len(), 1200);
+            assert!(conn.poll().is_none());
+        } else {
+            assert!(buf.is_empty());
+            assert_matches!(
+                conn.poll(),
+                Some(Event::ConnectionLost {
+                    reason: ConnectionError::TransportError(error)
+                }) if error.code == TransportErrorCode::PROTOCOL_VIOLATION
+            );
+        }
+    }
+}
+#[test]
 fn closing_with_a_pending_ack_leaves_exact_close_room() {
     // Long-header budget: flags, version, two CID length bytes, the token width
     // (two bytes for these token lengths), the 2-byte payload length and the
@@ -154,5 +227,30 @@ fn closing_with_a_pending_ack_leaves_exact_close_room() {
         let stats = conn.stats();
         assert_eq!(stats.frame_tx.connection_close, 1);
         assert_eq!(stats.frame_tx.acks, acks_expected, "remaining {remaining}");
+    }
+}
+
+#[test]
+fn a_peer_min_ack_delay_above_the_rtt_ceiling_stays_ordered() {
+    use super::ack_frequency::AckFrequencyState;
+
+    let mut peer = TransportParameters::default();
+    for (min_us, rtt_ms, configured, expected_ms) in [
+        (90_000, 3, None, 90),
+        (90_000, 3, Some(40), 90),
+        (10_000, 7, None, 25),
+        (10_000, 7, Some(40), 25),
+        (50_000, 60, None, 50),
+        (50_000, 60, Some(10), 50),
+    ] {
+        peer.min_ack_delay = Some(VarInt::from_u32(min_us));
+        let mut config = AckFrequencyConfig::default();
+        config.max_ack_delay = configured.map(Duration::from_millis);
+        let state = AckFrequencyState::new(Duration::from_millis(30));
+        assert_eq!(
+            state.candidate_max_ack_delay(Duration::from_millis(rtt_ms), &config, &peer),
+            Duration::from_millis(expected_ms),
+            "min {min_us} us, rtt {rtt_ms} ms, configured {configured:?}"
+        );
     }
 }
