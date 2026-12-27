@@ -475,6 +475,16 @@ class Run:
         atomic(self.root / "records/children_started", {"nonce": self.nonce, "pids": {k: v.process.pid for k, v in live.items()}})
         after_live()
 
+    def await_start_record(self, sealed):
+        """Every mapped case, the refusing gateway included, starts the Client on a record that names the router (a
+        refused mapping is still named by the voted address): the Client then has that endpoint to try and the closed
+        gateway is really exercised. A chain that cannot be reached never names its outer router, so it does not wait."""
+        spec = self.spec
+        if spec.get("gateway") and not spec.get("chain"):
+            self.publication = self.await_router_record(self.publication, sealed)
+        if spec.get("chain") and spec["target_accepts"] > 0:
+            self.publication = self.await_chain_record(self.publication, sealed)
+
     def bring_up(self, after_live):
         spec, ev = self.spec, self.ev
         if spec["net"] == "peer":
@@ -522,10 +532,7 @@ class Run:
         if address_key is None:
             contract.require(any(item.rpartition(":")[0] == server_ip for item in self.publication["native_addresses"]),
                              "signed Server record lacks its namespace Native address")
-        if spec.get("gateway") and not spec.get("chain") and spec["target_accepts"] > 0:
-            self.publication = self.await_router_record(self.publication, address_key is not None)
-        if spec.get("chain") and spec["target_accepts"] > 0:
-            self.publication = self.await_chain_record(self.publication, address_key is not None)
+        self.await_start_record(address_key is not None)
         ev["publication"] = self.publication
         hint = self.client_hint()
         client_config = configs.client_text(

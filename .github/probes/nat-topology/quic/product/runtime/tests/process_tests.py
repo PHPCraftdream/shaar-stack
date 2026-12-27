@@ -287,3 +287,26 @@ class CaseWaiterTests(unittest.TestCase):
                 stale.await_chain_withdrawal(live, False, stale.hard)
             self.assertEqual(len(stale.waits), contract.MAX_PUBLICATIONS, "the wait is bounded")
             self.assertTrue(all(deadline == stale.hard for _, _, deadline, _ in stale.waits))
+
+
+class StartRecordTests(unittest.TestCase):
+    """Which record wait each case goes through before its Client starts."""
+
+    def waits(self, case):
+        run = object.__new__(runcase.Run)
+        run.spec, run.publication, run.seen = contract.CASES[case], "first", []
+        run.await_router_record = lambda record, sealed: run.seen.append(("router", record, sealed)) or "router"
+        run.await_chain_record = lambda record, sealed: run.seen.append(("chain", record, sealed)) or "chain"
+        run.await_start_record(False)
+        return run.seen, run.publication
+
+    def test_the_refusing_gateway_waits_for_the_router_record_like_the_granting_one(self):
+        # Without the wait the Client starts on the first record, never tries the router and the
+        # closed gateway is not exercised (controlled network run 52112385441).
+        for case in ("dnat-mapped-refused-signal", "dnat-mapped-signal", "dnat-mapped-shifted-signal"):
+            with self.subTest(case=case):
+                self.assertEqual(self.waits(case), ([("router", "first", False)], "router"))
+
+    def test_a_chain_waits_only_when_it_can_be_reached(self):
+        self.assertEqual(self.waits("chain-full-signal"), ([("chain", "first", False)], "chain"))
+        self.assertEqual(self.waits("chain-hop2-refused-signal"), ([], "first"))
