@@ -17,6 +17,8 @@ pub use admission::{Allowlist, Endpoint, KeyAccess, Limits};
 pub(crate) use admission::AccessError;
 pub(crate) use admission::FALLBACK_PLACES;
 pub(crate) use admission::Refusal;
+// The #963.2 refusal observer: public through `ServerControl::refusal_observer`.
+pub use admission::{RefusalReceiver, UnlistedRefusal};
 pub use session::MAX_SESSIONS_PER_KEY;
 #[cfg(any(feature = "peer-probe", test))]
 pub use session::refusal_probe;

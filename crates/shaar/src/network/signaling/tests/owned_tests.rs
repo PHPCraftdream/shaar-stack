@@ -573,3 +573,11 @@ async fn accept_future_is_send() {
     assert_send(&endpoint.accept());
     endpoint.close().await.unwrap();
 }
+
+impl SignaledEndpoint {
+    /// Test-only view of the live allowlist: the #963.2 refusal-observer
+    /// fixture installs the observer on the Server's ONE shared table.
+    pub(crate) fn allowlist(&self) -> &crate::network::Allowlist {
+        self.endpoint.allowlist()
+    }
+}

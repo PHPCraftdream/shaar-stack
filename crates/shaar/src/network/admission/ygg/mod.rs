@@ -10,6 +10,7 @@ use fallback::Bindings;
 
 #[cfg(test)]
 use super::PendingHandshake;
+use super::policy::KeyLookup;
 use super::policy::pending::{park_keyed_handshake, per_source};
 use super::{AdmissionPermit, Pending};
 use crate::network::{
@@ -338,12 +339,28 @@ impl YggEndpoint {
 
     /// Authenticates one completed handshake and routes it by ALPN; the
     /// session slot is charged only on the data path.
+    ///
+    /// #963.2: an authenticated key the table does not hold is closed first
+    /// with the access-denied code, as before; only a data ALPN handshake
+    /// whose carrier source matched is then handed to the shared refusal
+    /// observer. No control-only attempts, mismatches or explicit refusals
+    /// are recorded.
     fn finish_inbound(&self, outcome: super::HandshakeOutcome) -> Result<Accepted, NetworkError> {
         let connection = outcome.connection?;
         let peer = connection.remote_id();
-        if !self.allowlist.contains(&PeerKey::from_iroh(peer)) {
-            connection.close(VarInt::from_u32(ACCESS_DENIED), b"");
-            return Err(NetworkError::AccessDenied);
+        let key = PeerKey::from_iroh(peer);
+        match self.allowlist.lookup(&key) {
+            KeyLookup::Active => {}
+            refusal @ (KeyLookup::Refused | KeyLookup::Absent) => {
+                connection.close(VarInt::from_u32(ACCESS_DENIED), b"");
+                if refusal == KeyLookup::Absent
+                    && connection.alpn() == ALPN
+                    && source_matches(&self.carrier, &outcome.source, &peer)
+                {
+                    self.allowlist.record_unlisted(key);
+                }
+                return Err(NetworkError::AccessDenied);
+            }
         }
         if !source_matches(&self.carrier, &outcome.source, &peer) {
             connection.close(VarInt::from_u32(2), b"");

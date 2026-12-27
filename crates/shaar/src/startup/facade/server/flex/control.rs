@@ -14,7 +14,7 @@ use std::sync::{Arc, OnceLock};
 
 use tokio::sync::{broadcast, watch};
 
-use crate::network::Allowlist;
+use crate::network::{Allowlist, RefusalReceiver};
 use crate::startup::resources::{PublicationControl, PublicationControlError};
 use crate::startup::role::server::dispatch::AdmissionGate;
 
@@ -470,6 +470,16 @@ impl ServerControl {
     /// current value immediately.
     pub fn status(&self) -> watch::Receiver<ServingState> {
         self.cell.status()
+    }
+
+    /// The bounded refusal observer of the Server's live allowlist (#963.2):
+    /// an authenticated data peer key the table does not hold is closed like
+    /// an unknown key and, if this observer is installed, recorded with a
+    /// local timestamp; explicit refusals, control-only attempts and source
+    /// mismatches are never recorded. Idempotent: a repeated call returns a
+    /// receiver over the same log. Nonblocking; never touches admission.
+    pub fn refusal_observer(&self) -> RefusalReceiver {
+        self.cell.allowlist().install_refusal_observer()
     }
 
     /// A bounded stream of lifecycle and publication events (capacity 16). A slow receiver

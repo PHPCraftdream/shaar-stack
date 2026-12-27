@@ -36,6 +36,7 @@ pub(super) use policy::native_ip;
 use policy::pending::PendingHandshake;
 use policy::pending::{HandshakeOutcome, Pending};
 pub use policy::{Allowlist, KeyAccess, Limits};
+pub use policy::{RefusalReceiver, UnlistedRefusal};
 pub(crate) mod budget;
 pub(crate) mod hit;
 pub(crate) mod ygg;
@@ -158,6 +159,14 @@ impl Endpoint {
     /// admission slot, no allowlist consult, no `Session` is built.
     pub(in crate::network) fn probe_handle(&self) -> ProbeHandle {
         ProbeHandle::new(self.inner.clone())
+    }
+
+    /// The shared live allowlist of this endpoint: the ONE table every
+    /// inbound check reads. Mutations stay behind the Server's access
+    /// control; tests use it to install the #963.2 refusal observer.
+    #[cfg(test)]
+    pub(crate) fn allowlist(&self) -> &Allowlist {
+        &self.allowlist
     }
 
     /// The native dial handle of a live endpoint (MES-1a): the socket clone, local address, ONE

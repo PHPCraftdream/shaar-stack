@@ -21,6 +21,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::Notify;
 use tokio::sync::Semaphore;
 
+use super::policy::KeyLookup;
 use super::policy::pending::Answered;
 use super::ygg::custom_only_builder;
 use crate::identity::{Identity, PeerKey};
@@ -338,9 +339,22 @@ impl HitEndpoint {
             connection.close(VarInt::from_u32(ACCESS_DENIED), b"");
             return Err(NetworkError::PeerMismatch);
         }
-        if !self.allowlist.contains(&remote) {
-            connection.close(VarInt::from_u32(ACCESS_DENIED), b"");
-            return Err(NetworkError::AccessDenied);
+        // #963.2: the hit path records the MINIMAL expected-peer case only —
+        // an authenticated key the table does not hold, bound to exactly the
+        // expected peer of this exchange, closed first as always, observed
+        // only on the data ALPN. An unbound accept records nothing.
+        match self.allowlist.lookup(&remote) {
+            KeyLookup::Active => {}
+            refusal @ (KeyLookup::Refused | KeyLookup::Absent) => {
+                connection.close(VarInt::from_u32(ACCESS_DENIED), b"");
+                if refusal == KeyLookup::Absent
+                    && expected == Some(remote)
+                    && connection.alpn() == ALPN
+                {
+                    self.allowlist.record_unlisted(remote);
+                }
+                return Err(NetworkError::AccessDenied);
+            }
         }
         // Test seam: pause here, authenticated and allowlisted, but holding no permit yet.
         #[cfg(test)]
