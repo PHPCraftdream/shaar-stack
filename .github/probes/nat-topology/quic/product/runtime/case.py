@@ -503,6 +503,8 @@ class Run:
             kernel.add_segment_v6(self.cfg, self.tools, self.limit(10))
         count = spec["target_accepts"]
         target_args = ["--deny"] if count == 0 else ["--accepts", str(count)] if count > 1 else []
+        if spec.get("target_abandoned"):
+            target_args += ["--abandoned", str(spec["target_abandoned"])]
         self.target = self.python_worker("target", spec["server_ns"], "target", *target_args)
         contract.require(self.await_event(self.target, "SHAAR_NAT_READY", self.limit(20))["port"] == contract.TARGET_PORT,
                          "fixed target port differs")

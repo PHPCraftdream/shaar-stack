@@ -78,6 +78,29 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response["attempts"], 1)
         self.assertEqual(bound.fileno(), -1)
 
+    async def test_abandoned_admissions_are_tolerated_only_within_their_budget(self):
+        request, reply = worker.payloads(NONCE)
+        for gave_up, passes in ((1, True), (2, False)):
+            with self.subTest(gave_up=gave_up):
+                bound, reader = self.bind(), asyncio.StreamReader(limit=64)
+                port = bound.getsockname()[1]
+                target = self.start(worker.target(NONCE, False, bound, reader, 1, abandoned=1))
+                await self.ready("target")
+                for _ in range(gave_up):
+                    socket.create_connection(("127.0.0.1", port), timeout=5).close()
+                if not passes:
+                    with self.assertRaisesRegex(ValueError, "unexpected fixed-target TCP admission"):
+                        await asyncio.wait_for(target, 5)
+                    continue
+                app = self.start(worker.app(NONCE, False, port))
+                await self.ready("app")
+                self.assertFalse((await asyncio.wait_for(app, 5))["denied"])
+                # The empty stream has ended by now: STOP finds no exchange in flight.
+                await asyncio.sleep(0.2)
+                self.stop(reader)
+                self.assertEqual(await asyncio.wait_for(target, 5),
+                                 {"accepts": 1, "request_bytes": len(request), "reply_bytes": len(reply)})
+
     async def test_an_admission_is_announced_only_on_request(self):
         for announce, admissions in ((True, 1), (False, 0)):
             with self.subTest(announce=announce), mock.patch.object(worker.sys, "stderr", io.StringIO()) as errors:
