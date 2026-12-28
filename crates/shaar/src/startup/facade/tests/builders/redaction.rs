@@ -66,6 +66,8 @@ fn network_spec_debug_redacts_peer_credentials_but_keeps_counts() {
     let secret_spec = NetworkSpec {
         bootstrap: vec!["192.0.2.10:6881".to_owned()],
         ygg_peers: vec!["tcp://192.0.2.30:1514?password=sentinel-password".to_owned()],
+        ygg_listen: Some(vec!["tcp://sentinel-password".to_owned()]),
+        ygg_listen_keys: Some(vec!["sentinel-password".to_owned()]),
         relay: Some((
             "12D3KooWExamplePeerId".to_owned(),
             "192.0.2.20:4001".parse().unwrap(),
@@ -95,7 +97,7 @@ fn network_spec_debug_redacts_peer_credentials_but_keeps_counts() {
     for (label, output) in &cases {
         assert!(
             !output.contains("sentinel-password"),
-            "{label} reveals the sentinel password: {output}"
+            "{label} reveals listener credentials: {output}"
         );
         assert!(
             !output.contains("tcp://192.0.2.30:1514?password=sentinel-password"),
@@ -112,11 +114,18 @@ fn network_spec_debug_redacts_peer_credentials_but_keeps_counts() {
         );
         assert!(output.contains("bootstrap_count"), "{label}: {output}");
         assert!(output.contains("ygg_peer_count"), "{label}: {output}");
+        assert!(output.contains("ygg_listen_count"), "{label}: {output}");
+        assert!(
+            output.contains("ygg_listen_keys_count"),
+            "{label}: {output}"
+        );
         assert!(output.contains("relay_present"), "{label}: {output}");
     }
     // A spec without a relay still reports its absence, not a placeholder leak.
     let plain = spec();
     let output = format!("{plain:?}");
     assert!(output.contains("ygg_peer_count: 1"), "{output}");
+    assert!(output.contains("ygg_listen_count: 0"), "{output}");
+    assert!(output.contains("ygg_listen_keys_count: None"), "{output}");
     assert!(output.contains("relay_present: false"), "{output}");
 }

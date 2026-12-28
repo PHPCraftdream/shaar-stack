@@ -41,6 +41,8 @@ async fn gate_server(
         .network(Network::Custom(NetworkSpec {
             bootstrap: vec![bootstrap.to_string()],
             ygg_peers: vec![format!("tcp://127.0.0.1:{transit_port}")],
+            ygg_listen: None,
+            ygg_listen_keys: None,
             relay: None,
         }))
         .fallback(Fallback::Signal)
@@ -236,6 +238,8 @@ async fn a_panicked_composed_server_ends_with_its_handles_kept() {
             .network(Network::Custom(NetworkSpec {
                 bootstrap: vec![bootstrap_address.to_string()],
                 ygg_peers: vec![format!("tcp://127.0.0.1:{transit_port}")],
+                ygg_listen: None,
+                ygg_listen_keys: None,
                 relay: None,
             }))
             .fallback(Fallback::Signal)
@@ -279,4 +283,141 @@ async fn a_panicked_composed_server_ends_with_its_handles_kept() {
     timeout(WAIT, second.shutdown()).await.unwrap().unwrap();
     drop((server, stack));
     timeout(WAIT, transit.close()).await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn composed_live_ygg_admission_allows_only_configured_key() {
+    fn upper_hex(bytes: &[u8; 32]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02X}")).collect()
+    }
+
+    async fn proxy_frame(socket: &mut tokio::net::TcpStream) -> std::io::Result<Vec<u8>> {
+        let mut header = [0u8; 6];
+        socket.read_exact(&mut header).await?;
+        if &header[..4] != b"meta" {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "bad Ygg frame header",
+            ));
+        }
+        let length = u16::from_be_bytes([header[4], header[5]]) as usize;
+        let mut frame = Vec::with_capacity(6 + length);
+        frame.extend_from_slice(&header);
+        frame.resize(6 + length, 0);
+        socket.read_exact(&mut frame[6..]).await?;
+        Ok(frame)
+    }
+
+    async fn observe(listener: TcpListener, target: SocketAddr) -> std::io::Result<usize> {
+        let (mut dialer, _) = listener.accept().await.expect("dialer connects to proxy");
+        let mut server = tokio::net::TcpStream::connect(target)
+            .await
+            .expect("proxy connects to Ygg listener");
+        // Ygg's TCP links write their meta frame before reading the peer frame.
+        let dialer_frame = proxy_frame(&mut dialer)
+            .await
+            .expect("dialer sends a valid meta frame");
+        let server_frame = proxy_frame(&mut server)
+            .await
+            .expect("server sends a valid meta frame");
+        dialer
+            .write_all(&server_frame)
+            .await
+            .expect("forward server meta frame to dialer");
+        server
+            .write_all(&dialer_frame)
+            .await
+            .expect("forward dialer meta frame to server");
+        let mut byte = [0u8; 1];
+        server.read(&mut byte).await
+    }
+
+    fn live_seed(tag: u8) -> [u8; 32] {
+        std::array::from_fn(|index| tag.wrapping_add((index as u8).wrapping_mul(29)))
+    }
+
+    let allowed_seed = live_seed(0x61);
+    let refused_seed = live_seed(0x73);
+    let allowed = Identity::from_seed(allowed_seed);
+    let refused = Identity::from_seed(refused_seed);
+    let server_identity = Identity::from_seed(gate_seed(0x8D));
+    let bootstrap = UdpSocket::bind(loopback()).await.unwrap();
+    let bootstrap_address = bootstrap.local_addr().unwrap();
+    let reservation = TcpListener::bind(loopback()).await.unwrap();
+    let target = reservation.local_addr().unwrap();
+    let allowed_listener = TcpListener::bind(loopback()).await.unwrap();
+    let allowed_proxy = allowed_listener.local_addr().unwrap();
+    let refused_listener = TcpListener::bind(loopback()).await.unwrap();
+    let refused_proxy = refused_listener.local_addr().unwrap();
+    let server = Server::builder(server_identity)
+        .allow(AllowList::new([PeerKey::of(&refused)]).unwrap())
+        .handler(|_peer, _stream: ServiceStream| async {})
+        .network(Network::Custom(NetworkSpec {
+            bootstrap: vec![bootstrap_address.to_string()],
+            ygg_peers: Vec::new(),
+            ygg_listen: Some(vec![format!("tcp://{target}")]),
+            ygg_listen_keys: Some(vec![upper_hex(&allowed.public_key_bytes())]),
+            relay: None,
+        }))
+        .fallback(Fallback::Signal)
+        .publish_address(PublishAddress::Off)
+        .build()
+        .unwrap();
+    drop(reservation);
+    let server = timeout(WAIT, server.start())
+        .await
+        .expect("server start resolves")
+        .unwrap();
+    let make_dialer = |seed: [u8; 32], proxy: SocketAddr| YggConfig {
+        seed,
+        listen: Vec::new(),
+        peers: vec![format!("tcp://{proxy}")],
+        allowed_public_keys: Vec::new(),
+        group_password: None,
+    };
+    let allowed_observation = timeout(WAIT, observe(allowed_listener, target));
+    let refused_observation = timeout(WAIT, observe(refused_listener, target));
+    let allowed_transport = timeout(
+        WAIT,
+        YggTransport::start(make_dialer(allowed_seed, allowed_proxy)),
+    )
+    .await
+    .expect("allowed dialer start resolves")
+    .unwrap();
+    let refused_transport = timeout(
+        WAIT,
+        YggTransport::start(make_dialer(refused_seed, refused_proxy)),
+    )
+    .await
+    .expect("refused dialer start resolves")
+    .unwrap();
+    let (allowed_observation, refused_observation) =
+        tokio::join!(allowed_observation, refused_observation);
+    let allowed_close = timeout(WAIT, allowed_transport.close()).await;
+    let refused_close = timeout(WAIT, refused_transport.close()).await;
+    let server_close = timeout(WAIT, server.shutdown()).await;
+    assert!(
+        matches!(allowed_close, Ok(Ok(()))),
+        "allowed transport close: {allowed_close:?}"
+    );
+    assert!(
+        matches!(refused_close, Ok(Ok(()))),
+        "refused transport close: {refused_close:?}"
+    );
+    assert!(
+        matches!(server_close, Ok(Ok(()))),
+        "server close: {server_close:?}"
+    );
+    assert!(
+        matches!(allowed_observation, Ok(Ok(1))),
+        "allowed dialer did not receive one byte: {allowed_observation:?}"
+    );
+    assert!(
+        match &refused_observation {
+            Ok(Ok(0)) => true,
+            Ok(Err(error)) => error.kind() == std::io::ErrorKind::ConnectionReset,
+            _ => false,
+        },
+        "refused dialer must observe EOF/reset: {refused_observation:?}"
+    );
 }

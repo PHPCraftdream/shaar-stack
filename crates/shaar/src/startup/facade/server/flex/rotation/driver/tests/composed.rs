@@ -85,6 +85,8 @@ fn composed(tag: u16, allowed: u16, dht: &Dht, transit_port: u16) -> ServerBuild
         .network(Network::Custom(NetworkSpec {
             bootstrap: vec![dht.node.address.to_string()],
             ygg_peers: vec![format!("tcp://127.0.0.1:{transit_port}")],
+            ygg_listen: None,
+            ygg_listen_keys: None,
             relay: None,
         }))
         .fallback(Fallback::Signal)

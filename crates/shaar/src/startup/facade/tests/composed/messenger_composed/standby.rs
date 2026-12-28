@@ -22,7 +22,7 @@ use crate::native_discovery::runtime::owner::LoopbackPeer;
 use crate::startup::facade::{Peer, PeerError, PeerKey, PeerTarget, SdkError, Server, StreamPath};
 use crate::startup::role::server_close::set_punch_candidates_for_tests;
 
-async fn started(server: Server) -> Peer {
+pub(super) async fn started(server: Server) -> Peer {
     timeout(WAIT, Peer::start(server))
         .await
         .expect("the composed Peer starts in time")
@@ -31,7 +31,7 @@ async fn started(server: Server) -> Peer {
 
 /// Makes the punch answers of `peer` carry an address that answers nothing, so that no dialer
 /// reaches it natively without its record. The socket is kept by the caller.
-fn silent_punch(peer: &Peer) -> std::net::UdpSocket {
+pub(super) fn silent_punch(peer: &Peer) -> std::net::UdpSocket {
     let silent = std::net::UdpSocket::bind("127.0.0.1:0").expect("the silent candidate binds");
     let address: SocketAddr = silent.local_addr().expect("the silent candidate address");
     let port = peer.local_addr().expect("a bound address").port();

@@ -146,6 +146,8 @@ pub struct YggTransport {
     closed: AtomicBool,
     /// The configured peer URIs in order, to name a link by its index.
     peers: Arc<[String]>,
+    /// Whether at least one optional listener failed to bind during best-effort startup.
+    listen_failed: bool,
     phases: Arc<Phases>,
 }
 
@@ -153,6 +155,16 @@ impl YggTransport {
     /// Start the core, listen on every listen URI and dial every peer URI.
     /// Await it to completion: dropping the future early can leave the core running.
     pub async fn start(config: YggConfig) -> Result<Self, YggError> {
+        Self::start_inner(config, false).await
+    }
+
+    /// Product-server startup: listener binds are best-effort; failures are retained as a
+    /// redacted boolean while peer dials and the transport remain available.
+    pub async fn start_best_effort_listen(config: YggConfig) -> Result<Self, YggError> {
+        Self::start_inner(config, true).await
+    }
+
+    async fn start_inner(config: YggConfig, best_effort_listen: bool) -> Result<Self, YggError> {
         let phases = Arc::new(Phases::new());
         validate(&config)?;
         let signing_key = SigningKey::from_bytes(&config.seed);
@@ -173,19 +185,27 @@ impl YggTransport {
             .iter()
             .map(|uri| bounded_peer_uri(uri))
             .collect();
-        let transport = Self {
+        let mut transport = Self {
             core,
             claim,
             closed: AtomicBool::new(false),
             peers: Arc::clone(&peers),
+            listen_failed: false,
             phases,
         };
+        let mut listen_failed = false;
         for uri in &config.listen {
             if transport.core.listen(uri).await.is_err() {
+                if best_effort_listen {
+                    // Do not preserve or print upstream error text: it may contain the URI.
+                    listen_failed = true;
+                    continue;
+                }
                 let _ = transport.close().await;
                 return Err(YggError::Start { stage: "listen" });
             }
         }
+        transport.listen_failed = listen_failed;
         for uri in peers.iter() {
             if transport.core.add_peer(uri).await.is_err() {
                 let _ = transport.close().await;
@@ -194,6 +214,11 @@ impl YggTransport {
         }
         transport.phases.mark(Phase::CoreReady);
         Ok(transport)
+    }
+
+    /// Whether at least one best-effort listener failed. Does not reveal a URI or OS error.
+    pub fn listen_failed(&self) -> bool {
+        self.listen_failed
     }
 
     /// A read-only view of this node's links. Drop it before closing the transport.

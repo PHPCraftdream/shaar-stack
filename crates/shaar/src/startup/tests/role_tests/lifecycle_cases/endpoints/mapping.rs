@@ -442,6 +442,8 @@ fn sdk_builder(tag: u8, bootstrap: SocketAddr, transit_port: u16) -> ServerBuild
         .network(Network::Custom(NetworkSpec {
             bootstrap: vec![bootstrap.to_string()],
             ygg_peers: vec![format!("tcp://127.0.0.1:{transit_port}")],
+            ygg_listen: None,
+            ygg_listen_keys: None,
             relay: None,
         }))
         .fallback(Fallback::Signal)

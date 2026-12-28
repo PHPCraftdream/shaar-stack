@@ -52,6 +52,8 @@ struct StartupSettings {
     signaling_bind: Option<SocketAddr>,
     mainline: Option<MainlineStart>,
     ygg_peers: Option<Vec<String>>,
+    ygg_listen: Vec<String>,
+    ygg_listen_keys: Option<Vec<[u8; 32]>>,
     app_peers: Vec<PeerKey>,
     /// The caller's own live allowlist table, when it supplies one.
     allowlist: Option<Allowlist>,
@@ -186,6 +188,12 @@ impl SharedResourcesStart {
             relays: settings.pkarr_relays().to_vec(),
         });
         let ygg_peers = network.ygg().map(|settings| settings.peers().to_vec());
+        let ygg_listen = network
+            .ygg()
+            .map_or_else(Vec::new, |settings| settings.listen().to_vec());
+        let ygg_listen_keys = network
+            .ygg()
+            .and_then(|settings| settings.listen_keys().map(<[_]>::to_vec));
         let app_peers = plan.app_peers().to_vec();
         let mode = plan.fallback();
         let unnamed = network
@@ -196,6 +204,8 @@ impl SharedResourcesStart {
             signaling_bind,
             mainline,
             ygg_peers,
+            ygg_listen,
+            ygg_listen_keys,
             app_peers,
             allowlist: options.allowlist,
             mode,

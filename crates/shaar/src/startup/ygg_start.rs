@@ -1,7 +1,7 @@
 //! Retained, identity-safe Yggdrasil start for composed startup.
 //!
-//! The operation dials out only: no listen URIs, no allowlist and no
-//! group-password knob exist here, because service cores initiate peering.
+//! The operation can dial configured peers and optionally listen with an inbound allowlist.
+//! Listener failures are best-effort for the product Server; peer startup remains independent.
 //! The seed never leaves the identity publicly: it is staged through a
 //! zeroizing buffer, and the temporary `YggConfig` copy is erased by its
 //! own drop impl. Erasure is best-effort in-memory only: no OS/swap or
@@ -33,6 +33,7 @@ use zeroize::Zeroizing;
 
 use crate::identity::Identity;
 use crate::network::observe::SinkContext;
+use crate::network::observe::emit;
 use crate::startup::facade::WorkLane;
 
 use super::StartupError;
@@ -299,22 +300,35 @@ fn apply_close_fault_for_tests(
 }
 
 /// Starts the pinned Yggdrasil backend with the SAME Ed25519 seed as
-/// `identity`. `peer_uris` are the 1..=4 validated infrastructure peer
-/// URIs from the shared network settings; the adapter re-validates them
-/// before creating a core.
+/// `identity`. The URI and allowed-key inputs are owned by the retained
+/// startup task; the adapter revalidates URI syntax before creating a core.
+/// Listener bind failures are reported by a redacted product line and do not
+/// prevent the configured peers from being started.
 ///
 /// The owner task is spawned on the caller's runtime; the pinned core is
 /// `Arc`-based and its futures are already spawned across tasks inside the
 /// accepted adapter, but Send of the `start` future itself is verified by
 /// CI compilation, not claimed here.
+#[cfg(test)]
 pub(crate) fn start_ygg_same_identity(
     identity: &Identity,
     peer_uris: &[String],
+) -> RetainedYggStart {
+    start_ygg_same_identity_with_listener(identity, peer_uris, &[], Vec::new())
+}
+
+pub(crate) fn start_ygg_same_identity_with_listener(
+    identity: &Identity,
+    peer_uris: &[String],
+    listen_uris: &[String],
+    allowed_public_keys: Vec<[u8; 32]>,
 ) -> RetainedYggStart {
     // The seed leaves the identity only through an iroh SecretKey clone
     // (zeroize-on-drop) into this staging buffer.
     let seed = Zeroizing::new(identity.transport_key().to_bytes());
     let peer_uris = peer_uris.to_vec();
+    let listen_uris = listen_uris.to_vec();
+    let listen_enabled = !listen_uris.is_empty();
     let (status_tx, status_rx) = watch::channel(Status::Pending);
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let shared = Arc::new(StartupShared {
@@ -335,13 +349,17 @@ pub(crate) fn start_ygg_same_identity(
         async move {
             let config = YggConfig {
                 seed: *seed,
-                listen: Vec::new(),
+                listen: listen_uris,
                 peers: peer_uris,
-                allowed_public_keys: Vec::new(),
+                allowed_public_keys,
                 group_password: None,
             };
             drop(seed);
-            let transport = match YggTransport::start(config).await {
+            let transport = match if listen_enabled {
+                YggTransport::start_best_effort_listen(config).await
+            } else {
+                YggTransport::start(config).await
+            } {
                 Ok(transport) => transport,
                 Err(error) => {
                     // A failed start releases its key claim (adapter contract);
@@ -351,6 +369,9 @@ pub(crate) fn start_ygg_same_identity(
                     return Ok(());
                 }
             };
+            if transport.listen_failed() {
+                emit("shaar-server: ygg listener outcome=bind-failed".to_owned());
+            }
             let watch = transport.link_watch();
             *slot_lock(&task_shared.slot) = Some(transport);
             task_shared.set_status(Status::Admitted);

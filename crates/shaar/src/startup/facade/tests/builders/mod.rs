@@ -39,6 +39,8 @@ fn spec() -> NetworkSpec {
             "dht.example.org:6881".to_owned(),
         ],
         ygg_peers: vec!["tcp://192.0.2.30:1514".to_owned()],
+        ygg_listen: None,
+        ygg_listen_keys: None,
         relay: None,
     }
 }
@@ -252,6 +254,29 @@ fn a_custom_network_is_validated_and_a_relay_needs_a_valid_peer_id() {
         ),
         ("network.ygg.peers", ValidationKind::InvalidUri)
     );
+}
+
+#[test]
+fn a_client_rejects_ygg_listen_settings() {
+    for (listen, expected_field) in [
+        (true, "network.ygg.listen"),
+        (false, "network.ygg.listen_keys"),
+    ] {
+        let mut network = spec();
+        if listen {
+            network.ygg_listen = Some(Vec::new());
+        } else {
+            network.ygg_listen_keys = Some(Vec::new());
+        }
+        assert_eq!(
+            config_error(
+                Client::builder(identity(2), key(1))
+                    .network(Network::Custom(network))
+                    .build()
+            ),
+            (expected_field, ValidationKind::NotApplicable)
+        );
+    }
 }
 
 #[test]

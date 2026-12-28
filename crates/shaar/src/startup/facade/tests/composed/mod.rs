@@ -248,6 +248,8 @@ fn composed_server_builder(
         .network(Network::Custom(NetworkSpec {
             bootstrap: vec![bootstrap.to_string()],
             ygg_peers: vec![format!("tcp://127.0.0.1:{transit_port}")],
+            ygg_listen: None,
+            ygg_listen_keys: None,
             relay: None,
         }))
         .fallback(Fallback::Signal)
@@ -350,6 +352,8 @@ fn composed_forward_server(
         .network(Network::Custom(NetworkSpec {
             bootstrap: vec![bootstrap.to_string()],
             ygg_peers: vec![format!("tcp://127.0.0.1:{transit_port}")],
+            ygg_listen: None,
+            ygg_listen_keys: None,
             relay: None,
         }))
         .fallback(Fallback::Signal)
@@ -367,6 +371,48 @@ fn assert_target_validation(error: SdkError, kind: ValidationKind) {
         }
         other => panic!("expected a target validation error, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn empty_server_allowlist_rejects_omitted_ygg_listener_keys_at_startup() {
+    let bootstrap = UdpSocket::bind(loopback()).await.unwrap();
+    let SocketAddr::V4(bootstrap_address) = bootstrap.local_addr().unwrap() else {
+        unreachable!("the bootstrap fixture is IPv4 loopback");
+    };
+    let listen_address = TcpListener::bind(loopback())
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let server = Server::builder(identity(0xA2))
+        .allow(AllowList::empty())
+        .handler(|_peer, _stream| async {})
+        .network(Network::Custom(NetworkSpec {
+            bootstrap: vec![bootstrap_address.to_string()],
+            ygg_peers: Vec::new(),
+            ygg_listen: Some(vec![format!("tcp://{listen_address}")]),
+            ygg_listen_keys: None,
+            relay: None,
+        }))
+        .fallback(Fallback::Signal)
+        .publish_address(PublishAddress::Off)
+        .build()
+        .unwrap();
+    let error = timeout(WAIT, server.start())
+        .await
+        .expect("Server startup rejects empty inferred listener keys")
+        .expect_err("an empty app allowlist cannot authorize a Ygg listener");
+    assert!(
+        matches!(
+            error,
+            SdkError::Startup(StartupError::Ygg(
+                crate::startup::YggStartFailure::InvalidConfig {
+                    field: "network.ygg.listen_keys"
+                }
+            ))
+        ),
+        "wrong startup error: {error:?}"
+    );
 }
 
 mod gate;

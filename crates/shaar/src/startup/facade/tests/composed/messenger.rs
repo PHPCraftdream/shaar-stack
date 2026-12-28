@@ -81,7 +81,7 @@ impl Probe {
 type BoxedHandler = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
 
 /// Answers with the authenticated client key, then `|`, then the exact request.
-fn handler(
+pub(super) fn handler(
     probe: Probe,
 ) -> impl Fn(PeerKey, ServiceStream) -> BoxedHandler + Send + Sync + 'static {
     move |peer, mut stream| {
@@ -155,6 +155,8 @@ pub(super) fn composed_server_in(
         .network(Network::Custom(NetworkSpec {
             bootstrap: vec![bootstrap.to_string()],
             ygg_peers: vec![format!("tcp://127.0.0.1:{transit_port}")],
+            ygg_listen: None,
+            ygg_listen_keys: None,
             relay: None,
         }))
         .fallback(fallback)

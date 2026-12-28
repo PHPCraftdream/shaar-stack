@@ -430,6 +430,8 @@ mod stopped_connect {
             .network(Network::Custom(NetworkSpec {
                 bootstrap: vec![bootstrap.to_string()],
                 ygg_peers: vec![format!("tcp://127.0.0.1:{transit_port}")],
+                ygg_listen: None,
+                ygg_listen_keys: None,
                 relay: None,
             }))
             .fallback(Fallback::Signal)
@@ -481,6 +483,8 @@ mod stopped_connect {
                 .network(Network::Custom(NetworkSpec {
                     bootstrap: vec![bootstrap_address.to_string()],
                     ygg_peers: vec![format!("tcp://127.0.0.1:{transit_port}")],
+                    ygg_listen: None,
+                    ygg_listen_keys: None,
                     relay: None,
                 }))
                 .fallback(Fallback::Standby)

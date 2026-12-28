@@ -13,7 +13,6 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::str::FromStr;
 
 use serde::Deserialize;
-use url::Url;
 
 use super::error::{ConfigError, ValidationKind};
 use super::raw::{parse_socket_addr, require_dial_destination};
@@ -80,9 +79,6 @@ impl FromStr for RelayPeerId {
 /// Matches `native_discovery/runtime/owner/options.rs`: bootstrap
 /// accepts 1..=4 raw entries (counted before deduplication).
 const MAX_BOOTSTRAP: usize = 4;
-/// Yggdrasil peer list bound, mirroring the bootstrap bound above.
-const MAX_YGG_PEERS: usize = 4;
-
 // ---------------------------------------------------------------------------
 // Raw file shapes (crate-private, unvalidated)
 // ---------------------------------------------------------------------------
@@ -124,13 +120,6 @@ pub(crate) struct SignalingFile {
     pub(crate) relay_address: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct YggFile {
-    #[serde(default)]
-    pub(crate) peers: Option<Vec<String>>,
-}
-
 // ---------------------------------------------------------------------------
 // Validated public types
 // ---------------------------------------------------------------------------
@@ -140,7 +129,7 @@ pub(crate) struct YggFile {
 pub struct NetworkSettings {
     mainline: Option<MainlineNetwork>,
     signaling: Option<SignalingNetwork>,
-    ygg: Option<YggNetwork>,
+    ygg: Option<ygg::YggNetwork>,
     /// Bootstrap resolution mode; `Auto` retries unagreed names through the
     /// system resolver once, `Verified` never touches the system resolver.
     bootstrap_dns: BootstrapDns,
@@ -154,11 +143,11 @@ pub struct NetworkSettings {
 
 impl fmt::Debug for NetworkSettings {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Yggdrasil peer URIs can carry secrets: render only a count.
+        // Peer URIs and public key texts can carry sensitive material: counts only.
         f.debug_struct("NetworkSettings")
             .field("mainline", &self.mainline)
             .field("signaling", &self.signaling)
-            .field("ygg", &self.ygg.as_ref().map(|y| y.peers.len()))
+            .field("ygg", &self.ygg)
             .field("bootstrap_dns", &self.bootstrap_dns)
             .field("downgrades", &self.downgrades.len())
             .finish()
@@ -310,27 +299,6 @@ impl SignalingNetwork {
     }
 }
 
-/// Validated Yggdrasil peer settings; URIs are pre-checked only and are
-/// never echoed in diagnostics.
-#[derive(Clone, PartialEq, Eq)]
-pub struct YggNetwork {
-    peers: Vec<String>,
-}
-
-impl fmt::Debug for YggNetwork {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Peer URIs can carry secrets: render only the count.
-        write!(f, "YggNetwork {{ peers: {} }}", self.peers.len())
-    }
-}
-
-impl YggNetwork {
-    /// Supported Yggdrasil peer URIs (1..=4 entries).
-    pub fn peers(&self) -> &[String] {
-        &self.peers
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Pure validation (no network I/O; values are never echoed)
 // ---------------------------------------------------------------------------
@@ -379,7 +347,7 @@ pub(crate) fn parse(raw: Option<NetworkFile>) -> Result<Option<NetworkSettings>,
         }
     };
     let ygg = match raw.ygg {
-        Some(ygg) => Some(parse_ygg(ygg)?),
+        Some(ygg) => Some(ygg::parse_ygg(ygg)?),
         None => {
             return Err(ConfigError::validation(
                 "network.ygg",
@@ -497,141 +465,12 @@ fn parse_signaling(raw: SignalingFile) -> Result<SignalingNetwork, ConfigError> 
     Ok(SignalingNetwork { bind, relay })
 }
 
-/// Composed-infrastructure peer-URI validation using the SAME URL parser the
-/// pinned backend uses (`url::Url`, locked 2.5.8): a full URL parse, scheme
-/// `tcp`/`tls`, a required nonempty host, and an explicit nonzero port — the
-/// backend's `port_or_known_default()` is `None` for these schemes and port 0
-/// can never be dialed. Query options are checked on DECODED `query_pairs()`
-/// values, exactly what the backend's `parse_link_options` observes: names and
-/// values are percent-decoded, `+` becomes a space, valueless keys arrive as
-/// empty values, and fragments never enter the query. Only backend-internal
-/// DNS resolution of the host stays out of scope. This layer is deliberately
-/// stricter than the backend on raw whitespace/control characters (the URL
-/// parser would strip or encode them silently) and on empty hosts. Values
-/// never reach diagnostics.
-fn peer_uri_wellformed(uri: &str) -> bool {
-    if uri.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return false;
-    }
-    let Ok(parsed) = Url::parse(uri) else {
-        return false;
-    };
-    if !matches!(parsed.scheme(), "tcp" | "tls") {
-        return false;
-    }
-    match parsed.host_str() {
-        Some(host) if !host.is_empty() => {}
-        _ => return false,
-    }
-    match parsed.port() {
-        Some(port) if port != 0 => {}
-        _ => return false,
-    }
-    parsed
-        .query_pairs()
-        .all(|(key, value)| query_option_wellformed(&key, &value))
-}
-
-/// One decoded `query_pairs()` pair, mirroring the pinned backend's
-/// `parse_link_options`: `key` must hex-decode to exactly 32 bytes (64 hex
-/// chars), `priority` parses as u8, `password` is at most 64 UTF-8 BYTES (the
-/// backend checks `String::len`, not character count), `maxbackoff` follows
-/// the backend duration grammar with the 5-second minimum, `sni` takes any
-/// value, and unknown keys are ignored. A valueless known key arrives as an
-/// empty value and is rejected like any other invalid value.
-fn query_option_wellformed(key: &str, value: &str) -> bool {
-    match key {
-        "key" => {
-            value.len() == 64
-                && value
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f' | b'A'..=b'F'))
-        }
-        "priority" => value.parse::<u8>().is_ok(),
-        "password" => value.len() <= 64,
-        "maxbackoff" => {
-            matches!(duration_seconds_wellformed(value), Some(seconds) if seconds >= 5)
-        }
-        "sni" => true,
-        _ => true,
-    }
-}
-
-/// Mirror of the backend's `parse_duration_string` grammar: a plain whole-string u64 of seconds (a leading `+` is accepted, as by `u64::from_str`), or a composition of `[0-9]+` runs each followed by one of
-/// `h`/`m`/`s` (a trailing digit-run without a unit is invalid, e.g. `5m30`),
-/// accumulated with u64 checked arithmetic. Returns the total seconds, or
-/// `None` if the value is malformed or overflows.
-fn duration_seconds_wellformed(value: &str) -> Option<u64> {
-    // Plain whole-string seconds first, exactly like the backend's
-    // `parse_duration_string` (this also accepts a leading `+`).
-    if let Ok(secs) = value.parse::<u64>() {
-        return Some(secs);
-    }
-    if value.is_empty() {
-        return None;
-    }
-    let mut total: u64 = 0;
-    let mut digits_start = 0;
-    let mut bytes = value.as_bytes();
-    while !bytes.is_empty() {
-        let digit_run = bytes
-            .iter()
-            .position(|b| !b.is_ascii_digit())
-            .unwrap_or(bytes.len());
-        if digit_run == 0 {
-            return None; // unit without digits
-        }
-        let amount: u64 = value[digits_start..digits_start + digit_run].parse().ok()?;
-        let unit = *bytes.get(digit_run)?;
-        let factor = match unit {
-            b'h' => 3600,
-            b'm' => 60,
-            b's' => 1,
-            _ => return None,
-        };
-        let consumed = digit_run + 1;
-        total = total.checked_add(amount.checked_mul(factor)?)?;
-        digits_start += consumed;
-        bytes = &bytes[consumed..];
-    }
-    Some(total)
-}
-
-fn parse_ygg(raw: YggFile) -> Result<YggNetwork, ConfigError> {
-    const FIELD_PEERS: &str = "network.ygg.peers";
-
-    let entries = raw
-        .peers
-        .as_ref()
-        .ok_or_else(|| ConfigError::validation(FIELD_PEERS, ValidationKind::MissingRequired))?;
-    if entries.is_empty() {
-        return Err(ConfigError::validation(FIELD_PEERS, ValidationKind::TooFew));
-    }
-    if entries.len() > MAX_YGG_PEERS {
-        return Err(ConfigError::validation(
-            FIELD_PEERS,
-            ValidationKind::TooMany,
-        ));
-    }
-    for uri in entries {
-        // Structural pre-check against the pinned backend grammar; never a connection attempt.
-        if !peer_uri_wellformed(uri) {
-            return Err(ConfigError::validation(
-                FIELD_PEERS,
-                ValidationKind::InvalidUri,
-            ));
-        }
-    }
-    Ok(YggNetwork {
-        peers: entries.clone(),
-    })
-}
+pub(crate) use ygg::YggFile;
+pub use ygg::YggNetwork;
+mod ygg;
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-mod uri_tests;
 
 #[cfg(test)]
 mod guide_examples_tests;

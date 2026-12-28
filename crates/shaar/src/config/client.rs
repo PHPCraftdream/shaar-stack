@@ -259,6 +259,24 @@ impl ClientConfig {
             require_nonempty_path("key_file", path)?;
         }
 
+        if let Some(ygg) = parts
+            .network
+            .as_ref()
+            .and_then(|network| network.ygg.as_ref())
+        {
+            if ygg.listen.is_some() {
+                return Err(ConfigError::validation(
+                    "network.ygg.listen",
+                    ValidationKind::NotApplicable,
+                ));
+            }
+            if ygg.listen_keys.is_some() {
+                return Err(ConfigError::validation(
+                    "network.ygg.listen_keys",
+                    ValidationKind::NotApplicable,
+                ));
+            }
+        }
         let network = super::network::parse(parts.network)?;
         let address_key_file = parts.address_key_file;
         if let Some(path) = &address_key_file {

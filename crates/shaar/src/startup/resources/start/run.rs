@@ -18,7 +18,7 @@ use crate::startup::resources::test_access::{StageGates, register_owner_for_test
 use crate::startup::resources::{
     OwnerRequest, SharedState, StartupResources, Status, YggResources, slot_lock,
 };
-use crate::startup::ygg_start::start_ygg_same_identity;
+use crate::startup::ygg_start::start_ygg_same_identity_with_listener;
 
 use super::{MainlineStart, StartupSettings};
 
@@ -34,6 +34,8 @@ pub(super) async fn run_startup(
         signaling_bind,
         mainline,
         ygg_peers,
+        ygg_listen,
+        ygg_listen_keys,
         app_peers,
         allowlist,
         mode,
@@ -92,6 +94,23 @@ pub(super) async fn run_startup(
             Err(_) => return finish_fatal(shared, StartupError::NativeBind, owner_requests).await,
         },
     };
+    // Resolve listener keys once before any networking: explicit configuration wins;
+    // otherwise snapshot only active Server keys. With no listener, do not snapshot.
+    let ygg_allowed_public_keys = if ygg_listen.is_empty() {
+        Vec::new()
+    } else {
+        ygg_listen_keys.unwrap_or_else(|| allowlist.keys().map(|key| *key.as_bytes()).collect())
+    };
+    if !ygg_listen.is_empty() && ygg_allowed_public_keys.is_empty() {
+        return finish_fatal(
+            shared,
+            StartupError::from_ygg(YggError::InvalidConfig {
+                field: "network.ygg.listen_keys",
+            }),
+            owner_requests,
+        )
+        .await;
+    }
     // Every use of the carrier needs a relay: without one none starts and nothing listens.
     let carrier_bind = shared.configured_relay.map(|_| signaling_bind);
     let endpoint_result = native::bind(
@@ -136,7 +155,12 @@ pub(super) async fn run_startup(
         }
     };
 
-    let retained = start_ygg_same_identity(identity, &ygg_peers);
+    let retained = start_ygg_same_identity_with_listener(
+        identity,
+        &ygg_peers,
+        &ygg_listen,
+        ygg_allowed_public_keys,
+    );
     slot_lock(&shared.slot)
         .resources
         .as_mut()

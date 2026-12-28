@@ -196,6 +196,8 @@ async fn key_only_server_joins_after_operator_stop() {
                 .network(crate::Network::Custom(crate::NetworkSpec {
                     bootstrap: vec![bootstrap.address.to_string()],
                     ygg_peers: vec![format!("tcp://127.0.0.1:{port}")],
+                    ygg_listen: None,
+                    ygg_listen_keys: None,
                     relay: None,
                 }))
                 .fallback(crate::config::Fallback::Signal)

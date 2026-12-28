@@ -356,3 +356,263 @@ mod key_only;
 mod lookups;
 mod rotation;
 mod standby;
+
+mod own_listener {
+    use std::net::{Ipv4Addr, SocketAddr};
+    use std::sync::{Arc, Mutex};
+
+    use super::super::messenger::{
+        Probe, WAIT, assert_reply, composed_server_in, key, stop, transit_seed,
+    };
+    use super::key_only::{bootstrap_loopback, exchange};
+    use crate::config::Fallback;
+    use crate::startup::facade::{Client, Peer, PeerKey, PeerTarget, Server, StreamPath};
+
+    pub(super) async fn probe(from: &Peer, to: u8) {
+        let composition = from.composition().expect("a composed Peer");
+        let reached = composition.ygg_bridge_probe_for_tests(*key(to).as_bytes(), WAIT);
+        tokio::time::timeout(WAIT, reached)
+            .await
+            .expect("the probe ends in time")
+            .expect("the Peer answers over Yggdrasil");
+    }
+
+    pub(super) fn server(
+        tag: u8,
+        allowed: Vec<PeerKey>,
+        bootstrap: SocketAddr,
+        listen: SocketAddr,
+        peers: Vec<String>,
+        probe: Probe,
+        log_lines: Option<Arc<Mutex<Vec<String>>>>,
+    ) -> Server {
+        use crate::config::PublishAddress;
+        use crate::startup::facade::{AllowList, Network, NetworkSpec};
+        let builder = Server::builder(super::super::messenger::marked(tag))
+            .allow(AllowList::new(allowed).expect("listener allowlist is valid"))
+            .handler(super::super::messenger::handler(probe))
+            .network(Network::Custom(NetworkSpec {
+                bootstrap: vec![bootstrap.to_string()],
+                ygg_peers: peers,
+                ygg_listen: Some(vec![format!("tcp://{listen}")]),
+                ygg_listen_keys: None,
+                relay: None,
+            }))
+            .fallback(Fallback::Standby)
+            .publish_address(PublishAddress::Off);
+        let builder = if let Some(lines) = log_lines {
+            builder
+                .log_sink(move |line: &str| lines.lock().expect("log lines").push(line.to_owned()))
+        } else {
+            builder
+        };
+        builder.build().expect("listener Server builds")
+    }
+
+    pub(super) async fn socket() -> (tokio::net::TcpListener, SocketAddr) {
+        let socket = tokio::time::timeout(
+            WAIT,
+            tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)),
+        )
+        .await
+        .expect("listener bind resolves")
+        .expect("loopback listener binds");
+        let address = socket.local_addr().expect("listener address");
+        (socket, address)
+    }
+
+    #[tokio::test]
+    async fn own_listener_accepts_a_client_with_only_the_server_as_ygg_peer() {
+        const SERVER: u8 = 241;
+        const CLIENT: u8 = 242;
+        let (bootstrap, bootstrap_address) = bootstrap_loopback().await;
+        let (socket, address) = socket().await;
+        drop(socket);
+        let (served_probe, mut served_rx) = Probe::new(None);
+        let mut server = super::standby::started(server(
+            SERVER,
+            vec![key(CLIENT)],
+            bootstrap_address.into(),
+            address,
+            vec![],
+            served_probe,
+            None,
+        ))
+        .await;
+        let _silent = super::standby::silent_punch(&server);
+        let client = Client::builder(super::super::messenger::marked(CLIENT), key(SERVER))
+            .network(crate::startup::facade::Network::Custom(
+                crate::startup::facade::NetworkSpec {
+                    bootstrap: vec![bootstrap_address.to_string()],
+                    ygg_peers: vec![format!("tcp://{address}")],
+                    ygg_listen: None,
+                    ygg_listen_keys: None,
+                    relay: None,
+                },
+            ))
+            .fallback(Fallback::Standby)
+            .build()
+            .expect("standalone Client builds");
+        let listener = tokio::time::timeout(WAIT, client.start())
+            .await
+            .expect("Client starts in time")
+            .expect("Client starts");
+        let opened = tokio::time::timeout(WAIT, listener.connect_with_path())
+            .await
+            .expect("standby connect resolves")
+            .expect("client reaches listening Server");
+        assert_eq!(opened.path(), StreamPath::YggdrasilStandby);
+        let payload = b"listener only";
+        assert_reply(&exchange(opened, payload).await, key(CLIENT), payload);
+        assert_eq!(
+            tokio::time::timeout(WAIT, served_rx.recv())
+                .await
+                .expect("handler observed"),
+            Some(key(CLIENT)),
+        );
+        tokio::time::timeout(WAIT, listener.shutdown())
+            .await
+            .expect("Client shuts down")
+            .expect("Client shutdown succeeds");
+        stop(&mut server).await;
+        drop(bootstrap);
+    }
+
+    #[tokio::test]
+    async fn two_standby_devices_reach_each_other_through_a_peerless_listening_server() {
+        const SERVER: u8 = 243;
+        const A: u8 = 244;
+        const B: u8 = 245;
+        let (bootstrap, bootstrap_address) = bootstrap_loopback().await;
+        let (socket, address) = socket().await;
+        drop(socket);
+        let (served_probe, mut served_rx) = Probe::new(None);
+        let mut transit_server = super::standby::started(server(
+            SERVER,
+            vec![key(A), key(B)],
+            bootstrap_address.into(),
+            address,
+            vec![],
+            served_probe,
+            None,
+        ))
+        .await;
+        let (a_probe, _) = Probe::new(None);
+        let mut a = super::standby::started(composed_server_in(
+            Fallback::Standby,
+            A,
+            vec![key(B)],
+            a_probe,
+            bootstrap_address,
+            address.port(),
+        ))
+        .await;
+        let (b_probe, mut b_served) = Probe::new(None);
+        let mut b = super::standby::started(composed_server_in(
+            Fallback::Standby,
+            B,
+            vec![key(A)],
+            b_probe,
+            bootstrap_address,
+            address.port(),
+        ))
+        .await;
+        let _silent = super::standby::silent_punch(&b);
+        probe(&a, B).await;
+        let opened = tokio::time::timeout(WAIT, a.connect(PeerTarget::by_key(key(B))))
+            .await
+            .expect("standby connect resolves")
+            .expect("A reaches B through listener");
+        assert_eq!(opened.path(), StreamPath::YggdrasilStandby);
+        assert_reply(
+            &exchange(opened, b"two devices via transit").await,
+            key(A),
+            b"two devices via transit",
+        );
+        assert_eq!(
+            tokio::time::timeout(WAIT, b_served.recv())
+                .await
+                .expect("B handler observed"),
+            Some(key(A)),
+        );
+        assert!(
+            served_rx.try_recv().is_err(),
+            "transit handler did not serve A"
+        );
+        stop(&mut a).await;
+        stop(&mut b).await;
+        stop(&mut transit_server).await;
+        drop(bootstrap);
+    }
+
+    #[tokio::test]
+    async fn busy_listener_still_routes_outbound_through_local_transit() {
+        const SERVER: u8 = 246;
+        const CLIENT: u8 = 247;
+        let (bootstrap, bootstrap_address) = bootstrap_loopback().await;
+        let (transit, transit_port) =
+            super::super::local_transit_listener_seed(transit_seed(93)).await;
+        let (busy_socket, busy_address) = socket().await;
+        let (served_probe, mut served) = Probe::new(None);
+        let logs = Arc::new(Mutex::new(Vec::new()));
+        let mut server_peer = super::standby::started(server(
+            SERVER,
+            vec![key(CLIENT)],
+            bootstrap_address.into(),
+            busy_address,
+            vec![format!("tcp://{}:{transit_port}", Ipv4Addr::LOCALHOST)],
+            served_probe,
+            Some(Arc::clone(&logs)),
+        ))
+        .await;
+        let (client_probe, _) = Probe::new(None);
+        let mut client = super::standby::started(composed_server_in(
+            Fallback::Standby,
+            CLIENT,
+            vec![key(SERVER)],
+            client_probe,
+            bootstrap_address,
+            transit_port,
+        ))
+        .await;
+        let _silent = super::standby::silent_punch(&server_peer);
+        probe(&client, SERVER).await;
+        let opened = tokio::time::timeout(WAIT, client.connect(PeerTarget::by_key(key(SERVER))))
+            .await
+            .expect("standby connect resolves")
+            .expect("busy-bind Server reachable");
+        assert_eq!(opened.path(), StreamPath::YggdrasilStandby);
+        assert_reply(
+            &exchange(opened, b"outbound survives bind failure").await,
+            key(CLIENT),
+            b"outbound survives bind failure",
+        );
+        assert_eq!(
+            tokio::time::timeout(WAIT, served.recv())
+                .await
+                .expect("handler observed"),
+            Some(key(CLIENT)),
+        );
+        {
+            let lines = logs.lock().expect("captured server logs");
+            let outcomes: Vec<_> = lines
+                .iter()
+                .filter(|line| line.contains("ygg listener"))
+                .map(String::as_str)
+                .collect();
+            assert_eq!(
+                outcomes.as_slice(),
+                ["shaar-server: ygg listener outcome=bind-failed"],
+                "observed listener outcomes: {outcomes:?}",
+            );
+        }
+        stop(&mut client).await;
+        stop(&mut server_peer).await;
+        drop(busy_socket);
+        tokio::time::timeout(WAIT, transit.close())
+            .await
+            .expect("transit closes in time")
+            .expect("transit closes");
+        drop(bootstrap);
+    }
+}

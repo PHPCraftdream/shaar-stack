@@ -145,8 +145,13 @@ pub enum Network {
 pub struct NetworkSpec {
     /// One to four `ip:port` or `host:port` Mainline bootstrap entries.
     pub bootstrap: Vec<String>,
-    /// One to four Yggdrasil peer URIs (`tcp://host:port`, `tls://host:port`).
+    /// One to four Yggdrasil peer URIs, or none for a listening Server.
+    /// A Server dialing public peers also forwards for the public mesh.
     pub ygg_peers: Vec<String>,
+    /// Optional Yggdrasil listener bind URIs (0..=4); Server only.
+    pub ygg_listen: Option<Vec<String>>,
+    /// Optional explicit Yggdrasil inbound allowlist as public-key text.
+    pub ygg_listen_keys: Option<Vec<String>>,
     /// A pinned libp2p relay: its PeerId text and numeric address; optional.
     pub relay: Option<(String, SocketAddr)>,
 }
@@ -157,6 +162,8 @@ impl NetworkSpec {
         Self {
             bootstrap,
             ygg_peers,
+            ygg_listen: None,
+            ygg_listen_keys: None,
             relay: None,
         }
     }
@@ -175,6 +182,14 @@ impl std::fmt::Debug for NetworkSpec {
         f.debug_struct("NetworkSpec")
             .field("bootstrap_count", &self.bootstrap.len())
             .field("ygg_peer_count", &self.ygg_peers.len())
+            .field(
+                "ygg_listen_count",
+                &self.ygg_listen.as_ref().map_or(0, Vec::len),
+            )
+            .field(
+                "ygg_listen_keys_count",
+                &self.ygg_listen_keys.as_ref().map(Vec::len),
+            )
             .field("relay_present", &self.relay.is_some())
             .finish()
     }
@@ -301,6 +316,14 @@ fn network_file(network: &Network) -> Option<NetworkFile> {
                 }),
                 ygg: Some(YggFile {
                     peers: Some(spec.ygg_peers.iter().map(|item| value(item)).collect()),
+                    listen: spec
+                        .ygg_listen
+                        .as_ref()
+                        .map(|items| items.iter().map(|item| value(item)).collect()),
+                    listen_keys: spec
+                        .ygg_listen_keys
+                        .as_ref()
+                        .map(|items| items.iter().map(|item| value(item)).collect()),
                 }),
             })
         }

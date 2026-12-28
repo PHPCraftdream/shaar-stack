@@ -247,6 +247,7 @@ RULES = (
     # The shared address rules live under config/ and decide in every layer that dials or publishes.
     ("crates/shaar/src/config/raw/address_scope", ("sdk-config", "sdk-admission", "sdk-signaling",
                                                    "sdk-forwarding", "native-discovery", "sdk-startup")),
+    ("crates/shaar/src/config/network/ygg/", ("sdk-config",)),
     ("crates/shaar/src/config/", ("sdk-config",)),
     # Documented examples are parsed verbatim by the tests of their owners.
     ("docs/guide/sdk-example", ("sdk-startup",)),

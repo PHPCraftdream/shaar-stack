@@ -33,8 +33,9 @@ does; a node that dials none serves the owner's devices alone. The operator of t
 addresses, times and volume, never the content. The allowed keys are read at the start: a key added later
 reaches the Server at once, but the listener only after a restart (stated limit of the first leaf).
 
-**A node that is down.** A listener that cannot bind and an own peer that does not answer are reported and
-retried; they never stop a Server or a Client. Public peers stay in the list beside the own node.
+**A node that is down.** A listener that cannot bind is reported once and retried only at the next start;
+it never stops a Server or a Client. An own peer that does not answer is reported and retried; public peers
+stay in the list beside the own node.
 
 **Where it runs.** Behind a home router the port must be forwarded, and behind a carrier NAT it cannot be
 reached; a small virtual server with a public address is the natural place.

@@ -8,6 +8,7 @@
 //! rejected values never reach diagnostics.
 
 use libp2p_identity::PeerId;
+use std::net::{Ipv4Addr, SocketAddr};
 
 use crate::config::{ConfigError, ServerConfig, ServerOverrides, ValidationKind};
 
@@ -175,4 +176,127 @@ fn plain_plus_prefixed_maxbackoff_mirrors_the_backend() {
     accepted("tcp://127.0.0.1:9001?maxbackoff=5s");
     accepted("tcp://127.0.0.1:9001?maxbackoff=300");
     accepted("tcp://127.0.0.1:9001?maxbackoff=5m");
+}
+
+fn ygg_listen_uri() -> String {
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 9001));
+    format!("tcp://{addr}")
+}
+
+fn ygg_key_text() -> String {
+    RFC8032_PUB
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn ygg(
+    peers: Option<Vec<String>>,
+    listen: Option<Vec<String>>,
+    listen_keys: Option<Vec<String>>,
+) -> super::YggFile {
+    super::YggFile {
+        peers,
+        listen,
+        listen_keys,
+    }
+}
+
+#[test]
+fn ygg_listening_defaults_and_keys_semantics() {
+    let uri = ygg_listen_uri();
+    let defaulted = super::parse_ygg(ygg(None, Some(vec![uri.clone()]), None))
+        .expect("listener with omitted keys");
+    assert!(defaulted.peers().is_empty());
+    assert!(defaulted.listen_keys().is_none());
+
+    let empty = super::parse_ygg(ygg(
+        Some(Vec::new()),
+        Some(vec![uri.clone()]),
+        Some(Vec::new()),
+    ))
+    .expect_err("explicit empty allowlist is invalid");
+    assert!(matches!(
+        empty,
+        ConfigError::Validation {
+            field: "network.ygg.listen_keys",
+            kind: ValidationKind::TooFew
+        }
+    ));
+
+    let key = ygg_key_text();
+    let explicit = super::parse_ygg(ygg(Some(Vec::new()), Some(vec![uri]), Some(vec![key])))
+        .expect("listener with explicit allowlist");
+    assert_eq!(explicit.listen_keys().map(|keys| keys.len()), Some(1));
+}
+
+#[test]
+fn ygg_peers_keep_required_and_bounds_rules() {
+    let missing = super::parse_ygg(ygg(None, None, None)).expect_err("missing peers");
+    assert!(matches!(
+        missing,
+        ConfigError::Validation {
+            field: "network.ygg.peers",
+            kind: ValidationKind::MissingRequired
+        }
+    ));
+    let empty = super::parse_ygg(ygg(Some(Vec::new()), None, None)).expect_err("empty peers");
+    assert!(matches!(
+        empty,
+        ConfigError::Validation {
+            field: "network.ygg.peers",
+            kind: ValidationKind::TooFew
+        }
+    ));
+
+    let uri = ygg_listen_uri();
+    let five = vec![uri; 5];
+    let too_many = super::parse_ygg(ygg(Some(five), None, None)).expect_err("peer limit");
+    assert!(matches!(
+        too_many,
+        ConfigError::Validation {
+            field: "network.ygg.peers",
+            kind: ValidationKind::TooMany
+        }
+    ));
+}
+
+#[test]
+fn ygg_allowlist_accepts_uppercase_hex_keys() {
+    let uppercase = ygg_key_text().to_ascii_uppercase();
+    let parsed = super::parse_ygg(ygg(
+        Some(Vec::new()),
+        Some(vec![ygg_listen_uri()]),
+        Some(vec![uppercase]),
+    ))
+    .expect("uppercase hex public key is valid");
+    assert_eq!(parsed.listen_keys(), Some([RFC8032_PUB].as_slice()));
+}
+
+#[test]
+fn ygg_listener_limit_and_invalid_public_key() {
+    let uri = ygg_listen_uri();
+    let too_many = super::parse_ygg(ygg(Some(Vec::new()), Some(vec![uri.clone(); 5]), None))
+        .expect_err("listener limit");
+    assert!(matches!(
+        too_many,
+        ConfigError::Validation {
+            field: "network.ygg.listen",
+            kind: ValidationKind::TooMany
+        }
+    ));
+
+    let invalid = super::parse_ygg(ygg(
+        Some(Vec::new()),
+        Some(vec![uri]),
+        Some(vec![String::new()]),
+    ))
+    .expect_err("invalid allowlist key");
+    assert!(matches!(
+        invalid,
+        ConfigError::Validation {
+            field: "network.ygg.listen_keys",
+            kind: ValidationKind::InvalidKey
+        }
+    ));
 }
