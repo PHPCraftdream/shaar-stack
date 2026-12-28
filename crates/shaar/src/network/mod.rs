@@ -9,7 +9,7 @@ mod forwarding;
 pub(crate) mod session;
 pub(crate) mod signaling;
 use crate::identity::Identity;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 pub(crate) use admission::AllowlistObserver;
@@ -189,6 +189,30 @@ pub(crate) fn bind_attempts(identity: &Identity, address: SocketAddr) -> Vec<Soc
         .collect()
 }
 
+/// [`bind_attempts`] without the ports of the set whose loopback address another socket holds.
+/// Windows lets a socket on the unspecified address share such a port, and every datagram to
+/// `127.0.0.1` then goes to the other socket.
+pub(crate) fn free_attempts(
+    identity: &Identity,
+    address: SocketAddr,
+) -> impl Iterator<Item = SocketAddr> + use<> {
+    bind_attempts(identity, address)
+        .into_iter()
+        .filter(move |attempt| *attempt == address || !loopback_taken(*attempt))
+}
+
+/// The address itself is held during the look, so a port in use is never touched on loopback.
+fn loopback_taken(attempt: SocketAddr) -> bool {
+    if !cfg!(windows) || attempt.ip() != Ipv4Addr::UNSPECIFIED {
+        return false;
+    }
+    let Ok(_held) = UdpSocket::bind(attempt) else {
+        // Busy: the bind of the endpoint says so.
+        return false;
+    };
+    UdpSocket::bind((Ipv4Addr::LOCALHOST, attempt.port())).is_err()
+}
+
 // Re-exported only for the cfg(test)-only startup resources regression suite
 // (chunk 2b).
 #[cfg(test)]
@@ -200,3 +224,37 @@ pub(crate) use error::raw_connect_trail;
 pub(crate) use admission::hit::HitEndpoint;
 #[cfg(test)]
 pub(crate) use signaling::RelayFixture;
+
+#[cfg(test)]
+mod port_tests {
+    use super::*;
+
+    /// Regression: on Windows the endpoint took a port whose loopback address another socket
+    /// held, and nothing sent to it on loopback arrived.
+    #[tokio::test]
+    async fn a_port_that_another_socket_holds_on_loopback_is_skipped() {
+        // The first port of the order of some key that nobody else holds now.
+        let (who, port, holder) = (0..=u8::MAX)
+            .find_map(|seed| {
+                let mut bytes = *b"loopback port held by another..!";
+                bytes[31] = seed;
+                let who = Identity::from_seed(bytes);
+                let port = ports::order(&who.public_key_bytes())[0];
+                drop(UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).ok()?);
+                let holder = UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).ok()?;
+                Some((who, port, holder))
+            })
+            .expect("a port of the set is free");
+        let endpoint = Endpoint::bind(
+            &who,
+            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+            Allowlist::default(),
+            Limits::new(1).expect("one session is a valid limit"),
+        )
+        .await
+        .expect("the endpoint binds");
+        assert_ne!(endpoint.local_addr().port(), port);
+        endpoint.close().await;
+        drop(holder);
+    }
+}

@@ -288,17 +288,16 @@ impl Endpoint {
         if dual_stack && address != SocketAddr::from(([0, 0, 0, 0], 0)) {
             return Err(NetworkError::InvalidAddress);
         }
-        let attempts = super::bind_attempts(identity, address);
-        let last = attempts.len() - 1;
+        let mut attempts = super::free_attempts(identity, address).peekable();
         let mut bound = None;
-        for (index, attempt) in attempts.into_iter().enumerate() {
+        while let Some(attempt) = attempts.next() {
             match Self::bind_endpoint(identity, attempt, limits, custom.as_ref(), dual_stack).await
             {
                 Ok(inner) => {
                     bound = Some(inner);
                     break;
                 }
-                Err(error) if index == last => return Err(error),
+                Err(error) if attempts.peek().is_none() => return Err(error),
                 // A busy port of the set: the next one of the order is tried.
                 Err(_) => {}
             }
