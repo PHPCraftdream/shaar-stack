@@ -144,6 +144,14 @@ impl<P: NativePort> NativeDialer<P> {
             }
             match answer {
                 Some((_, Ok(resolved))) => {
+                    if self.record_peer_standby
+                        && let Some(bridge) = self.resources.ygg_bridge()
+                    {
+                        // A failed peering must not discard usable native candidates.
+                        let _ = bridge
+                            .reconcile_record_peers(resolved.ygg_peers(), *self.peer.as_bytes())
+                            .await;
+                    }
                     let mut addresses: Vec<SocketAddr> = resolved
                         .addresses()
                         .iter()

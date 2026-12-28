@@ -60,7 +60,7 @@ async fn rig(seed: u8, publish: PublishAddress, seal: Option<AddressKey>) -> Rig
         "127.0.0.1:0".parse().expect("Mainline bind"),
         &[bootstrap],
         seal,
-        &[],
+        Default::default(),
         None,
     )
     .await

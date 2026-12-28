@@ -28,6 +28,7 @@ pub(super) struct RecordObservation {
     pub(super) signed_at_us: i64,
     pub(super) signed_bytes: Vec<u8>,
     pub(super) addresses: Vec<SocketAddr>,
+    pub(super) ygg_peers: Vec<String>,
     pub(super) metadata: Vec<(String, String)>,
     verified_key: Option<EndpointId>,
 }
@@ -44,6 +45,7 @@ impl RecordObservation {
             signed_at_us,
             signed_bytes,
             addresses,
+            ygg_peers: Vec::new(),
             metadata: Vec::new(),
             verified_key: None,
         }
@@ -57,6 +59,7 @@ impl From<DecodedRecord> for RecordObservation {
             signed_at_us,
             signed_bytes,
             canonical_addresses: addresses,
+            ygg_peers,
             metadata,
         } = record.into_policy_parts();
         Self {
@@ -64,6 +67,7 @@ impl From<DecodedRecord> for RecordObservation {
             signed_at_us,
             signed_bytes,
             addresses,
+            ygg_peers,
             metadata,
             verified_key: Some(key),
         }
@@ -506,6 +510,12 @@ impl PolicyOwner {
     pub(super) fn signed_timestamp(&self, key: EndpointId) -> Option<i64> {
         Some(self.peers.get(&key)?.winner.as_ref()?.signed_at_us)
     }
+    /// Read only after a successful cache lookup or delivery commit, including a partial walk.
+    pub(super) fn winner_details(&self, key: EndpointId) -> Option<(i64, &[String])> {
+        let winner = self.peers.get(&key)?.winner.as_ref()?;
+        Some((winner.sequence, &winner.ygg_peers))
+    }
+
     /// The greatest sequence this owner has accepted or seen in conflict for `key`.
     pub(super) fn winner_sequence(&self, key: EndpointId) -> Option<i64> {
         Some(self.peers.get(&key)?.winner.as_ref()?.sequence)

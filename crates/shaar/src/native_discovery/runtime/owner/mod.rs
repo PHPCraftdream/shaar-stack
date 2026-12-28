@@ -21,7 +21,7 @@ pub(crate) use super::clock::TestClock;
 use super::clock::{Clock, ClockSample};
 use super::publisher::Desired;
 use super::publisher::fault::{ClockLatch, is_clock_error};
-use super::publisher::relay::{MirrorSpec, MirrorTiming, RelayMirror, RelayReader, RelayUrl};
+use super::publisher::relay::{MirrorSpec, RelayMirror, RelayReader, RelayUrl};
 use super::publisher::warm_cache;
 use super::publisher::{PublicationStatus, PublishError, PublisherState, SignedSnapshot};
 use crate::identity::Identity;
@@ -57,11 +57,28 @@ impl RuntimeError {
     }
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct PublicationTargets {
+    pub(crate) relays: Vec<RelayUrl>,
+    pub(crate) ygg_advertise: Vec<String>,
+}
+
 /// The trailing start parameters shared by every constructor shape.
 struct StartExtras<'a> {
     address_key: Option<AddressKey>,
     mirror: MirrorSpec<'a>,
     warm_dir: Option<std::path::PathBuf>,
+    ygg_peers: Vec<String>,
+}
+
+#[cfg(test)]
+impl StartExtras<'_> {
+    const NONE: Self = Self {
+        address_key: None,
+        mirror: MirrorSpec::NONE,
+        warm_dir: None,
+        ygg_peers: Vec::new(),
+    };
 }
 
 pub(super) enum Command {
@@ -120,6 +137,20 @@ impl RuntimeOwner {
         bind: SocketAddrV4,
         bootstrap: &[SocketAddrV4],
     ) -> std::io::Result<Self> {
+        Self::start_mirrored(identity, bind, bootstrap, None, Default::default(), None).await
+    }
+
+    /// `start` with the address key of the encrypted publication and public pkarr relays.
+    /// Ygg advertisements are plain for unsealed records and sealed for encrypted records.
+    /// An empty advertisement list preserves the existing publication format.
+    pub(crate) async fn start_mirrored(
+        identity: Identity,
+        bind: SocketAddrV4,
+        bootstrap: &[SocketAddrV4],
+        address_key: Option<AddressKey>,
+        targets: PublicationTargets,
+        warm_dir: Option<std::path::PathBuf>,
+    ) -> std::io::Result<Self> {
         // Test builds keep the windowed reflexive schedule their fixtures pin;
         // the fast start has its own fixtures (`start_controlled_fast`).
         Self::start_with_clock(
@@ -129,38 +160,13 @@ impl RuntimeOwner {
             Clock::system(),
             !cfg!(test),
             StartExtras {
-                address_key: None,
-                mirror: MirrorSpec::NONE,
-                warm_dir: None,
-            },
-        )
-        .await
-    }
-
-    /// `start` with the address key of the encrypted publication (the Server seals its address
-    /// list under it and the Client opens a sealed record with it) and the public pkarr relays
-    /// that every signed packet is also mirrored to (leaf PKARR-1); an empty list mirrors nothing.
-    pub(crate) async fn start_mirrored(
-        identity: Identity,
-        bind: SocketAddrV4,
-        bootstrap: &[SocketAddrV4],
-        address_key: Option<AddressKey>,
-        relays: &[RelayUrl],
-        warm_dir: Option<std::path::PathBuf>,
-    ) -> std::io::Result<Self> {
-        Self::start_with_clock(
-            identity,
-            bind,
-            bootstrap,
-            Clock::system(),
-            !cfg!(test),
-            StartExtras {
                 address_key,
                 mirror: MirrorSpec {
-                    relays,
-                    timing: MirrorTiming::PRODUCT,
+                    relays: &targets.relays,
+                    ..MirrorSpec::NONE
                 },
                 warm_dir,
+                ygg_peers: targets.ygg_advertise,
             },
         )
         .await
@@ -179,11 +185,7 @@ impl RuntimeOwner {
             bootstrap,
             clock.clock(),
             false,
-            StartExtras {
-                address_key: None,
-                mirror: MirrorSpec::NONE,
-                warm_dir: None,
-            },
+            StartExtras::NONE,
         )
         .await
     }
@@ -223,7 +225,7 @@ impl RuntimeOwner {
             StartExtras {
                 address_key,
                 mirror,
-                warm_dir: None,
+                ..StartExtras::NONE
             },
         )
         .await
@@ -242,11 +244,7 @@ impl RuntimeOwner {
             bootstrap,
             clock.clock(),
             true,
-            StartExtras {
-                address_key: None,
-                mirror: MirrorSpec::NONE,
-                warm_dir: None,
-            },
+            StartExtras::NONE,
         )
         .await
     }
@@ -315,6 +313,7 @@ impl RuntimeOwner {
                     identity,
                     PublisherState::new(key)
                         .with_desired(desired_rx)
+                        .with_ygg_peers(extras.ygg_peers)
                         .with_seal(extras.address_key.as_ref().map(AddressKey::duplicate))
                         .with_mirror(RelayMirror::start(key, extras.mirror)),
                     handle,

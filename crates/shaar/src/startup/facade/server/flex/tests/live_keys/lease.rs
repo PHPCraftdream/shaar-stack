@@ -129,6 +129,7 @@ fn composed_builder(
             ygg_peers: vec![format!("tcp://127.0.0.1:{transit_port}")],
             ygg_listen: None,
             ygg_listen_keys: None,
+            ygg_advertise: None,
             relay: None,
         }))
         .fallback(Fallback::Signal)

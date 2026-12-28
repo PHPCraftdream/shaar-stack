@@ -565,7 +565,7 @@ async fn warm_restart_reads_the_persisted_node_into_the_first_round() {
         "127.0.0.1:0".parse().expect("loopback bind"),
         &[bootstrap_b],
         None,
-        &[],
+        Default::default(),
         Some(dir.clone()),
     )
     .await
@@ -624,7 +624,7 @@ async fn warm_restart_reads_the_persisted_node_into_the_first_round() {
         "127.0.0.1:0".parse().expect("loopback bind"),
         &[bootstrap_c],
         None,
-        &[],
+        Default::default(),
         Some(dir.clone()),
     )
     .await

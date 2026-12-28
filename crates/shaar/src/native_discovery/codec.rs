@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #![forbid(unsafe_code)]
 
-use crate::identity::address_key::{AddressKey, is_sealed, open_addresses};
+use crate::identity::address_key::{AddressKey, is_sealed, open_payload};
 use crate::native_discovery::address::{SnapshotError, validate_addresses_with_snapshot};
 use iroh_base::EndpointId;
 use iroh_dns::pkarr::SignedPacket;
@@ -21,6 +21,7 @@ pub(super) struct DecodedRecord {
     pub(super) signed_bytes: Vec<u8>,
     raw_addresses: Vec<SocketAddr>,
     canonical_addresses: Vec<SocketAddr>,
+    pub(super) ygg_peers: Vec<String>,
     metadata: Vec<(String, String)>,
 }
 impl DecodedRecord {
@@ -43,6 +44,7 @@ impl DecodedRecord {
             signed_at_us,
             signed_bytes,
             canonical_addresses,
+            ygg_peers,
             metadata,
             ..
         } = self;
@@ -52,6 +54,7 @@ impl DecodedRecord {
             signed_at_us,
             signed_bytes,
             canonical_addresses,
+            ygg_peers,
             metadata,
         }
     }
@@ -61,6 +64,7 @@ impl DecodedRecord {
 pub(super) struct DnsProfile {
     pub(super) raw_addresses: Vec<SocketAddr>,
     pub(super) canonical_addresses: Vec<SocketAddr>,
+    pub(super) ygg_peers: Vec<String>,
     pub(super) metadata: Vec<(String, String)>,
 }
 
@@ -71,6 +75,7 @@ pub(super) struct PolicyRecordParts {
     pub(super) signed_at_us: i64,
     pub(super) signed_bytes: Vec<u8>,
     pub(super) canonical_addresses: Vec<SocketAddr>,
+    pub(super) ygg_peers: Vec<String>,
     pub(super) metadata: Vec<(String, String)>,
 }
 
@@ -250,8 +255,13 @@ pub(super) fn decode_record_with(
         signed_bytes: bytes.to_vec(),
         raw_addresses: profile.raw_addresses,
         canonical_addresses: profile.canonical_addresses,
+        ygg_peers: profile.ygg_peers,
         metadata: profile.metadata,
     })
+}
+
+pub(super) fn encode_ygg_advertisements(peers: &[String]) -> Option<String> {
+    crate::identity::address_key::listener_text(peers).map(|value| format!("ygg={value}"))
 }
 
 /// Parse a message with the dependency's strict parser, which rejects trailing bytes.
@@ -303,6 +313,7 @@ pub(super) fn parse_dns_profile_with(
     }
     let origin = key.to_z32();
     let mut addresses = Vec::new();
+    let mut plain_ygg = Vec::new();
     let mut metadata = Vec::new();
     for record in &packet.answers {
         if record.class != CLASS::IN || record.cache_flush {
@@ -318,10 +329,18 @@ pub(super) fn parse_dns_profile_with(
         let RData::TXT(txt) = &record.rdata else {
             return Err(DecodeError::InvalidPacket);
         };
-        let full_txt = String::try_from(txt.clone()).map_err(|_| DecodeError::MalformedAddress)?;
-        if txt.iter_raw().next().is_none() {
-            return Err(DecodeError::MalformedAddress);
+        // Every byte of the strings in one piece, valid UTF-8 or not.
+        let raw = String::try_from(txt.clone())
+            .map_or_else(|error| error.into_bytes(), String::into_bytes);
+        if raw == b"ygg" {
+            plain_ygg.push(Vec::new());
+            continue;
         }
+        if let Some(value) = raw.strip_prefix(b"ygg=") {
+            plain_ygg.push(value.to_vec());
+            continue;
+        }
+        let full_txt = String::from_utf8(raw).map_err(|_| DecodeError::MalformedAddress)?;
         let (key, value) = full_txt
             .split_once('=')
             .ok_or(DecodeError::MalformedAddress)?;
@@ -352,22 +371,31 @@ pub(super) fn parse_dns_profile_with(
         .first()
         .map(|(_, value)| value.as_str())
         .filter(|value| is_sealed(value));
-    if let Some(value) = sealed {
+    let ygg_peers = if let Some(value) = sealed {
         // The sealed list replaces the plain addresses; both in one record are ambiguous.
         if !addresses.is_empty() {
             return Err(DecodeError::MalformedAddress);
         }
         let opener = opener.ok_or(DecodeError::Sealed)?;
-        addresses = open_addresses(opener.key, key.as_bytes(), opener.timestamp_us, value)
+        let (direct, peers) = open_payload(opener.key, key.as_bytes(), opener.timestamp_us, value)
             .map_err(|_| DecodeError::SealRejected)?;
+        addresses = direct;
+        peers
     } else if addresses.is_empty() {
         return Err(DecodeError::MalformedAddress);
-    }
+    } else if let [value] = plain_ygg.as_slice() {
+        std::str::from_utf8(value)
+            .map(crate::identity::address_key::parse_listener_text)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let (raw_addresses, canonical_addresses) =
         validate_addresses_with_snapshot(&addresses).map_err(DecodeError::from)?;
     Ok(DnsProfile {
         raw_addresses,
         canonical_addresses,
+        ygg_peers,
         metadata,
     })
 }

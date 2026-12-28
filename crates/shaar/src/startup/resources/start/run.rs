@@ -7,7 +7,6 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::config::{Fallback, PublishAddress};
 use crate::identity::{AddressKey, Identity};
-use crate::native_discovery::runtime::owner::RuntimeOwner;
 use crate::network::{Allowlist, Limits, SignaledEndpoint, YggEndpoint};
 use crate::startup::StartupError;
 use crate::startup::resources::close::{quiesce_native, run_ordered_close};
@@ -313,25 +312,15 @@ async fn start_mainline(
             MainlineStart {
                 bind,
                 bootstrap,
-                relays,
+                targets,
             },
         address_key,
         publish,
         publishes,
         withheld,
     } = inputs;
-    let restart = replacement::restart(identity, bind, &bootstrap, address_key.as_ref(), &relays);
-    let owner = match RuntimeOwner::start_mirrored(
-        identity.clone(),
-        bind,
-        &bootstrap,
-        address_key,
-        &relays,
-        // The warm-cache directory resolves internally (leaf DHT-WARM-1 B2).
-        None,
-    )
-    .await
-    {
+    let restart = replacement::restart(identity, bind, bootstrap, address_key, targets);
+    let owner = match (restart.start)().await {
         Ok(owner) => owner,
         Err(_) => return Err(StartupError::MainlineStart),
     };

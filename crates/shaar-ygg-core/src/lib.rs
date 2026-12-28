@@ -4,7 +4,7 @@
 //! The prepared core (`c9a54f1587bb133a06072596484c972a336db0d2`, with the reviewed
 //! lifecycle patch) lives under `target/ygg/`; the source gate is
 //! `docs/verification/rust-ygg.md`. [`YggTransport`] sends and receives datagrams
-//! addressed by the 32-byte peer key; the adapter adds no queue of its own.
+//! addressed by the 32-byte peer key; the adapter adds no datagram queue of its own.
 
 mod address;
 mod phases;
@@ -14,8 +14,8 @@ mod validate;
 
 pub use address::address_for_key;
 pub use phases::LinksUp;
-pub use transport::{LinkWatch, YggConfig, YggError, YggTransport};
-pub use validate::uri_supported;
+pub use transport::{LinkWatch, YggConfig, YggError, YggTransport, bounded_peer_uri};
+pub use validate::{uri_supported, valid_numeric_peer};
 
 #[cfg(test)]
 mod smoke {

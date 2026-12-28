@@ -47,6 +47,7 @@ pub(crate) enum ResolveError {
 #[derive(Debug)]
 pub(crate) struct ResolvedAddresses {
     addresses: Vec<SocketAddr>,
+    ygg_peers: Vec<String>,
     /// The signed sequence of the winning record this result came from.
     sequence: i64,
     // Retain the actual backend result charge through delivery and caller use.
@@ -58,6 +59,10 @@ pub(crate) struct ResolvedAddresses {
 impl ResolvedAddresses {
     pub(crate) fn addresses(&self) -> &[SocketAddr] {
         &self.addresses
+    }
+
+    pub(crate) fn ygg_peers(&self) -> &[String] {
+        &self.ygg_peers
     }
 
     /// The signed sequence of the winning record this result came from.
@@ -77,6 +82,7 @@ impl ResolvedAddresses {
         let permit = Arc::new(Semaphore::new(1)).try_acquire_owned();
         Self {
             addresses,
+            ygg_peers: Vec::new(),
             sequence,
             _completion: None,
             _delivery: permit.expect("a fresh semaphore has a permit"),
@@ -177,12 +183,13 @@ impl ResolverState {
             .addresses(key, now)
             .map_err(ResolveError::Policy)?
             .to_vec();
-        let sequence = self
+        let (sequence, ygg_peers) = self
             .policy
-            .winner_sequence(key)
+            .winner_details(key)
             .ok_or(ResolveError::Policy(RecordError::CacheMiss))?;
         Ok(Some(ResolvedAddresses {
             addresses,
+            ygg_peers: ygg_peers.to_vec(),
             sequence,
             _completion: None,
             _delivery: permit,
@@ -305,12 +312,13 @@ impl ResolverState {
                 return Err(ResolveError::Policy(RecordError::CacheExpired));
             }
         };
-        let sequence = self
+        let (sequence, ygg_peers) = self
             .policy
-            .winner_sequence(key)
+            .winner_details(key)
             .ok_or(ResolveError::Policy(RecordError::CacheMiss))?;
         Ok(ResolvedAddresses {
             addresses,
+            ygg_peers: ygg_peers.to_vec(),
             sequence,
             _completion: completion,
             _delivery: permit,

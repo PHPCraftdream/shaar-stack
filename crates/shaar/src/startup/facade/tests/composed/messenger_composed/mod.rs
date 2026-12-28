@@ -396,6 +396,7 @@ mod own_listener {
                 ygg_peers: peers,
                 ygg_listen: Some(vec![format!("tcp://{listen}")]),
                 ygg_listen_keys: None,
+                ygg_advertise: None,
                 relay: None,
             }))
             .fallback(Fallback::Standby)
@@ -447,6 +448,7 @@ mod own_listener {
                     ygg_peers: vec![format!("tcp://{address}")],
                     ygg_listen: None,
                     ygg_listen_keys: None,
+                    ygg_advertise: None,
                     relay: None,
                 },
             ))

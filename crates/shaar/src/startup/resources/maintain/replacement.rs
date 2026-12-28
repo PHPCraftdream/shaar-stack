@@ -10,8 +10,7 @@ use tokio::time::Instant;
 
 use crate::identity::Identity;
 use crate::identity::address_key::AddressKey;
-use crate::native_discovery::runtime::owner::RuntimeOwner;
-use crate::native_discovery::runtime::publisher::relay::RelayUrl;
+use crate::native_discovery::runtime::owner::{PublicationTargets, RuntimeOwner};
 
 use super::Maintenance;
 
@@ -187,25 +186,23 @@ pub(super) async fn finished<'a>(
     }
 }
 
-/// The product restart: the same identity, sockets, bootstrap nodes, key and relays.
+/// The first start and every replacement use the same publication targets and key.
 pub(crate) fn restart(
     identity: &Identity,
     bind: SocketAddrV4,
-    bootstrap: &[SocketAddrV4],
-    address_key: Option<&AddressKey>,
-    relays: &[RelayUrl],
+    bootstrap: Vec<SocketAddrV4>,
+    address_key: Option<AddressKey>,
+    targets: PublicationTargets,
 ) -> Restart {
     let identity = identity.clone();
-    let bootstrap = bootstrap.to_vec();
-    let address_key = address_key.map(AddressKey::duplicate);
-    let relays = relays.to_vec();
     Restart {
         start: Box::new(move || {
-            let (identity, bootstrap, relays) =
-                (identity.clone(), bootstrap.clone(), relays.clone());
+            let identity = identity.clone();
+            let bootstrap = bootstrap.clone();
+            let targets = targets.clone();
             let address_key = address_key.as_ref().map(AddressKey::duplicate);
             Box::pin(async move {
-                RuntimeOwner::start_mirrored(identity, bind, &bootstrap, address_key, &relays, None)
+                RuntimeOwner::start_mirrored(identity, bind, &bootstrap, address_key, targets, None)
                     .await
             })
         }),

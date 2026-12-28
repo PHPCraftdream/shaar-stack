@@ -79,7 +79,7 @@ async fn rig_with_observer(
         "127.0.0.1:0".parse().expect("Mainline bind"),
         &[bootstrap],
         seal,
-        &[],
+        Default::default(),
         None,
     )
     .await

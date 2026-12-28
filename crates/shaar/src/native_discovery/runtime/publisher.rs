@@ -4,11 +4,13 @@
 
 use self::relay::RelayMirror;
 use super::super::address::{SnapshotError, validate_transport_addresses};
+use super::super::codec::encode_ygg_advertisements;
 use super::clock::ClockSample;
 use crate::identity::Identity;
-use crate::identity::address_key::{AddressKey, SealError, seal_addresses};
+use crate::identity::address_key::{AddressKey, SealError, seal_payload};
 use iroh_base::{EndpointId, TransportAddr};
 use iroh_dns::endpoint_info::{EndpointData, EndpointInfo, UserData};
+use iroh_dns::pkarr::SignedPacket;
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -24,6 +26,61 @@ const MAX_SIGNED_BYTES: usize = 1104;
 const MAX_FUTURE_US: i64 = 30_000_000;
 const CLOCK_RATE_SCALE: i128 = 1_000_000;
 const MAX_CLOCK_RATE_DEFICIT_PPM: i128 = 500;
+
+// EndpointInfo cannot express extra TXT attributes. Only extended plain records need
+// this path; sign the exact DNS bytes at the publisher's monotonic BEP 44 sequence.
+fn advertised_packet(
+    identity: &Identity,
+    timestamp: u64,
+    addresses: &[SocketAddr],
+    advertisement: String,
+) -> Result<Vec<u8>, PublishError> {
+    let values: Vec<_> = addresses
+        .iter()
+        .map(|address| format!("addr={address}"))
+        .chain(std::iter::once(advertisement))
+        .collect();
+    signed_txt_packet(identity, timestamp, &values)
+}
+
+fn signed_txt_packet(
+    identity: &Identity,
+    timestamp: u64,
+    values: &[String],
+) -> Result<Vec<u8>, PublishError> {
+    use simple_dns::rdata::{RData, TXT};
+    use simple_dns::{CLASS, Name, Packet, ResourceRecord};
+
+    let key = identity.transport_key();
+    let owner = format!("_iroh.{}", key.public().to_z32());
+    let mut packet = Packet::new_reply(0);
+    for value in values {
+        let mut txt = TXT::new();
+        txt.add_string(value.as_str())
+            .map_err(|_| PublishError::Oversize)?;
+        packet.answers.push(ResourceRecord::new(
+            Name::new(&owner).map_err(|_| PublishError::Oversize)?,
+            CLASS::IN,
+            TTL_SECONDS,
+            RData::TXT(txt),
+        ));
+    }
+    let dns = packet
+        .build_bytes_vec_compressed()
+        .map_err(|_| PublishError::Oversize)?;
+    if dns.len() > MAX_DNS_BYTES {
+        return Err(PublishError::Oversize);
+    }
+    let mut message = format!("3:seqi{timestamp}e1:v{}:", dns.len()).into_bytes();
+    message.extend_from_slice(&dns);
+    let mut bytes = Vec::with_capacity(104 + dns.len());
+    bytes.extend_from_slice(key.public().as_bytes());
+    bytes.extend_from_slice(&key.sign(&message).to_bytes());
+    bytes.extend_from_slice(&timestamp.to_be_bytes());
+    bytes.extend_from_slice(&dns);
+    SignedPacket::from_bytes(&bytes).map_err(|_| PublishError::Oversize)?;
+    Ok(bytes)
+}
 
 fn exceeds_clock_rate_deficit(wall_elapsed: i128, minimum_monotonic_elapsed: u64) -> bool {
     wall_elapsed * CLOCK_RATE_SCALE
@@ -130,6 +187,7 @@ pub(super) struct PublisherState {
     desired: Option<tokio::sync::watch::Receiver<Desired>>,
     active_snapshot: Vec<TransportAddr>,
     active: Option<Vec<SocketAddr>>,
+    ygg_peers: Vec<String>,
     seal: Option<AddressKey>,
     mirror: Option<RelayMirror>,
 }
@@ -149,6 +207,7 @@ impl PublisherState {
             desired: None,
             active_snapshot: Vec::new(),
             active: None,
+            ygg_peers: Vec::new(),
             seal: None,
             mirror: None,
         }
@@ -169,6 +228,11 @@ impl PublisherState {
     /// the plain `addr` records.
     pub(super) fn with_seal(mut self, seal: Option<AddressKey>) -> Self {
         self.seal = seal;
+        self
+    }
+
+    pub(super) fn with_ygg_peers(mut self, peers: Vec<String>) -> Self {
+        self.ygg_peers = peers;
         self
     }
 
@@ -241,23 +305,12 @@ impl PublisherState {
         if self.clock_fault {
             return Err(PublishError::ClockFault);
         }
+        if identity.public_key_bytes() != *self.key.as_bytes() {
+            return Err(PublishError::WrongIdentity);
+        }
         let timestamp = self.next_timestamp(wall_us)?;
-        let data = match &self.seal {
-            None => EndpointData::new(addresses.iter().copied().map(TransportAddr::Ip).collect()),
-            // The sealed list rides in `user-data`; the record carries no plain address.
-            Some(seal) => {
-                let sealed = seal_addresses(seal, self.key.as_bytes(), timestamp, addresses)
-                    .map_err(PublishError::Seal)?;
-                EndpointData::new(Vec::new())
-                    .with_user_data(UserData::try_from(sealed).map_err(|_| PublishError::Oversize)?)
-            }
-        };
-        let info = EndpointInfo::from_parts(self.key, data);
         let signed_at = tokio::time::Instant::now();
-        let packet = info
-            .to_pkarr_signed_packet_at(&identity.transport_key(), TTL_SECONDS, timestamp)
-            .map_err(|_| PublishError::Oversize)?;
-        let bytes = packet.as_bytes().to_vec();
+        let bytes = self.packet_bytes(identity, addresses, timestamp)?;
         let dns_bytes = bytes.len().checked_sub(104).ok_or(PublishError::Oversize)?;
         if dns_bytes > MAX_DNS_BYTES || bytes.len() > MAX_SIGNED_BYTES {
             return Err(PublishError::Oversize);
@@ -269,6 +322,35 @@ impl PublisherState {
             timestamp_us,
             bytes,
         })
+    }
+
+    fn packet_bytes(
+        &self,
+        identity: &Identity,
+        addresses: &[SocketAddr],
+        timestamp: u64,
+    ) -> Result<Vec<u8>, PublishError> {
+        let data = if let Some(seal) = &self.seal {
+            let value = seal_payload(
+                seal,
+                self.key.as_bytes(),
+                timestamp,
+                addresses,
+                &self.ygg_peers,
+            )
+            .map_err(PublishError::Seal)?;
+            EndpointData::new(Vec::new())
+                .with_user_data(UserData::try_from(value).map_err(|_| PublishError::Oversize)?)
+        } else {
+            if let Some(txt) = encode_ygg_advertisements(&self.ygg_peers) {
+                return advertised_packet(identity, timestamp, addresses, txt);
+            }
+            EndpointData::new(addresses.iter().copied().map(TransportAddr::Ip).collect())
+        };
+        let packet = EndpointInfo::from_parts(self.key, data)
+            .to_pkarr_signed_packet_at(&identity.transport_key(), TTL_SECONDS, timestamp)
+            .map_err(|_| PublishError::Oversize)?;
+        Ok(packet.as_bytes().to_vec())
     }
 
     pub(super) fn revoke(&mut self) -> Result<u64, PublishError> {

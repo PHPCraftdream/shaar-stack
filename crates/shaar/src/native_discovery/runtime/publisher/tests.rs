@@ -515,3 +515,96 @@ fn test_key(identity: &crate::identity::Identity) -> iroh_base::EndpointId {
 fn test_address() -> iroh_base::TransportAddr {
     iroh_base::TransportAddr::Ip("127.0.0.1:9000".parse().expect("loopback address"))
 }
+
+#[test]
+fn maximum_ipv6_snapshot_round_trips_in_both_channels() {
+    use crate::native_discovery::codec::{DecodeError, decode_record_with};
+
+    let identity = test_identity();
+    let key = test_key(&identity);
+    let secret = AddressKey::generate();
+    let peers = ["tcp://[::1]:65535", "tls://[::1]:65534"];
+    let direct = [1111, 2222, 3333, 4444].map(|suffix| {
+        format!("[2001:db8:aaaa:bbbb:cccc:dddd:eeee:{suffix}]:65535")
+            .parse::<SocketAddr>()
+            .unwrap()
+    });
+    let snapshot = direct.map(TransportAddr::Ip);
+    let wall = 1_700_000_000_000_000;
+    for encrypted in [false, true] {
+        let mut state = PublisherState::new(key)
+            .with_ygg_peers(peers.map(str::to_owned).to_vec())
+            .with_seal(encrypted.then(|| secret.duplicate()));
+        let (_, packet) = state
+            .replace(&identity, &snapshot, sample(wall, 0))
+            .expect("publish");
+        let bytes = packet.expect("snapshot").bytes;
+        let dns = &bytes[104..];
+        assert!(bytes.len() <= MAX_SIGNED_BYTES);
+        if encrypted {
+            assert_eq!(
+                decode_record_with(&bytes, key, None),
+                Err(DecodeError::Sealed)
+            );
+            assert!(!dns.windows(4).any(|window| window == b"ygg="));
+        }
+        assert_eq!(dns.windows(4).any(|part| part == b"ygg="), !encrypted);
+        for peer in peers {
+            assert!(!dns.windows(peer.len()).any(|part| part == peer.as_bytes()));
+        }
+        let opener = encrypted.then_some(&secret);
+        let decoded = decode_record_with(&bytes, key, opener).expect("decode");
+        assert_eq!(decoded.signed_sequence, wall);
+        assert_eq!(decoded.ygg_peers, peers);
+        assert_eq!(decoded.addresses(), &direct);
+        let (_, next) = state.refresh(&identity, sample(wall, 0)).expect("refresh");
+        let refreshed = decode_record_with(&next.unwrap().bytes, key, opener).unwrap();
+        assert_eq!(refreshed.signed_sequence, wall + 1);
+        assert_eq!(refreshed.addresses(), &direct);
+        assert_eq!(refreshed.ygg_peers, peers);
+    }
+}
+
+#[test]
+fn no_advertisements_preserves_endpoint_info_bytes() {
+    let identity = test_identity();
+    let key = test_key(&identity);
+    let timestamp = 1_700_000_000_000_000;
+    let legacy = EndpointInfo::from_parts(key, EndpointData::new(vec![test_address()]))
+        .to_pkarr_signed_packet_at(&identity.transport_key(), TTL_SECONDS, timestamp)
+        .expect("legacy packet");
+    let mut state = PublisherState::new(key);
+    let (_, packet) = state
+        .replace(
+            &identity,
+            &[test_address()],
+            sample(timestamp.try_into().unwrap(), 0),
+        )
+        .expect("publish");
+    assert_eq!(packet.unwrap().bytes, legacy.as_bytes().to_vec());
+}
+
+#[test]
+fn sealed_records_ignore_even_valid_plain_listeners() {
+    use crate::native_discovery::codec::{DecodeError, decode_record_with};
+
+    let identity = test_identity();
+    let key = test_key(&identity);
+    let secret = AddressKey::generate();
+    let timestamp = 1_700_000_000_000_000;
+    let direct = ["[::1]:9000".parse().unwrap()];
+    let peers = ["tls://[::1]:9001".to_owned()];
+    let sealed = seal_payload(&secret, key.as_bytes(), timestamp, &direct, &peers).unwrap();
+    let valid = encode_ygg_advertisements(&["tcp://[::1]:9002".to_owned()]).unwrap();
+    for value in ["ygg=", "ygg=!", valid.as_str()] {
+        let values = [format!("user-data={sealed}"), value.to_owned()];
+        let bytes = signed_txt_packet(&identity, timestamp, &values).unwrap();
+        let decoded = decode_record_with(&bytes, key, Some(&secret)).unwrap();
+        assert_eq!(decoded.addresses(), &direct);
+        assert_eq!(decoded.ygg_peers, peers);
+        assert_eq!(
+            decode_record_with(&bytes, key, Some(&AddressKey::generate())),
+            Err(DecodeError::SealRejected)
+        );
+    }
+}

@@ -50,10 +50,18 @@ fn network_text(spec: &NetworkSpec) -> String {
         .map_or_else(String::new, |(id, address)| {
             format!("        relay:: {id}\n        relay_address:: {address}\n")
         });
+    let optional = |name: &str, items: Option<&[String]>| {
+        items.map_or_else(String::new, |items| {
+            format!("        {name}: [\n{}        ]\n", list(items))
+        })
+    };
+    let listen = optional("listen", spec.ygg_listen.as_deref());
+    let keys = optional("listen_keys", spec.ygg_listen_keys.as_deref());
+    let advertise = optional("advertise", spec.ygg_advertise.as_deref());
     format!(
         "network: {{\n    mainline: {{\n        bootstrap: [\n{}        ]\n    }}\n    \
          signaling: {{\n        bind:: 0.0.0.0:0\n{relay}    }}\n    ygg: {{\n        \
-         peers: [\n{}        ]\n    }}\n}}\n",
+         peers: [\n{}        ]\n{listen}{keys}{advertise}    }}\n}}\n",
         list(&spec.bootstrap),
         list(&spec.ygg_peers)
     )
@@ -95,7 +103,13 @@ async fn a_server_file_and_the_builder_give_the_same_verdict() {
                 .network(Network::Custom(good.clone())),
         ),
     ];
+    let mut advertised = spec(&[BOOT], &[PEER], None);
+    advertised.ygg_advertise = Some(vec!["tcp://127.0.0.1:9001".to_owned()]);
+    let mut listening = advertised.clone();
+    listening.ygg_listen = advertised.ygg_advertise.clone();
     let networks = [
+        listening,
+        advertised,
         good.clone(),
         spec(&[" 192.0.2.10:6881 "], &[PEER], None),
         spec(&[], &[PEER], None),
@@ -130,8 +144,8 @@ async fn a_server_file_and_the_builder_give_the_same_verdict() {
         refused += usize::from(loaded.is_some());
         assert_eq!(loaded, verdict(builder.build()), "{text}");
     }
-    // All but the plain target, the good network and the padded entry.
-    assert_eq!(refused, 15);
+    // The plain target, good network, padded entry and advertising listener pass.
+    assert_eq!(refused, 16);
 }
 
 #[tokio::test]
@@ -144,7 +158,14 @@ async fn a_client_file_and_the_builder_give_the_same_verdict() {
         format!("server:: {server}\nserver_address:: {address}\nlisten:: 127.0.0.1:0\n")
     };
     let network = spec(&[BOOT], &[PEER], None);
+    let mut advertised = network.clone();
+    // Even an empty advertisement list is server-only.
+    advertised.ygg_advertise = Some(Vec::new());
     let rows: Vec<(String, ClientBuilder)> = vec![
+        (
+            format!("{}{}", base(REMOTE), network_text(&advertised)),
+            client(REMOTE).network(Network::Custom(advertised)),
+        ),
         (base(REMOTE), client(REMOTE)),
         (base("198.51.100.8:0"), client("198.51.100.8:0")),
         (base("224.0.0.1:5"), client("224.0.0.1:5")),
@@ -177,7 +198,7 @@ async fn a_client_file_and_the_builder_give_the_same_verdict() {
         refused += usize::from(loaded.is_some());
         assert_eq!(loaded, verdict(builder.build()), "{text}");
     }
-    assert_eq!(refused, 5);
+    assert_eq!(refused, 6);
 }
 
 #[test]

@@ -290,6 +290,12 @@ impl ClientConfig {
                     ValidationKind::NotApplicable,
                 ));
             }
+            if ygg.advertise.is_some() {
+                return Err(ConfigError::validation(
+                    "network.ygg.advertise",
+                    ValidationKind::NotApplicable,
+                ));
+            }
         }
         let network = super::network::parse(parts.network)?;
         let connection = parts.connection;

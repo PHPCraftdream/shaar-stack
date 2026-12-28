@@ -1,5 +1,7 @@
 //! Loopback fixtures shared by the product-crate tests.
 
+mod product_link_tests;
+
 use std::net::TcpListener;
 use std::time::Duration;
 
@@ -18,7 +20,7 @@ pub(crate) fn config(seed: u8, listen: Vec<String>, peers: Vec<String>) -> YggCo
     }
 }
 
-fn reserve_port() -> u16 {
+pub(crate) fn reserve_port() -> u16 {
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("reserve a loopback port");
     let port = listener.local_addr().expect("local address").port();
     drop(listener);

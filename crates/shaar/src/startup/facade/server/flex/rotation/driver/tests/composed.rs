@@ -87,6 +87,7 @@ fn composed(tag: u16, allowed: u16, dht: &Dht, transit_port: u16) -> ServerBuild
             ygg_peers: vec![format!("tcp://127.0.0.1:{transit_port}")],
             ygg_listen: None,
             ygg_listen_keys: None,
+            ygg_advertise: None,
             relay: None,
         }))
         .fallback(Fallback::Signal)

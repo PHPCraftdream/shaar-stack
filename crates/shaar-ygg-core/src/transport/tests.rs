@@ -47,15 +47,20 @@ async fn wait_for_path(sender: &YggTransport, receiver: &YggTransport) {
     let key = receiver.public_key();
     let mut buffer = vec![0u8; receiver.mtu() + 1];
     let deadline = tokio::time::Instant::now() + BUDGET;
+    let mut attempts = 0;
     loop {
-        let _ = tokio::time::timeout(Duration::from_secs(1), sender.send_to(&key, PROBE)).await;
+        attempts += 1;
+        let sent = tokio::time::timeout(Duration::from_secs(1), sender.send_to(&key, PROBE)).await;
         let read = tokio::time::timeout(Duration::from_secs(1), receiver.recv(&mut buffer)).await;
         if matches!(read, Ok(Ok(_))) {
             return;
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "no datagram reached the receiver within {BUDGET:?}"
+            "probe timeout: attempts={attempts}, sent={}, send_timeout={}, receive_timeout={}",
+            matches!(sent, Ok(Ok(()))),
+            sent.is_err(),
+            read.is_err()
         );
     }
 }

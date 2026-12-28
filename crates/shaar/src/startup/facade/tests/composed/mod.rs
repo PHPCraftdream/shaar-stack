@@ -250,6 +250,7 @@ fn composed_server_builder(
             ygg_peers: vec![format!("tcp://127.0.0.1:{transit_port}")],
             ygg_listen: None,
             ygg_listen_keys: None,
+            ygg_advertise: None,
             relay: None,
         }))
         .fallback(Fallback::Signal)
@@ -354,6 +355,7 @@ fn composed_forward_server(
             ygg_peers: vec![format!("tcp://127.0.0.1:{transit_port}")],
             ygg_listen: None,
             ygg_listen_keys: None,
+            ygg_advertise: None,
             relay: None,
         }))
         .fallback(Fallback::Signal)
@@ -392,6 +394,7 @@ async fn empty_server_allowlist_rejects_omitted_ygg_listener_keys_at_startup() {
             ygg_peers: Vec::new(),
             ygg_listen: Some(vec![format!("tcp://{listen_address}")]),
             ygg_listen_keys: None,
+            ygg_advertise: None,
             relay: None,
         }))
         .fallback(Fallback::Signal)
@@ -413,6 +416,48 @@ async fn empty_server_allowlist_rejects_omitted_ygg_listener_keys_at_startup() {
         ),
         "wrong startup error: {error:?}"
     );
+}
+
+#[tokio::test]
+async fn off_publishes_direct_snapshot_without_configured_listener() {
+    use super::Flake959Guard;
+    use crate::native_discovery::runtime::owner::LoopbackPeer;
+
+    let mut guard = Flake959Guard::new("listener_setup", || "publish=off".to_owned());
+    timeout(Duration::from_secs(90), async {
+        let mut peer = LoopbackPeer::bind().await;
+        let reservation = TcpListener::bind(loopback()).await.unwrap();
+        let listener = format!("tcp://{}", reservation.local_addr().unwrap());
+        let server = Server::builder(identity(0xD3))
+            .allow(AllowList::new([key(0xD4)]).unwrap())
+            .handler(|_peer, _stream| async {})
+            .network(Network::Custom(NetworkSpec {
+                bootstrap: vec![peer.address.to_string()],
+                ygg_listen: Some(vec![listener.clone()]),
+                ygg_advertise: Some(vec![listener.clone()]),
+                ..NetworkSpec::default()
+            }))
+            .fallback(Fallback::Standby)
+            .publish_address(PublishAddress::Off)
+            .build()
+            .unwrap();
+        drop(reservation);
+        guard.mark("server_start");
+        let server = server.start().await.unwrap();
+        guard.mark("initial_put");
+        let (source, transaction, _, item) = peer.capture_put_record().await;
+        peer.acknowledge(source, &transaction).await;
+        // Inspect the DNS payload itself: a direct-address decoder can ignore extra TXT.
+        let contains = |field: &[u8]| item.value().windows(field.len()).any(|part| part == field);
+        assert!(contains(b"addr="));
+        assert!(!contains(b"ygg="));
+        assert!(!contains(b"user-data="));
+        assert!(!contains(listener.as_bytes()));
+        guard.mark("server_shutdown");
+        server.shutdown().await.unwrap();
+    })
+    .await
+    .expect("Off publication finishes");
 }
 
 mod gate;

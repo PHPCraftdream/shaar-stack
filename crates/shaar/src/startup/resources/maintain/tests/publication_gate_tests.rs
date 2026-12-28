@@ -70,7 +70,7 @@ async fn rig_withheld(seed: u8, publish: PublishAddress, seal: Option<AddressKey
         "127.0.0.1:0".parse().expect("Mainline bind"),
         &[bootstrap],
         seal,
-        &[],
+        Default::default(),
         None,
     )
     .await
@@ -414,13 +414,10 @@ async fn a_withdraw_against_a_closed_owner_is_typed_and_the_loop_stays_withheld(
     )
     .await
     .expect("native endpoint for the endpoint watcher");
-    let mut owner = RuntimeOwner::start_mirrored(
+    let mut owner = RuntimeOwner::start(
         identity,
         "127.0.0.1:0".parse().expect("Mainline bind"),
         &[bootstrap],
-        None,
-        &[],
-        None,
     )
     .await
     .expect("owned runtime owner");

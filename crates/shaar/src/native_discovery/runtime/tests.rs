@@ -16,6 +16,21 @@ mod resolution;
 use super::*;
 use crate::native_discovery::runtime::clock::ClockSample;
 
+impl fixture::LoopbackPeer {
+    /// Sign a native-only replacement without inheriting the live publisher's listeners.
+    pub(crate) fn native_only_item(
+        identity: &Identity,
+        address: std::net::SocketAddr,
+    ) -> MutableItem {
+        let mut publisher = PublisherState::new(endpoint_key(identity).unwrap());
+        let sample = Clock::system().sample().unwrap();
+        let (_, signed) = publisher
+            .replace(identity, &[TransportAddr::Ip(address)], sample)
+            .unwrap();
+        to_mutable(&signed.unwrap()).unwrap()
+    }
+}
+
 fn test_clock_sample(wall_us: i64) -> ClockSample {
     ClockSample {
         wall_us,

@@ -13,13 +13,10 @@ async fn a_dial_only_maintenance_never_puts_while_its_lookup_works() {
         SocketAddr::V6(_) => panic!("IPv4 loopback bootstrap"),
     };
     // The record the Client looks up, signed and stored by a publishing owner.
-    let mut service = RuntimeOwner::start_mirrored(
+    let mut service = RuntimeOwner::start(
         Identity::from_seed([0xC7; 32]),
         "127.0.0.1:0".parse().expect("Mainline bind"),
         &[bootstrap],
-        None,
-        &[],
-        None,
     )
     .await
     .expect("publishing owner");
@@ -46,13 +43,10 @@ async fn a_dial_only_maintenance_never_puts_while_its_lookup_works() {
     )
     .await
     .expect("native endpoint for the endpoint watcher");
-    let owner = RuntimeOwner::start_mirrored(
+    let owner = RuntimeOwner::start(
         identity,
         "127.0.0.1:0".parse().expect("Mainline bind"),
         &[bootstrap],
-        None,
-        &[],
-        None,
     )
     .await
     .expect("dial-only owner");

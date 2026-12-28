@@ -479,6 +479,7 @@ impl ClientRole {
                 #[cfg(test)]
                 self.events.clone(),
             )
+            .with_record_peer_standby(payload.is_some())
             .with_carrier_punch(carrier_punch)
             // A birthday-trial hit becomes a session that the next dial returns (leaf BDAY-2c-3);
             // its pool is its own, as the pool of any endpoint that does not share one.

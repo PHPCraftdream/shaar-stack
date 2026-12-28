@@ -1,6 +1,6 @@
 //! Key-addressed datagram transport over one lifecycle-patched Yggdrasil core.
 //!
-//! The adapter adds no queue: bounds and backpressure are the core's own
+//! The adapter adds no datagram queue: bounds and backpressure are the core's own
 //! (receive queue 512, protocol queue 64). Datagrams stay unreliable by contract.
 
 use std::fmt;
@@ -120,7 +120,7 @@ fn map_core_error(error: ironwood::Error) -> YggError {
 const PEER_MAX_BACKOFF_SECS: u32 = 60;
 
 /// The peer URI with the default backoff limit; a URI that names its own limit keeps it.
-fn bounded_peer_uri(uri: &str) -> String {
+pub fn bounded_peer_uri(uri: &str) -> String {
     let query = uri.split_once('?').map(|(_, query)| query);
     let named = query.is_some_and(|query| {
         query
@@ -138,8 +138,7 @@ fn hex_key(key: &[u8; 32]) -> String {
     key.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// A running transport. Call [`YggTransport::close`]: dropping it alone does not
-/// stop the core's tasks.
+/// A running transport. Call [`YggTransport::close`] to stop the core tasks.
 pub struct YggTransport {
     core: Arc<Core>,
     claim: KeyClaim,
@@ -228,6 +227,61 @@ impl YggTransport {
             Arc::clone(&self.peers),
             Arc::clone(&self.phases),
         )
+    }
+
+    /// Whether this base URI already has a startup entry with its own options.
+    pub fn configured_peer(&self, uri: &str) -> bool {
+        self.peers
+            .iter()
+            .any(|peer| peer.split('?').next() == Some(uri))
+    }
+
+    /// Add one outbound peer using the supplied URI and options.
+    pub async fn add_peer(&self, uri: &str) -> Result<(), YggError> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(YggError::Closed);
+        }
+        self.core
+            .add_peer(uri)
+            .await
+            .map_err(|_| YggError::Io("peer addition failed".into()))
+    }
+
+    /// Remove one outbound peer. An already absent entry is a success.
+    pub async fn remove_peer(&self, uri: &str) -> Result<(), YggError> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(YggError::Closed);
+        }
+        if self.core.remove_peer(uri).await.is_err() && self.has_peer(uri).await {
+            return Err(YggError::Io("peer removal failed".into()));
+        }
+        Ok(())
+    }
+
+    /// Whether an exact URI is present, even if disconnected.
+    pub async fn has_peer(&self, uri: &str) -> bool {
+        self.core
+            .get_peers()
+            .await
+            .iter()
+            .any(|peer| peer.uri == uri)
+    }
+
+    /// Configured and learned outbound entries in the core, including disconnected peers.
+    pub async fn peer_counts(&self) -> (usize, usize) {
+        let mut configured = 0;
+        let mut learned = 0;
+        for peer in self.core.get_peers().await {
+            if peer.inbound {
+                continue;
+            }
+            if self.peers.contains(&peer.uri) {
+                configured += 1;
+            } else {
+                learned += 1;
+            }
+        }
+        (configured, learned)
     }
 
     /// This node's public key, which is also its address.

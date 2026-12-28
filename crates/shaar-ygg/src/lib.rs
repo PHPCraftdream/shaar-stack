@@ -13,6 +13,7 @@
 mod bridge;
 mod frame;
 mod pending;
+mod records;
 
 pub use bridge::{
     DATAGRAM_QUEUE_BYTES, DATAGRAM_QUEUE_CAPACITY, DatagramError, DatagramSender,
@@ -25,7 +26,5 @@ pub use shaar_ygg_core::{
 
 #[cfg(test)]
 mod bridge_tests;
-#[cfg(test)]
-mod product_link_tests;
 #[cfg(test)]
 mod test_support;

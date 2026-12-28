@@ -2,6 +2,202 @@ use super::*;
 
 use crate::identity::Identity;
 
+#[tokio::test]
+async fn signed_listener_reaches_live_server_only_with_standby() {
+    use crate::native_discovery::runtime::owner::LoopbackPeer;
+    use crate::startup::facade::tests::Flake959Guard;
+    use crate::startup::tests::resources::published_on_watch;
+    use iroh::{EndpointAddr, TransportAddr};
+    use iroh_base::EndpointId;
+
+    let served = std::cell::Cell::new(0);
+    let removed = std::cell::Cell::new(0);
+    let counts = std::cell::Cell::new(None);
+    let mut guard = Flake959Guard::new("listener_setup", || {
+        format!(
+            "signed_replies={} native_only_replies={} peer_counts={:?}",
+            served.get(),
+            removed.get(),
+            counts.get()
+        )
+    });
+    timeout(Duration::from_secs(180), async {
+        let mut publisher = LoopbackPeer::bind().await;
+        let reservation = TcpListener::bind(loopback()).await.unwrap();
+        let listener = format!("tcp://{}", reservation.local_addr().unwrap());
+        // A second advertisement witnesses accidental dialing even without a payload.
+        let witness = TcpListener::bind(loopback()).await.unwrap();
+        let witness_uri = format!("tcp://{}", witness.local_addr().unwrap());
+        let silent = UdpSocket::bind(loopback()).await.unwrap();
+        let dead = tokio::net::TcpSocket::new_v4().unwrap();
+        dead.bind(loopback()).unwrap();
+        let server_id = Identity::from_seed(gate_seed(0x91));
+        let endpoint = EndpointId::from_bytes(&server_id.public_key_bytes()).unwrap();
+        let signal = Identity::from_seed(gate_seed(0x92));
+        let standby = Identity::from_seed(gate_seed(0x93));
+        let server = Server::builder(server_id.clone())
+            .allow(AllowList::new([PeerKey::of(&signal), PeerKey::of(&standby)]).unwrap())
+            .handler(|_peer, mut stream: ServiceStream| async move {
+                let mut request = Vec::new();
+                if stream.read_to_end(&mut request).await.is_ok() && request == b"request" {
+                    let _ = stream.write_all(b"signed listener").await;
+                    let _ = stream.shutdown().await;
+                }
+            })
+            .network(Network::Custom(NetworkSpec {
+                bootstrap: vec![publisher.address.to_string()],
+                ygg_listen: Some(vec![listener.clone()]),
+                ygg_advertise: Some(vec![listener, witness_uri]),
+                ..NetworkSpec::default()
+            }))
+            .fallback(Fallback::Standby)
+            .publish_address(PublishAddress::Plain)
+            .build()
+            .unwrap();
+        drop(reservation);
+        guard.mark("server_start");
+        let server = server.start().await.unwrap();
+        let resources = server.resources().unwrap();
+        guard.mark("initial_put");
+        let (source, transaction, initial, _) = publisher.capture_put_record().await;
+        publisher.acknowledge(source, &transaction).await;
+        published_on_watch(resources).await;
+
+        // Only replace the native snapshot. The live Server signs the replacement
+        // with its configured advertisements; neither Client sees the initial PUT.
+        guard.mark("silent_native_put");
+        let address = silent.local_addr().unwrap();
+        let snapshot = EndpointAddr::from_parts(endpoint, [TransportAddr::Ip(address)]);
+        let capture = async {
+            let (source, transaction, _, item) = publisher
+                .capture_put_record_after(initial.timestamp().as_micros())
+                .await;
+            publisher.acknowledge(source, &transaction).await;
+            item
+        };
+        let (submitted, item) = tokio::join!(
+            resources.submit_watcher_snapshot_for_tests(snapshot),
+            capture
+        );
+        submitted.unwrap();
+        for (identity, mode) in [(signal, Fallback::Signal), (standby, Fallback::Standby)] {
+            let mut resolver = LoopbackPeer::bind().await;
+            // A dead pinned relay disables relay-less Ygg punch coordination.
+            let client = Client::builder(identity, server.key())
+                .network(Network::Custom(NetworkSpec {
+                    bootstrap: vec![resolver.address.to_string()],
+                    ygg_peers: vec![format!("tcp://{}", dead.local_addr().unwrap())],
+                    relay: Some((
+                        "12D3KooWRhxsqdyvN1Cy4HDzPjKtdscPa9XUyqoqJwHSsGY8LQTQ".into(),
+                        address,
+                    )),
+                    ..NetworkSpec::default()
+                }))
+                .fallback(mode)
+                .build()
+                .unwrap();
+            let before = served.get();
+            let replacement = std::cell::OnceCell::new();
+            let replies = async {
+                let target = n0_mainline::MutableItem::target_from_key(item.key(), None);
+                loop {
+                    let (source, transaction) = resolver.capture_get(target).await;
+                    if let Some(newer) = replacement.get() {
+                        resolver.reply_get(source, &transaction, newer).await;
+                        removed.set(removed.get() + 1);
+                    } else {
+                        resolver.reply_get(source, &transaction, &item).await;
+                        served.set(served.get() + 1);
+                    }
+                }
+            };
+            let exercise = async {
+                guard.mark(match mode {
+                    Fallback::Signal => "signal_open",
+                    Fallback::Standby => "standby_open",
+                });
+                let client = client.start().await.unwrap();
+                let opened = client.connect_with_path().await;
+                assert!(served.get() > before, "Client must resolve the signed PUT");
+                if mode == Fallback::Signal {
+                    assert!(matches!(
+                        opened,
+                        Err(SdkError::Forward(ForwardError::PathUnavailable))
+                    ));
+                    let _ = client.shutdown().await;
+                } else {
+                    let opened = opened.unwrap();
+                    assert_eq!(opened.path(), StreamPath::YggdrasilStandby);
+                    guard.mark("standby_witness");
+                    let (witness_link, _) = timeout(WAIT, witness.accept()).await.unwrap().unwrap();
+                    drop(witness_link);
+                    guard.mark("standby_exchange");
+                    let mut stream = opened.into_stream();
+                    stream.write_all(b"request").await.unwrap();
+                    stream.shutdown().await.unwrap();
+                    let mut reply = Vec::new();
+                    stream.read_to_end(&mut reply).await.unwrap();
+                    assert_eq!(reply, b"signed listener");
+                    drop(stream);
+
+                    guard.mark("standby_learned");
+                    let resources = client.resources();
+                    let bridge = resources.ygg_bridge_for_tests().unwrap();
+                    let learned = bridge.peer_counts().await;
+                    counts.set(Some(learned));
+                    assert_eq!(learned, (1, 2));
+                    let advertised = resources.resolve(endpoint).await.unwrap();
+                    assert_eq!(advertised.sequence(), item.seq());
+                    assert_eq!(advertised.ygg_peers().len(), 2);
+                    drop(advertised);
+
+                    // Switch only the wire response. The running dialer's maintenance
+                    // attempts must get past the positive cache and reconcile the winner.
+                    let newer = LoopbackPeer::native_only_item(&server_id, address);
+                    assert_eq!(newer.key(), item.key());
+                    let sequence = newer.seq();
+                    assert!(sequence > item.seq());
+                    assert!(replacement.set(newer).is_ok());
+                    guard.mark("standby_native_only_get");
+                    while removed.get() == 0 {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    guard.mark("standby_removal");
+                    loop {
+                        let current = bridge.peer_counts().await;
+                        counts.set(Some(current));
+                        assert_eq!(current.0, 1, "configured peer must survive");
+                        if current == (1, 0) {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    // Only inspect the winning record after removal; this read cannot drive it.
+                    guard.mark("standby_winner");
+                    let winner = resources.resolve(endpoint).await.unwrap();
+                    assert_eq!(winner.sequence(), sequence);
+                    assert!(winner.ygg_peers().is_empty());
+                    assert_eq!(winner.addresses(), &[address]);
+                    drop(winner);
+                    drop(bridge);
+                    guard.mark("standby_shutdown");
+                    client.shutdown().await.unwrap();
+                }
+            };
+            tokio::select! {
+                biased;
+                _ = witness.accept(), if mode == Fallback::Signal => panic!("Signal dialed a record peer"),
+                _ = replies => unreachable!(),
+                () = exercise => {}
+            }
+        }
+        guard.mark("server_shutdown");
+        server.shutdown().await.unwrap();
+    })
+    .await
+    .expect("live signed-listener scenarios finish");
+}
+
 /// A unique multi-byte seed cohort for the admission-gate cases.
 fn gate_seed(tag: u8) -> [u8; 32] {
     let mut seed = [tag; 32];
@@ -43,6 +239,7 @@ async fn gate_server(
             ygg_peers: vec![format!("tcp://127.0.0.1:{transit_port}")],
             ygg_listen: None,
             ygg_listen_keys: None,
+            ygg_advertise: None,
             relay: None,
         }))
         .fallback(Fallback::Signal)
@@ -240,6 +437,7 @@ async fn a_panicked_composed_server_ends_with_its_handles_kept() {
                 ygg_peers: vec![format!("tcp://127.0.0.1:{transit_port}")],
                 ygg_listen: None,
                 ygg_listen_keys: None,
+                ygg_advertise: None,
                 relay: None,
             }))
             .fallback(Fallback::Signal)
@@ -357,6 +555,7 @@ async fn composed_live_ygg_admission_allows_only_configured_key() {
             ygg_peers: Vec::new(),
             ygg_listen: Some(vec![format!("tcp://{target}")]),
             ygg_listen_keys: Some(vec![upper_hex(&allowed.public_key_bytes())]),
+            ygg_advertise: None,
             relay: None,
         }))
         .fallback(Fallback::Signal)

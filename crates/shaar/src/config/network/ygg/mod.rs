@@ -1,6 +1,7 @@
 use std::net::IpAddr;
 use url::Url;
 
+use crate::config::raw::address_scope::valid_ygg_advertisement;
 use crate::identity::PeerKey;
 
 use super::{ConfigError, ValidationKind};
@@ -15,6 +16,8 @@ pub(crate) struct YggFile {
     pub(crate) listen: Option<Vec<String>>,
     #[serde(default)]
     pub(crate) listen_keys: Option<Vec<String>>,
+    #[serde(default)]
+    pub(crate) advertise: Option<Vec<String>>,
 }
 
 /// Validated Yggdrasil peer settings; URIs are pre-checked only and are never echoed.
@@ -23,6 +26,7 @@ pub struct YggNetwork {
     peers: Vec<String>,
     listen: Vec<String>,
     listen_keys: Option<Vec<[u8; 32]>>,
+    advertise: Vec<String>,
 }
 
 impl std::fmt::Debug for YggNetwork {
@@ -31,6 +35,7 @@ impl std::fmt::Debug for YggNetwork {
             .field("peers", &self.peers.len())
             .field("listen", &self.listen.len())
             .field("listen_keys", &self.listen_keys.as_ref().map(Vec::len))
+            .field("advertise", &self.advertise.len())
             .finish()
     }
 }
@@ -50,9 +55,15 @@ impl YggNetwork {
     pub fn listen_keys(&self) -> Option<&[[u8; 32]]> {
         self.listen_keys.as_deref()
     }
+
+    /// Public TCP/TLS numeric listener addresses advertised to pinned clients.
+    pub fn advertise(&self) -> &[String] {
+        &self.advertise
+    }
 }
 
 const MAX_YGG_PEERS: usize = 4;
+const MAX_YGG_ADVERTISE: usize = 2;
 
 /// Composed-infrastructure peer-URI validation using the SAME URL parser the
 /// pinned backend uses (`url::Url`, locked 2.5.8): a full URL parse, scheme
@@ -165,6 +176,7 @@ pub(crate) fn parse_ygg(raw: YggFile) -> Result<YggNetwork, ConfigError> {
     const FIELD_PEERS: &str = "network.ygg.peers";
     const FIELD_LISTEN: &str = "network.ygg.listen";
     const FIELD_KEYS: &str = "network.ygg.listen_keys";
+    const FIELD_ADVERTISE: &str = "network.ygg.advertise";
 
     let listen = raw.listen.unwrap_or_default();
     if listen.len() > MAX_YGG_PEERS {
@@ -181,6 +193,28 @@ pub(crate) fn parse_ygg(raw: YggFile) -> Result<YggNetwork, ConfigError> {
             ));
         }
     }
+    let advertise = raw.advertise.unwrap_or_default();
+    if advertise.len() > MAX_YGG_ADVERTISE {
+        return Err(ConfigError::validation(
+            FIELD_ADVERTISE,
+            ValidationKind::TooMany,
+        ));
+    }
+    if !advertise.is_empty() && listen.is_empty() {
+        return Err(ConfigError::validation(
+            FIELD_ADVERTISE,
+            ValidationKind::NotApplicable,
+        ));
+    }
+    for uri in &advertise {
+        if !valid_ygg_advertisement(uri) {
+            return Err(ConfigError::validation(
+                FIELD_ADVERTISE,
+                ValidationKind::InvalidUri,
+            ));
+        }
+    }
+
     let entries = match raw.peers {
         Some(peers) => peers,
         None if !listen.is_empty() => Vec::new(),
@@ -228,6 +262,7 @@ pub(crate) fn parse_ygg(raw: YggFile) -> Result<YggNetwork, ConfigError> {
         peers: entries,
         listen,
         listen_keys,
+        advertise,
     })
 }
 

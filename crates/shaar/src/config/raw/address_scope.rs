@@ -154,6 +154,32 @@ pub(crate) fn is_dialable(address: SocketAddr) -> bool {
         && is_native_ip(ip)
 }
 
+/// A public numeric Yggdrasil TCP/TLS endpoint with no credentials, path, query or fragment.
+/// Loopback is accepted only in test builds for owned fixtures.
+pub(crate) fn valid_ygg_advertisement(value: &str) -> bool {
+    let Some((scheme, authority)) = value.split_once("://") else {
+        return false;
+    };
+    if !matches!(scheme, "tcp" | "tls") || authority.is_empty() {
+        return false;
+    }
+    if authority.chars().any(|character| {
+        matches!(character, '/' | '?' | '#' | '@' | '%')
+            || character.is_whitespace()
+            || character.is_control()
+    }) {
+        return false;
+    }
+    let Ok(address) = authority.parse::<SocketAddr>() else {
+        return false;
+    };
+    if address.port() == 0 {
+        return false;
+    }
+    let ip = address.ip();
+    is_public_ip(ip) || cfg!(test) && ip.to_canonical().is_loopback()
+}
+
 #[cfg(test)]
 mod tests {
     use super::Ipv4Scope::*;

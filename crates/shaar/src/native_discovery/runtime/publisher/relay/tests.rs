@@ -17,7 +17,9 @@ use super::*;
 use crate::identity::Identity;
 use crate::native_discovery::codec::decode_record;
 use crate::native_discovery::runtime::clock::ClockSample;
-use crate::native_discovery::runtime::owner::{LoopbackPeer, RuntimeOwner, endpoint_key};
+use crate::native_discovery::runtime::owner::{
+    LoopbackPeer, PublicationTargets, RuntimeOwner, endpoint_key,
+};
 use crate::native_discovery::runtime::publisher::{PublicationStatus, PublisherState};
 
 /// No gap: every replacement goes at once.
@@ -517,13 +519,15 @@ async fn a_hanging_relay_changes_nothing_in_the_dht_publication() {
         SocketAddr::V4(address) => address,
         SocketAddr::V6(_) => panic!("peer must bind IPv4 loopback"),
     };
-    let relays = [hung.url()];
     let mut owner = RuntimeOwner::start_mirrored(
         Identity::from_seed([0x6c; 32]),
         "127.0.0.1:0".parse().expect("loopback bind"),
         &[bootstrap],
         None,
-        &relays,
+        PublicationTargets {
+            relays: vec![hung.url()],
+            ..Default::default()
+        },
         None,
     )
     .await

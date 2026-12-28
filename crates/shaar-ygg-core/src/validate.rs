@@ -20,6 +20,19 @@ pub fn uri_supported(uri: &str) -> bool {
         && !rest.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
+/// Whether a TCP or TLS URI names a numeric socket with a nonzero port.
+pub fn valid_numeric_peer(uri: &str) -> bool {
+    let Some((scheme, address)) = uri.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("tcp") && !scheme.eq_ignore_ascii_case("tls") {
+        return false;
+    }
+    address
+        .parse::<std::net::SocketAddr>()
+        .is_ok_and(|address| address.port() != 0)
+}
+
 /// Check every setting that can be judged without touching the network. This is a
 /// lexical pre-check, not a full URI parse: the core can still reject a value at
 /// start, which `start` reports as `Start { stage }`.
@@ -49,6 +62,21 @@ mod tests {
             peers: vec!["tls://example.org:443".to_string()],
             allowed_public_keys: Vec::new(),
             group_password: Some("group".to_string()),
+        }
+    }
+
+    #[test]
+    fn valid_numeric_peer_requires_numeric_tcp_tls_authority() {
+        assert!(valid_numeric_peer("tcp://127.0.0.1:1"));
+        assert!(valid_numeric_peer("TLS://[2001:db8::1]:65535"));
+        for bad in [
+            "tcp://localhost:1",
+            "tcp://127.0.0.1",
+            "tcp://127.0.0.1:0",
+            "tcp://127.0.0.1:1/path",
+            "tcp://127.0.0.1:1?key=x",
+        ] {
+            assert!(!valid_numeric_peer(bad));
         }
     }
 

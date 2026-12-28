@@ -45,6 +45,7 @@ async fn composed_connect_and_the_listener_report_a_remote_budget_refusal() {
             ygg_peers: vec![format!("tcp://127.0.0.1:{transit_port}")],
             ygg_listen: None,
             ygg_listen_keys: None,
+            ygg_advertise: None,
             relay: None,
         }))
         .fallback(Fallback::Standby)
@@ -323,6 +324,7 @@ async fn weighted_composed_servers_enforce_shared_budget_and_reopen_after_releas
                 ygg_peers: vec![format!("tcp://127.0.0.1:{transit_port}")],
                 ygg_listen: None,
                 ygg_listen_keys: None,
+                ygg_advertise: None,
                 relay: None,
             }))
             .fallback(Fallback::Signal)

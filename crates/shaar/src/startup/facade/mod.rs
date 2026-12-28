@@ -153,6 +153,8 @@ pub struct NetworkSpec {
     pub ygg_listen: Option<Vec<String>>,
     /// Optional explicit Yggdrasil inbound allowlist as public-key text.
     pub ygg_listen_keys: Option<Vec<String>>,
+    /// Optional advertised public numeric Yggdrasil listener URIs (0..=2); Server only.
+    pub ygg_advertise: Option<Vec<String>>,
     /// A pinned libp2p relay: its PeerId text and numeric address; optional.
     pub relay: Option<(String, SocketAddr)>,
 }
@@ -165,6 +167,7 @@ impl NetworkSpec {
             ygg_peers,
             ygg_listen: None,
             ygg_listen_keys: None,
+            ygg_advertise: None,
             relay: None,
         }
     }
@@ -190,6 +193,10 @@ impl std::fmt::Debug for NetworkSpec {
             .field(
                 "ygg_listen_keys_count",
                 &self.ygg_listen_keys.as_ref().map(Vec::len),
+            )
+            .field(
+                "ygg_advertise_count",
+                &self.ygg_advertise.as_ref().map(Vec::len),
             )
             .field("relay_present", &self.relay.is_some())
             .finish()
@@ -323,6 +330,10 @@ fn network_file(network: &Network) -> Option<NetworkFile> {
                         .map(|items| items.iter().map(|item| value(item)).collect()),
                     listen_keys: spec
                         .ygg_listen_keys
+                        .as_ref()
+                        .map(|items| items.iter().map(|item| value(item)).collect()),
+                    advertise: spec
+                        .ygg_advertise
                         .as_ref()
                         .map(|items| items.iter().map(|item| value(item)).collect()),
                 }),

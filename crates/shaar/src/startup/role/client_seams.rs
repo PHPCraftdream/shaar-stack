@@ -86,6 +86,12 @@ fn client_constructor_resolves_policy_over_composed_config() {
 }
 
 impl ClientRole {
+    pub(crate) fn resources_for_tests(&self) -> Option<super::SharedResources> {
+        match &self.phase {
+            ClientPhase::Live(parts) => Some(parts.resources.clone()),
+            _ => None,
+        }
+    }
     /// Real retained composition with only the controlled IPv6 native socket.
     pub(crate) fn with_events_ipv6_only_for_tests(
         config: ClientConfig,

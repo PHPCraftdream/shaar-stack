@@ -14,6 +14,35 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 mod mutable;
 mod replicas;
 mod sealed;
+mod strings;
+
+#[test]
+fn binary_listeners_are_optional_beside_direct_addresses() {
+    use crate::native_discovery::codec::encode_ygg_advertisements;
+
+    let key = identity().transport_key();
+    let peers = ["tcp://127.0.0.1:4433", "tls://[::1]:443"].map(str::to_owned);
+    let valid = encode_ygg_advertisements(&peers).unwrap();
+    for value in [valid.as_str(), "ygg=", "ygg=!", "ygg=YWJj"] {
+        let packet =
+            SignedPacket::from_txt_strings(&key, "_iroh", ["addr=127.0.0.1:9000", value], 30)
+                .expect("signed DNS record");
+        let decoded = decode_record(packet.as_bytes(), id(PUB1)).expect("valid record");
+        let address: SocketAddr = "127.0.0.1:9000".parse().unwrap();
+        assert_eq!(decoded.addresses(), &[address]);
+        if value == valid {
+            assert_eq!(decoded.ygg_peers, peers);
+        } else {
+            assert!(decoded.ygg_peers.is_empty());
+        }
+    }
+}
+
+#[test]
+fn absent_ygg_advertisements_preserve_empty_field() {
+    let decoded = decode_record(&INDEPENDENT_NATIVE_RECORD, id(PUB1)).expect("record");
+    assert!(decoded.ygg_peers.is_empty());
+}
 
 // Frozen external pkarr output; provenance is in publication/tests/reference/README.md.
 const INDEPENDENT_NATIVE_RECORD: [u8; 206] = [

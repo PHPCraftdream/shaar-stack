@@ -547,7 +547,7 @@ async fn a_read_slower_than_the_bound_starts_the_actor_cold() {
         "127.0.0.1:0".parse().expect("loopback bind"),
         &[bootstrap],
         None,
-        &[],
+        Default::default(),
         Some(dir.clone()),
     )
     .await

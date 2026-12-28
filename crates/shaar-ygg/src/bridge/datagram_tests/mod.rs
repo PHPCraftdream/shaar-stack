@@ -15,6 +15,7 @@ use crate::test_support::{
 use crate::{DATAGRAM_QUEUE_CAPACITY, YggError, YggTransport};
 mod carrier_oversize;
 mod queue_bounds;
+mod records;
 
 async fn close(bridge: &YggBridge) {
     timeout(BUDGET, bridge.close())
@@ -558,7 +559,7 @@ async fn failed_shutdown_is_reported_and_never_restarted() {
         );
         assert!(bridge.task.lock().await.task.is_none());
         // Fault injection replaced the real cleanup; the test explicitly releases that core.
-        close_within(&bridge.shared.transport, "fault-injection core cleanup").await;
+        records::close_transport(&bridge).await;
         TcpListener::bind(("127.0.0.1", port)).expect("test cleanup released port");
     }
 }

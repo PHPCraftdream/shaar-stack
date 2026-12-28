@@ -41,6 +41,7 @@ fn spec() -> NetworkSpec {
         ygg_peers: vec!["tcp://192.0.2.30:1514".to_owned()],
         ygg_listen: None,
         ygg_listen_keys: None,
+        ygg_advertise: None,
         relay: None,
     }
 }

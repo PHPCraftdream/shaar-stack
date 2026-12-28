@@ -14,7 +14,7 @@ use tokio::task::JoinHandle;
 
 use crate::config::{Fallback, PublishAddress};
 use crate::identity::{Identity, PeerKey};
-use crate::native_discovery::runtime::publisher::relay::RelayUrl;
+use crate::native_discovery::runtime::owner::PublicationTargets;
 use crate::network::observe::SinkContext;
 use crate::network::ports::chain::ChainState;
 use crate::network::{Allowlist, Limits};
@@ -38,12 +38,11 @@ use run::run_startup;
 
 type OwnerCommands = mpsc::Sender<OwnerRequest>;
 
-/// The Mainline part of the settings: the socket, the bootstrap nodes and the pkarr relays the
-/// Server's signed record is mirrored to (empty: none).
+/// Mainline transport and publication settings shared by startup and replacement.
 struct MainlineStart {
     bind: std::net::SocketAddrV4,
     bootstrap: Vec<SocketAddrV4>,
-    relays: Vec<RelayUrl>,
+    targets: PublicationTargets,
 }
 
 /// Plan-derived startup inputs, owned so the spawned owner task can take
@@ -204,10 +203,18 @@ impl SharedResourcesStart {
                 .relay()
                 .and_then(|(peer_id, address)| RelayAddr::new(peer_id.as_peer_id(), *address).ok())
         });
+        let publish = plan.publish_address();
         let mainline = network.mainline().map(|settings| MainlineStart {
             bind: settings.bind(),
             bootstrap: settings.bootstrap().to_vec(),
-            relays: settings.pkarr_relays().to_vec(),
+            targets: PublicationTargets {
+                relays: settings.pkarr_relays().to_vec(),
+                // Off keeps the direct snapshot but excludes listeners from every owner.
+                ygg_advertise: network
+                    .ygg()
+                    .filter(|_| publish != PublishAddress::Off)
+                    .map_or_else(Vec::new, |ygg| ygg.advertise().to_vec()),
+            },
         });
         let ygg_peers = network.ygg().map(|settings| settings.peers().to_vec());
         let ygg_listen = network
@@ -231,7 +238,7 @@ impl SharedResourcesStart {
             app_peers,
             allowlist: options.allowlist,
             mode,
-            publish: plan.publish_address(),
+            publish,
             publishes: plan.publishes(),
             address_key: super::native::AddressKeySource::from_parts(
                 plan.address_key_file(),

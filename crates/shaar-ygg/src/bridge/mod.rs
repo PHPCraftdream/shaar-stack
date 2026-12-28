@@ -73,7 +73,8 @@ impl std::error::Error for ProbeError {}
 type Answers = dyn Fn(&[u8; 32]) -> bool + Send + Sync;
 
 struct Shared {
-    transport: YggTransport,
+    transport: Arc<YggTransport>,
+    record_peers: crate::records::Owner,
     answers: Box<Answers>,
     pending: Mutex<Pending>,
     nonces: NonceSource,
@@ -183,6 +184,11 @@ impl Shared {
         self.pending().close();
         registry.close();
         drop(requests);
+        self.close_transport().await
+    }
+
+    async fn close_transport(&self) -> Result<(), YggError> {
+        self.record_peers.stop().await;
         self.transport.close().await
     }
 }
@@ -226,7 +232,9 @@ impl YggBridge {
         answers: impl Fn(&[u8; 32]) -> bool + Send + Sync + 'static,
     ) -> Self {
         let (datagrams, requests) = mpsc::channel(MAX_DATAGRAM_PEERS);
+        let transport = Arc::new(transport);
         let shared = Arc::new(Shared {
+            record_peers: crate::records::Owner::start(Arc::clone(&transport)),
             transport,
             answers: Box::new(answers),
             pending: Mutex::new(Pending::default()),
@@ -257,6 +265,27 @@ impl YggBridge {
     /// This node's public key.
     pub fn public_key(&self) -> [u8; 32] {
         self.shared.transport.public_key()
+    }
+
+    /// Reconcile authenticated transport peers advertised by a signed address record.
+    /// The bridge continues to own the transport for its full reader lifetime.
+    pub async fn reconcile_record_peers(
+        &self,
+        uris: &[String],
+        pinned_key: [u8; 32],
+    ) -> Result<(), YggError> {
+        if self.shared.closed.load(Ordering::Acquire) {
+            return Err(YggError::Closed);
+        }
+        self.shared
+            .record_peers
+            .replace(&self.shared.transport, uris, pinned_key)
+            .await
+    }
+
+    /// Configured and record-learned outbound entries, including disconnected peers.
+    pub async fn peer_counts(&self) -> (usize, usize) {
+        self.shared.transport.peer_counts().await
     }
 
     /// Malformed envelopes/probes, unserved probes and unsolicited probe replies.
@@ -347,6 +376,7 @@ impl YggBridge {
         self.shared.datagram_sends.close();
         self.shared.pending().close();
         self.shared.stop.notify_one();
+        self.shared.record_peers.stop().await;
         // Shutdown alone serializes access to its retained join; datagrams never take this lock.
         let mut state = self.task.lock().await;
         loop {
@@ -364,7 +394,7 @@ impl YggBridge {
                     // A failed reader is replaced once by a retained cleanup task, never detached.
                     state.cleanup = true;
                     let shared = Arc::clone(&self.shared);
-                    state.task = Some(tokio::spawn(async move { shared.transport.close().await }));
+                    state.task = Some(tokio::spawn(async move { shared.close_transport().await }));
                 }
                 Err(_) => {
                     let error = YggError::Io("bridge shutdown task failed".into());

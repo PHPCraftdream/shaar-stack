@@ -322,12 +322,13 @@ impl Client {
 /// What a started Client offers to `connect`.
 #[derive(Debug)]
 struct Up {
+    #[cfg(test)]
+    resources: Option<crate::startup::resources::SharedResources>,
     /// The loopback listener, when there is one.
     listen: Option<SocketAddr>,
     /// Direct shape: open requests to the role, which owns the session.
     opener: Option<mpsc::Sender<Open>>,
-    /// Composed shape: tracked open requests to the role loop; absent in the
-    /// direct shape.
+    /// Composed shape: tracked open requests to the role loop.
     composed_opener: Option<mpsc::Sender<OpenReply>>,
     /// Set by the role before it drops its open queues when the Server refused this key.
     denied: Arc<AtomicBool>,
@@ -381,6 +382,8 @@ async fn composed(
                 status.send_if_modified(|current| std::mem::replace(current, next) != next);
             });
             let observer = role.connection_observer();
+            #[cfg(test)]
+            let resources = role.resources_for_tests();
             let mut listening = std::pin::pin!(role.listening());
             let mut run = std::pin::pin!(role.run_with_openings_and_actions(
                 Some(composed_rx),
@@ -392,6 +395,8 @@ async fn composed(
             // Moved into the ready announcement once; the loop re-enters the arm.
             let mut composed_tx = Some(composed_tx);
             let mut up = |listen| Up {
+                #[cfg(test)]
+                resources: resources.clone(),
                 listen,
                 opener: None,
                 composed_opener: composed_tx.take(),
@@ -449,6 +454,8 @@ async fn direct(
     let (action_tx, mut actions) = mpsc::channel::<ClientAction>(OPEN_QUEUE);
     ready.announce(Ok(Up {
         listen: listener.as_ref().and_then(|l| l.local_addr().ok()),
+        #[cfg(test)]
+        resources: None,
         opener: Some(open_tx),
         composed_opener: None,
         denied: Arc::clone(&denied),
@@ -565,6 +572,15 @@ impl RunningClient {
         self.running.ready.observer.clone()
     }
 
+    #[cfg(test)]
+    pub(super) fn resources(&self) -> &crate::startup::resources::SharedResources {
+        self.running
+            .ready
+            .resources
+            .as_ref()
+            .expect("composed Client")
+    }
+
     /// Watches the current path and terminal state without consuming the outcome.
     /// Drop the guard from `borrow`, `borrow_and_update` or `wait_for` before
     /// awaiting or doing blocking work; a held guard can stall role publication.
@@ -585,13 +601,10 @@ impl RunningClient {
         self.running.ready.listen
     }
 
-    /// Opens one stream to the Server's service and reports its payload path.
-    ///
-    /// Resolves after the Server acknowledges setup. The returned stream carries
-    /// the path of its lease (`Native` for the direct shape). An error carries
-    /// neither stream nor path. Dropping a composed stream without `shutdown`
-    /// ends it like a closed connection; a reset after partial data reads as
-    /// EOF, so frame messages when truncation matters.
+    /// Opens a service stream and reports its acknowledged path. The composed
+    /// stream behaves like a TCP hop: dropping it without `shutdown` ends it
+    /// like a closed connection. A reset after partial data reads as EOF, so
+    /// frame messages when truncation matters.
     ///
     /// Composed opens wait until a path is up. A refusal is `AccessDenied`; if
     /// no path reaches within the attempt budget, waiting opens get
@@ -671,9 +684,9 @@ impl RunningClient {
         self.running.request_stop();
     }
 
-    /// Resolves once the Client ends and joins the role. The outcome and join
-    /// are retained across cancellation; later calls yield `Closed`.
-    /// cancel-safe: YES — the outcome is kept until received.
+    /// Waits for the role and shared generation to finish. Returns the outcome
+    /// once, then [`SdkError::Closed`]. Both survive cancellation.
+    /// cancel-safe: YES — the outcome is kept until it is received.
     pub async fn wait(&mut self) -> Result<(), SdkError> {
         self.running.wait().await
     }

@@ -128,6 +128,8 @@ pub(crate) struct NativeDialer<P: NativePort = Arc<SignaledEndpoint>> {
     lane: Option<LaneDial>,
     /// A denial that a dial of any phase, a trial's handover or a link received.
     denial: Denial,
+    /// Signed-record Ygg peers are usable only by a Client with a standby.
+    record_peer_standby: bool,
     #[cfg(test)]
     events: Option<super::RoleEventLog>,
 }
@@ -246,9 +248,16 @@ impl<P: NativePort> NativeDialer<P> {
             hints: Vec::new(),
             lane: None,
             denial: Denial::default(),
+            record_peer_standby: false,
             #[cfg(test)]
             events,
         }
+    }
+
+    /// Enables signed-record Ygg peer reconciliation only when a standby is present.
+    pub(crate) fn with_record_peer_standby(mut self, present: bool) -> Self {
+        self.record_peer_standby = present;
+        self
     }
 
     /// Enables the handover of a birthday-trial hit into a session that the next dial returns

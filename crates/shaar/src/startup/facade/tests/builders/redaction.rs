@@ -68,6 +68,7 @@ fn network_spec_debug_redacts_peer_credentials_but_keeps_counts() {
         ygg_peers: vec!["tcp://192.0.2.30:1514?password=sentinel-password".to_owned()],
         ygg_listen: Some(vec!["tcp://sentinel-password".to_owned()]),
         ygg_listen_keys: Some(vec!["sentinel-password".to_owned()]),
+        ygg_advertise: Some(vec!["tcp://sentinel-password".to_owned()]),
         relay: Some((
             "12D3KooWExamplePeerId".to_owned(),
             "192.0.2.20:4001".parse().unwrap(),
@@ -119,6 +120,7 @@ fn network_spec_debug_redacts_peer_credentials_but_keeps_counts() {
             output.contains("ygg_listen_keys_count"),
             "{label}: {output}"
         );
+        assert!(output.contains("ygg_advertise_count"), "{label}: {output}");
         assert!(output.contains("relay_present"), "{label}: {output}");
     }
     // A spec without a relay still reports its absence, not a placeholder leak.

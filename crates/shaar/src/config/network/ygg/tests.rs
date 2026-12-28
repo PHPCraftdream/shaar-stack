@@ -194,26 +194,30 @@ fn ygg(
     peers: Option<Vec<String>>,
     listen: Option<Vec<String>>,
     listen_keys: Option<Vec<String>>,
+    advertise: Option<Vec<String>>,
 ) -> super::YggFile {
     super::YggFile {
         peers,
         listen,
         listen_keys,
+        advertise,
     }
 }
 
 #[test]
 fn ygg_listening_defaults_and_keys_semantics() {
     let uri = ygg_listen_uri();
-    let defaulted = super::parse_ygg(ygg(None, Some(vec![uri.clone()]), None))
+    let defaulted = super::parse_ygg(ygg(None, Some(vec![uri.clone()]), None, None))
         .expect("listener with omitted keys");
     assert!(defaulted.peers().is_empty());
     assert!(defaulted.listen_keys().is_none());
+    assert!(defaulted.advertise().is_empty());
 
     let empty = super::parse_ygg(ygg(
         Some(Vec::new()),
         Some(vec![uri.clone()]),
         Some(Vec::new()),
+        None,
     ))
     .expect_err("explicit empty allowlist is invalid");
     assert!(matches!(
@@ -225,14 +229,19 @@ fn ygg_listening_defaults_and_keys_semantics() {
     ));
 
     let key = ygg_key_text();
-    let explicit = super::parse_ygg(ygg(Some(Vec::new()), Some(vec![uri]), Some(vec![key])))
-        .expect("listener with explicit allowlist");
+    let explicit = super::parse_ygg(ygg(
+        Some(Vec::new()),
+        Some(vec![uri]),
+        Some(vec![key]),
+        None,
+    ))
+    .expect("listener with explicit allowlist");
     assert_eq!(explicit.listen_keys().map(|keys| keys.len()), Some(1));
 }
 
 #[test]
 fn ygg_peers_keep_required_and_bounds_rules() {
-    let missing = super::parse_ygg(ygg(None, None, None)).expect_err("missing peers");
+    let missing = super::parse_ygg(ygg(None, None, None, None)).expect_err("missing peers");
     assert!(matches!(
         missing,
         ConfigError::Validation {
@@ -240,7 +249,7 @@ fn ygg_peers_keep_required_and_bounds_rules() {
             kind: ValidationKind::MissingRequired
         }
     ));
-    let empty = super::parse_ygg(ygg(Some(Vec::new()), None, None)).expect_err("empty peers");
+    let empty = super::parse_ygg(ygg(Some(Vec::new()), None, None, None)).expect_err("empty peers");
     assert!(matches!(
         empty,
         ConfigError::Validation {
@@ -251,7 +260,7 @@ fn ygg_peers_keep_required_and_bounds_rules() {
 
     let uri = ygg_listen_uri();
     let five = vec![uri; 5];
-    let too_many = super::parse_ygg(ygg(Some(five), None, None)).expect_err("peer limit");
+    let too_many = super::parse_ygg(ygg(Some(five), None, None, None)).expect_err("peer limit");
     assert!(matches!(
         too_many,
         ConfigError::Validation {
@@ -268,6 +277,7 @@ fn ygg_allowlist_accepts_uppercase_hex_keys() {
         Some(Vec::new()),
         Some(vec![ygg_listen_uri()]),
         Some(vec![uppercase]),
+        None,
     ))
     .expect("uppercase hex public key is valid");
     assert_eq!(parsed.listen_keys(), Some([RFC8032_PUB].as_slice()));
@@ -276,8 +286,13 @@ fn ygg_allowlist_accepts_uppercase_hex_keys() {
 #[test]
 fn ygg_listener_limit_and_invalid_public_key() {
     let uri = ygg_listen_uri();
-    let too_many = super::parse_ygg(ygg(Some(Vec::new()), Some(vec![uri.clone(); 5]), None))
-        .expect_err("listener limit");
+    let too_many = super::parse_ygg(ygg(
+        Some(Vec::new()),
+        Some(vec![uri.clone(); 5]),
+        None,
+        None,
+    ))
+    .expect_err("listener limit");
     assert!(matches!(
         too_many,
         ConfigError::Validation {
@@ -290,6 +305,7 @@ fn ygg_listener_limit_and_invalid_public_key() {
         Some(Vec::new()),
         Some(vec![uri]),
         Some(vec![String::new()]),
+        None,
     ))
     .expect_err("invalid allowlist key");
     assert!(matches!(
@@ -297,6 +313,89 @@ fn ygg_listener_limit_and_invalid_public_key() {
         ConfigError::Validation {
             field: "network.ygg.listen_keys",
             kind: ValidationKind::InvalidKey
+        }
+    ));
+}
+
+#[test]
+fn ygg_advertisement_requires_strict_numeric_uris() {
+    let listener = Some(vec![ygg_listen_uri()]);
+    let addresses = vec![ygg_listen_uri(), "tls://[::1]:9002".to_owned()];
+    let accepted = super::parse_ygg(ygg(
+        Some(Vec::new()),
+        listener.clone(),
+        None,
+        Some(addresses.clone()),
+    ))
+    .expect("test-only loopback advertisements");
+    assert_eq!(accepted.advertise(), addresses.as_slice());
+    let debug = format!("{accepted:?}");
+    assert!(debug.contains("advertise: 2"));
+    assert!(addresses.iter().all(|uri| !debug.contains(uri.as_str())));
+
+    let rejected = [
+        "tcp://example.org:9001",
+        "tcp://192.0.2.10:9001",
+        "tcp://10.0.0.1:9001",
+        "tcp://0.0.0.0:9001",
+        "tcp://127.0.0.1:0",
+        "udp://127.0.0.1:9001",
+        "tcp://name@127.0.0.1:9001",
+        "tcp://127.0.0.1:9001/path",
+        "tcp://127.0.0.1:9001?password=x",
+        "tcp://[::1]:443/path",
+        "tcp://[::1%1]:443",
+        "tls://127.0.0.1:443#fragment",
+    ];
+    for address in rejected {
+        assert!(
+            matches!(
+                super::parse_ygg(ygg(
+                    Some(Vec::new()),
+                    listener.clone(),
+                    None,
+                    Some(vec![address.to_owned()]),
+                )),
+                Err(ConfigError::Validation {
+                    field: "network.ygg.advertise",
+                    kind: ValidationKind::InvalidUri
+                })
+            ),
+            "{address}"
+        );
+    }
+
+    let no_listener = super::parse_ygg(ygg(
+        Some(vec![ygg_listen_uri()]),
+        None,
+        None,
+        Some(vec!["tcp://127.0.0.1:9001".to_owned()]),
+    ))
+    .expect_err("advertisement needs a listener");
+    assert!(matches!(
+        no_listener,
+        ConfigError::Validation {
+            field: "network.ygg.advertise",
+            kind: ValidationKind::NotApplicable
+        }
+    ));
+
+    let too_many = super::parse_ygg(ygg(
+        Some(Vec::new()),
+        listener,
+        None,
+        Some(vec![
+            "tcp://127.0.0.1:9001".to_owned(),
+            "tls://127.0.0.1:9002".to_owned(),
+            "tcp://127.0.0.1:9003".to_owned(),
+        ]),
+    ))
+    .expect_err("advertisement bound");
+    assert!(matches!(
+        too_many,
+        ConfigError::Validation {
+            field: "network.ygg.advertise",
+            kind: ValidationKind::TooMany
         }
     ));
 }

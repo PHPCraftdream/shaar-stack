@@ -46,8 +46,7 @@ reached; a small virtual server with a public address is the natural place.
    `NetworkSpec`. Accepted when a Client whose only Yggdrasil peer is the Server exchanges payload over the
    standby, two devices reach each other through a third one that only listens, a stranger is refused, and
    a busy port leaves the Server serving. Non-goals: a Client that listens, limits of transit, mapping.
-2. **OWN-INVITE-2.** The share code and the address record can carry the address of the node; a device that
-   opens them adds it as a peer. Non-goal: replacing the public peers.
+2. **OWN-ADVERTISE-2.** `network.ygg.advertise` and `NetworkSpec.ygg_advertise` let a Server advertise 0 to 2 numeric public TCP/TLS listener URIs, and only when `listen` is configured. Advertisement is in the same signed record: `plain` makes the endpoint readable by anyone looking up the record, while `encrypted` reveals it only to openers; omission of the corresponding publication omits it from the record. A pinned Client using standby reconciles advertised peers alongside configured peers. No share-code changes, router mapping or persistence are included.
 3. **OWN-MAP-3.** The port of the listener is offered to the router with the mapping that the Server already
    uses for its own port.
 4. **OWN-LIMITS-4.** Links per key, links in all and bytes per second inside the core; needs a change of
