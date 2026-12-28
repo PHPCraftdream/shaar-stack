@@ -48,7 +48,7 @@ pub(in crate::runtime::owner) struct KeyChanges {
     /// `None` when the network keeps none or this one cannot be used.
     pub(in crate::runtime::owner) journal: Option<Rotations>,
     /// The journal did not open, or is gone.
-    lost: bool,
+    pub(in crate::runtime::owner) lost: bool,
     /// The journal as it was last read.
     facts: Vec<RotationFacts>,
     /// A start is under way; its target keys, once made, while no address has them yet.

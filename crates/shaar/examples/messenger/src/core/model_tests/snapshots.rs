@@ -32,6 +32,7 @@ fn address_snapshot(id: u64, key_index: u8, store: &str) -> AddressSnapshot {
         key: addr_key(key_index),
         key_label: label(store),
         wanted: RunState::Stopped,
+        requests_on: true,
     }
 }
 
@@ -149,6 +150,7 @@ fn from_snapshot_refuses_duplicate_addresses() {
             rotations_expected: false,
             router_mapping: false,
             language: None,
+            requests: Vec::new(),
         })
     };
     assert_eq!(

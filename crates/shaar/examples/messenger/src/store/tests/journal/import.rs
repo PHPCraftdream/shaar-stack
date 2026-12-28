@@ -1,10 +1,10 @@
-//! The append of an import: of any size, saved whole or not at all, and only adding.
+//! Imports save the whole model and may reconcile pending requests.
 
 use super::*;
 use crate::core::contacts::{
     ContactId, ContactPhase, ContactSnapshot, MAX_KEYS_PER_CONTACT, TrustState,
 };
-use crate::core::state::{AddressSnapshot, RunState};
+use crate::core::state::{AddressSnapshot, RequestRow, RunState};
 
 fn key(number: u32) -> PeerKey {
     let mut seed = [5; 32];
@@ -25,6 +25,7 @@ fn imported_model(contacts: u64) -> Snapshot {
             key: key(10_000 + address as u32),
             key_label: label,
             wanted: RunState::Stopped,
+            requests_on: true,
         });
     }
     for number in 0..contacts {
@@ -67,6 +68,31 @@ async fn an_import_above_one_frame_is_saved_and_later_changes_follow_it() {
     let loaded = journal.load().await.unwrap();
     assert!(loaded.model == Some(renamed));
     assert_eq!(held(&loaded, 1), [1]);
+}
+
+#[tokio::test]
+async fn importing_a_contact_reconciles_its_pending_request() {
+    let disk = MemoryDisk::new();
+    let store = create(&disk);
+    let journal = store.journal().unwrap();
+    let mut durable = journal.durable();
+    let imported = imported_model(1);
+    let mut before = imported.clone();
+    let contact = before.contacts.pop().unwrap();
+    before.requests.push(RequestRow {
+        address: contact.address,
+        key: contact.current,
+        first: 111,
+    });
+    let first = journal.append(vec![Record::Model(before)]);
+    assert!(saved(&mut durable, first).await);
+    let second = journal.append(vec![Record::Import(imported.clone())]);
+    assert!(saved(&mut durable, second).await);
+    assert_eq!(journal.close(), Ok(()));
+    drop(store);
+
+    let journal = reopen(&disk).journal().unwrap();
+    assert!(journal.load().await.unwrap().model == Some(imported));
 }
 
 #[tokio::test]

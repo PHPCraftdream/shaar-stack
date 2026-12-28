@@ -63,6 +63,7 @@ struct Link {
 
 #[derive(Default)]
 struct Script {
+    refusals: HashMap<PeerKey, (Vec<(PeerKey, u64)>, u64)>,
     hosts: HashMap<PeerKey, Entry>,
     links: Vec<Link>,
     dials: HashMap<PeerKey, VecDeque<Dial>>,
@@ -216,6 +217,13 @@ impl ScriptNet {
         self.lock().places.get(&host).cloned()
     }
 
+    /// One observer drain from a running host.
+    pub(super) fn knocks(&self, host: PeerKey, rows: Vec<(PeerKey, u64)>, overflow: u64) {
+        let mut script = self.lock();
+        assert!(script.hosts.contains_key(&host));
+        assert!(script.refusals.insert(host, (rows, overflow)).is_none());
+    }
+
     /// Every call so far, in order.
     pub(super) fn calls(&self) -> Vec<Call> {
         self.lock().calls.clone()
@@ -338,6 +346,14 @@ impl Dialer for ScriptHost {
 }
 
 impl Host for ScriptHost {
+    fn refusals(&self) -> (Vec<(PeerKey, u64)>, u64) {
+        self.net
+            .lock()
+            .refusals
+            .remove(&self.key)
+            .unwrap_or_default()
+    }
+
     fn allow(&self, key: PeerKey) -> Result<(), AccessError> {
         let host = self.key;
         let limit = self.net.capacity;

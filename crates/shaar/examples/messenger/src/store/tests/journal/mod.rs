@@ -525,3 +525,5 @@ async fn the_router_mapping_setting_is_off_in_a_new_store_and_survives_a_reopen(
     assert!(journal.load().await.unwrap().model == Some(snapshot));
     assert_eq!(journal.close(), Ok(()));
 }
+
+mod requests;

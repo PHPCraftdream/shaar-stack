@@ -67,7 +67,7 @@ fn command(rng: &mut Rng) -> Command {
         TrustState::Accepted,
         TrustState::Blocked,
     ];
-    match rng.below(19) {
+    match rng.below(23) {
         0 => Command::AddAddress {
             id: AddressId::new(rng.below(10) + 1),
             label: name(NAMES[rng.below(4) as usize]),
@@ -137,6 +137,26 @@ fn command(rng: &mut Rng) -> Command {
             key: contact_key(rng.below(20) as u8),
         },
         17 => Command::ExpectRotations,
+        18 => Command::SetRequests {
+            address: pick_address(rng),
+            on: rng.below(2) == 0,
+        },
+        19 => Command::ObserveRequest {
+            address: pick_address(rng),
+            key: contact_key(rng.below(24) as u8),
+            first: rng.below(1_000_000),
+        },
+        20 => Command::AcceptRequest {
+            contact: cid((rng.below(12) + 13) as u16),
+            conversation: conv((rng.below(12) + 13) as u16),
+            address: pick_address(rng),
+            name: name(NAMES[rng.below(4) as usize]),
+            key: contact_key(rng.below(24) as u8),
+        },
+        21 => Command::RefuseRequest {
+            address: pick_address(rng),
+            key: contact_key(rng.below(24) as u8),
+        },
         _ => Command::ConfirmRotation {
             contact: pick_contact(rng),
             target: pick_address(rng),
@@ -188,4 +208,49 @@ fn the_same_seed_replays_the_same_model() {
     assert_eq!(first.0.snapshot(), second.0.snapshot());
     assert_eq!(first.1, second.1);
     assert_eq!(first.2, second.2);
+}
+
+#[test]
+fn refusal_while_off_forgets_only_one_row_and_allows_a_fresh_knock() {
+    use super::errors::{ADDRESS_A, add_address};
+    use crate::core::state::{Change, ModelError};
+    let mut model = Model::empty();
+    let address = ADDRESS_A;
+    let key = contact_key(11);
+    add_address(&mut model, address, 1);
+    let knock = |model: &mut Model, index, first| {
+        model.apply(Command::ObserveRequest {
+            address,
+            key: contact_key(index),
+            first,
+        })
+    };
+    knock(&mut model, 11, 7).unwrap();
+    knock(&mut model, 12, 8).unwrap();
+    model
+        .apply(Command::SetRequests { address, on: false })
+        .unwrap();
+    let refuse_row = || Command::RefuseRequest { address, key };
+    assert_eq!(
+        model.apply(refuse_row()),
+        Ok(vec![Change::RequestRemoved { address, key }])
+    );
+    let held = model.address(address).unwrap().requests();
+    assert!(!held.is_on());
+    assert_eq!(held.first(key), None);
+    assert_eq!(held.first(contact_key(12)), Some(8));
+    let before = model.clone();
+    assert_eq!(model.apply(refuse_row()), Err(ModelError::RequestUnknown));
+    assert_eq!(model, before);
+    model
+        .apply(Command::SetRequests { address, on: true })
+        .unwrap();
+    assert_eq!(
+        knock(&mut model, 11, 9),
+        Ok(vec![Change::RequestLogged { address, key }])
+    );
+    assert_eq!(
+        model.address(address).unwrap().requests().first(key),
+        Some(9)
+    );
 }

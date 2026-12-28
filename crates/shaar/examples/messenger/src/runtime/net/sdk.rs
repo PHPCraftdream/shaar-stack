@@ -142,6 +142,8 @@ impl Net for SdkNet {
             .as_ref()
             .map(|shelf| shelf.hosts.list(peer.key(), control.clone(), !start_paused));
         Ok(SdkHost {
+            refusals: control.refusal_observer(),
+            overflow: std::sync::atomic::AtomicU64::new(0),
             control,
             peer,
             directory: self.directory.clone(),
@@ -159,6 +161,8 @@ impl Net for SdkNet {
 pub struct SdkHost {
     peer: Peer,
     control: ServerControl,
+    refusals: shaar::network::RefusalReceiver,
+    overflow: std::sync::atomic::AtomicU64,
     directory: Option<Directory>,
     /// Where the Rotator finds this host.
     listed: Option<Listed>,
@@ -216,6 +220,16 @@ impl Dialer for SdkHost {
 }
 
 impl Host for SdkHost {
+    fn refusals(&self) -> (Vec<(PeerKey, u64)>, u64) {
+        let rows = self.refusals.take();
+        let count = self.refusals.overflow_count();
+        let last = self
+            .overflow
+            .swap(count, std::sync::atomic::Ordering::Relaxed);
+        let rows = rows.into_iter().map(|r| (r.key, r.at_millis)).collect();
+        (rows, count.saturating_sub(last))
+    }
+
     fn allow(&self, key: PeerKey) -> Result<(), AccessError> {
         self.control.allow_key(key)
     }

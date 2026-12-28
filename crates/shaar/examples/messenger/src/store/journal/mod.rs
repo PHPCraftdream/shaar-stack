@@ -70,6 +70,16 @@ impl std::error::Error for CodecError {}
 
 // Settings are read leniently: a damaged value never refuses the store.
 
+/// The default of the request switch of an address, also for a text written before it.
+fn on() -> bool {
+    true
+}
+
+/// Whether the request switch stands at its default, so that it is not written.
+fn is_on(on: &bool) -> bool {
+    *on
+}
+
 /// Anything but `true` reads as off.
 fn switch<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
     Ok(serde_json::Value::deserialize(deserializer)?.as_bool() == Some(true))

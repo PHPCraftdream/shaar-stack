@@ -15,7 +15,8 @@ use crate::core::contacts::{
     MAX_KEYS_PER_CONTACT,
 };
 use crate::core::state::{
-    AddressId, AddressSnapshot, CutMark, MAX_ADDRESSES, MAX_CUT_MARKS, Snapshot,
+    AddressId, AddressSnapshot, CutMark, MAX_ADDRESSES, MAX_CUT_MARKS, MAX_REQUESTS_PER_ADDRESS,
+    RequestRow, Snapshot,
 };
 use crate::runtime::data::{History, Record, Saved};
 
@@ -36,6 +37,12 @@ pub(super) enum Change {
     CutRemove(AddressId, PeerKey),
     /// Whether a rotation journal is expected.
     RotationsExpected(bool),
+    /// Whether contact requests are on for one address.
+    RequestsOn(AddressId, bool),
+    /// One request row: the key, the address and its first local time.
+    RequestPut(RequestRow),
+    /// One request row, taken by an acceptance or with its address.
+    RequestRemove(AddressId, PeerKey),
     /// Whether started addresses ask the home router to open a port.
     RouterMapping(bool),
     /// The language the user chose; `None` leaves it to the page.
@@ -53,6 +60,7 @@ impl Change {
             Self::AddressRemove(_)
                 | Self::ContactRemove(_)
                 | Self::CutRemove(..)
+                | Self::RequestRemove(..)
                 | Self::RemovedKey(_)
                 | Self::History(Record::Dropped(_))
         )
@@ -67,6 +75,8 @@ impl Change {
                 | Self::ContactPut(_)
                 | Self::CutPut(_)
                 | Self::RotationsExpected(_)
+                | Self::RequestsOn(..)
+                | Self::RequestPut(_)
                 | Self::RouterMapping(_)
                 | Self::Language(_)
                 | Self::RemovedKey(_)
@@ -98,7 +108,7 @@ impl Changes {
         self.text.bytes()
     }
 
-    pub(super) fn count(&self) -> usize {
+    pub(crate) fn count(&self) -> usize {
         self.count
     }
 
@@ -125,6 +135,9 @@ struct Model {
     addresses: BTreeMap<AddressId, AddressSnapshot>,
     contacts: BTreeMap<ContactId, ContactSnapshot>,
     cuts: BTreeMap<(PeerKey, AddressId), CutMark>,
+    /// Ascending by address and then key.
+    requests: BTreeMap<(AddressId, PeerKey), u64>,
+    request_counts: BTreeMap<AddressId, usize>,
     rotations_expected: bool,
     router_mapping: bool,
     language: Option<Language>,
@@ -144,6 +157,15 @@ impl Model {
             addresses: self.addresses.values().cloned().collect(),
             contacts: self.contacts.values().cloned().collect(),
             cuts: self.cuts.values().copied().collect(),
+            requests: self
+                .requests
+                .iter()
+                .map(|(&(address, key), &first)| RequestRow {
+                    address,
+                    key,
+                    first,
+                })
+                .collect(),
             rotations_expected: self.rotations_expected,
             router_mapping: self.router_mapping,
             language: self.language,
@@ -191,6 +213,23 @@ impl Mirror {
     /// Applies the records of one append and returns what to write for them.
     pub fn append(&mut self, records: Vec<Record>) -> Result<Changes, CodecError> {
         let mut changes = Changes::default();
+        // Request deltas own their revision. Never route them through history.
+        match records.as_slice() {
+            [Record::RequestPut(row)] => {
+                return self.request_put(*row).map(Option::unwrap_or_default);
+            }
+            [Record::RequestRemove(address, key)] => {
+                return self
+                    .request_remove(*address, *key)
+                    .map(Option::unwrap_or_default);
+            }
+            [Record::RequestsSwitch(address, on)] => {
+                return self
+                    .requests_switch(*address, *on)
+                    .map(Option::unwrap_or_default);
+            }
+            _ => {}
+        }
         for record in records {
             match record {
                 Record::Model(snapshot) => {
@@ -199,7 +238,10 @@ impl Mirror {
                     }
                 }
                 // [`Mirror::import`] takes it: it has no batch.
-                Record::Import(_) => return Err(CodecError::Order),
+                Record::Import(_)
+                | Record::RequestPut(_)
+                | Record::RequestRemove(..)
+                | Record::RequestsSwitch(..) => return Err(CodecError::Order),
                 record => self.take(Change::History(record), &mut changes)?,
             }
         }
@@ -207,15 +249,65 @@ impl Mirror {
     }
 
     /// Applies the model of an import without encoding it, so that no frame bounds it; only
-    /// a snapshot then saves it. One that would remove anything is refused.
+    /// a snapshot then saves it. Only reconciled request rows may disappear.
     pub fn import(&mut self, snapshot: Snapshot) -> Result<(), CodecError> {
         for change in self.difference(snapshot)? {
-            if change.removes() {
+            if change.removes() && !matches!(change, Change::RequestRemove(..)) {
                 return Err(CodecError::Refused);
             }
             self.apply(change)?;
         }
         Ok(())
+    }
+
+    /// Records one knock as a request-only delta: one bounded op, no clone and no diff of
+    /// the whole model per knock. `Ok(None)`: the row was there already — the first local
+    /// time wins and nothing is written.
+    pub fn request_put(&mut self, row: RequestRow) -> Result<Option<Changes>, CodecError> {
+        let model = self.model.as_mut().ok_or(CodecError::Refused)?;
+        if model.requests.contains_key(&(row.address, row.key)) {
+            return Ok(None);
+        }
+        let mut changes = Changes::default();
+        self.take(Change::RequestPut(row), &mut changes)?;
+        Ok(Some(changes))
+    }
+
+    /// Takes one accepted row as a request-only delta; it removes, so a compaction follows
+    /// it. `Ok(None)`: there is no row.
+    pub fn request_remove(
+        &mut self,
+        address: AddressId,
+        key: PeerKey,
+    ) -> Result<Option<Changes>, CodecError> {
+        let model = self.model.as_mut().ok_or(CodecError::Refused)?;
+        if !model.requests.contains_key(&(address, key)) {
+            return Ok(None);
+        }
+        let mut changes = Changes::default();
+        self.take(Change::RequestRemove(address, key), &mut changes)?;
+        Ok(Some(changes))
+    }
+
+    /// Switches the requests of one address as a request-only delta; the rows stay.
+    /// `Ok(None)`: the switch already stands.
+    pub fn requests_switch(
+        &mut self,
+        address: AddressId,
+        on: bool,
+    ) -> Result<Option<Changes>, CodecError> {
+        let model = self.model.as_mut().ok_or(CodecError::Refused)?;
+        let held = model
+            .addresses
+            .get_mut(&address)
+            .ok_or(CodecError::Refused)?;
+        if held.requests_on == on {
+            return Ok(None);
+        }
+        held.requests_on = on;
+        let mut changes = Changes::default();
+        changes.add(&Change::RequestsOn(address, on))?;
+        Ok(Some(changes))
     }
 
     fn take(&mut self, change: Change, changes: &mut Changes) -> Result<(), CodecError> {
@@ -228,6 +320,7 @@ impl Mirror {
         if new.addresses.len() > MAX_ADDRESSES
             || new.contacts.len() > MAX_CONTACTS
             || new.cuts.len() > MAX_CUT_MARKS
+            || new.requests.len() > MAX_ADDRESSES * MAX_REQUESTS_PER_ADDRESS
             || new.key_limit > MAX_KEYS_PER_CONTACT
             || new
                 .contacts
@@ -240,8 +333,22 @@ impl Mirror {
         if !new.addresses.is_sorted_by(|a, b| a.id < b.id)
             || !new.contacts.is_sorted_by(|a, b| a.id < b.id)
             || !new.cuts.is_sorted_by(|a, b| cut_place(a) < cut_place(b))
+            || !new
+                .requests
+                .is_sorted_by(|a, b| (a.address, a.key) < (b.address, b.key))
         {
             return Err(CodecError::Refused);
+        }
+        let mut per_address: BTreeMap<AddressId, usize> = BTreeMap::new();
+        for row in &new.requests {
+            if !new.addresses.iter().any(|held| held.id == row.address) {
+                return Err(CodecError::Refused);
+            }
+            let count = per_address.entry(row.address).or_insert(0);
+            *count += 1;
+            if *count > MAX_REQUESTS_PER_ADDRESS {
+                return Err(CodecError::TooLarge);
+            }
         }
         let old = self.model.as_ref();
         let removed_keys: Vec<KeyLabel> = old
@@ -261,13 +368,20 @@ impl Mirror {
         let (gone_addresses, addresses) = merge(old.map(|m| &m.addresses), new.addresses, |a| a.id);
         let (gone_contacts, contacts) = merge(old.map(|m| &m.contacts), new.contacts, |c| c.id);
         let (gone_cuts, cuts) = merge(old.map(|m| &m.cuts), new.cuts, cut_place);
+        let (gone_requests, requests) = merge_requests(old.map(|m| &m.requests), new.requests);
         changes.extend(gone_addresses.into_iter().map(Change::AddressRemove));
         changes.extend(gone_contacts.into_iter().map(Change::ContactRemove));
         let gone_cuts = gone_cuts.into_iter();
         changes.extend(gone_cuts.map(|(key, address)| Change::CutRemove(address, key)));
+        changes.extend(
+            gone_requests
+                .into_iter()
+                .map(|(address, key)| Change::RequestRemove(address, key)),
+        );
         changes.extend(addresses.into_iter().map(Change::AddressPut));
         changes.extend(contacts.into_iter().map(Change::ContactPut));
         changes.extend(cuts.into_iter().map(Change::CutPut));
+        changes.extend(requests.into_iter().map(Change::RequestPut));
         if old.is_some_and(|m| m.rotations_expected) != new.rotations_expected {
             changes.push(Change::RotationsExpected(new.rotations_expected));
         }
@@ -335,6 +449,44 @@ impl Mirror {
                 let model = self.model.as_mut().ok_or(CodecError::Refused)?;
                 model.rotations_expected = expected;
             }
+            Change::RequestsOn(address, on) => {
+                let model = self.model.as_mut().ok_or(CodecError::Refused)?;
+                let held = model
+                    .addresses
+                    .get_mut(&address)
+                    .ok_or(CodecError::Refused)?;
+                held.requests_on = on;
+            }
+            Change::RequestPut(row) => {
+                let model = self.model.as_mut().ok_or(CodecError::Refused)?;
+                if !model.addresses.contains_key(&row.address) {
+                    return Err(CodecError::Refused);
+                }
+                let place = (row.address, row.key);
+                if !model.requests.contains_key(&place) {
+                    let count = model.request_counts.entry(row.address).or_default();
+                    if *count >= MAX_REQUESTS_PER_ADDRESS {
+                        return Err(CodecError::TooLarge);
+                    }
+                    *count += 1;
+                }
+                model.requests.insert(place, row.first);
+            }
+            Change::RequestRemove(address, key) => {
+                let model = self.model.as_mut().ok_or(CodecError::Refused)?;
+                model
+                    .requests
+                    .remove(&(address, key))
+                    .ok_or(CodecError::Refused)?;
+                let count = model
+                    .request_counts
+                    .get_mut(&address)
+                    .ok_or(CodecError::Refused)?;
+                *count -= 1;
+                if *count == 0 {
+                    model.request_counts.remove(&address);
+                }
+            }
             Change::RouterMapping(on) => {
                 let model = self.model.as_mut().ok_or(CodecError::Refused)?;
                 model.router_mapping = on;
@@ -373,6 +525,7 @@ impl Mirror {
             addresses: model.map_or(0, |m| m.addresses.len()),
             contacts: model.map_or(0, |m| m.contacts.len()),
             cuts: model.map_or(0, |m| m.cuts.len()),
+            requests: model.map_or(0, |m| m.requests.len()),
             rotations_expected: model.is_some_and(|m| m.rotations_expected),
             removed_keys: self.removed_keys.len(),
             messages: self
@@ -405,6 +558,13 @@ impl Mirror {
             }
             for &mark in model.cuts.values() {
                 cutter.push(&Op::cut(mark))?;
+            }
+            for (&(address, key), &first) in &model.requests {
+                cutter.push(&Op::request(RequestRow {
+                    address,
+                    key,
+                    first,
+                }))?;
             }
             if model.rotations_expected {
                 cutter.push(&Op::RotationsExpected(true))?;
@@ -441,6 +601,28 @@ fn cut_place(mark: &CutMark) -> (PeerKey, AddressId) {
 
 fn find(labels: &[KeyLabel], label: &KeyLabel) -> Result<usize, usize> {
     labels.binary_search_by(|held| held.as_str().cmp(label.as_str()))
+}
+
+/// The same walk as [`merge`], over the request rows: both sides ascend by address and then
+/// key, the rows keep their first local time, and the keys that are gone go first.
+fn merge_requests(
+    old: Option<&BTreeMap<(AddressId, PeerKey), u64>>,
+    new: Vec<RequestRow>,
+) -> (Vec<(AddressId, PeerKey)>, Vec<RequestRow>) {
+    let mut old = old.into_iter().flatten().peekable();
+    let (mut gone, mut puts) = (Vec::new(), Vec::new());
+    for row in new {
+        let place = (row.address, row.key);
+        while let Some((&before, _)) = old.next_if(|(held, _)| **held < place) {
+            gone.push(before);
+        }
+        match old.next_if(|(held, _)| **held == place) {
+            Some((_, first)) if *first == row.first => {}
+            _ => puts.push(row),
+        }
+    }
+    gone.extend(old.map(|(&place, _)| place));
+    (gone, puts)
 }
 
 fn take_out(labels: &mut Vec<KeyLabel>, label: &KeyLabel) {

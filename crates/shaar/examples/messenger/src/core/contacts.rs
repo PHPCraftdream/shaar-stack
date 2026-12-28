@@ -17,7 +17,7 @@ use super::state::{
     SNAPSHOT_VERSION, Snapshot, ensure,
 };
 
-pub use super::state::{ContactKeys, ContactKeysError, Offered};
+pub use super::state::{ContactKeys, ContactKeysError, MAX_REQUESTS_PER_ADDRESS, Offered};
 
 /// Keys one contact may hold unless the model's key limit is set otherwise.
 pub const DEFAULT_KEY_LIMIT: usize = 8;
@@ -519,6 +519,23 @@ impl Model {
             self.cuts().all(|mark| self.address(mark.address).is_some()),
             ModelError::Invariant("a cut mark names a missing address"),
         )?;
+        self.check_key_index()?;
+        for address in self.addresses() {
+            ensure(
+                address.requests().len() <= MAX_REQUESTS_PER_ADDRESS,
+                ModelError::Invariant("address request count exceeds the bound"),
+            )?;
+            for (key, _) in address.requests().rows() {
+                ensure(
+                    !own_keys.contains(&key),
+                    ModelError::Invariant("a request row holds an own address key"),
+                )?;
+                ensure(
+                    !self.request_key_taken(address.id(), key),
+                    ModelError::Invariant("a request row holds a key known locally"),
+                )?;
+            }
+        }
         Ok(())
     }
 
@@ -536,6 +553,7 @@ impl Model {
                 key: address.key(),
                 key_label: address.key_label().clone(),
                 wanted: address.wanted(),
+                requests_on: address.requests().is_on(),
             })
             .collect();
         let contacts = self.raw_contacts().map(Contact::snapshot).collect();
@@ -548,6 +566,7 @@ impl Model {
             rotations_expected: self.expects_rotations(),
             router_mapping: self.router_mapping(),
             language: self.language(),
+            requests: self.all_requests().collect(),
         }
     }
 
@@ -576,6 +595,18 @@ impl Model {
                 address: address.id,
                 wanted: address.wanted,
             })?;
+            // Requests are on by default, also for a snapshot that says nothing.
+            if !address.requests_on {
+                model.apply(Command::SetRequests {
+                    address: address.id,
+                    on: false,
+                })?;
+            }
+        }
+        // The rows before the contacts: restoring a contact of a key that also asked is
+        // the local record winning over the knock.
+        for row in snapshot.requests {
+            model.restore_request(row)?;
         }
         for contact in snapshot.contacts {
             model.restore_contact(contact)?;
@@ -584,6 +615,9 @@ impl Model {
         for mark in snapshot.cuts {
             model.restore_cut(mark)?;
         }
+        // A snapshot saved by an earlier model may hold a row that a since-applied change
+        // has made known locally; the load reconciles instead of refusing it.
+        model.reconcile_requests();
         if snapshot.rotations_expected {
             model.apply(Command::ExpectRotations)?;
         }

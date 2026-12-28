@@ -15,7 +15,11 @@ use crate::core::state::ModelError;
 impl From<&ModelError> for ErrorCode {
     fn from(error: &ModelError) -> Self {
         match error {
-            ModelError::TooManyAddresses
+            ModelError::RequestUnknown => Self::UnknownContact,
+            ModelError::RequestKnown | ModelError::RequestAmbiguous => Self::ContactBusy,
+            ModelError::RequestsOff => Self::AddressBusy,
+            ModelError::TooManyRequests
+            | ModelError::TooManyAddresses
             | ModelError::TooManyContacts
             | ModelError::TooManyCutMarks
             | ModelError::TooManyKeys => Self::LimitExceeded,
@@ -183,6 +187,11 @@ mod tests {
             (ModelError::TooManyContacts, ErrorCode::LimitExceeded),
             (ModelError::TooManyKeys, ErrorCode::LimitExceeded),
             (ModelError::TooManyCutMarks, ErrorCode::LimitExceeded),
+            (ModelError::TooManyRequests, ErrorCode::LimitExceeded),
+            (ModelError::RequestUnknown, ErrorCode::UnknownContact),
+            (ModelError::RequestKnown, ErrorCode::ContactBusy),
+            (ModelError::RequestAmbiguous, ErrorCode::ContactBusy),
+            (ModelError::RequestsOff, ErrorCode::AddressBusy),
             (
                 ModelError::UnknownAddress(address),
                 ErrorCode::UnknownAddress,

@@ -101,6 +101,27 @@ pub enum Command {
         contact: ContactId,
         target: AddressId,
     },
+    /// Sets whether knocks on an address become request rows; off keeps the rows.
+    SetRequests { address: AddressId, on: bool },
+    /// Records a knock of an unknown data peer key with its first local time in
+    /// milliseconds. The gate rules of [`Model::request_gate`](super::Model::request_gate)
+    /// hold, the bound is 32 rows and a duplicate changes nothing.
+    ObserveRequest {
+        address: AddressId,
+        key: PeerKey,
+        first: u64,
+    },
+    /// Removes one retained row even while requests are off. Later knocks remain eligible.
+    RefuseRequest { address: AddressId, key: PeerKey },
+    /// Accepts a request: adds the pending contact with the requested key and takes the row
+    /// away in one step. Any refusal leaves the request.
+    AcceptRequest {
+        contact: ContactId,
+        conversation: ConversationId,
+        address: AddressId,
+        name: DisplayName,
+        key: PeerKey,
+    },
 }
 
 /// One fact that changed in the model, returned by [`Model::apply`](super::Model::apply) in a
@@ -167,4 +188,10 @@ pub enum Change {
     },
     /// A contact was removed, alone or with its address.
     ContactRemoved { contact: ContactId },
+    /// The request switch of an address changed.
+    RequestsSwitch { address: AddressId, on: bool },
+    /// A knock became a request row.
+    RequestLogged { address: AddressId, key: PeerKey },
+    /// A request row was accepted or refused.
+    RequestRemoved { address: AddressId, key: PeerKey },
 }

@@ -385,6 +385,7 @@ fn the_largest_ids_and_times_survive() {
             key: key(1),
             key_label: label("addr-max"),
             wanted: RunState::Paused,
+            requests_on: true,
         }],
         vec![ContactSnapshot {
             id: ContactId::new(u64::MAX),
@@ -500,6 +501,7 @@ fn address(number: u64, store: &str) -> AddressSnapshot {
         key: key(u16::try_from(number).unwrap()),
         key_label: label(store),
         wanted: RunState::Running,
+        requests_on: true,
     }
 }
 
@@ -513,6 +515,7 @@ fn model(addresses: Vec<AddressSnapshot>, contacts: Vec<ContactSnapshot>) -> Sna
         rotations_expected: false,
         router_mapping: false,
         language: None,
+        requests: Vec::new(),
     }
 }
 

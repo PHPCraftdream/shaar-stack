@@ -12,6 +12,7 @@ mod cuts;
 mod error;
 mod import;
 mod keys;
+mod requests;
 
 pub use command::{Change, Command};
 pub use cuts::{CutMark, CutState, MAX_CUT_MARKS};
@@ -21,6 +22,7 @@ pub use import::{
     Bundle, BundleAddress, BundleContact, ImportError, Merged, NextIds, bundle_of, merge,
 };
 pub use keys::{ContactKeys, ContactKeysError, Offered};
+pub use requests::{AddressRequests, MAX_REQUESTS_PER_ADDRESS, RequestRow};
 
 use std::collections::BTreeMap;
 
@@ -73,6 +75,7 @@ pub struct Address {
     key_label: KeyLabel,
     wanted: RunState,
     serving: ServingState,
+    requests: AddressRequests,
 }
 
 impl Address {
@@ -84,6 +87,7 @@ impl Address {
             key_label,
             wanted: RunState::Stopped,
             serving: ServingState::Stopped,
+            requests: AddressRequests::on(),
         }
     }
 
@@ -116,6 +120,11 @@ impl Address {
     pub fn serving(&self) -> ServingState {
         self.serving
     }
+
+    /// The request switch and rows of the address.
+    pub fn requests(&self) -> &AddressRequests {
+        &self.requests
+    }
 }
 
 /// The whole in-memory model: every local address and every contact.
@@ -125,6 +134,9 @@ pub struct Model {
     contacts: BTreeMap<ContactId, Contact>,
     key_limit: usize,
     cuts: BTreeMap<cuts::CutPlace, CutState>,
+    /// Which contact holds or offers which key, kept in step with every change so that a
+    /// knock looks its holders up instead of scanning the contact collection.
+    key_index: requests::KeyIndex,
     rotations_expected: bool,
     router_mapping: bool,
     language: Option<Language>,
@@ -138,6 +150,7 @@ impl Model {
             contacts: BTreeMap::new(),
             key_limit: DEFAULT_KEY_LIMIT,
             cuts: BTreeMap::new(),
+            key_index: requests::KeyIndex::default(),
             rotations_expected: false,
             router_mapping: false,
             language: None,
@@ -217,10 +230,25 @@ impl Model {
     /// contact that named the removed address as the one that asked to the contact's own
     /// address, emitting one [`Change::ContactOffered`] per repointed contact in ascending
     /// [`ContactId`] order, then one [`Change::ContactRemoved`] per removed contact in
-    /// ascending [`ContactId`] order and then [`Change::AddressRemoved`]; every
-    /// other command emits at most one change. Each command checks its rules in a fixed order
+    /// ascending [`ContactId`] order and then [`Change::AddressRemoved`]; acceptance
+    /// emits the contact addition and then the request removal. Each command checks its rules in a fixed order
     /// and returns the first failure.
+    ///
+    /// After every applied command that can change which keys the model knows, request rows
+    /// whose key became known locally are taken away, the cuts included. Other commands need no reconciliation.
     pub fn apply(&mut self, command: Command) -> Result<Vec<Change>, ModelError> {
+        let keys_may_change = touches_known_keys(&command);
+        let changes = self.apply_checked(command)?;
+        // Only after a command that can change which keys the model knows: a knock or a
+        // switch cannot make a row's key known, so the rows stay as they are.
+        if keys_may_change {
+            self.reconcile_requests();
+        }
+        Ok(changes)
+    }
+
+    /// Validates one command completely and mutates only when it holds.
+    fn apply_checked(&mut self, command: Command) -> Result<Vec<Change>, ModelError> {
         match command {
             Command::AddAddress {
                 id,
@@ -301,7 +329,13 @@ impl Model {
                 }
                 changes.reserve(removed.len() + 1);
                 for contact in removed {
-                    self.contacts.remove(&contact);
+                    if let Some(held) = self.contacts.remove(&contact) {
+                        self.key_index.remove_contact(
+                            held.id(),
+                            held.keys().keys(),
+                            held.offered(),
+                        );
+                    }
                     changes.push(Change::ContactRemoved { contact });
                 }
                 self.addresses.remove(&address);
@@ -341,6 +375,7 @@ impl Model {
                     ModelError::DuplicateKey,
                 )?;
                 let contact = Contact::new(id, conversation, address, name, key);
+                self.key_index.add_holder(key, id);
                 self.contacts.insert(id, contact);
                 Ok(vec![Change::ContactAdded { contact: id }])
             }
@@ -352,12 +387,56 @@ impl Model {
                 current.rename(name);
                 Ok(vec![Change::ContactRenamed { contact }])
             }
+            Command::SetRequests { address, on } => {
+                let current = self.address_mut(address)?;
+                if current.requests.is_on() == on {
+                    return Ok(Vec::new());
+                }
+                // Off retains the rows; they come back with the switch.
+                current.requests.set_on(on);
+                Ok(vec![Change::RequestsSwitch { address, on }])
+            }
+            Command::ObserveRequest {
+                address,
+                key,
+                first,
+            } => {
+                self.request_gate(address, key)?;
+                let current = self.address_mut(address)?;
+                if current.requests.first(key).is_some() {
+                    // First local time only: no refresh, no second change.
+                    return Ok(Vec::new());
+                }
+                ensure(
+                    current.requests.len() < MAX_REQUESTS_PER_ADDRESS,
+                    ModelError::TooManyRequests,
+                )?;
+                current.requests.record(key, first);
+                Ok(vec![Change::RequestLogged { address, key }])
+            }
+            Command::RefuseRequest { address, key } => {
+                self.address_mut(address)?
+                    .requests
+                    .take(key)
+                    .ok_or(ModelError::RequestUnknown)?;
+                Ok(vec![Change::RequestRemoved { address, key }])
+            }
+            Command::AcceptRequest {
+                contact,
+                conversation,
+                address,
+                name,
+                key,
+            } => self.accept_request(contact, conversation, address, name, key),
             Command::RemoveContact { contact } => {
                 ensure(
                     self.contact_ref(contact)?.phase() == ContactPhase::Active,
                     ModelError::PhaseConflict(contact),
                 )?;
-                self.contacts.remove(&contact);
+                if let Some(held) = self.contacts.remove(&contact) {
+                    self.key_index
+                        .remove_contact(held.id(), held.keys().keys(), held.offered());
+                }
                 Ok(vec![Change::ContactRemoved { contact }])
             }
             Command::SetTrust { contact, trust } => {
@@ -391,11 +470,13 @@ impl Model {
                 let cut = self.following(self.contact_ref(contact)?.keys().keys(), key);
                 self.room_for(&cut)?;
                 self.contact_mut(contact)?.keys_mut().add(key, limit)?;
+                self.key_index.add_holder(key, contact);
                 self.mark(cut, CutState::Cut)?;
                 Ok(vec![Change::ContactKeyAdded { contact, key }])
             }
             Command::RemoveKey { contact, key } => {
                 self.contact_mut(contact)?.keys_mut().remove(key)?;
+                self.key_index.remove_holder(key, contact);
                 Ok(vec![Change::ContactKeyRemoved { contact, key }])
             }
             Command::SpendKeys { contact } => {
@@ -405,6 +486,7 @@ impl Model {
             }
             Command::SetOffered { contact, offered } => {
                 let own = self.contact_ref(contact)?.address();
+                let previous = self.contact_ref(contact)?.offered();
                 // Older snapshots may name an asker that is no longer present.
                 let offered = offered.map(|offered| {
                     if self.addresses.contains_key(&offered.asker) {
@@ -422,6 +504,7 @@ impl Model {
                 let own_key = offered.is_some_and(|offered| self.is_own_key(offered.target));
                 ensure(!own_key, ModelError::OwnKey)?;
                 self.contact_mut(contact)?.set_offered(offered);
+                self.key_index.set_offer(contact, previous, offered);
                 Ok(vec![Change::ContactOffered { contact }])
             }
             Command::CutKey { address, key } => {
@@ -544,6 +627,27 @@ impl Model {
     }
 }
 
+/// Whether the command can change which keys the model knows — its own keys, contact
+/// keys, offered targets and cuts — and so which request rows stay admissible. Only these
+/// run [`Model::reconcile_requests`] in [`Model::apply`].
+fn touches_known_keys(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::AddAddress { .. }
+            | Command::RemoveAddress { .. }
+            | Command::AddContact { .. }
+            | Command::AcceptRequest { .. }
+            | Command::RemoveContact { .. }
+            | Command::AddKey { .. }
+            | Command::RemoveKey { .. }
+            | Command::SpendKeys { .. }
+            | Command::SetOffered { .. }
+            | Command::CutKey { .. }
+            | Command::LetBack { .. }
+            | Command::ConfirmRotation { .. }
+    )
+}
+
 /// One address in a [`Snapshot`], as a plain value with a public key and a key-store label
 /// only.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -558,6 +662,8 @@ pub struct AddressSnapshot {
     pub key_label: KeyLabel,
     /// The run state the user wants.
     pub wanted: RunState,
+    /// Whether contact requests are on for the address; on by default.
+    pub requests_on: bool,
 }
 
 /// A plain, secret-free snapshot of the model: public keys and key-store labels only.
@@ -579,4 +685,6 @@ pub struct Snapshot {
     pub router_mapping: bool,
     /// The language the user chose, if any.
     pub language: Option<Language>,
+    /// Every request row, ascending by address and then key.
+    pub requests: Vec<RequestRow>,
 }

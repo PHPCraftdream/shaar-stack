@@ -70,6 +70,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// The journal of the owner cases: durability can be held back or lost.
 struct TestJournal {
     memory: MemoryJournal,
+    request_puts: std::sync::atomic::AtomicUsize,
     durable: Mutex<Option<watch::Sender<Revision>>>,
     held: AtomicBool,
     unreadable: AtomicBool,
@@ -81,6 +82,7 @@ impl Default for TestJournal {
     fn default() -> Self {
         Self {
             memory: MemoryJournal::default(),
+            request_puts: Default::default(),
             durable: Mutex::new(Some(watch::Sender::new(0))),
             held: AtomicBool::new(false),
             unreadable: AtomicBool::new(false),
@@ -129,6 +131,9 @@ impl Journal for Arc<TestJournal> {
     }
 
     fn append(&self, records: Vec<Record>) -> Revision {
+        if matches!(records.as_slice(), [Record::RequestPut(_)]) {
+            self.request_puts.fetch_add(1, SeqCst);
+        }
         let revision = self.memory.append(records);
         if !self.held.load(SeqCst)
             && let Some(durable) = lock(&self.durable).as_ref()

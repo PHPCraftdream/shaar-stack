@@ -73,13 +73,22 @@ impl Runtime {
         let (qr, qr_keys) = watch::channel(QrKeys::new());
         // One export or import at a time: the owner refuses a second one.
         let (keys_sender, keys_requests) = mpsc::channel(1);
+        let (requests, recipient) = mpsc::channel(INPUT_QUEUE);
         let seams = (net, keys, journal, picker, clock);
         RuntimeHandle {
             input: CommandSender(input),
             output,
             pictures: Pictures(qr_keys),
             keys: KeysSender(keys_sender),
-            owner: tokio::spawn(owner::run(seams, commands, events, qr, keys_requests)),
+            requests: Requests(requests),
+            owner: tokio::spawn(owner::run(
+                seams,
+                commands,
+                events,
+                qr,
+                keys_requests,
+                recipient,
+            )),
         }
     }
 }
@@ -216,10 +225,49 @@ pub struct RuntimeHandle {
     output: mpsc::Receiver<String>,
     pictures: Pictures,
     keys: KeysSender,
+    requests: Requests,
     owner: JoinHandle<()>,
 }
 
+/// Recipient-only operations. No request data goes through the page bridge.
+#[derive(Clone)]
+pub struct Requests(mpsc::Sender<Recipient>);
+
+#[derive(Clone, Default)]
+pub struct RequestView {
+    pub on: bool,
+    pub rows: Vec<crate::core::state::RequestRow>,
+    pub full: u64,
+    pub overflow: u64,
+    pub accepting: bool,
+}
+
+pub enum RequestAction {
+    Read,
+    Switch(bool),
+    Refuse(PeerKey),
+    Accept(PeerKey, crate::core::DisplayName),
+}
+
+type RequestReply = Result<RequestView, bridge::ErrorCode>;
+type Recipient = (AddressId, RequestAction, oneshot::Sender<RequestReply>);
+
+impl Requests {
+    /// Dropping the waiter does not cancel a submitted change.
+    pub async fn apply(&self, address: AddressId, action: RequestAction) -> RequestReply {
+        let (reply, answer) = oneshot::channel();
+        self.0
+            .try_send((address, action, reply))
+            .map_err(|_| bridge::ErrorCode::LimitExceeded)?;
+        answer.await.unwrap_or(Err(bridge::ErrorCode::Internal))
+    }
+}
+
 impl RuntimeHandle {
+    pub fn requests(&self) -> Requests {
+        self.requests.clone()
+    }
+
     /// Hands one command text of the page to the owner without waiting.
     pub fn submit(&self, command: String) -> Result<(), Full> {
         self.input.submit(command)

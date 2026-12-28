@@ -4,6 +4,7 @@
 //! `hosts` holds only those that are up.
 
 mod hosts;
+pub(super) mod requests;
 mod retry;
 
 pub(super) use hosts::{MAX_LIVE_ADDRESSES, ending};

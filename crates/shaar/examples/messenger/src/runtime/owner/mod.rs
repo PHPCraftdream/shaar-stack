@@ -29,7 +29,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::{JoinError, JoinSet};
 use tokio::time::{Instant, sleep_until};
 
-use self::addresses::Lifecycle;
+use self::addresses::{Lifecycle, requests};
 use self::contacts::{ContactsState, Follows, KeyChanges};
 use self::messages::MessagesState;
 use self::output::{Output, Reply, Ticket};
@@ -73,6 +73,7 @@ type Effect<E> = Box<dyn FnOnce(&mut Owner<E>, bool) + Send>;
 
 struct Owner<E: Env> {
     model: Model,
+    requests: requests::State,
     history: History,
     output: Output,
     keys: Arc<E::Keys>,
@@ -87,6 +88,7 @@ struct Owner<E: Env> {
     loaded: bool,
     /// Spawned calls; each one is waited for at shutdown.
     calls: JoinSet<Apply<E>>,
+    exports: JoinSet<Apply<E>>,
     /// Effects in the order of their revisions.
     gate: VecDeque<(Revision, Effect<E>)>,
     lifecycle: Lifecycle<E::Net>,
@@ -105,6 +107,7 @@ pub(super) async fn run<N: Net, K: KeyStore, J: Journal, P: PicturePicker, C: Cl
     sink: mpsc::Sender<String>,
     qr: watch::Sender<QrKeys>,
     mut keys_requests: mpsc::Receiver<KeysRequest>,
+    mut recipient: mpsc::Receiver<super::Recipient>,
 ) {
     let (inbound_sender, mut inbound) = mpsc::channel(INBOUND_QUEUE);
     let (note_sender, mut notes) = mpsc::channel(NOTES_QUEUE);
@@ -127,9 +130,26 @@ pub(super) async fn run<N: Net, K: KeyStore, J: Journal, P: PicturePicker, C: Cl
     // Watched before the load reads the view, so that no change is missed.
     let mut views = owner.changes.watch();
     owner.load(saved);
+    let mut drain = tokio::time::interval(std::time::Duration::from_millis(250));
+    drain.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
+        if owner.requests.accepting.is_some() && sink.is_closed() {
+            break;
+        }
         let saved = *durable.borrow();
         owner.release_gate(saved);
+        // A staged snapshot must not be overtaken by another writer. Reads and
+        // exports still see the published model. Leave callbacks queued until commit.
+        if owner.requests.accepting.is_some() {
+            tokio::select! {
+                Some(done) = owner.exports.join_next() => owner.finish(done),
+                changed = durable.changed() => if changed.is_err() { owner.lose_journal(); },
+                Some(request) = recipient.recv() => owner.recipient(request),
+                Some(request) = keys_requests.recv() => owner.on_keys(request),
+                () = sink.closed() => break,
+            }
+            continue;
+        }
         let sessions: Option<Instant> = owner.sessions.next_due();
         let due = [
             sessions,
@@ -155,9 +175,12 @@ pub(super) async fn run<N: Net, K: KeyStore, J: Journal, P: PicturePicker, C: Cl
                     owner.lose_journal();
                 }
             }
+            Some(done) = owner.exports.join_next() => owner.finish(done),
             Some(done) = owner.calls.join_next(), if !owner.calls.is_empty() => {
                 owner.finish(done);
             }
+            Some(request) = recipient.recv() => owner.recipient(request),
+            _ = drain.tick(), if !owner.lifecycle.hosts.is_empty() => owner.drain_requests(),
             Some(arrived) = inbound.recv() => owner.admit(arrived),
             Some(note) = notes.recv() => owner.on_note(note),
             Some(request) = keys_requests.recv() => owner.on_keys(request),
@@ -165,6 +188,7 @@ pub(super) async fn run<N: Net, K: KeyStore, J: Journal, P: PicturePicker, C: Cl
                 if changed {
                     owner.rotations_changed();
                 } else {
+                    owner.changes.lost = true;
                     views = None;
                 }
             }
@@ -184,6 +208,7 @@ pub(super) async fn run<N: Net, K: KeyStore, J: Journal, P: PicturePicker, C: Cl
     drop(input);
     drop(inbound);
     drop(keys_requests);
+    drop(recipient);
     // The rest of the owner, its key store among it, is gone by now.
     let journal = owner.close(durable, notes).await;
     journal.finish().await;
@@ -240,6 +265,7 @@ impl<N: Net, K: KeyStore, J: Journal, P: PicturePicker, C: Clock> Owner<(N, K, J
         let contacts = ContactsState::new(net.key_capacity());
         Self {
             model: Model::empty(),
+            requests: requests::State::default(),
             history: History::default(),
             output: Output::default(),
             keys: Arc::new(keys),
@@ -250,6 +276,7 @@ impl<N: Net, K: KeyStore, J: Journal, P: PicturePicker, C: Clock> Owner<(N, K, J
             journal_lost: false,
             loaded: false,
             calls: JoinSet::new(),
+            exports: JoinSet::new(),
             gate: VecDeque::new(),
             lifecycle: Lifecycle::new(net, inbound),
             changes: KeyChanges::default(),
@@ -269,6 +296,7 @@ impl<E: Env> Owner<E> {
             Err(code) => return self.output.error(code),
         };
         self.model = model;
+        self.requests.index(&self.model);
         self.history = history;
         self.loaded = true;
         self.lifecycle.load(&self.model);
@@ -429,6 +457,13 @@ impl<E: Env> Owner<E> {
 
     /// Hands records to the journal, in order.
     fn append(&mut self, records: Vec<Record>) -> Revision {
+        if self.requests.accepting.is_none()
+            && records
+                .iter()
+                .any(|r| matches!(r, Record::Model(_) | Record::Import(_)))
+        {
+            self.requests.index(&self.model);
+        }
         self.revision = self.journal.append(records);
         self.revision
     }
@@ -522,6 +557,19 @@ impl<E: Env> Owner<E> {
         mut notes: Notes,
     ) -> E::Journal {
         self.share.stop();
+        // Publish the staged model before queued callbacks can change it, but never
+        // start a dial or admit a new key once the window has closed.
+        if self.requests.accepting.is_some() {
+            self.requests.closing = true;
+            let revision = self.revision;
+            if durable.wait_for(|saved| *saved >= revision).await.is_err() {
+                self.lose_journal();
+            }
+            self.release_gate(*durable.borrow());
+        }
+        while let Some(done) = self.exports.join_next().await {
+            self.finish(done);
+        }
         self.sessions.stop();
         self.changes.stop();
         self.stop_addresses();

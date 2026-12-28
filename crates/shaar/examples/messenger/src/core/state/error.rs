@@ -60,6 +60,16 @@ pub enum ModelError {
     SameAddress,
     /// The snapshot version is not the supported one.
     SnapshotVersion,
+    /// The address keeps 32 request rows already; the knock is reported locally.
+    TooManyRequests,
+    /// No request row of the address holds this key.
+    RequestUnknown,
+    /// The key is an own key, a contact key, a spent key, an offered key or a cut key here.
+    RequestKnown,
+    /// The key is a contact key of another address that is known to be on the move.
+    RequestAmbiguous,
+    /// Requests are off for the address; the rows are kept.
+    RequestsOff,
     /// A model invariant does not hold; the static text names it.
     Invariant(&'static str),
 }
@@ -120,6 +130,15 @@ impl fmt::Display for ModelError {
             Self::SnapshotVersion => {
                 f.write_str("the snapshot version is not the supported version")
             }
+            Self::TooManyRequests => f.write_str("the address holds the maximum of 32 requests"),
+            Self::RequestUnknown => f.write_str("no request of the address holds this key"),
+            Self::RequestKnown => {
+                f.write_str("the key is an own, contact, spent, offered or cut key here")
+            }
+            Self::RequestAmbiguous => {
+                f.write_str("the key is ambiguous while no rotation journal is expected")
+            }
+            Self::RequestsOff => f.write_str("requests are off for the address"),
             Self::Invariant(reason) => write!(f, "model invariant violated: {reason}"),
         }
     }

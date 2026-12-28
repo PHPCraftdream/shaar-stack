@@ -162,6 +162,11 @@ pub trait Net: Send + Sync + 'static {
 /// error; `release` still works. Dropping a host without [`Host::join`] asks for the stop and
 /// waits for nothing: see the implementation for what may still be running then.
 pub trait Host: Dialer + Send + Sync + 'static {
+    /// Drains the bounded SDK log and overflow since the previous drain.
+    fn refusals(&self) -> (Vec<(PeerKey, u64)>, u64) {
+        (Vec::new(), 0)
+    }
+
     /// Admits `key` from now on; a key already admitted is kept.
     fn allow(&self, key: PeerKey) -> Result<(), AccessError>;
 

@@ -341,3 +341,201 @@ async fn an_import_that_only_adds_a_cut_mark_is_saved() {
     let address = got.addresses().next().expect("an address").id();
     assert!(got.cut_state(address, gone).is_some(), "the mark is saved");
 }
+
+#[tokio::test(start_paused = true)]
+async fn export_during_failed_acceptance_sees_only_published_contacts() {
+    use crate::runtime::RequestAction::{Accept, Read};
+    let keys = Arc::<TestKeys>::default();
+    let journal = Arc::<TestJournal>::default();
+    let mut model = saved_addresses(&keys, &[(1, "Home", RunState::Running)]).await;
+    let address = state::AddressId::new(1);
+    let host = model.address(address).unwrap().key();
+    let key = crate::runtime::tests::key(191, 1);
+    model
+        .apply(Command::ObserveRequest {
+            address,
+            key,
+            first: 23,
+        })
+        .unwrap();
+    save(&journal, &model);
+    journal.release();
+    let source = Installation::over(keys, journal.clone()).await;
+    assert!(source.net.places(host).is_some());
+    journal.held.store(true, SeqCst);
+    let requests = source.app.handle.requests();
+    let sender = requests.clone();
+    let accept =
+        tokio::spawn(async move { sender.apply(address, Accept(key, named("New"))).await });
+    within(async {
+        while !requests.apply(address, Read).await.unwrap().accepting {
+            assert!(!accept.is_finished());
+            settle().await;
+        }
+    })
+    .await;
+    let staged = journal.saved().await.model.unwrap();
+    assert_eq!(staged.contacts.len(), 1);
+    assert!(staged.requests.is_empty());
+    assert_eq!(source.export("pw").await, Ok(()));
+    let file = lock(&source.picker.saved)[0].clone();
+    let target = Installation::empty().await;
+    let report = target.import(&file, "pw").await.unwrap();
+    assert_eq!((report.addresses, report.contacts), (1, 0));
+    assert!(target.model().await.snapshot().requests.is_empty());
+    assert!(!accept.is_finished());
+    assert!(!source.net.allowed(host).contains(&key));
+    journal.lose();
+    assert!(within(accept).await.unwrap().is_err());
+    let view = requests.apply(address, Read).await.unwrap();
+    assert!(!view.accepting);
+    assert_eq!(view.rows, model.snapshot().requests);
+    assert!(!source.net.allowed(host).contains(&key));
+    within(source.app.handle.shutdown()).await;
+    within(target.app.handle.shutdown()).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn delayed_maximum_model_flood_leaves_the_user_reserve() {
+    use crate::core::contacts::{ContactPhase, ContactSnapshot, MAX_CONTACTS_PER_ADDRESS};
+    use crate::runtime::data::{Journal, Record};
+    use crate::runtime::tests::key;
+    use crate::runtime::{MAX_UNSAVED, OWN_UNSAVED, RequestAction};
+    let keys = Arc::<TestKeys>::default();
+    let journal = Arc::<TestJournal>::default();
+    let addresses: Vec<_> = (1..=state::MAX_ADDRESSES as u64)
+        .map(|id| {
+            let wanted = if id <= 2 {
+                RunState::Running
+            } else {
+                RunState::Stopped
+            };
+            (id, "Home", wanted)
+        })
+        .collect();
+    let mut snapshot = saved_addresses(&keys, &addresses).await.snapshot();
+    let hosts = [snapshot.addresses[0].key, snapshot.addresses[1].key];
+    let peers: Vec<_> = (0..MAX_CONTACTS_PER_ADDRESS)
+        .map(|i| key(192, i as u8))
+        .collect();
+    for own in &snapshot.addresses {
+        for &current in &peers {
+            let id = snapshot.contacts.len() as u64 + 1;
+            snapshot.contacts.push(ContactSnapshot {
+                id: ContactId::new(id),
+                conversation: ConversationId::new(id),
+                address: own.id,
+                name: named("Pending"),
+                keys: vec![current],
+                current,
+                trust: TrustState::Pending,
+                phase: ContactPhase::Active,
+                spent: Vec::new(),
+                offered: None,
+            });
+        }
+    }
+    journal.append(vec![Record::Model(snapshot)]);
+    let source = Installation::over(keys, journal.clone()).await;
+    let requests = source.app.handle.requests();
+    let before = journal.revision();
+    journal.held.store(true, SeqCst);
+    let first = state::AddressId::new(1);
+    for (case, host) in [
+        (193, hosts[0]),
+        (194, hosts[0]),
+        (195, hosts[1]),
+        (196, hosts[1]),
+    ] {
+        let rows = (0..32).map(|i| (key(case, i), 42)).collect();
+        source.net.knocks(host, rows, 7);
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        settle().await;
+    }
+    let full = requests.apply(first, RequestAction::Read).await.unwrap();
+    assert_eq!((full.rows.len(), full.full, full.overflow), (32, 32, 14));
+    let other = requests
+        .apply(state::AddressId::new(2), RequestAction::Read)
+        .await
+        .unwrap();
+    assert_eq!((other.rows.len(), other.overflow), (16, 62));
+    assert_eq!(journal.revision() - before, MAX_UNSAVED - OWN_UNSAVED);
+    assert_eq!(journal.request_puts.load(SeqCst), 48);
+    let off = requests
+        .apply(first, RequestAction::Switch(false))
+        .await
+        .unwrap();
+    assert!(!off.on);
+    assert_eq!(off.rows, full.rows);
+    let forgotten = requests
+        .apply(first, RequestAction::Refuse(full.rows[0].key))
+        .await
+        .unwrap();
+    assert_eq!(forgotten.rows, full.rows[1..]);
+    journal.release();
+    within(source.app.handle.shutdown()).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn live_request_admission_follows_durability_and_never_starts_on_shutdown() {
+    use crate::runtime::RequestAction::{Accept, Read};
+    use crate::runtime::tests::scripted::Call;
+
+    for closing in [false, true] {
+        let keys = Arc::<TestKeys>::default();
+        let journal = Arc::<TestJournal>::default();
+        let model = saved_addresses(&keys, &[(1, "Home", RunState::Running)]).await;
+        let address = state::AddressId::new(1);
+        let host = model.address(address).unwrap().key();
+        let key = crate::runtime::tests::key(197, 1);
+        save(&journal, &model);
+        journal.release();
+        let source = Installation::over(keys, journal.clone()).await;
+        let requests = source.app.handle.requests();
+        source.net.knocks(host, vec![(key, 23)], 0);
+        within(async {
+            while requests.apply(address, Read).await.unwrap().rows.is_empty() {
+                tokio::time::advance(std::time::Duration::from_millis(250)).await;
+            }
+        })
+        .await;
+        journal.held.store(true, SeqCst);
+        let sender = requests.clone();
+        let accept =
+            tokio::spawn(async move { sender.apply(address, Accept(key, named("New"))).await });
+        within(async {
+            while !requests.apply(address, Read).await.unwrap().accepting {
+                assert!(!accept.is_finished());
+                settle().await;
+            }
+        })
+        .await;
+        let allowed = Call::Allow { host, key };
+        assert!(!source.net.calls().contains(&allowed));
+        let shutdown = source.app.handle.shutdown();
+        tokio::pin!(shutdown);
+        if closing {
+            tokio::select! {
+                biased;
+                () = &mut shutdown => panic!("shutdown must wait for the journal"),
+                () = std::future::ready(()) => {}
+            }
+        }
+        journal.release();
+        let view = within(accept).await.unwrap().unwrap();
+        assert!(!view.accepting && view.rows.is_empty());
+        let saved = journal.saved().await.model.unwrap();
+        assert!(saved.requests.is_empty());
+        assert_eq!(saved.contacts.len(), 1);
+        assert_eq!(saved.contacts[0].current, key);
+        assert_eq!(saved.contacts[0].trust, TrustState::Accepted);
+        if !closing {
+            assert!(source.net.allowed(host).contains(&key));
+        }
+        within(shutdown).await;
+        assert_eq!(source.net.calls().contains(&allowed), !closing);
+        if closing {
+            assert!(!source.net.calls().contains(&Call::Open { host, key }));
+        }
+    }
+}

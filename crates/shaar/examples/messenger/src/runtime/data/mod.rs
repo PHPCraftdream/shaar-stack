@@ -26,7 +26,7 @@ use tokio::sync::watch;
 
 use crate::core::contacts::{ConversationId, KeyLabel};
 use crate::core::proto::MessageId;
-use crate::core::state::Snapshot;
+use crate::core::state::{AddressId, MAX_REQUESTS_PER_ADDRESS, RequestRow, Snapshot};
 
 /// Public key characters that a key-store label repeats after `addr-`.
 const LABEL_KEY_CHARS: usize = 32;
@@ -59,6 +59,10 @@ impl std::error::Error for StoreError {}
 pub enum Record {
     /// The whole model after a change.
     Model(Snapshot),
+    /// A standalone change to one address, never a model diff.
+    RequestPut(RequestRow),
+    RequestRemove(AddressId, PeerKey),
+    RequestsSwitch(AddressId, bool),
     /// A message entered the history of a conversation.
     Appended(ConversationId, Entry),
     /// A message advanced: ours by the peer's word, an incoming one read by the user.
@@ -79,6 +83,9 @@ impl fmt::Debug for Record {
                 .field("addresses", &snapshot.addresses.len())
                 .field("contacts", &snapshot.contacts.len())
                 .finish(),
+            Self::RequestPut(_) => f.write_str("RequestPut"),
+            Self::RequestRemove(..) => f.write_str("RequestRemove"),
+            Self::RequestsSwitch(..) => f.write_str("RequestsSwitch"),
             Self::Appended(conversation, entry) => f
                 .debug_tuple("Appended")
                 .field(conversation)
@@ -115,6 +122,36 @@ impl Saved {
         match record {
             Record::Model(snapshot) | Record::Import(snapshot) => {
                 self.model = Some(snapshot);
+                Ok(())
+            }
+            Record::RequestPut(row) => {
+                let model = self.model.as_mut().ok_or(HistoryError::IdTaken)?;
+                if !model.addresses.iter().any(|a| a.id == row.address) {
+                    return Err(HistoryError::IdTaken);
+                }
+                let rows = &mut model.requests;
+                let at = rows.binary_search_by_key(&(row.address, row.key), |r| (r.address, r.key));
+                if let Err(index) = at {
+                    let start = rows.partition_point(|r| r.address < row.address);
+                    let end = rows.partition_point(|r| r.address <= row.address);
+                    if end - start >= MAX_REQUESTS_PER_ADDRESS {
+                        return Err(HistoryError::PendingFull);
+                    }
+                    rows.insert(index, row);
+                }
+                Ok(())
+            }
+            Record::RequestRemove(address, key) => {
+                let rows = &mut self.model.as_mut().ok_or(HistoryError::IdTaken)?.requests;
+                if let Ok(i) = rows.binary_search_by_key(&(address, key), |r| (r.address, r.key)) {
+                    rows.remove(i);
+                }
+                Ok(())
+            }
+            Record::RequestsSwitch(address, on) => {
+                let model = self.model.as_mut().ok_or(HistoryError::IdTaken)?;
+                let held = model.addresses.iter_mut().find(|a| a.id == address);
+                held.ok_or(HistoryError::IdTaken)?.requests_on = on;
                 Ok(())
             }
             other => self.history.apply(other),

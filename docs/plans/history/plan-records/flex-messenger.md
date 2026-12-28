@@ -234,3 +234,14 @@ Until 2026-12-23 this list lived only in the session's task list. A later word o
    SDK also traces toward a second router through the three root name servers when the home router answers a private address,
    as the command line does (owner's row of 2026-12-20).
 6. Interface: Hebrew stays. The first window keeps everything in memory; an unlock screen comes next.
+
+
+## Incoming contact requests (#963, 2026-12-27)
+
+A share code is public, not a token. After the unchanged denial, the SDK may offer the authenticated unknown data peer key to a bounded nonblocking observer. No control-only attempts, mismatches or explicit refusals. No change to wire timing or admission.
+
+Requests default on for every address, including imports. Off retains existing rows. Keep 32 distinct keys per address with first local time only; no payload, refresh or eviction. Report full and overflow locally. A contact elsewhere is an ordinary request here, never automatically admitted. Exclude local contacts, blocks, cuts, spent and rotating keys, and ambiguous keys when the rotation journal is unavailable.
+
+Persist bounded request-only deltas in the sealed journal, reserving user capacity within the unsaved budget without scanning the model per knock. Open vault mode offers no confidentiality. Exclude requests and their switch from key exports. Refuse forgets. Stage acceptance and row removal together until durable; only then publish the contact to UI, admission and export. Failure retains the request.
+
+Regression targets: a maximum model with delayed storage under fresh-key flooding, and concurrent export during delayed acceptance followed by journal failure. Load and refusal timing measurements belong to #963.9.

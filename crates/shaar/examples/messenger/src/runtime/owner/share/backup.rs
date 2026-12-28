@@ -56,6 +56,9 @@ impl<E: Env> Owner<E> {
     pub(in crate::runtime::owner) fn on_keys(&mut self, request: KeysRequest) {
         match request {
             KeysRequest::Export(password, reply) => self.export_keys(password, reply),
+            KeysRequest::Import(_, reply) if self.requests.accepting.is_some() => {
+                let _ = reply.send(Err(KeysError::Busy));
+            }
             KeysRequest::Import(password, reply) => self.import_keys(password, reply),
         }
     }
@@ -87,25 +90,30 @@ impl<E: Env> Owner<E> {
             return;
         }
         let stopped = self.hold_dialog();
+        let mut published = self.model.snapshot();
+        published.requests.clear();
+        for address in &mut published.addresses {
+            address.requests_on = true;
+        }
         let call = export(
             Arc::clone(&self.keys),
             Arc::clone(&self.share.picker),
-            self.model.snapshot(),
+            published,
             password,
         );
-        self.spawn(
-            async move {
-                tokio::select! {
-                    biased;
-                    _ = stopped => Err(KeysError::Cancelled),
-                    done = unpanicked(call) => done.unwrap_or(Err(KeysError::Failed)),
-                }
-            },
-            move |owner: &mut Self, done| {
+        // Export is read-only. Finish it even when model-writing callbacks are fenced.
+        self.exports.spawn(async move {
+            let done = tokio::select! {
+                biased;
+                _ = stopped => Err(KeysError::Cancelled),
+                done = unpanicked(call) => done.unwrap_or(Err(KeysError::Failed)),
+            };
+            let apply: super::super::Apply<E> = Box::new(move |owner| {
                 owner.share.dialog = None;
                 let _ = reply.send(done);
-            },
-        );
+            });
+            apply
+        });
     }
 
     fn import_keys(&mut self, password: Zeroizing<String>, reply: KeysReply<ImportReport>) {

@@ -286,6 +286,7 @@ fn a_forgotten_label_counts_until_the_next_snapshot() {
             key,
             key_label: label(&format!("s{number}")),
             wanted: RunState::Stopped,
+            requests_on: true,
         };
         vec![Record::Model(model(vec![address], Vec::new()))]
     };
