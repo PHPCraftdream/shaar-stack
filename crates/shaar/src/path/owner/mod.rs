@@ -85,6 +85,18 @@ pub(crate) trait Dialer {
         true
     }
 
+    /// Explicit disconnect must reach the transport even when workers hold leases.
+    /// Non-session links with shared ownership can override this hook.
+    fn disconnect_link(link: &Self::Link, reason: &[u8])
+    where
+        Self::Link: std::any::Any,
+    {
+        let link: &dyn std::any::Any = link;
+        if let Some(session) = link.downcast_ref::<crate::network::Session>() {
+            session.close_handle().close(0u32.into(), reason);
+        }
+    }
+
     /// Observe loss of this exact link, including an already closed link.
     /// cancel-safe: yes — the observer must be level-triggered and retain no event.
     async fn lost(&mut self, link: &Self::Link);

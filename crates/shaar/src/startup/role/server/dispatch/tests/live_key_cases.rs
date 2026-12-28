@@ -361,6 +361,70 @@ fn a_refused_key_is_refused_at_ingress_like_a_never_listed_one() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_operator_close_keeps_the_session_lease_but_removal_revokes_it() {
+    timeout(Duration::from_secs(60), async {
+        let server = marked(0x43);
+        let client = marked(0x44);
+        let (server_key, client_key) = (key_of(&server), key_of(&client));
+        let limits = Limits::new(4).expect("limits build");
+        let allow = Allowlist::new(&[client_key]).expect("allowlist builds");
+        let mut server_endpoint = Endpoint::bind(&server, loopback(), allow.clone(), limits)
+            .await
+            .expect("server endpoint binds");
+        let client_endpoint = Endpoint::bind(
+            &client,
+            loopback(),
+            Allowlist::new(&[server_key]).expect("client allowlist builds"),
+            limits,
+        )
+        .await
+        .expect("client endpoint binds");
+        let (client_session, mut server_session) =
+            dialed(&mut server_endpoint, &client_endpoint, server_key).await;
+        let lease = allow
+            .register(client_key, server_session.close_handle())
+            .expect("active session registers");
+        server_session.attach_lease(lease);
+        assert!(
+            allow.contains(&client_key),
+            "operator close keeps admission"
+        );
+        assert!(allow.close_sessions(client_key, b"operator"));
+        assert!(
+            !allow.close_sessions(client_key, b"operator"),
+            "closed handles do not count as a new close"
+        );
+        assert!(
+            !server_session.is_revoked(),
+            "ordinary close preserves lease"
+        );
+        assert_eq!(client_session.closed().await, NetworkError::Closed);
+        drop(server_session);
+
+        let (client_session, mut server_session) =
+            dialed(&mut server_endpoint, &client_endpoint, server_key).await;
+        let lease = allow
+            .register(client_key, server_session.close_handle())
+            .expect("active session registers again");
+        server_session.attach_lease(lease);
+        allow
+            .remove(client_key, true)
+            .expect("key removal succeeds");
+        assert!(
+            server_session.is_revoked(),
+            "membership removal revokes lease"
+        );
+        assert_eq!(client_session.closed().await, NetworkError::AccessDenied);
+
+        drop(server_session);
+        server_endpoint.close().await;
+        client_endpoint.close().await;
+    })
+    .await
+    .expect("operator-close regression deadline");
+}
+
 /// Spawns one admitted session against the dispatcher plan and gate, as the
 /// Server roles do.
 fn serve_admitted(

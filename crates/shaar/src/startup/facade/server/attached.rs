@@ -127,6 +127,18 @@ pub(super) fn unfound_answer(error: &SdkError, missed: PeerError) -> SdkError {
     }
 }
 
+/// Commands for an existing owner; none creates a lane.
+pub(in crate::startup) enum Action {
+    TryDirect,
+    Prefer(Option<crate::path::PathKind>),
+    Disconnect(String),
+}
+
+pub(in crate::startup) type Request = (
+    Action,
+    tokio::sync::oneshot::Sender<Result<(), crate::ConnectionActionError>>,
+);
+
 /// One attached Client role running in the shared generation (MES-1b).
 ///
 /// `open` queues one tracked open on the role's bounded channel and awaits
@@ -134,6 +146,7 @@ pub(super) fn unfound_answer(error: &SdkError, missed: PeerError) -> SdkError {
 /// and holds ONE attach guard for its whole life, so the Server's joined close
 /// waits for this role to stop and join. The handle is `Send`.
 pub(crate) struct AttachedClient {
+    pub(super) actions: mpsc::Sender<Request>,
     opener: mpsc::Sender<OpenReply>,
     /// The path a new stream would take now; closed once the role ends.
     paths: watch::Receiver<Option<StreamPath>>,
@@ -155,15 +168,20 @@ impl AttachedClient {
     ) -> Result<Self, SdkError> {
         let addresses = addresses.into();
         let (opener, requests) = mpsc::channel::<OpenReply>(OPEN_QUEUE);
+        let (actions, inbox) = mpsc::channel(OPEN_QUEUE);
         let (told, paths) = watch::channel(None);
         let (connections, rx) = watch::channel((None, Vec::new()));
-        let connection_observer = crate::network::ConnectionObserver::dynamic(move || {
-            if rx.has_changed().is_err() {
-                None
-            } else {
-                Some(rx.borrow().clone())
-            }
-        });
+        let history = stack.dial.history(peer);
+        let connection_observer = crate::network::ConnectionObserver::dynamic_with_history(
+            move || {
+                if rx.has_changed().is_err() {
+                    None
+                } else {
+                    Some(rx.borrow().clone())
+                }
+            },
+            history,
+        );
         let sink = stack.sink.clone();
         let running = runtime::spawn_with_role(
             "shaar-attached-client",
@@ -173,7 +191,8 @@ impl AttachedClient {
                 let role = AttachedRole::new(stack, peer, addresses);
                 ready.announce(Ok(()));
                 async move {
-                    role.run(requests, stop.wait(), told, connections).await;
+                    role.run(requests, inbox, stop.wait(), told, connections)
+                        .await;
                     Ok(())
                 }
             },
@@ -181,6 +200,7 @@ impl AttachedClient {
         .await?;
         Ok(Self {
             opener,
+            actions,
             paths,
             connection_observer,
             running,
@@ -222,6 +242,7 @@ impl AttachedClient {
     /// A client whose role answers every open with `refusal` and dials nothing.
     pub(super) async fn refusing(refusal: ForwardError) -> Self {
         let (opener, mut requests) = mpsc::channel::<OpenReply>(OPEN_QUEUE);
+        let (actions, _) = mpsc::channel(1);
         let role = move |stop: runtime::Stop, mut ready: Ready<()>| {
             ready.announce(Ok(()));
             async move {
@@ -244,6 +265,7 @@ impl AttachedClient {
         let connection_observer = crate::network::ConnectionObserver::dynamic(|| None);
         Self {
             opener,
+            actions,
             paths,
             connection_observer,
             running,

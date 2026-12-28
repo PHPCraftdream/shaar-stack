@@ -182,6 +182,11 @@ impl NativeDial {
         }
     }
 
+    /// The shared last-close history for one contact.
+    pub(crate) fn history(&self, key: PeerKey) -> super::super::session::observe::History {
+        self.slots.1.history(key)
+    }
+
     /// The slotless NAT-punch probe over the same socket.
     pub(crate) fn probe_handle(&self) -> ProbeHandle {
         ProbeHandle::new(self.inner.clone())

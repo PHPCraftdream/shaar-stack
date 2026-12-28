@@ -13,7 +13,7 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -147,44 +147,6 @@ pub(super) struct Claim<'a> {
     lane: Option<Arc<Lane>>,
 }
 
-impl<'a> Claim<'a> {
-    /// Takes over `lane`, the clone just read from `lanes` for `key`.
-    pub(super) fn new(lanes: &'a Mutex<Lanes>, key: PeerKey, lane: Arc<Lane>) -> Self {
-        Self {
-            lanes,
-            key,
-            lane: Some(lane),
-        }
-    }
-
-    pub(super) fn lane(&self) -> &Arc<Lane> {
-        self.lane.as_ref().expect("a claim holds its lane")
-    }
-
-    /// Frees the slot, unless the key already maps to another lane.
-    pub(super) fn remove(&self) {
-        self.lanes
-            .lock()
-            .expect("the peer lane map lock")
-            .remove(self.key, self.lane());
-    }
-}
-
-impl Drop for Claim<'_> {
-    fn drop(&mut self) {
-        let mut lanes = self.lanes.lock().unwrap_or_else(PoisonError::into_inner);
-        // Declared after the guard, so this clone is released under the map
-        // lock: two calls leaving together cannot both count each other.
-        let Some(lane) = self.lane.take() else {
-            return;
-        };
-        // Three holders: the two map entries and this claim.
-        if Arc::strong_count(&lane) == 3 && lane.unused() {
-            lanes.remove(self.key, &lane);
-        }
-    }
-}
-
 /// One destination: its built lane handle, the lock serializing builds and
 /// retirement, the join of the lane task that owns the mutable Client handle,
 /// the retirement mark and the test-only successful-build counter.
@@ -192,6 +154,8 @@ pub(super) struct Lane {
     handle: Mutex<Option<LaneHandle>>,
     pub(super) starting: tokio::sync::Mutex<()>,
     retired: AtomicBool,
+    /// How often this contact was closed; the waiting opens leave when it is told.
+    pub(super) closes: watch::Sender<u64>,
     /// Retired by its own task: it found no record and no route.
     unfound: AtomicBool,
     pub(super) join: Mutex<Option<JoinHandle<Result<(), SdkError>>>>,
@@ -258,6 +222,7 @@ impl Lane {
             handle: Mutex::new(None),
             starting: tokio::sync::Mutex::new(()),
             retired: AtomicBool::new(false),
+            closes: watch::Sender::new(0),
             unfound: AtomicBool::new(false),
             join: Mutex::new(None),
             #[cfg(feature = "peer-probe")]
@@ -387,13 +352,15 @@ pub(super) async fn start_client(
     key: PeerKey,
     address: SocketAddr,
     connection: crate::ConnectionSettings,
+    history: crate::network::History,
     server_stopped: watch::Receiver<bool>,
 ) -> Result<RunningClient, SdkError> {
-    let client = Client::builder(identity.clone(), key)
+    let mut client = Client::builder(identity.clone(), key)
         .server_address(address)
         .network(Network::Direct)
         .connection(connection)
         .build()?;
+    client.history = history;
     unless_stopped(server_stopped, client.start()).await?
 }
 
@@ -505,10 +472,12 @@ async fn wanted<T, R>(reply: &mut oneshot::Sender<T>, open: impl Future<Output =
 
 /// One open of the client, beside the lane's record lookup while that runs. An open that finds
 /// no route before the lookup has answered waits for the answer and, when it gave addresses, is
-/// made once more. cancel-safe: NO — the open is abandoned on drop; the lookup stays.
+/// made once more, unless the contact was closed since (`wanted_still`).
+/// cancel-safe: NO — the open is abandoned on drop; the lookup stays.
 async fn open_beside(
     client: &mut LaneClient,
     search: &mut Option<Search>,
+    wanted_still: impl Fn() -> bool,
 ) -> Result<OpenedStream, SdkError> {
     let Some(search) = search else {
         return client.open().await;
@@ -532,7 +501,7 @@ async fn open_beside(
         };
         if too_early {
             search.answered().await;
-            if search.found() {
+            if search.found() && wanted_still() {
                 continue;
             }
         }
@@ -592,13 +561,16 @@ pub(super) async fn run_lane(
             }
             continue;
         }
+        let closes = || lane.upgrade().map(|lane| *lane.closes.borrow());
+        let born = closes();
+        let open = open_beside(&mut client, &mut search, || closes() == born);
         let outcome = tokio::select! {
             biased;
             () = either_stop(&mut stopped, &mut server_stopped) => {
                 let _ = reply.send(Err(SdkError::Closed));
                 break;
             }
-            outcome = wanted(&mut reply, open_beside(&mut client, &mut search)) => outcome,
+            outcome = wanted(&mut reply, open) => outcome,
         };
         let Some(outcome) = outcome else {
             // A first dial that its caller gave up holds no place without a record.

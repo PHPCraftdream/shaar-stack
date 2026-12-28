@@ -7,6 +7,122 @@ use super::fakes::{Dial, cancelled_after, config, kind, ms, rig};
 use crate::path::{Mode, NativeObservation, PathKind, PolicyConfig, StandbyError};
 
 #[tokio::test(start_paused = true)]
+async fn explicit_preference_and_direct_request_are_bounded_owner_actions() {
+    use crate::ConnectionActionError::{AlreadyDirect, RateLimited};
+
+    let mut rig = rig(
+        &[Dial::Up(None), Dial::Fail, Dial::Up(None)],
+        &[Dial::Up(None); 2],
+        Mode::Standby,
+        config(),
+    );
+    let owner = &mut rig.owner;
+    assert_eq!(owner.follow().await, Ok(PathKind::Native));
+    assert_eq!(owner.try_direct(), Err(AlreadyDirect));
+    owner
+        .prefer(Some(PathKind::Yggdrasil))
+        .expect("prefer backup");
+    assert_eq!(owner.follow().await, Ok(PathKind::Yggdrasil));
+    assert_eq!(kind(owner.route()), Some(PathKind::Yggdrasil));
+    owner.prefer(None).expect("automatic");
+    assert_eq!(kind(owner.route()), Some(PathKind::Native));
+    assert_eq!(owner.follow().await, Ok(PathKind::Native));
+
+    let retained = owner.route().expect("worker lease");
+    owner.disconnect("stop now").await.expect("disconnect");
+    for side in [&rig.native, &rig.fallback] {
+        assert_eq!(super::fakes::log(side).disconnects, ["stop now".as_bytes()]);
+    }
+    assert_eq!(super::fakes::log(&rig.native).links_dropped, 0);
+    drop(retained);
+    assert!(owner.route().is_none());
+    assert_eq!(owner.follow().await, Ok(PathKind::Yggdrasil));
+    assert_eq!(owner.try_direct(), Ok(()));
+    assert_eq!(owner.try_direct(), Err(RateLimited));
+    assert_eq!(owner.follow().await, Ok(PathKind::Native));
+    assert_eq!(ms(rig.start), 0);
+    owner.close().await.expect("close");
+}
+
+#[tokio::test(start_paused = true)]
+async fn rebuilt_lane_restores_preference_and_direct_pacing() {
+    use crate::ConnectionActionError::RateLimited;
+
+    let mut first = rig(&[], &[], Mode::Standby, config());
+    first
+        .owner
+        .prefer(Some(PathKind::Yggdrasil))
+        .expect("prefer");
+    first.owner.try_direct().expect("request");
+    let mut state = first.owner.action_state();
+    assert_eq!(state.request(), Err(RateLimited));
+    first.owner.close().await.expect("close");
+
+    let mut lane = rig(
+        &[Dial::Up(None)],
+        &[Dial::Up(None)],
+        Mode::Standby,
+        config(),
+    );
+    lane.owner.restore_actions(state);
+    assert_eq!(lane.owner.try_direct(), Err(RateLimited));
+    assert_eq!(lane.owner.follow().await, Ok(PathKind::Native));
+    assert_eq!(lane.owner.follow().await, Ok(PathKind::Yggdrasil));
+    lane.owner.close().await.expect("close");
+}
+
+#[tokio::test(start_paused = true)]
+async fn explicit_direct_interrupts_grown_pause_without_refilling_the_budget() {
+    let config = PolicyConfig {
+        maintenance_cap: 1_000,
+        ..config()
+    };
+    let mut rig = rig(&[], &[Dial::Up(None)], Mode::Standby, config);
+    assert_eq!(rig.owner.follow().await, Ok(PathKind::Yggdrasil));
+    // Last failure at 635; ordinary maintenance would next dial at 1275.
+    assert!(cancelled_after(700, rig.owner.follow()).await);
+    assert_eq!(rig.native_dials().last(), Some(&(635, 665)));
+    assert!(rig.owner.native_exhausted());
+    rig.owner.try_direct().expect("interrupt maintenance");
+    assert!(cancelled_after(1, rig.owner.follow()).await);
+    assert_eq!(rig.native_dials().last(), Some(&(700, 730)));
+    assert_eq!(rig.native_dials().len(), 9);
+    assert_eq!(rig.owner.attempts_used(), 3);
+    assert!(rig.owner.native_exhausted());
+    // The dialer starts over, with its configured addresses; the budget of the policy does not.
+    assert_eq!(super::fakes::log(&rig.native).rounds, 1);
+    assert_eq!(kind(rig.owner.route()), Some(PathKind::Yggdrasil));
+    rig.owner.close().await.expect("close");
+}
+
+#[tokio::test(start_paused = true)]
+async fn direct_requests_expire_individually_in_the_rolling_minute() {
+    use std::time::Duration;
+
+    use crate::ConnectionActionError::RateLimited;
+    use tokio::time::advance;
+
+    let mut rig = rig(&[], &[Dial::Up(None)], Mode::Standby, config());
+    assert_eq!(rig.owner.follow().await, Ok(PathKind::Yggdrasil));
+    for second in 0..4 {
+        assert_eq!(ms(rig.start), second * 1_000);
+        assert_eq!(rig.owner.try_direct(), Ok(()));
+        assert!(cancelled_after(1, rig.owner.follow()).await);
+        assert_eq!(rig.native_dials().last().expect("probe").0, second * 1_000);
+        advance(Duration::from_millis(999)).await;
+    }
+    assert_eq!(rig.owner.try_direct(), Err(RateLimited));
+    advance(Duration::from_millis(55_999)).await;
+    assert_eq!(rig.owner.try_direct(), Err(RateLimited));
+    advance(Duration::from_millis(1)).await;
+    assert_eq!(ms(rig.start), 60_000);
+    assert_eq!(rig.owner.try_direct(), Ok(()));
+    assert!(cancelled_after(1, rig.owner.follow()).await);
+    assert_eq!(rig.native_dials().last(), Some(&(60_000, 60_030)));
+    rig.owner.close().await.expect("close");
+}
+
+#[tokio::test(start_paused = true)]
 async fn capped_maintenance_preserves_budget_and_ygg_route() {
     let mut rig = rig(&[Dial::Fail; 6], &[Dial::Up(None)], Mode::Standby, config());
     let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));

@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use futures::future::try_join_all;
+use iroh::endpoint::VarInt;
 use iroh_base::PublicKey;
 use std::{future::pending, sync::Arc, time::Duration};
 use tokio::{

@@ -67,6 +67,7 @@ pub(in crate::startup) mod run_loop;
 pub(super) mod spray;
 #[cfg(test)]
 mod spray_tests;
+use run_loop::actions::ClientAction;
 use run_loop::{close_parts, run_parts};
 
 fn require_live_ingress(
@@ -125,8 +126,8 @@ struct LiveParts {
     workers: JoinSet<(PathKind, Result<ForwardStats, ForwardError>)>,
     /// Tracked SDK open ingress (`connect_with_path`); `None` when absent or closed.
     openings: Option<tokio::sync::mpsc::Receiver<OpenReply>>,
-    /// Cached pump outcome: polling a finished pump would spin, so this
-    /// disables the pump arm after its first completion.
+    actions: Option<run_loop::actions::Inbox>,
+    // Do not poll a finished pump again.
     pump_finished: bool,
     /// Terminal run error (truthful first error).
     outcome: Option<StartupError>,
@@ -543,6 +544,7 @@ impl ClientRole {
                 lease: None,
                 workers: JoinSet::new(),
                 openings: None,
+                actions: None,
                 path_observer: None,
                 pump_finished: false,
                 outcome: seed,
@@ -574,9 +576,10 @@ impl ClientRole {
     /// [`ClientRole::run`] with the optional tracked-open ingress; `None` preserves plain
     /// behavior. `denied` is stored before the open queues close, so a composed caller
     /// observes the refusal without racing the facade's own store after the run returns.
-    pub(crate) async fn run_with_openings(
+    pub(in crate::startup) async fn run_with_openings_and_actions(
         &mut self,
         openings: Option<tokio::sync::mpsc::Receiver<OpenReply>>,
+        actions: Option<tokio::sync::mpsc::Receiver<ClientAction>>,
         denied: Option<&std::sync::atomic::AtomicBool>,
         shutdown: &mut std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
     ) -> Result<(), StartupError> {
@@ -608,6 +611,9 @@ impl ClientRole {
         // Resumable runs: install an incoming receiver once; plain `run` never discards it.
         if parts.live.openings.is_none() {
             parts.live.openings = openings;
+        }
+        if parts.live.actions.is_none() {
+            parts.live.actions = actions.map(Into::into);
         }
         require_live_ingress(listen, parts.live.openings.is_some())?;
         let rounds = self.rounds.as_mut();

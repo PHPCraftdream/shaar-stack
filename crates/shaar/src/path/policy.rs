@@ -118,6 +118,17 @@ impl PathPolicy {
         self.active
     }
 
+    /// Forget joined links without reusing attempt or link identities.
+    pub(crate) fn forget_links(&mut self) {
+        self.native.up = false;
+        self.native_lost = false;
+        for slot in self.backups.iter_mut().flatten() {
+            slot.link.up = false;
+        }
+        self.active = None;
+        self.last_stream_at = None;
+    }
+
     /// Apply one observation at `now` and return the next decision. A `now` that
     /// lies before the latest seen time is treated as that latest time.
     pub(crate) fn step(&mut self, now: Millis, event: Event) -> Decision {
@@ -273,6 +284,17 @@ impl PathPolicy {
         self.pause = 0;
         if !self.native.up && self.in_flight.is_none() && self.next_attempt_at.is_some() {
             self.next_attempt_at = Some(now);
+        }
+    }
+
+    /// Bring one scheduled probe forward without refilling a spent maintenance budget.
+    /// With no scheduled retry (finite exhaustion), a fresh round is required.
+    pub(crate) fn request_direct(&mut self, now: Millis) {
+        self.clock = self.clock.max(now);
+        if self.next_attempt_at.is_some() {
+            self.expedite(self.clock);
+        } else {
+            self.new_round(self.clock);
         }
     }
 

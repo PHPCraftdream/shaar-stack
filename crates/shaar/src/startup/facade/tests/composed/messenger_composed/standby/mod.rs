@@ -3,12 +3,14 @@
 //! the lane finds the record. Without a standby the lookup's answer stays. The path watch of
 //! a key-only lane tells of that return without an open.
 
+mod actions;
+
 use std::net::SocketAddr;
 use std::time::Duration;
 
 use shaar_ygg::YggTransport;
 use tokio::io::AsyncWriteExt;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 use super::super::messenger::{
@@ -106,16 +108,6 @@ impl Unrecorded {
             .expect("the transit closes");
         drop(self.bootstrap);
     }
-}
-
-/// The watch of a lane that has gone ends closed, on none.
-async fn closed_on_none(mut paths: watch::Receiver<Option<StreamPath>>) {
-    let drained = async {
-        while paths.changed().await.is_ok() {}
-        *paths.borrow()
-    };
-    let last = timeout(WAIT, drained).await.expect("the watch closes");
-    assert_eq!(last, None);
 }
 
 #[tokio::test]
@@ -286,7 +278,7 @@ async fn the_path_watch_is_absent_without_a_lane_and_closes_on_forget() {
     let unseen = paths.has_changed().expect("the lane lives");
     assert!(!unseen, "the present value counts as seen");
     assert!(matches!(peer_a.forget(key(B)).await, Ok(true)));
-    closed_on_none(paths).await;
+    actions::closed_on_none(paths).await;
     assert!(peer_a.watch_path(key(B)).is_none(), "forgotten");
 
     // A stop of the Server, here through its control, closes the watch of a new lane too.
@@ -296,7 +288,7 @@ async fn the_path_watch_is_absent_without_a_lane_and_closes_on_forget() {
     assert_reply(&exchange(opened, b"again").await, key(A), b"again");
     let paths = peer_a.watch_path(key(B)).expect("a key-only lane");
     peer_a.server_control().request_stop();
-    closed_on_none(paths).await;
+    actions::closed_on_none(paths).await;
     assert!(peer_a.watch_path(key(B)).is_none(), "stopped");
 
     stop(&mut peer_a).await;
@@ -558,7 +550,7 @@ async fn the_view_of_a_client_follows_a_cut_from_direct_to_standby() {
     .fallback(Fallback::Standby)
     .build()
     .expect("the Client builds");
-    let client = tokio::time::timeout(WAIT, client.start())
+    let mut client = tokio::time::timeout(WAIT, client.start())
         .await
         .expect("the Client starts in time")
         .expect("the Client starts");
@@ -574,6 +566,51 @@ async fn the_view_of_a_client_follows_a_cut_from_direct_to_standby() {
     assert_eq!(direct.path(), StreamPath::Native);
     assert_reply(&exchange(direct, b"before").await, key(CLIENT), b"before");
     assert_eq!(view.snapshot().path, Some(StreamPath::Native));
+
+    use crate::ConnectionActionError as Error;
+    assert_eq!(
+        timeout(WAIT, client.try_direct()).await.unwrap(),
+        Err(Error::AlreadyDirect)
+    );
+    assert_eq!(
+        client.prefer(StreamPath::GenericBackup).await,
+        Err(Error::UnsupportedPath)
+    );
+    assert_eq!(client.close("bad\nreason").await, Err(Error::InvalidReason));
+    let mut status = client.status();
+    for (preference, expected) in [
+        (
+            Some(StreamPath::YggdrasilStandby),
+            StreamPath::YggdrasilStandby,
+        ),
+        (None, StreamPath::Native),
+    ] {
+        timeout(WAIT, async {
+            match preference {
+                Some(path) => client.prefer(path).await.unwrap(),
+                None => client.prefer_automatic().await.unwrap(),
+            }
+            let _ = status
+                .wait_for(|state| {
+                    *state
+                        == crate::ClientStatus::Running {
+                            path: Some(expected),
+                        }
+                })
+                .await
+                .unwrap();
+            let opened = client.connect_with_path().await.unwrap();
+            assert_eq!(opened.path(), expected);
+            assert_eq!(view.snapshot().path, Some(expected));
+            assert_reply(
+                &exchange(opened, b"preferred").await,
+                key(CLIENT),
+                b"preferred",
+            );
+        })
+        .await
+        .expect("the selected path serves a new stream");
+    }
 
     let stack = server.stack.as_ref().expect("a composed Peer");
     let gate = stack.dial.native_packet_gate();
@@ -598,6 +635,10 @@ async fn the_view_of_a_client_follows_a_cut_from_direct_to_standby() {
         .await
         .expect("the view moves to the standby");
     assert!(longest.as_secs() >= 2, "the silence showed: {longest:?}");
+    timeout(WAIT, client.prefer(StreamPath::Native))
+        .await
+        .expect("the down-path preference ends in time")
+        .expect("preferring a down direct path remains accepted");
     flake.mark("standby_open");
     let standby = tokio::time::timeout(WAIT, client.connect_with_path())
         .await
@@ -606,12 +647,43 @@ async fn the_view_of_a_client_follows_a_cut_from_direct_to_standby() {
     assert_eq!(standby.path(), StreamPath::YggdrasilStandby);
     assert_reply(&exchange(standby, b"after").await, key(CLIENT), b"after");
 
-    flake.mark("shutdown");
+    // Turns red if the request does not bring back the configured address, which the cut made
+    // the dialer drop: the bootstrap is silent, so nothing else names one.
+    flake.mark("try_direct");
     gate.set_blocked(false);
-    tokio::time::timeout(WAIT, client.shutdown())
+    actions::accepted_direct(|| client.try_direct()).await;
+    flake.mark("preferred_recovery");
+    timeout(WAIT * 4, async {
+        while view.snapshot().path != Some(StreamPath::Native) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let recovered = client.connect_with_path().await.unwrap();
+        assert_eq!(recovered.path(), StreamPath::Native);
+        assert_reply(&exchange(recovered, b"back").await, key(CLIENT), b"back");
+    })
+    .await
+    .expect("the preferred path returns after the request, without an open");
+
+    flake.mark("reconnect");
+    let closing = client.close("live test reconnect");
+    timeout(WAIT, closing).await.unwrap().unwrap();
+    let reopened = timeout(WAIT, client.connect_with_path())
         .await
-        .expect("the Client stops in time")
-        .expect("the Client stops");
+        .unwrap()
+        .unwrap();
+    assert_reply(&exchange(reopened, b"again").await, key(CLIENT), b"again");
+
+    flake.mark("shutdown");
+    client.request_stop();
+    timeout(WAIT, client.wait()).await.unwrap().unwrap();
+    timeout(WAIT, async {
+        assert_eq!(client.close("late").await, Err(Error::Ended));
+        assert_eq!(client.try_direct().await, Err(Error::Ended));
+        assert_eq!(client.prefer_automatic().await, Err(Error::Ended));
+        assert_eq!(client.prefer(StreamPath::Native).await, Err(Error::Ended));
+    })
+    .await
+    .unwrap();
     assert_eq!(view.snapshot().state, crate::ConnectionState::Ended);
     drop(flake);
     stop(&mut server).await;

@@ -42,6 +42,7 @@ pub(super) struct Log {
     pub(super) dropped_mid_dial: usize,
     /// Link values dropped, that is, closed.
     pub(super) links_dropped: usize,
+    pub(super) disconnects: Vec<Vec<u8>>,
     /// Successful `close` calls.
     pub(super) closed: usize,
     /// `new_round` calls.
@@ -229,6 +230,10 @@ impl Dialer for FakeDial {
         let ended = self.offset(Instant::now());
         lock(&self.shared).completed.push((ended, result.is_ok()));
         result
+    }
+
+    fn disconnect_link(link: &FakeLink, reason: &[u8]) {
+        lock(&link.shared).disconnects.push(reason.to_vec());
     }
 
     fn new_round(&mut self) {

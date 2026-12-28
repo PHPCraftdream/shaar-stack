@@ -42,6 +42,21 @@ pub(crate) struct AllowlistObserver {
 }
 
 impl AllowlistObserver {
+    /// The last close reason of `key`, kept while anybody holds it; an allowed key keeps its own.
+    pub(crate) fn close_history(&self, key: PeerKey) -> crate::network::History {
+        let Some(table) = self.table.upgrade() else {
+            return Default::default();
+        };
+        let mut table = table
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if table.access_of(&key).is_some() {
+            table.sessions.history(key)
+        } else {
+            table.sessions.watched(key)
+        }
+    }
+
     /// The view of `key`: it waits while the key has no open session and ends with the table or
     /// once `ended` says so.
     pub(crate) fn watch_connection(
@@ -49,6 +64,7 @@ impl AllowlistObserver {
         key: PeerKey,
         ended: impl Fn() -> bool + Send + Sync + 'static,
     ) -> ConnectionObserver {
+        let history = self.close_history(key);
         let table = self.table.clone();
         ConnectionObserver::dynamic(move || {
             let table = table.upgrade().filter(|_| !ended())?;
@@ -62,6 +78,7 @@ impl AllowlistObserver {
             let selected = native.or(observers.first()).map(|(path, _)| *path);
             Some((selected, observers))
         })
+        .with_history(history)
     }
 }
 
@@ -304,6 +321,25 @@ impl Allowlist {
         Ok(true)
     }
 
+    /// Closes registered inbound sessions only, leaving admission and their leases unchanged.
+    /// Returns false if no close handles remain for this key.
+    pub(crate) fn close_sessions(&self, key: PeerKey, reason: &[u8]) -> bool {
+        let handles = {
+            let table = self
+                .table
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            table.sessions.close_of(&key)
+        };
+        if handles.is_empty() {
+            return false;
+        }
+        for handle in handles {
+            handle.close(VarInt::from_u32(0), reason);
+        }
+        true
+    }
+
     /// Crate-private live mutation: removes `key` (Active or Refused) and its rotation state,
     /// idempotent when absent.
     /// With `close_live` it drains every live session and control connection of `key` in the SAME
@@ -321,6 +357,7 @@ impl Allowlist {
                 table.entries.remove(at);
                 table.changed();
             }
+            table.sessions.forget(&key);
             table.rotations.remove(&key);
             table.removed.retain(|&(_, removed)| removed != key);
             if table.removed.len() >= table.capacity.max(1) {

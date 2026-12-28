@@ -1,6 +1,6 @@
 use std::{io, net::SocketAddr, time::Duration};
 
-use iroh::endpoint::Connection;
+use iroh::endpoint::{Connection, VarInt};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
@@ -113,4 +113,16 @@ pub(super) async fn reject(stream: &mut Stream, status: u8) -> Result<(), Forwar
     // Preserve queued status/FIN; the ordinary receive-stream drop stops extra input.
     stream.finished = true;
     Ok(())
+}
+
+/// Closes the connection at the end of serving, unless it is closed already.
+pub(super) struct CloseOnExit<'a>(pub(super) &'a Connection);
+
+impl Drop for CloseOnExit<'_> {
+    fn drop(&mut self) {
+        // A second close would replace the reason that the peer gave.
+        if self.0.close_reason().is_none() {
+            self.0.close(VarInt::from_u32(0), b"");
+        }
+    }
 }

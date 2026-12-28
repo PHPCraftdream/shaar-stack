@@ -27,7 +27,8 @@ pub(super) struct World {
     pub(super) next: Cell<Next>,
     /// Set: opening a stream answers this error and ends the link.
     pub(super) refuse_open: Cell<Option<ForwardError>>,
-    owners: Cell<u32>,
+    pub(super) reason: RefCell<Vec<u8>>,
+    pub(super) owners: Cell<u32>,
     /// The numbers of the links that something still holds.
     live: RefCell<BTreeSet<u32>>,
     dials: watch::Sender<u32>,
@@ -57,6 +58,7 @@ impl World {
         Rc::new(Self {
             next: Cell::new(next),
             refuse_open: Cell::new(None),
+            reason: RefCell::default(),
             owners: Cell::new(0),
             live: RefCell::default(),
             dials: watch::channel(0).0,
@@ -209,6 +211,10 @@ impl Dialer for FakeDialer {
         }
     }
 
+    fn disconnect_link(link: &FakeLink, reason: &[u8]) {
+        link.world.reason.replace(reason.to_vec());
+    }
+
     fn denied(&self) -> bool {
         self.0.key_denied.get()
     }
@@ -231,7 +237,7 @@ pub(super) async fn with_lane<Script>(
 ) where
     Script: Future<Output = Option<oneshot::Sender<()>>>,
 {
-    let (opens, requests) = mpsc::channel::<Reply<u32>>(4);
+    let (opens, requests) = mpsc::channel(4);
     let (stop, stopped) = oneshot::channel::<()>();
     let built = Rc::clone(world);
     let build = move || {
@@ -246,6 +252,7 @@ pub(super) async fn with_lane<Script>(
     };
     let serve = serve_opens(
         requests,
+        mpsc::channel(1).1,
         async {
             let _ = stopped.await;
         },
@@ -261,7 +268,7 @@ pub(super) async fn with_lane<Script>(
     tokio::join!(serve, driven);
 }
 
-async fn request(opens: &Opens) -> oneshot::Receiver<Opened> {
+pub(super) async fn request(opens: &Opens) -> oneshot::Receiver<Opened> {
     let (reply, answer) = oneshot::channel();
     opens.send(reply).await.expect("the lane takes the open");
     answer
@@ -294,7 +301,7 @@ async fn opens_share_one_link_and_a_lost_link_is_dialed_again_by_the_next_open()
 }
 
 /// Waits until the fake has dialed `count` times.
-async fn dialed(world: &World, count: u32) {
+pub(super) async fn dialed(world: &World, count: u32) {
     let mut dials = world.dials.subscribe();
     dials
         .wait_for(|dials| *dials == count)
@@ -642,29 +649,43 @@ fn every_owner_outcome_and_dial_refusal_has_its_present_error() {
     }
 }
 
+pub(super) async fn act(
+    actions: &mpsc::Sender<Request>,
+    action: Action,
+) -> Result<(), crate::ConnectionActionError> {
+    let (reply, answer) = oneshot::channel();
+    assert!(actions.try_send((action, reply)).is_ok());
+    tokio::time::timeout(Duration::from_millis(100), answer)
+        .await
+        .expect("action blocked behind open")
+        .expect("role answers")
+}
+
 /// The two sides of one standby lane over fakes, served while `script` runs.
 pub(super) async fn with_standby_lane<Script>(
     native: &Rc<World>,
     standby: &Rc<World>,
-    script: impl FnOnce(Opens) -> Script,
+    script: impl FnOnce(Opens, mpsc::Sender<Request>) -> Script,
 ) where
     Script: Future<Output = ()>,
 {
-    let (built, side) = (Rc::clone(native), Rc::clone(standby));
-    let build = move || {
+    let (actions, inbox) = mpsc::channel(4);
+    let build = || {
+        native.owners.set(native.owners.get() + 1);
         StandbyOwner::new(
-            FakeDialer(Rc::clone(&built)),
-            FakeDialer(Rc::clone(&side)),
+            FakeDialer(Rc::clone(native)),
+            FakeDialer(Rc::clone(standby)),
             Mode::Standby,
             PolicyConfig::default(),
         )
         .expect("the default path policy is valid")
         .on_demand()
     };
-    let (opens, requests) = mpsc::channel::<Reply<u32>>(4);
+    let (opens, requests) = mpsc::channel(4);
     let (stop, stopped) = oneshot::channel::<()>();
     let serve = serve_opens(
         requests,
+        inbox,
         async {
             let _ = stopped.await;
         },
@@ -672,9 +693,8 @@ pub(super) async fn with_standby_lane<Script>(
         build,
         native.paths.clone(),
     );
-    let driven = async {
-        script(opens).await;
+    tokio::join!(serve, async {
+        script(opens, actions).await;
         drop(stop);
-    };
-    tokio::join!(serve, driven);
+    });
 }

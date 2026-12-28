@@ -330,3 +330,215 @@ async fn a_peer_lane_names_a_close_that_came_before_the_open_and_dials_again() {
         .expect("stopped in time")
         .unwrap();
 }
+
+/// Inbound close reaches one contact's active link while another remains admitted.
+#[tokio::test]
+async fn inbound_close_ends_one_contact_and_keeps_the_other_live() {
+    use crate::startup::facade::tests::Flake959Guard;
+
+    use crate::{ConnectionActionError, ConnectionState};
+
+    let mut flake = Flake959Guard::new("setup", || "direct close: contacts 41 and 42".into());
+    let first = key(41);
+    let second = key(42);
+    let (target, _) = timeout(WAIT, echo_target()).await.unwrap();
+    let server = Server::builder(fresh_identity())
+        .allow(AllowList::new([first, second]).unwrap())
+        .bind(loopback())
+        .forward_to(target)
+        .build()
+        .unwrap();
+    let mut server = timeout(WAIT, server.start()).await.unwrap().unwrap();
+    let view = server.watch_connection(first);
+    assert_eq!(view.snapshot().state, ConnectionState::Waiting);
+
+    flake.mark("open_contacts");
+    let mut a = timeout(WAIT, client_of(41, &server))
+        .await
+        .unwrap()
+        .unwrap();
+    let b = timeout(WAIT, client_of(42, &server))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(exchange(&a, b"first").await, b"first");
+    let mut surviving = timeout(WAIT, b.connect()).await.unwrap().unwrap();
+    assert_eq!(view.snapshot().state, ConnectionState::Open);
+
+    let client_view = a.watch_connection();
+    flake.mark("close_first");
+    timeout(WAIT, server.close(first, "operator request"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(timeout(WAIT, a.wait()).await.unwrap().is_err());
+    assert_eq!(*a.status().borrow(), crate::ClientStatus::Ended);
+    flake.mark("remote_server_reason");
+    let ended = client_view.snapshot();
+    assert_eq!(ended.state, ConnectionState::Ended);
+    assert_eq!(ended.last_close_reason.as_deref(), Some("operator request"));
+    assert_eq!(a.connection_snapshot(), ended);
+    assert_eq!(view.snapshot().last_close_reason, None);
+    assert_eq!(view.snapshot().state, ConnectionState::Waiting);
+    assert_eq!(
+        timeout(WAIT, server.close(first, "again")).await.unwrap(),
+        Err(ConnectionActionError::Ended)
+    );
+
+    flake.mark("existing_second_stream");
+    timeout(WAIT, async {
+        surviving.write_all(b"still live").await.unwrap();
+        surviving.shutdown().await.unwrap();
+        let mut reply = Vec::new();
+        surviving.read_to_end(&mut reply).await.unwrap();
+        assert_eq!(reply, b"still live");
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        server.connection_snapshot(second).state,
+        ConnectionState::Open
+    );
+
+    flake.mark("reopen_first");
+    let mut reopened = timeout(WAIT, client_of(41, &server))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(exchange(&reopened, b"back").await, b"back");
+    assert_eq!(view.snapshot().state, ConnectionState::Open);
+
+    flake.mark("remote_client_reason");
+    let replacement = reopened.watch_connection();
+    timeout(WAIT, reopened.close("client pause"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(replacement.snapshot().last_close_reason, None);
+    timeout(WAIT, async {
+        while server.connection_snapshot(first).is_open() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let waiting = server.connection_snapshot(first);
+    assert_eq!(waiting.state, ConnectionState::Waiting);
+    assert_eq!(waiting.last_close_reason.as_deref(), Some("client pause"));
+    assert_eq!(view.snapshot(), waiting);
+    assert_eq!(server.connection_snapshot(second).last_close_reason, None);
+
+    flake.mark("replacement");
+    assert_eq!(exchange(&reopened, b"again").await, b"again");
+    assert_eq!(view.snapshot().last_close_reason, None);
+    // Do not sample the client between redial and teardown.
+    timeout(WAIT, server.close(first, "replacement ended"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(timeout(WAIT, reopened.wait()).await.unwrap().is_err());
+    let ended = replacement.snapshot();
+    assert_eq!(ended.state, ConnectionState::Ended);
+    assert_eq!(
+        ended.last_close_reason.as_deref(),
+        Some("replacement ended")
+    );
+
+    flake.mark("stop_server");
+    timeout(WAIT, b.shutdown()).await.unwrap().unwrap();
+    server.request_stop();
+    timeout(WAIT, server.wait()).await.unwrap().unwrap();
+    assert_eq!(view.snapshot().state, ConnectionState::Ended);
+    assert_eq!(
+        timeout(WAIT, server.close(first, "late")).await.unwrap(),
+        Err(ConnectionActionError::Ended)
+    );
+}
+
+/// Turns red if the reason of a close is lost for a view that began before the key was allowed
+/// and is not sampled until the session is gone.
+#[tokio::test]
+async fn a_view_from_before_the_key_was_allowed_names_the_last_close() {
+    use crate::{ConnectionState, startup::facade::tests::Flake959Guard};
+
+    let mut flake = Flake959Guard::new("setup", || "early view: contact 43".into());
+    let contact = key(43);
+    let server = server_builder().handler(hold).build().unwrap();
+    let server = timeout(WAIT, server.start()).await.unwrap().unwrap();
+    let view = server.watch_connection(contact);
+    server.control().allow_key(contact).expect("allowed");
+
+    flake.mark("client_close");
+    let client = timeout(WAIT, client_of(43, &server))
+        .await
+        .unwrap()
+        .unwrap();
+    timeout(WAIT, client.close("early view"))
+        .await
+        .unwrap()
+        .unwrap();
+    timeout(WAIT, client.shutdown()).await.unwrap().unwrap();
+    // Another view is asked, so the one under test is not sampled before the end.
+    timeout(WAIT, async {
+        while server.connection_snapshot(contact).is_open() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the session leaves");
+    let last = view.snapshot();
+    assert_eq!(last.state, ConnectionState::Waiting);
+    assert_eq!(last.last_close_reason.as_deref(), Some("early view"));
+    timeout(WAIT, server.shutdown()).await.unwrap().unwrap();
+}
+
+/// Turns red if the reason of a close is lost with the direct lane that heard it.
+#[tokio::test]
+async fn a_view_of_a_contact_outlives_the_direct_lane_that_heard_the_close() {
+    use crate::{ConnectionState, Peer, PeerTarget, startup::facade::tests::Flake959Guard};
+
+    let mut flake = Flake959Guard::new("setup", || "direct lane of a contact".into());
+    let own = fresh_identity();
+    let caller = PeerKey::of(&own);
+    let server = server_builder()
+        .allow(AllowList::new([caller]).unwrap())
+        .handler(hold)
+        .build()
+        .unwrap();
+    let mut server = timeout(WAIT, server.start()).await.unwrap().unwrap();
+    let own_server = server_builder_for(own).handler(hold).build().unwrap();
+    let peer = timeout(WAIT, Peer::start(own_server))
+        .await
+        .unwrap()
+        .unwrap();
+    let view = peer.watch_connection(server.key());
+    let address = server.local_addr().expect("a started Server is bound");
+    let target = PeerTarget::direct(server.key(), address);
+    let mut held = timeout(WAIT, peer.connect(target))
+        .await
+        .unwrap()
+        .expect("admitted")
+        .into_stream();
+
+    flake.mark("remote_close");
+    timeout(WAIT, server.close(caller, "lane closed"))
+        .await
+        .unwrap()
+        .unwrap();
+    let ended = timeout(WAIT, held.read(&mut [0])).await;
+    assert!(ended.expect("the close arrives").is_err());
+    flake.mark("lane_forgotten");
+    assert!(
+        timeout(WAIT, peer.forget(server.key()))
+            .await
+            .unwrap()
+            .unwrap()
+    );
+    let last = view.snapshot();
+    assert_eq!(last.state, ConnectionState::Waiting);
+    assert_eq!(last.last_close_reason.as_deref(), Some("lane closed"));
+
+    timeout(WAIT, peer.shutdown()).await.unwrap().unwrap();
+    server.request_stop();
+    timeout(WAIT, server.wait()).await.unwrap().unwrap();
+}

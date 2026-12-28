@@ -181,6 +181,7 @@ impl Server {
         };
         let withheld = self.publication_withheld || start_paused;
         let live = self.live_allowlist()?;
+        let close_allowlist = live.clone();
         let observer = live.observer_view();
         let server = self
             .with_admission_gate(admission.clone())
@@ -258,6 +259,7 @@ impl Server {
             control: ServerControl::from_cell(cell),
             stop_requests,
             observer,
+            allowlist: close_allowlist,
         })
     }
     /// Start, serve and close; `ready` receives the bound native address once the Server is up.
@@ -562,6 +564,7 @@ pub struct RunningServer {
     control: ServerControl,
     stop_requests: tokio::sync::watch::Receiver<bool>,
     observer: crate::network::AllowlistObserver,
+    allowlist: Allowlist,
 }
 
 /// What a started Server announces: its bound native address, for a
@@ -579,12 +582,22 @@ impl RunningServer {
     /// key over reconnects, keeps nothing alive and ends when this Server stops.
     pub fn watch_connection(&self, key: PeerKey) -> ConnectionObserver {
         let status = self.control.status();
-        self.observer.watch_connection(key, move || {
+        let observer = self.observer.watch_connection(key, move || {
             matches!(
                 *status.borrow(),
                 flex::ServingState::Stopping | flex::ServingState::Stopped
             )
-        })
+        });
+        if let Some(history) = self
+            .running
+            .ready
+            .stack
+            .as_ref()
+            .map(|stack| stack.dial.history(key))
+        {
+            observer.bind_shared_history(history);
+        }
+        observer
     }
 
     /// One sample of the connection of `key`.
@@ -631,6 +644,26 @@ impl RunningServer {
     /// this before registering a destination.
     pub(in crate::startup::facade) fn ended(&self) -> bool {
         self.running.stopping() || self.control.is_stopping()
+    }
+
+    /// Closes every live inbound link for one contact without changing admission. Reasons are
+    /// limited to 64 printable ASCII bytes and are sent as the QUIC application close reason.
+    pub async fn close(
+        &self,
+        key: PeerKey,
+        reason: &str,
+    ) -> Result<(), crate::ConnectionActionError> {
+        if reason.len() > 64 || !reason.bytes().all(|byte| (0x20..=0x7e).contains(&byte)) {
+            return Err(crate::ConnectionActionError::InvalidReason);
+        }
+        if self.ended() {
+            return Err(crate::ConnectionActionError::Ended);
+        }
+        if self.allowlist.close_sessions(key, reason.as_bytes()) {
+            Ok(())
+        } else {
+            Err(crate::ConnectionActionError::Ended)
+        }
     }
 
     /// Stops the Server and waits for its ordered shutdown.

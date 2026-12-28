@@ -195,7 +195,7 @@ async fn a_typed_refusal_does_not_wait_for_the_lookup() {
     let mut client = LaneClient::Attached(refusing);
     let endless = Box::pin(std::future::pending());
     let mut search = Some(Search::new(LaneAddresses::looking(), endless));
-    let answered = timeout(PROMPT, open_beside(&mut client, &mut search)).await;
+    let answered = timeout(PROMPT, open_beside(&mut client, &mut search, || true)).await;
     let refused = matches!(answered, Ok(Err(SdkError::AccessDenied)));
     assert!(refused, "{answered:?}");
     client.request_stop();
@@ -280,6 +280,7 @@ async fn an_open_after_the_drain_of_a_denied_lane_keeps_the_denial() {
         server.key(),
         at,
         crate::ConnectionSettings::default(),
+        Default::default(),
         server_stopped.clone(),
     )
     .await

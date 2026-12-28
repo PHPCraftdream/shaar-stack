@@ -12,7 +12,7 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
-use iroh::endpoint::{Connection, RecvStream, SendStream, VarInt};
+use iroh::endpoint::{RecvStream, SendStream};
 use tokio::{
     net::TcpStream,
     sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot},
@@ -206,14 +206,6 @@ impl Error for ForwardError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         // Only the standard kind is retained; there is never a source.
         None
-    }
-}
-
-struct CloseOnExit<'a>(&'a Connection);
-
-impl Drop for CloseOnExit<'_> {
-    fn drop(&mut self) {
-        self.0.close(VarInt::from_u32(0), b"");
     }
 }
 
@@ -615,7 +607,7 @@ impl Session {
         run: RunFactory<S>,
     ) -> Result<ServeReport, ForwardError> {
         let context = SinkContext::capture();
-        let close = CloseOnExit(&self.connection);
+        let close = protocol::CloseOnExit(&self.connection);
         let mut tasks = JoinSet::new();
         let mut report = ServeReport::default();
         tokio::pin!(stop);

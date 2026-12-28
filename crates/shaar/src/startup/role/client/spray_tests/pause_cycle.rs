@@ -253,6 +253,7 @@ async fn tracked_open_during_a_pause_is_refused_without_renewing_the_round() {
         lease: None,
         workers: JoinSet::new(),
         openings: Some(openings),
+        actions: None,
         pump_finished: false,
         outcome: None,
         events: None,
@@ -387,4 +388,69 @@ async fn shutdown_closes_parked_tcp_before_teardown_finishes() {
 #[tokio::test(start_paused = true)]
 async fn tcp_demand_at_four_seconds_resets_the_fifth_pause_and_dials_once() {
     scenario(false, Duration::from_millis(4000), false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_direct_request_after_a_standby_route_starts_a_fresh_spray_attempt() {
+    use super::super::{Fake, Link, PEER, PUBLIC_IP, SprayDial, dial, settle};
+    use crate::network::signaling::punch::EndReason;
+    use crate::network::signaling::spray::Role;
+
+    struct SprayNative {
+        dial: SprayDial<Fake>,
+        attempts: Arc<AtomicUsize>,
+    }
+
+    impl Dialer for SprayNative {
+        type Link = ();
+
+        async fn dial(&mut self, deadline: Instant) -> Result<Self::Link, DialError> {
+            let epoch = self.attempts.fetch_add(1, Ordering::SeqCst) + 1;
+            let mut link = Link::new(super::super::Peer::Easy);
+            self.dial
+                .attempt(&mut link, PEER, epoch as u32, deadline, EndReason::Probe)
+                .await;
+            Err(DialError)
+        }
+
+        async fn lost(&mut self, _: &Self::Link) {
+            std::future::pending::<()>().await;
+        }
+
+        async fn close(&mut self) -> Result<(), DialError> {
+            Ok(())
+        }
+    }
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let (spray, mut started) = dial(Some(Role::Hard), Some(PUBLIC_IP));
+    let counters = Arc::new(Counters::default());
+    let mut owner = StandbyOwner::new(
+        SprayNative {
+            dial: spray,
+            attempts: Arc::clone(&attempts),
+        },
+        ScriptedDialer {
+            gated: false,
+            success_after_round: false,
+            fail: false,
+            counters,
+        },
+        Mode::Standby,
+        PolicyConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(owner.follow().await.unwrap(), PathKind::Yggdrasil);
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    settle().await;
+    assert_eq!(started.try_recv().map(|agreement| agreement.epoch), Ok(1));
+    owner.try_direct().unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1), owner.follow())
+            .await
+            .is_err()
+    );
+    settle().await;
+    assert!(attempts.load(Ordering::SeqCst) >= 2);
+    assert!(started.try_recv().is_err());
 }

@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use tokio::sync::watch;
 
-use crate::network::{ForwardError, ServiceStream, Session};
+use crate::network::{ForwardError, ForwardStats, LocalForward, ServiceStream, Session};
 use crate::path::Route;
 
 /// The most sessions of an idle lane: the newest one and the one it superseded, which has lost
@@ -193,5 +193,70 @@ impl<N: LaneLink, Y: LaneLink> Held<N, Y> {
                 () = newer.over() => {}
             },
         }
+    }
+}
+
+/// Type-erased forwarding handle for the active route lease. Both link types
+/// are shared as `Arc`, so forward workers keep running across route
+/// switches: a new route never aborts in-flight streams — the "no stale
+/// snapshot replaces ongoing policy work" property. `Send + Sync` bounds are
+/// required because forward workers are spawned into a capped `JoinSet`.
+pub(crate) trait RouteLink: Send + Sync + 'static {
+    fn forward(
+        &self,
+        input: LocalForward,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<ForwardStats, ForwardError>> + Send + '_>,
+    >;
+
+    /// Whether the peer ended the held session with its access denial: a
+    /// synchronous, level-triggered fact read at the shutdown of the role.
+    /// The `()` placeholder is never routed, so the default is `false`.
+    fn reports_denial(&self) -> bool {
+        false
+    }
+}
+
+impl RouteLink for Session {
+    fn forward(
+        &self,
+        input: LocalForward,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<ForwardStats, ForwardError>> + Send + '_>,
+    > {
+        Box::pin(self.forward_input(input))
+    }
+
+    fn reports_denial(&self) -> bool {
+        Session::is_denied(self)
+    }
+}
+
+/// The `Mode::Signal` placeholder link is never routed (standby gate), so
+/// this arm is unreachable in practice; it exists only to satisfy the trait.
+impl RouteLink for () {
+    fn forward(
+        &self,
+        input: LocalForward,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<ForwardStats, ForwardError>> + Send + '_>,
+    > {
+        // A tracked request must always receive its classified failure.
+        if let LocalForward::Tracked { reply, .. } = input {
+            let _ = reply.send(Err(ForwardError::PathUnavailable));
+        }
+        Box::pin(std::future::ready(Err(ForwardError::PathUnavailable)))
+    }
+}
+
+/// Erases the fallback link type of one active route into a shared handle.
+pub(super) fn shared_lease<N, F>(route: Route<N, F>) -> std::sync::Arc<dyn RouteLink>
+where
+    N: RouteLink,
+    F: RouteLink,
+{
+    match route {
+        Route::Native(link) => link as std::sync::Arc<dyn RouteLink>,
+        Route::Yggdrasil(link) => link as std::sync::Arc<dyn RouteLink>,
     }
 }

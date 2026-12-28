@@ -94,6 +94,41 @@ struct Cmd {
 /// so that a first open still ends within the failover criterion of 10 s.
 const HOLD_BOUND: Duration = Duration::from_secs(7);
 
+#[derive(Default, Clone)]
+pub(crate) struct ActionState {
+    /// Explicit route preference for future streams.
+    preferred: Option<PathKind>,
+    direct_requests: Vec<Instant>,
+}
+
+impl ActionState {
+    pub(crate) fn request(&mut self) -> Result<(), crate::ConnectionActionError> {
+        self.request_if(true)
+    }
+
+    fn request_if(&mut self, idle: bool) -> Result<(), crate::ConnectionActionError> {
+        const WINDOW: Duration = Duration::from_secs(60);
+        const MIN_SPACING: Duration = Duration::from_secs(1);
+        const MAX_ROLLING: usize = 4;
+        let now = Instant::now();
+        self.direct_requests
+            .retain(|at| now.saturating_duration_since(*at) < WINDOW);
+        if self.direct_requests.len() >= MAX_ROLLING
+            || self
+                .direct_requests
+                .last()
+                .is_some_and(|at| now.saturating_duration_since(*at) < MIN_SPACING)
+        {
+            return Err(crate::ConnectionActionError::RateLimited);
+        }
+        if !idle {
+            return Err(crate::ConnectionActionError::Busy);
+        }
+        self.direct_requests.push(now);
+        Ok(())
+    }
+}
+
 pub(crate) struct StandbyOwner<D, F>
 where
     D: Dialer + 'static,
@@ -118,8 +153,10 @@ where
     untold: bool,
     /// One slot: the policy has already expired an older unstarted attempt.
     native_cmd: Option<Cmd>,
-    /// The policy reported the native budget spent; cleared only after a stable hold.
+    /// The policy reported the native budget spent; cleared only after a stable hold or reset.
     native_exhausted: bool,
+    actions: ActionState,
+    route_changed: bool,
     /// The idle native dialer announced it is ready and the policy was told; cleared when a
     /// native task ends, so a refused announcement cannot make `follow` spin (leaf BDAY-6b).
     ready_seen: bool,
@@ -130,6 +167,8 @@ where
     fallback_closed: bool,
     closed: bool,
     connections: Option<Connections<D, F>>,
+    connection_history: crate::network::History,
+    resume_requested: bool,
     #[cfg(test)]
     observer: Option<Box<dyn FnMut(NativeObservation)>>,
 }
@@ -174,6 +213,10 @@ where
             fallback_closed: false,
             closed: false,
             connections: None,
+            connection_history: crate::network::History::default(),
+            actions: ActionState::default(),
+            route_changed: false,
+            resume_requested: false,
             #[cfg(test)]
             observer: None,
         })
@@ -186,6 +229,88 @@ where
     pub(crate) fn on_demand(mut self) -> Self {
         self.on_demand = true;
         self
+    }
+
+    pub(crate) fn action_state(&self) -> crate::path::ActionState {
+        self.actions.clone()
+    }
+
+    pub(crate) fn restore_actions(&mut self, state: crate::path::ActionState) {
+        let previous = self.active();
+        self.actions = state;
+        self.route_changed |= previous != self.active();
+        self.publish_connections();
+    }
+
+    /// Prefer a route for future streams; active streams are not migrated.
+    pub(crate) fn prefer(
+        &mut self,
+        preferred: Option<PathKind>,
+    ) -> Result<(), crate::ConnectionActionError> {
+        if self.closed {
+            return Err(crate::ConnectionActionError::Ended);
+        }
+        if let Some(PathKind::Backup(id)) = preferred
+            && (id != super::model::BackupId::YGGDRASIL || !self.standby)
+        {
+            return Err(crate::ConnectionActionError::UnsupportedPath);
+        }
+        let previous = self.active();
+        self.actions.preferred = preferred;
+        self.route_changed |= previous != self.active();
+        self.publish_connections();
+        Ok(())
+    }
+
+    /// Request a direct native attempt now, subject to bounded request pacing. It starts over:
+    /// the dialer has the configured addresses again, which an earlier failure or loss dropped.
+    pub(crate) fn try_direct(&mut self) -> Result<(), crate::ConnectionActionError> {
+        if self.closed {
+            return Err(crate::ConnectionActionError::Ended);
+        }
+        if self.native.link.is_some() {
+            return Err(crate::ConnectionActionError::AlreadyDirect);
+        }
+        self.actions
+            .request_if(self.native.is_idle() && self.native_cmd.is_none())?;
+        if let Some(dialer) = self.native.idle_dialer() {
+            dialer.new_round();
+        }
+        let now = Instant::now();
+        self.policy.request_direct(self.millis(now));
+        self.resume_requested = true;
+        Ok(())
+    }
+
+    /// Join both sides but retain their dialers for the next follow.
+    pub(crate) async fn disconnect(
+        &mut self,
+        reason: &str,
+    ) -> Result<(), crate::ConnectionActionError> {
+        if self.closed {
+            return Err(crate::ConnectionActionError::Ended);
+        }
+        self.native.cancel();
+        self.fallback.cancel();
+        self.native.join().await;
+        self.fallback.join().await;
+        if let Some(link) = self.native.link.take() {
+            D::disconnect_link(&link, reason.as_bytes());
+        }
+        if let Some(link) = self.fallback.link.take() {
+            F::disconnect_link(&link, reason.as_bytes());
+        }
+        self.hold = false;
+        self.untold = false;
+        self.ready_seen = false;
+        self.round_pending = false;
+        self.native_missing = false;
+        self.route_changed = false;
+        self.policy.forget_links();
+        self.new_round();
+        self.resume_requested = true;
+        self.publish_connections();
+        Ok(())
     }
 
     /// For an on-demand owner that knows no address yet: the fallback is dialed beside the
@@ -211,7 +336,10 @@ where
 
     /// Whether a fallback dial may start now.
     fn fallback_wanted(&self) -> bool {
-        self.standby && (!self.on_demand || (self.native.link.is_none() && self.native_missing))
+        self.standby
+            && (!self.on_demand
+                || self.actions.preferred == Some(PathKind::Yggdrasil)
+                || (self.native.link.is_none() && self.native_missing))
     }
 
     /// Whether either side holds a link that its own test accepts.
@@ -231,16 +359,20 @@ where
     }
 
     /// The path designated to carry payload.
-    #[cfg(test)]
+    // Keep automatic policy and maintenance running beneath the explicit choice.
     pub(crate) fn active(&self) -> Option<PathKind> {
-        self.policy.active()
+        match self.actions.preferred {
+            Some(PathKind::Native) if self.native.link.is_some() => self.actions.preferred,
+            Some(PathKind::Yggdrasil) if self.fallback.link.is_some() => self.actions.preferred,
+            _ => self.policy.active(),
+        }
     }
 
     /// A lease on the link of the active path, if one is designated and held. It is
     /// `None` while that path's link is gone, for example during loss grace. Only
     /// the Yggdrasil standby has a side here; other backups have no carrier yet.
     pub(crate) fn route(&self) -> Option<Route<D::Link, F::Link>> {
-        match self.policy.active()? {
+        match self.active()? {
             PathKind::Native => self
                 .native
                 .link
@@ -310,13 +442,16 @@ where
             read_fallback,
         });
         self.publish_connections();
-        crate::ConnectionObserver::dynamic(move || {
-            if receiver.has_changed().is_err() {
-                None
-            } else {
-                Some(receiver.borrow().clone())
-            }
-        })
+        crate::ConnectionObserver::dynamic_with_history(
+            move || {
+                if receiver.has_changed().is_err() {
+                    None
+                } else {
+                    Some(receiver.borrow().clone())
+                }
+            },
+            self.connection_history.clone(),
+        )
     }
 
     /// Installs observers for a session-attached owner.
@@ -340,7 +475,6 @@ where
             return;
         };
         let route = self
-            .policy
             .active()
             .map(crate::StreamPath::from_kind)
             .filter(|path| match path {
@@ -358,7 +492,9 @@ where
                 (connections.read_fallback)(link),
             ));
         }
-        let _ = connections.sender.send((route, links));
+        let publication = (route, links);
+        self.connection_history.publish(&publication);
+        let _ = connections.sender.send(publication);
     }
 
     /// Shut down in dependency order: the policy is told first, then each side's

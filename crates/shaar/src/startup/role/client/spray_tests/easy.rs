@@ -565,7 +565,6 @@ mod pause_tests {
         )
         .unwrap()
     }
-
     fn live_parts(
         owner: StandbyOwner<ScriptedDialer, MissingYggDialer>,
         listener: TcpListener,
@@ -578,6 +577,7 @@ mod pause_tests {
             lease: None,
             workers: JoinSet::new(),
             openings: None,
+            actions: None,
             path_observer: None,
             pump_finished: false,
             outcome: None,

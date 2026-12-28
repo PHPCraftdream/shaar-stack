@@ -210,6 +210,45 @@ fn cap_key(tag: u8) -> PeerKey {
     PeerKey::of(&cap_identity(tag))
 }
 
+#[tokio::test]
+async fn composed_observer_retains_an_unsampled_remote_close_after_removal() {
+    use crate::network::session::observe;
+    use std::sync::{Arc, Mutex};
+
+    let (server, client, dialed, accepted) = live_pair().await;
+    let published = Arc::new(Mutex::new(Vec::new()));
+    let reader = Arc::clone(&published);
+    let history = observe::History::default();
+    let observer_history = history.clone();
+    let observer = observe::ConnectionObserver::dynamic_with_history(
+        move || Some((None, reader.lock().unwrap().clone())),
+        observer_history,
+    );
+    assert_eq!(observer.snapshot().state, observe::ConnectionState::Waiting);
+
+    let connection_view = accepted.connection_observer();
+    published
+        .lock()
+        .unwrap()
+        .push((crate::StreamPath::Native, connection_view));
+    history.publish(&(None, published.lock().unwrap().clone()));
+    dialed
+        .close_handle()
+        .close(VarInt::from_u32(0), b"remote reason");
+    tokio::time::timeout(std::time::Duration::from_secs(5), accepted.closed())
+        .await
+        .expect("the remote close reaches the accepted session");
+    drop(accepted);
+    published.lock().unwrap().clear();
+
+    assert_eq!(
+        observer.snapshot().last_close_reason.as_deref(),
+        Some("remote reason")
+    );
+    server.close().await;
+    client.close().await;
+}
+
 /// One real loopback connection that fills registry entries; the registry takes the key
 /// from its caller. Both endpoints and both sessions must stay alive.
 async fn live_pair() -> (Endpoint, Endpoint, Session, Session) {

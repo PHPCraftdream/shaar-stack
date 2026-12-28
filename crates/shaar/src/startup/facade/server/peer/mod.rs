@@ -63,9 +63,7 @@ use super::lane::{
 };
 use crate::identity::Identity;
 use crate::network::ForwardError;
-use crate::startup::facade::{
-    OpenedStream, PeerKey, RunningServer, SdkError, ServerControl, StreamPath,
-};
+use crate::startup::facade::{OpenedStream, PeerKey, RunningServer, SdkError, ServerControl};
 use crate::startup::role::LaneAddresses;
 use crate::startup::role::server::dispatch::attached::AttachedStack;
 
@@ -166,6 +164,7 @@ impl fmt::Debug for Peer {
             .finish_non_exhaustive()
     }
 }
+mod actions;
 #[path = "watch.rs"]
 mod observation;
 #[cfg(test)]
@@ -290,13 +289,27 @@ impl Peer {
         }
         loop {
             let claim = self.claim(target.key())?;
-            let Some(handle) = self.lane_handle(&claim, target).await? else {
-                continue;
+            let mut closes = claim.lane().closed_signal();
+            let born = *closes.borrow();
+            let served = async {
+                let Some(handle) = self.lane_handle(&claim, target).await? else {
+                    return Ok(None);
+                };
+                let (reply, answer) = oneshot::channel();
+                let answered = match handle.opens.send(reply).await {
+                    Ok(()) => answer.await.ok(),
+                    Err(_) => None,
+                };
+                Ok::<_, SdkError>(Some((handle, answered)))
             };
-            let (reply, answer) = oneshot::channel();
-            let answered = match handle.opens.send(reply).await {
-                Ok(()) => answer.await.ok(),
-                Err(_) => None,
+            let served = tokio::select! {
+                biased;
+                // [`Peer::close`]: the lane drops what its caller no longer waits for.
+                Ok(_) = closes.wait_for(|closes| *closes != born) => return Err(SdkError::Closed),
+                served = served => served?,
+            };
+            let Some((handle, answered)) = served else {
+                continue;
             };
             // The lane ended for want of a record and a route: its place is freed here.
             let unfound = claim.lane().is_unfound();
@@ -394,7 +407,10 @@ impl Peer {
         let server_stop = self.server_stop.clone();
         let weak = Arc::downgrade(lane);
         let observer = client.observer();
-        let handle = LaneHandle::new(opens, stop, paths, observer, client.direct_denial());
+        let mut handle = LaneHandle::new(opens, stop, paths, observer, client.direct_denial());
+        if let LaneClient::Attached(attached) = &client {
+            handle.actions = Some(attached.actions.clone());
+        }
         let denial = handle.denial();
         #[cfg(feature = "peer-probe")]
         lane.note_probe_keys(self.key(), target.key());
@@ -412,23 +428,6 @@ impl Peer {
             let _ = handle.stop.send(true);
         }
         Ok(Some(handle))
-    }
-
-    /// Watches which path a new stream to `key` would take now: none while the lane holds
-    /// no route, which an open may still dial. `None` without a key-only lane for `key`, and
-    /// once this Peer or its Server was asked to stop or the Server ended. The value present
-    /// at the call counts as seen. The watch closes when the lane goes; streams already open
-    /// never move. Do not hold a borrow of it across an await: the lane writes it as it runs.
-    pub fn watch_path(&self, key: PeerKey) -> Option<watch::Receiver<Option<StreamPath>>> {
-        if self.stop_asked() || self.server.as_ref().is_some_and(RunningServer::ended) {
-            return None;
-        }
-        // Read under the map lock: a clone of the lane would count as its holder.
-        let lanes = self.lanes.lock().expect("the peer lane map lock");
-        let lane = lanes.by_key.get(&key).filter(|lane| !lane.is_retired())?;
-        let mut paths = lane.current()?.paths?;
-        paths.mark_unchanged();
-        Some(paths)
     }
 
     /// Joins a retired lane's task and frees its slot. The caller holds the
@@ -607,7 +606,8 @@ impl Peer {
         let key = target.key();
         if let Some(address) = target.address() {
             let stop = self.server_stop.clone();
-            let client = start_client(&self.identity, key, address, self.connection, stop)
+            let (own, history) = (&self.identity, self.close_history(key));
+            let client = start_client(own, key, address, self.connection, history, stop)
                 .await
                 .map_err(|error| {
                     if peer_down(&error) {

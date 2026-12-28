@@ -5,7 +5,6 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -18,20 +17,16 @@ use super::{PeerKey, SdkError, WorkLane, WorkRole};
 pub(super) use super::{answer_open, direct_open, finish_session};
 #[cfg(test)]
 pub(super) use super::{finish_direct, keep_denial};
+use crate::ConnectionActionError as ActionError;
 use crate::config::{ClientConfig, ClientOverrides, ClientParts, Fallback, load_client};
 use crate::identity::{AddressKey, Identity};
 use crate::network::observe::{LogSink, SinkContext, SinkHandle};
-use crate::network::{
-    Allowlist, Endpoint, ForwardError, Limits, NetworkError, ServiceStream, Session,
-};
-use crate::startup::role::client::run_loop::PacedAccept;
+use crate::network::{ForwardError, Limits, ServiceStream};
+use crate::startup::role::client::run_loop::{PacedAccept, actions::ClientAction, direct::Direct};
 use crate::startup::{ClientRole, OpenReply, RoleOptions};
 
 /// Most local TCP connections forwarded at once (the same bound as the binary).
 const MAX_FORWARDS: usize = 16;
-const MAX_ATTEMPTS: u32 = 3;
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
-const BACKOFF: Duration = Duration::from_millis(250);
 /// Queued `connect` calls waiting for the role.
 pub(super) const OPEN_QUEUE: usize = 8;
 
@@ -153,6 +148,7 @@ impl ClientBuilder {
             identity: self.identity,
             address_key: self.address_key,
             log_sink: SdkLog::from_builder(self.log_sink),
+            history: Default::default(),
         })
     }
 }
@@ -164,6 +160,8 @@ pub struct Client {
     identity: Identity,
     address_key: Option<AddressKey>,
     pub(super) log_sink: SdkLog,
+    /// Where a direct Client keeps the last close reason of its Server.
+    pub(super) history: crate::network::History,
 }
 
 impl Client {
@@ -212,6 +210,7 @@ impl Client {
             } else {
                 SdkLog::Silent
             },
+            history: Default::default(),
         }
     }
 
@@ -284,6 +283,7 @@ impl Client {
             running,
             status,
             stop: watch::channel(false).0,
+            disconnected: watch::channel(()).0,
         })
     }
 
@@ -298,6 +298,7 @@ impl Client {
             identity,
             address_key,
             log_sink: _,
+            history,
         } = self;
         let denied = Arc::new(AtomicBool::new(false));
         if config.network().is_some() {
@@ -312,7 +313,8 @@ impl Client {
             )
             .await
         } else {
-            direct(&config, &identity, denied, shutdown, ready).await
+            let link = Direct::start(&config, &identity, shutdown, &lifecycle.0, history).await?;
+            direct(link, &config, denied, shutdown, ready).await
         }
     }
 }
@@ -330,6 +332,7 @@ struct Up {
     /// Set by the role before it drops its open queues when the Server refused this key.
     denied: Arc<AtomicBool>,
     observer: crate::ConnectionObserver,
+    actions: mpsc::Sender<ClientAction>,
 }
 
 pub(super) struct Open {
@@ -362,6 +365,7 @@ async fn composed(
     // Tracked-open ingress of the composed shape only; the role answers each
     // request with the stream and the path of its successful open.
     let (composed_tx, composed_rx) = mpsc::channel::<OpenReply>(OPEN_QUEUE);
+    let (action_tx, action_rx) = mpsc::channel::<ClientAction>(OPEN_QUEUE);
     let started = tokio::select! {
         biased;
         () = shutdown.as_mut() => None,
@@ -378,8 +382,12 @@ async fn composed(
             });
             let observer = role.connection_observer();
             let mut listening = std::pin::pin!(role.listening());
-            let mut run =
-                std::pin::pin!(role.run_with_openings(Some(composed_rx), Some(&denied), shutdown));
+            let mut run = std::pin::pin!(role.run_with_openings_and_actions(
+                Some(composed_rx),
+                Some(action_rx),
+                Some(&denied),
+                shutdown,
+            ));
             let mut announced = !listener;
             // Moved into the ready announcement once; the loop re-enters the arm.
             let mut composed_tx = Some(composed_tx);
@@ -389,6 +397,7 @@ async fn composed(
                 composed_opener: composed_tx.take(),
                 denied: Arc::clone(&denied),
                 observer: observer.clone(),
+                actions: action_tx.clone(),
             };
             // Without a listener there is nothing to wait for: opens queue until a path is up.
             if !listener {
@@ -420,77 +429,16 @@ async fn composed(
     }
 }
 
-/// Dials with a few paced attempts; a refusal by the Server is final.
-async fn dial(
-    endpoint: &Endpoint,
-    key: PeerKey,
-    address: SocketAddr,
-) -> Result<Session, NetworkError> {
-    let mut retry = 0u32;
-    loop {
-        #[cfg(feature = "peer-probe")]
-        crate::network::refusal_probe::record(
-            endpoint.id(),
-            key,
-            format_args!("direct attempt {}", retry + 1),
-        );
-        match tokio::time::timeout(CONNECT_TIMEOUT, endpoint.connect(key, address)).await {
-            Ok(Ok(session)) => return Ok(session),
-            Ok(Err(error @ (NetworkError::AccessDenied | NetworkError::PeerMismatch))) => {
-                return Err(error);
-            }
-            Ok(Err(error)) if retry + 1 >= MAX_ATTEMPTS => return Err(error),
-            Err(_) if retry + 1 >= MAX_ATTEMPTS => return Err(NetworkError::Deadline),
-            _ => {
-                retry += 1;
-                tokio::time::sleep(BACKOFF * retry).await;
-            }
-        }
-    }
-}
-
-/// The direct shape: one native socket, one session, streams opened on demand.
+/// The direct shape: one native socket, one replaceable session, streams opened on demand.
 async fn direct(
+    link: Option<Direct>,
     config: &ClientConfig,
-    identity: &Identity,
     denied: Arc<AtomicBool>,
     shutdown: &mut std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
     ready: &mut Ready<Up>,
 ) -> Result<(), SdkError> {
-    let address = config
-        .server_address()
-        .ok_or(SdkError::Setup("the direct shape needs server_address"))?;
-    let bind: SocketAddr = if address.is_ipv4() {
-        ([0, 0, 0, 0], 0).into()
-    } else {
-        "[::]:0".parse().expect("static wildcard literal parses")
-    };
-    let limits = Limits::new(1).map_err(SdkError::from)?;
-    // Binds the native endpoint with the validated connection settings.
-    let endpoint = Endpoint::bind_with_settings(
-        identity,
-        bind,
-        Allowlist::default(),
-        limits,
-        config.connection(),
-    )
-    .await
-    .map_err(SdkError::from)?;
-    let server = PeerKey::from_bytes(*config.server_key_bytes())
-        .expect("a validated configuration holds a valid server key");
-    let session = tokio::select! {
-        biased;
-        () = shutdown.as_mut() => {
-            endpoint.close().await;
-            return Ok(());
-        }
-        result = dial(&endpoint, server, address) => match result {
-            Ok(session) => Arc::new(session),
-            Err(error) => {
-                endpoint.close().await;
-                return Err(SdkError::from(error));
-            }
-        },
+    let Some(mut link) = link else {
+        return Ok(());
     };
     let listener = if let Some(listen) = config.listen() {
         Some(TcpListener::bind(listen).await.map_err(SdkError::Io)?)
@@ -498,53 +446,86 @@ async fn direct(
         None
     };
     let (open_tx, mut open_rx) = mpsc::channel::<Open>(OPEN_QUEUE);
+    let (action_tx, mut actions) = mpsc::channel::<ClientAction>(OPEN_QUEUE);
     ready.announce(Ok(Up {
         listen: listener.as_ref().and_then(|l| l.local_addr().ok()),
         opener: Some(open_tx),
         composed_opener: None,
         denied: Arc::clone(&denied),
-        observer: session.connection_observer(),
+        observer: link.observer(),
+        actions: action_tx,
     }));
     let mut workers: JoinSet<()> = JoinSet::new();
     let mut accepts = PacedAccept::default();
     let outcome = loop {
-        tokio::select! {
+        let demand = tokio::select! {
             biased;
             () = shutdown.as_mut() => break Ok(()),
-            closed = session.closed() => break Err(SdkError::from(closed)),
-            request = open_rx.recv(), if workers.len() < MAX_FORWARDS => {
-                if let Some(Open { reply }) = request {
-                    let session = Arc::clone(&session);
-                    let denied = Arc::clone(&denied);
-                    let context = SinkContext::capture();
-                    workers.spawn(context.wrap_gated(
-                        async move {
-                            answer_open(reply, &denied, session.open_stream(), || session.is_denied())
-                                .await;
-                        },
-                        WorkLane::Worker,
-                    ));
+            closed = link.closed() => break Err(SdkError::from(closed)),
+            Some(action) = actions.recv() => {
+                if action.interrupt_opens() {
+                    while open_rx.try_recv().is_ok() {}
+                    workers.abort_all();
+                    while workers.join_next().await.is_some() {}
                 }
+                if !link.command(action) {
+                    continue;
+                }
+                None
             }
+            Some(open) = open_rx.recv(), if workers.len() < MAX_FORWARDS => Some(Ok(open)),
             accepted = accepts.wait(async { listener.as_ref().expect("guarded").accept().await }),
                 if listener.is_some() && workers.len() < MAX_FORWARDS => {
-                if let Some((stream, _)) = accepts.settle(accepted) {
-                    let session = Arc::clone(&session);
-                    let context = SinkContext::capture();
-                    workers.spawn(context.wrap_gated(
-                        async move {
-                            let _ = session.forward(stream).await;
-                        },
-                        WorkLane::Worker,
-                    ));
-                }
+                let Some((stream, _)) = accepts.settle(accepted) else { continue };
+                Some(Err(stream))
             }
-            _ = workers.join_next(), if !workers.is_empty() => {}
-        }
+            _ = workers.join_next(), if !workers.is_empty() => continue,
+        };
+        let session = tokio::select! {
+            biased;
+            () = shutdown.as_mut() => break Ok(()),
+            result = link.opening(&mut actions) => match result {
+                Err(close) => {
+                    close.interrupt_opens();
+                    drop(demand);
+                    while open_rx.try_recv().is_ok() {}
+                    link.command(close);
+                    continue;
+                }
+                Ok(Ok(session)) => session,
+                Ok(Err(error)) => {
+                    if matches!(error, crate::network::NetworkError::AccessDenied) {
+                        denied.store(true, Ordering::SeqCst);
+                    }
+                    break Err(SdkError::from(error));
+                }
+            },
+        };
+        let Some(request) = demand else { continue };
+        let denied = Arc::clone(&denied);
+        workers.spawn(SinkContext::capture().wrap_gated(
+            async move {
+                match request {
+                    Ok(Open { reply }) => {
+                        answer_open(reply, &denied, session.open_stream(), || {
+                            session.is_denied()
+                        })
+                        .await;
+                    }
+                    Err(stream) => {
+                        let _ = session.forward(stream).await;
+                    }
+                }
+            },
+            WorkLane::Worker,
+        ));
     };
-    let outcome = finish_session(outcome, &mut workers, &denied, &session).await;
-    drop(session);
-    endpoint.close().await;
+    drop(actions);
+    let outcome = match link.current() {
+        Some(session) => finish_session(outcome, &mut workers, &denied, session).await,
+        None => outcome,
+    };
+    link.shutdown().await;
     outcome
 }
 
@@ -576,6 +557,7 @@ pub struct RunningClient {
     running: Running<Up>,
     status: watch::Receiver<ClientStatus>,
     stop: watch::Sender<bool>,
+    pub(in crate::startup) disconnected: watch::Sender<()>,
 }
 
 impl RunningClient {
@@ -618,9 +600,11 @@ impl RunningClient {
     /// observe the open.
     pub async fn connect_with_path(&self) -> Result<OpenedStream, SdkError> {
         let mut stop = self.stop.subscribe();
+        let mut disconnected = self.disconnected.subscribe();
         tokio::select! {
             biased;
             _ = stop.wait_for(|requested| *requested) => Err(self.ended()),
+            _ = disconnected.changed() => Err(SdkError::Closed),
             result = self.open() => result,
         }
     }
@@ -660,6 +644,17 @@ impl RunningClient {
     pub(super) fn denial_evidence(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.running.ready.denied)
     }
+
+    pub(in crate::startup) fn action_sender(
+        &self,
+    ) -> Result<&mpsc::Sender<ClientAction>, ActionError> {
+        if self.running.stopping() {
+            Err(ActionError::Ended)
+        } else {
+            Ok(&self.running.ready.actions)
+        }
+    }
+
     /// Stops the Client and waits for ordered shutdown.
     /// cancel-safe: NO — consuming cancellation cannot resume the wait.
     pub async fn shutdown(mut self) -> Result<(), SdkError> {

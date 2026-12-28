@@ -172,3 +172,37 @@ async fn connect_keeps_a_typed_target_failure_despite_a_published_denial() {
         Err(SdkError::Forward(ForwardError::TargetUnavailable))
     ));
 }
+
+#[tokio::test]
+async fn all_actions_end_promptly_after_peer_wait_even_with_an_open_action_queue() {
+    use crate::ConnectionActionError::{Ended, InvalidReason};
+    use crate::startup::facade::StreamPath;
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    let target = key([0xE1, 0x09]);
+    let (opens, _commands) = mpsc::channel(LANE_QUEUE);
+    let (stop, _stopped) = watch::channel(false);
+    let (actions, mut inbox) = mpsc::channel(1);
+    let mut handle = LaneHandle::new(opens, stop, None, crate::ConnectionObserver::ended(), None);
+    handle.actions = Some(actions);
+    let (mut peer, _lane) = peer_with_lane([0xE1, 0x08], target, handle);
+    // The offline fixture has no Server to join, but wait still stops every lane.
+    assert!(matches!(peer.wait().await, Err(SdkError::Closed)));
+
+    timeout(Duration::from_secs(1), async {
+        assert_eq!(peer.try_direct(target).await, Err(Ended));
+        assert_eq!(peer.prefer(target, StreamPath::Native).await, Err(Ended));
+        assert_eq!(peer.prefer_automatic(target).await, Err(Ended));
+        assert_eq!(peer.close(target, &" ".repeat(64)).await, Err(Ended));
+        for invalid in ["x".repeat(65), "line\n".into(), "é".into()] {
+            assert_eq!(peer.close(target, &invalid).await, Err(InvalidReason));
+        }
+    })
+    .await
+    .expect("ended actions must not wait for a lane reply");
+    assert!(matches!(
+        inbox.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+}

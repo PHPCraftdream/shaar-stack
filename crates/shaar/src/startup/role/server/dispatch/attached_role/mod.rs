@@ -29,6 +29,7 @@ use crate::identity::PeerKey;
 use crate::network::{ForwardError, NativeDial, NetworkError, YggClaim, YggDial};
 use crate::path::{Dialer, Mode, PathKind, PolicyConfig, Route, StandbyError, StandbyOwner};
 use crate::startup::facade::StreamPath;
+use crate::startup::facade::server::attached::{Action, Request};
 use crate::startup::resources::SharedResources;
 use crate::startup::role::OpenReply;
 use crate::startup::role::client::route_link::{
@@ -106,6 +107,7 @@ impl AttachedRole {
     pub(crate) async fn run(
         self,
         requests: mpsc::Receiver<OpenReply>,
+        actions: mpsc::Receiver<Request>,
         stop: impl Future<Output = ()>,
         paths: watch::Sender<Option<StreamPath>>,
         connections: watch::Sender<crate::network::RouteLinks>,
@@ -157,7 +159,7 @@ impl AttachedRole {
             relookup(&turn, &refreshes, &lookups, peer, known.withdrawn())
         });
         tokio::select! {
-            () = serve_opens(requests, stop, refusals, build, paths) => {}
+            () = serve_opens(requests, actions, stop, refusals, build, paths) => {}
             () = finding => {}
         }
         if let Some(trials) = trials {
@@ -213,6 +215,66 @@ where
     denied && ends_owner(Some(NetworkError::AccessDenied), owner)
 }
 
+/// Lane actions outlive individual dial owners.
+struct Controls {
+    inbox: mpsc::Receiver<Request>,
+    saved: crate::path::ActionState,
+    closing: Option<(
+        String,
+        oneshot::Sender<Result<(), crate::ConnectionActionError>>,
+    )>,
+}
+
+impl Controls {
+    fn new(inbox: mpsc::Receiver<Request>) -> Self {
+        Self {
+            inbox,
+            saved: Default::default(),
+            closing: None,
+        }
+    }
+
+    // Only disconnect interrupts an open. The caller releases its reply and route lease
+    // before joining the dialers, even if disconnect itself has to wait.
+    fn apply<D, F>(
+        &mut self,
+        (action, reply): Request,
+        owner: &mut Option<StandbyOwner<D, F>>,
+        paths: &watch::Sender<Option<StreamPath>>,
+    ) -> bool
+    where
+        D: Dialer + 'static,
+        D::Link: 'static,
+        F: Dialer + 'static,
+        F::Link: 'static,
+    {
+        if reply.is_closed() {
+            return false;
+        }
+        let result = match (action, owner.as_mut()) {
+            (Action::Disconnect(reason), _) => {
+                report(paths, None);
+                self.closing = Some((reason, reply));
+                return true;
+            }
+            (_, None) => Err(crate::ConnectionActionError::Ended),
+            (Action::TryDirect, Some(live)) => live.try_direct(),
+            (Action::Prefer(kind), Some(live)) => {
+                let result = live.prefer(kind);
+                report(paths, live.active());
+                result
+            }
+        };
+        // Snapshot at mutation, not teardown: even an abandoned discard or stale link
+        // must leave the next owner with the same preference and request window.
+        if let Some(live) = owner {
+            self.saved = live.action_state();
+        }
+        let _ = reply.send(result);
+        false
+    }
+}
+
 /// The answer channel of one open.
 type Reply<S> = oneshot::Sender<Result<(S, PathKind), ForwardError>>;
 
@@ -222,6 +284,7 @@ type Reply<S> = oneshot::Sender<Result<(S, PathKind), ForwardError>>;
 /// cancel-safe: NO — an in-flight dial or open is abandoned on drop.
 async fn serve_opens<S, D, F>(
     mut requests: mpsc::Receiver<Reply<S>>,
+    actions: mpsc::Receiver<Request>,
     stop: impl Future<Output = ()>,
     mut refusals: watch::Receiver<Option<NetworkError>>,
     mut build: impl FnMut() -> StandbyOwner<D, F>,
@@ -235,10 +298,34 @@ async fn serve_opens<S, D, F>(
     let mut stop = std::pin::pin!(stop);
     let mut owner: Option<StandbyOwner<D, F>> = None;
     let mut held: Held<D::Link, F::Link> = Held(Vec::with_capacity(HELD_SESSIONS));
+    let mut controls = Controls::new(actions);
     loop {
+        if let Some((reason, reply)) = controls.closing.take() {
+            // Superseded sessions can outlive even the owner that dialed them.
+            for kept in &held.0 {
+                match &kept.route {
+                    Route::Native(link) => D::disconnect_link(link, reason.as_bytes()),
+                    Route::Yggdrasil(link) => F::disconnect_link(link, reason.as_bytes()),
+                }
+            }
+            let result = match owner.take() {
+                Some(mut live) => tokio::select! {
+                    () = stop.as_mut() => break,
+                    result = live.disconnect(&reason) => result,
+                },
+                None if held.0.is_empty() => Err(crate::ConnectionActionError::Ended),
+                None => Ok(()),
+            };
+            held.0.clear();
+            let _ = reply.send(result);
+        }
         let request = tokio::select! {
             biased;
             () = stop.as_mut() => break,
+            Some(command) = controls.inbox.recv() => {
+                controls.apply(command, &mut owner, &paths);
+                continue;
+            }
             request = requests.recv() => request,
             () = idle(&mut owner, &mut held, &mut refusals, &paths) => continue,
         };
@@ -252,13 +339,17 @@ async fn serve_opens<S, D, F>(
             () = stop.as_mut() => break,
             // The open is given up with its caller; the owner keeps its progress.
             () = reply.closed() => continue,
-            answer = open_one(&mut owner, &mut held, &mut build, &mut refusals, &paths) => answer,
+            answer = open_one(
+                &mut owner, &mut held, &mut build, &mut refusals, &paths, &mut controls,
+            ) => answer,
         };
         // No answer drops the reply: the caller reads a closed lane.
         if let Some(answer) = answer {
             let _ = reply.send(answer);
         }
     }
+    // Release queued callers before waiting for dialer teardown.
+    drop(controls);
     discard(&mut owner, &paths).await;
 }
 
@@ -349,6 +440,7 @@ async fn open_one<S, D, F>(
     build: &mut impl FnMut() -> StandbyOwner<D, F>,
     refusals: &mut watch::Receiver<Option<NetworkError>>,
     paths: &watch::Sender<Option<StreamPath>>,
+    controls: &mut Controls,
 ) -> Option<Result<(S, PathKind), ForwardError>>
 where
     D: Dialer + 'static,
@@ -377,7 +469,7 @@ where
     // The native link that the last open of this call was given up on.
     let mut left = None;
     loop {
-        let routed = route_of(owner, build, refusals, paths, left.as_ref());
+        let routed = route_of(owner, build, refusals, paths, left.as_ref(), controls);
         let route = match tokio::time::timeout_at(deadline, routed).await {
             Ok(Ok(route)) => route,
             Ok(Err(error)) => return error.map(Err),
@@ -388,7 +480,7 @@ where
         // What was noted on the way to this route is spent with it.
         refusals.mark_unchanged();
         let users = held.users(&route);
-        let opening = open_on(&route, users.subscribe(), owner, paths);
+        let opening = open_on(&route, users.subscribe(), owner, paths, controls);
         // An open made again is cut at the dial deadline; the first has its own setup bound.
         let opened = match left {
             Some(_) => tokio::time::timeout_at(deadline, opening)
@@ -397,6 +489,14 @@ where
             None => opening.await,
         };
         let Some(opened) = opened else {
+            // Keep the lane alive: a dropped reply means the whole role ended.
+            if let Some((reason, _)) = controls.closing.as_ref() {
+                match &route {
+                    Route::Native(link) => D::disconnect_link(link, reason.as_bytes()),
+                    Route::Yggdrasil(link) => F::disconnect_link(link, reason.as_bytes()),
+                }
+                return Some(Err(ForwardError::PeerClosed));
+            }
             // Neither the session given up nor its slot is held over the wait for a route.
             if let Route::Native(link) = &route {
                 left = Some(Arc::downgrade(link));
@@ -441,6 +541,7 @@ async fn open_on<S, D, F>(
     user: watch::Receiver<()>,
     owner: &mut Option<StandbyOwner<D, F>>,
     paths: &watch::Sender<Option<StreamPath>>,
+    controls: &mut Controls,
 ) -> Option<Result<S, ForwardError>>
 where
     D: Dialer + 'static,
@@ -448,25 +549,51 @@ where
     F: Dialer + 'static,
     F::Link: LaneStream<S> + 'static,
 {
-    let link = match route {
-        Route::Native(link) => link,
-        Route::Yggdrasil(link) => return Some(link.open(user).await),
+    let native = match route {
+        Route::Native(link) if owner.as_ref().is_some_and(StandbyOwner::has_standby) => Some(link),
+        _ => None,
     };
-    let Some(live) = owner.as_mut().filter(|live| live.has_standby()) else {
-        return Some(link.open(user).await);
-    };
-    let mut open = std::pin::pin!(link.open(user));
-    tokio::select! {
-        biased;
-        opened = &mut open => Some(opened).filter(|it| it.is_ok() || !link.fell_silent()),
-        moved = live.follow_observing_route(|path| report(paths, path)) => match moved {
-            Ok(_) => None,
-            // The owner is built again for a link that fell silent.
-            Err(StandbyError::Denied) if link.fell_silent() => None,
-            // A spent owner has nothing else: the open keeps its own answer, unless it fails
-            // because the link fell silent later; then it is made again.
-            Err(_) => Some(open.await).filter(|it| it.is_ok() || !link.fell_silent()),
-        },
+    // Keep direct attempts moving beside a blocked standby stream, too. Only a
+    // backed native open can be given up on loss of its original link.
+    let mut watching = owner.as_ref().is_some_and(StandbyOwner::has_standby);
+    let mut open = std::pin::pin!(async {
+        match route {
+            Route::Native(link) => link.open(user).await,
+            Route::Yggdrasil(link) => link.open(user).await,
+        }
+    });
+    loop {
+        tokio::select! {
+            biased;
+            Some(command) = controls.inbox.recv() => {
+                if controls.apply(command, owner, paths) {
+                    return None;
+                }
+            }
+            opened = &mut open => {
+                return Some(opened).filter(|it| {
+                    it.is_ok() || !native.is_some_and(|link| link.fell_silent())
+                });
+            }
+            moved = follow(owner, paths), if watching => {
+                let Some(link) = native else {
+                    watching = moved.is_ok();
+                    continue;
+                };
+                match moved {
+                    // A preference change can announce another route without losing this link.
+                    Ok(_) if owner.as_ref().is_some_and(|live| {
+                        live.holds(|held| std::ptr::eq(held, link.as_ref()), |_| false)
+                    }) && !link.fell_silent() => {}
+                    Ok(_) => return None,
+                    // The owner is built again for a link that fell silent.
+                    Err(StandbyError::Denied) if link.fell_silent() => return None,
+                    // A spent owner has nothing else: the open keeps its own answer, unless it fails
+                    // because the link fell silent later; then it is made again.
+                    Err(_) => watching = false,
+                }
+            }
+        }
     }
 }
 
@@ -482,6 +609,7 @@ async fn route_of<D, F>(
     refusals: &mut watch::Receiver<Option<NetworkError>>,
     paths: &watch::Sender<Option<StreamPath>>,
     left: Option<&Weak<D::Link>>,
+    controls: &mut Controls,
 ) -> Result<Route<D::Link, F::Link>, Option<ForwardError>>
 where
     D: Dialer + 'static,
@@ -491,16 +619,27 @@ where
 {
     loop {
         let fresh = owner.is_none();
-        let live = owner.get_or_insert_with(&mut *build);
+        let live = owner.get_or_insert_with(|| {
+            let mut live = build();
+            live.restore_actions(controls.saved.clone());
+            live
+        });
         if let Some(route) = live.route()
             && !matches!(&route, Route::Native(a) if left.map(Weak::as_ptr) == Some(Arc::as_ptr(a)))
         {
             return Ok(route);
         }
-        let advanced = tokio::select! {
-            biased;
-            Ok(()) = refusals.changed() => None,
-            advanced = live.follow_observing_route(|path| report(paths, path)) => Some(advanced),
+        let advanced = loop {
+            tokio::select! {
+                biased;
+                Some(command) = controls.inbox.recv() => {
+                    if controls.apply(command, owner, paths) {
+                        return Err(Some(ForwardError::PeerClosed));
+                    }
+                }
+                Ok(()) = refusals.changed() => break None,
+                advanced = follow(owner, paths) => break Some(advanced),
+            }
         };
         match advanced {
             Some(Ok(_)) => {}

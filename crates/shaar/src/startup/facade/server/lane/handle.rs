@@ -1,11 +1,12 @@
 //! The handle of one started destination lane, and what an ended lane answers.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use tokio::sync::{mpsc, watch};
 
-use super::{OpenReply, PeerError};
+use super::{Claim, Lane, Lanes, OpenReply, PeerError};
+use crate::identity::PeerKey;
 use crate::network::{ForwardError, NetworkError};
 use crate::startup::facade::{OpenedStream, SdkError, StreamPath};
 
@@ -22,6 +23,8 @@ impl super::LaneClient {
 /// and the stop signal that never travels through that queue.
 #[derive(Clone)]
 pub(in crate::startup::facade::server) struct LaneHandle {
+    pub(in crate::startup::facade::server) actions:
+        Option<mpsc::Sender<super::super::attached::Request>>,
     pub(in crate::startup::facade::server) opens: mpsc::Sender<OpenReply>,
     pub(in crate::startup::facade::server) stop: watch::Sender<bool>,
     /// The path watch of a key-only lane.
@@ -76,6 +79,7 @@ impl LaneHandle {
     ) -> Self {
         Self {
             opens,
+            actions: None,
             stop,
             paths,
             observer,
@@ -151,5 +155,47 @@ pub(super) fn gone_error(
         }
         _ if direct => SdkError::Peer(PeerError::PeerDown),
         _ => SdkError::Closed,
+    }
+}
+
+impl<'a> Claim<'a> {
+    /// Takes over `lane`, the clone just read from `lanes` for `key`.
+    pub(in crate::startup::facade::server) fn new(
+        lanes: &'a Mutex<Lanes>,
+        key: PeerKey,
+        lane: Arc<Lane>,
+    ) -> Self {
+        Self {
+            lanes,
+            key,
+            lane: Some(lane),
+        }
+    }
+
+    pub(in crate::startup::facade::server) fn lane(&self) -> &Arc<Lane> {
+        self.lane.as_ref().expect("a claim holds its lane")
+    }
+
+    /// Frees the slot, unless the key already maps to another lane.
+    pub(in crate::startup::facade::server) fn remove(&self) {
+        self.lanes
+            .lock()
+            .expect("the peer lane map lock")
+            .remove(self.key, self.lane());
+    }
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        let mut lanes = self.lanes.lock().unwrap_or_else(PoisonError::into_inner);
+        // Declared after the guard, so this clone is released under the map
+        // lock: two calls leaving together cannot both count each other.
+        let Some(lane) = self.lane.take() else {
+            return;
+        };
+        // Three holders: the two map entries and this claim.
+        if Arc::strong_count(&lane) == 3 && lane.unused() {
+            lanes.remove(self.key, &lane);
+        }
     }
 }

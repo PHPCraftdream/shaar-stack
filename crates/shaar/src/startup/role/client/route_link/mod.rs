@@ -11,6 +11,7 @@ use iroh_base::PublicKey;
 use shaar_p2p::RelayAddr;
 use tokio::time::{Instant, timeout_at};
 
+use crate::ConnectionActionError;
 use crate::identity::PeerKey;
 use crate::native_discovery::runtime::owner::RuntimeError;
 use crate::network::observe::{ResolveObservation, RoutePath, client_route, elapsed_ms, emit};
@@ -19,10 +20,9 @@ use crate::network::signaling::punch::{
     self, EndReason, PunchChannel, PunchLink, PunchMessage, ScanEpoch, SendError,
 };
 use crate::network::{
-    DialSlot, ForwardError, ForwardStats, LocalForward, NativeDial, NetworkError, ProbeHandle,
-    Session, SignaledEndpoint, YggEndpoint,
+    DialSlot, NativeDial, NetworkError, ProbeHandle, Session, SignaledEndpoint, YggEndpoint,
 };
-use crate::path::{DialError, Dialer, PathKind, Route, StandbyError, StandbyOwner};
+use crate::path::{DialError, Dialer, PathKind, StandbyError, StandbyOwner};
 use crate::startup::role::client::spray::{Real, SprayDial};
 use crate::startup::role::server_close::DeskLink;
 
@@ -423,70 +423,8 @@ pub(in crate::startup::role) async fn woken(
     }
 }
 
-/// Type-erased forwarding handle for the active route lease. Both link types
-/// are shared as `Arc`, so forward workers keep running across route
-/// switches: a new route never aborts in-flight streams — the "no stale
-/// snapshot replaces ongoing policy work" property. `Send + Sync` bounds are
-/// required because forward workers are spawned into a capped `JoinSet`.
-pub(crate) trait RouteLink: Send + Sync + 'static {
-    fn forward(
-        &self,
-        input: LocalForward,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<ForwardStats, ForwardError>> + Send + '_>,
-    >;
-
-    /// Whether the peer ended the held session with its access denial: a
-    /// synchronous, level-triggered fact read at the shutdown of the role.
-    /// The `()` placeholder is never routed, so the default is `false`.
-    fn reports_denial(&self) -> bool {
-        false
-    }
-}
-
-impl RouteLink for Session {
-    fn forward(
-        &self,
-        input: LocalForward,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<ForwardStats, ForwardError>> + Send + '_>,
-    > {
-        Box::pin(self.forward_input(input))
-    }
-
-    fn reports_denial(&self) -> bool {
-        Session::is_denied(self)
-    }
-}
-
-/// The `Mode::Signal` placeholder link is never routed (standby gate), so
-/// this arm is unreachable in practice; it exists only to satisfy the trait.
-impl RouteLink for () {
-    fn forward(
-        &self,
-        input: LocalForward,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<ForwardStats, ForwardError>> + Send + '_>,
-    > {
-        // A tracked request must always receive its classified failure.
-        if let LocalForward::Tracked { reply, .. } = input {
-            let _ = reply.send(Err(ForwardError::PathUnavailable));
-        }
-        Box::pin(std::future::ready(Err(ForwardError::PathUnavailable)))
-    }
-}
-
-/// Erases the fallback link type of one active route into a shared handle.
-fn shared_lease<N, F>(route: Route<N, F>) -> std::sync::Arc<dyn RouteLink>
-where
-    N: RouteLink,
-    F: RouteLink,
-{
-    match route {
-        Route::Native(link) => link as std::sync::Arc<dyn RouteLink>,
-        Route::Yggdrasil(link) => link as std::sync::Arc<dyn RouteLink>,
-    }
-}
+pub(crate) use held::RouteLink;
+use held::shared_lease;
 
 /// Object-safe seam over [`StandbyOwner`] so the retained client role needs no
 /// generic parameter. The owner's boxed futures are NOT `Send`: the owner is
@@ -523,7 +461,20 @@ pub(crate) trait ErasedClientOwner {
     /// [`StandbyOwner::new_round`].
     fn new_round(&mut self);
     /// A lease on the active route, erased into a shared handle.
-    fn route(&self) -> Option<std::sync::Arc<dyn RouteLink>>;
+    #[cfg(test)]
+    fn route(&self) -> Option<Arc<dyn RouteLink>> {
+        self.lease_for_forwarding(None)
+    }
+    fn lease_for_forwarding(
+        &self,
+        inbox: Option<&mut super::run_loop::actions::Inbox>,
+    ) -> Option<Arc<dyn RouteLink>>;
+    fn try_direct(&mut self) -> Result<(), ConnectionActionError>;
+    fn prefer(&mut self, kind: Option<PathKind>) -> Result<(), ConnectionActionError>;
+    fn disconnect<'a>(
+        &'a mut self,
+        reason: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), ConnectionActionError>> + 'a>>;
     /// Joined close of both dial sides; the native dialer releases its owned
     /// relay lease here. cancel-safe: YES — resumable by another call.
     fn close(
@@ -589,8 +540,34 @@ where
         StandbyOwner::new_round(self);
     }
 
-    fn route(&self) -> Option<std::sync::Arc<dyn RouteLink>> {
-        StandbyOwner::route(self).map(shared_lease)
+    fn lease_for_forwarding(
+        &self,
+        inbox: Option<&mut super::run_loop::actions::Inbox>,
+    ) -> Option<Arc<dyn RouteLink>> {
+        let route = StandbyOwner::route(self)?;
+        if let Some(inbox) = inbox {
+            match &route {
+                crate::path::Route::Native(link) => inbox.remember(link),
+                crate::path::Route::Yggdrasil(link) => inbox.remember(link),
+            }
+        }
+        Some(shared_lease(route))
+    }
+
+    fn try_direct(&mut self) -> Result<(), ConnectionActionError> {
+        StandbyOwner::try_direct(self)
+    }
+
+    fn prefer(&mut self, kind: Option<PathKind>) -> Result<(), ConnectionActionError> {
+        StandbyOwner::prefer(self, kind)
+    }
+
+    fn disconnect<'a>(
+        &'a mut self,
+        reason: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), ConnectionActionError>> + 'a>>
+    {
+        Box::pin(StandbyOwner::disconnect(self, reason))
     }
 
     fn close(

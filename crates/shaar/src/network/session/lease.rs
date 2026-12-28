@@ -15,7 +15,7 @@ use iroh::endpoint::Connection;
 
 use crate::identity::PeerKey;
 use crate::network::admission::policy::Table;
-use crate::network::session::observe::ConnectionObserver;
+use crate::network::session::observe::{ConnectionObserver, Histories, History};
 
 /// Defensive cap on registered live sessions: the largest admission pool
 /// (`Limits` accepts 1..=32), so a registered session never lacks a permit.
@@ -47,9 +47,27 @@ pub(in crate::network) struct Registry {
     sessions: Vec<LiveSession>,
     by_key: BTreeMap<PeerKey, Vec<u64>>,
     next_id: u64,
+    history: BTreeMap<PeerKey, History>,
+    /// The histories that a session or a view holds, also of a key that is not allowed now.
+    watched: Histories,
 }
 
 impl Registry {
+    pub(in crate::network) fn history(&mut self, key: PeerKey) -> History {
+        let history = self.watched(key);
+        self.history.insert(key, history.clone());
+        history
+    }
+
+    /// The history of `key` for a view that may come before the key is allowed; the view keeps it.
+    pub(in crate::network) fn watched(&self, key: PeerKey) -> History {
+        self.watched.history(key)
+    }
+
+    pub(in crate::network) fn forget(&mut self, key: &PeerKey) {
+        self.history.remove(key);
+    }
+
     /// Registers one live session of `key`; `None` at the defensive cap.
     /// The caller holds the table's write lock, so the registration is
     /// ordered with every live-table mutation.
@@ -71,6 +89,8 @@ impl Registry {
         if held >= MAX_SESSIONS_PER_KEY {
             return None;
         }
+        let history = self.history(key);
+        let observer = observer.with_history(history);
         self.insert_with(key, handle, Some(observer), path)
     }
 
@@ -104,6 +124,11 @@ impl Registry {
             return;
         };
         let live = self.sessions.remove(at);
+        if let Some(observer) = &live.observer
+            && let Some(error) = live.handle.as_ref().and_then(Connection::close_reason)
+        {
+            observer.remember_close(&error);
+        }
         let empty = match self.by_key.get_mut(&live.key) {
             Some(ids) => {
                 ids.retain(|listed| *listed != id);
@@ -114,6 +139,23 @@ impl Registry {
         if empty {
             self.by_key.remove(&live.key);
         }
+    }
+
+    /// Returns open handles for `key` without changing registration or revocation state.
+    pub(in crate::network) fn close_of(&self, key: &PeerKey) -> Vec<Connection> {
+        let Some(ids) = self.by_key.get(key) else {
+            return Vec::new();
+        };
+        let mut handles = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Ok(at) = self.sessions.binary_search_by_key(id, |live| live.id)
+                && let Some(handle) = self.sessions[at].handle.as_ref()
+                && handle.close_reason().is_none()
+            {
+                handles.push(handle.clone());
+            }
+        }
+        handles
     }
 
     /// Revokes every session of `key` and returns the close handles, leaving the sessions
@@ -127,6 +169,11 @@ impl Registry {
             if let Ok(at) = self.sessions.binary_search_by_key(id, |live| live.id)
                 && let Some(handle) = self.sessions[at].handle.take()
             {
+                if let Some(observer) = &self.sessions[at].observer
+                    && let Some(error) = handle.close_reason()
+                {
+                    observer.remember_close(&error);
+                }
                 handles.push(handle);
             }
         }
@@ -151,8 +198,14 @@ impl Registry {
             .filter_map(|live| {
                 let handle = live.handle.as_ref()?;
                 let observer = live.observer.as_ref()?;
-                (live.key == *key && handle.close_reason().is_none())
-                    .then(|| (live.path, observer.clone()))
+                if live.key != *key {
+                    return None;
+                }
+                if let Some(error) = handle.close_reason() {
+                    observer.remember_close(&error);
+                    return None;
+                }
+                Some((live.path, observer.clone()))
             })
             .collect()
     }

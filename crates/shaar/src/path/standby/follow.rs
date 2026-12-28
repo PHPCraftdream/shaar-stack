@@ -44,7 +44,7 @@ where
     F::Link: 'static,
 {
     fn route_id(&self) -> RouteId {
-        match self.policy.active()? {
+        match self.active()? {
             PathKind::Native => self
                 .native
                 .link
@@ -113,6 +113,7 @@ where
     /// watch is cancelled, then its link is dropped and the policy is told.
     fn release_fallback(&mut self) -> Result<(), StandbyError> {
         if !self.on_demand
+            || self.actions.preferred == Some(PathKind::Yggdrasil)
             || self.native.link.is_none()
             || self.policy.active() != Some(PathKind::Native)
             || !self.policy.native_stable()
@@ -187,7 +188,7 @@ where
     /// dial along the way. Returns the kind of a newly installed route, or
     /// `None` when the native side was merely ready.
     pub(crate) async fn wait_for_ready(&mut self) -> Result<Option<PathKind>, StandbyError> {
-        if self.ready_seen {
+        if std::mem::take(&mut self.resume_requested) || self.ready_seen {
             return Ok(None);
         }
         loop {
@@ -347,7 +348,12 @@ where
         if self.closed {
             return Err(StandbyError::Closed);
         }
-        let baseline = self.route_id();
+        self.resume_requested = false;
+        let baseline = if std::mem::take(&mut self.route_changed) {
+            None
+        } else {
+            self.route_id()
+        };
         let mut failed_seen = false;
         let mut event = Event::Tick;
         loop {

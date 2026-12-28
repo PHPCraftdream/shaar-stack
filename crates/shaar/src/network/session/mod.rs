@@ -162,6 +162,8 @@ impl Session {
     }
 
     pub(crate) fn connection_observer(&self) -> observe::ConnectionObserver {
+        self.observer
+            .bind(&self._admission.histories, self.peer_id());
         self.observer.clone()
     }
 
@@ -367,6 +369,7 @@ impl Session {
     /// cancel-safe: yes — dropping the observer does not close or consume the session.
     pub async fn closed(&self) -> NetworkError {
         let reason = self.connection.closed().await;
+        self.observer.remember_close(&reason);
         #[cfg(feature = "peer-probe")]
         if let Some(origin) = self.origin {
             record_close(origin.local, self.peer_id(), "session", &reason);
@@ -396,6 +399,9 @@ fn loss_token(reason: Option<&ConnectionError>) -> &'static str {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        if let Some(error) = self.connection.close_reason() {
+            self.observer.remember_close(&error);
+        }
         self.connection.close(VarInt::from_u32(0), b"");
         // After the close, so that its frame goes out before the endpoint drains and lets go of
         // the hit socket; with no runtime left the endpoint is simply dropped.

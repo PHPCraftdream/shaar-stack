@@ -52,19 +52,22 @@ pub(crate) use signaling::{NativeDial, ProbeHandle};
 /// at construction (`of`): every further share is a plain `Clone` with the same pointer
 /// identity (`pool_token`); no raw pool access or permit acquire is exposed beyond `try_admit`.
 #[derive(Clone)]
-pub(crate) struct AdmissionSlots(std::sync::Arc<Semaphore>);
+pub(crate) struct AdmissionSlots(std::sync::Arc<Semaphore>, session::observe::Histories);
 
 impl AdmissionSlots {
     /// One fresh pool with `sessions` final admission permits: the single
     /// wrap point of the raw semaphore `Arc`.
     pub(crate) fn of(sessions: usize) -> Self {
-        Self(std::sync::Arc::new(Semaphore::new(sessions)))
+        Self(
+            std::sync::Arc::new(Semaphore::new(sessions)),
+            Default::default(),
+        )
     }
     /// The non-queued final admission: no unbounded waiter queue through it.
     pub(crate) fn try_admit(&self) -> Result<AdmissionPermit, tokio::sync::TryAcquireError> {
         std::sync::Arc::clone(&self.0)
             .try_acquire_owned()
-            .map(AdmissionPermit::of_raw)
+            .map(|permit| AdmissionPermit::of_raw(permit, self.1.clone()))
     }
     pub(crate) fn available_permits(&self) -> usize {
         self.0.available_permits()
@@ -106,13 +109,17 @@ impl DialSlot {
 /// straight into a `Session` at construction.
 pub(crate) struct AdmissionPermit {
     _permit: OwnedSemaphorePermit,
+    histories: session::observe::Histories,
 }
 
 impl AdmissionPermit {
     /// Wraps the raw owned permit exactly once, at acquisition. Private to the
     /// `network` module subtree: only the admission acquisition paths wrap one.
-    fn of_raw(permit: OwnedSemaphorePermit) -> Self {
-        Self { _permit: permit }
+    fn of_raw(permit: OwnedSemaphorePermit, histories: session::observe::Histories) -> Self {
+        Self {
+            _permit: permit,
+            histories,
+        }
     }
 }
 // The handover of a birthday-trial hit into a session (leaf BDAY-2c), used by both roles.
@@ -134,8 +141,10 @@ pub use forwarding::{
     SendStart, ServeReport, ServiceStream, observe,
 };
 pub use session::Session;
-pub(crate) use session::observe::RouteLinks;
-pub use session::observe::{ConnectionObserver, ConnectionSnapshot, ConnectionState};
+pub use session::observe::{
+    ConnectionActionError, ConnectionObserver, ConnectionSnapshot, ConnectionState,
+};
+pub(crate) use session::observe::{History, RouteLinks};
 // The FLEX-L4a control channel: admission, serve loop and shared context.
 pub(crate) use session::control::{
     Accepted, AdmissionGate, CONTROL_CONNECTIONS, ControlConnection, ControlContext, ControlPort,

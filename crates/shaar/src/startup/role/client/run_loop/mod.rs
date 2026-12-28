@@ -2,6 +2,9 @@
 
 #![forbid(unsafe_code)]
 
+pub(in crate::startup) mod actions;
+pub(in crate::startup) mod direct;
+
 use super::*;
 use crate::network::observe::SinkContext;
 use crate::startup::facade::WorkLane;
@@ -28,42 +31,7 @@ impl AcceptBackoff {
     }
 }
 
-/// [`AcceptBackoff`] for a loop that keeps serving other events during the pause:
-/// the pause is part of the next accept, not of the loop.
-#[derive(Default)]
-pub(in crate::startup) struct PacedAccept {
-    backoff: AcceptBackoff,
-    resume: Option<tokio::time::Instant>,
-}
-
-impl PacedAccept {
-    /// cancel-safe: YES if `accept` is; the end of the pause is kept.
-    pub(in crate::startup) async fn wait<T>(
-        &self,
-        accept: impl std::future::Future<Output = std::io::Result<T>>,
-    ) -> std::io::Result<T> {
-        if let Some(at) = self.resume {
-            tokio::time::sleep_until(at).await;
-        }
-        accept.await
-    }
-
-    /// The accepted value, or `None` after a failure, which starts the next pause.
-    pub(in crate::startup) fn settle<T>(&mut self, accepted: std::io::Result<T>) -> Option<T> {
-        match accepted {
-            Ok(value) => {
-                self.backoff.succeeded();
-                self.resume = None;
-                Some(value)
-            }
-            Err(_) => {
-                crate::network::observe::emit_str("shaar: local accept failed");
-                self.resume = Some(tokio::time::Instant::now() + self.backoff.failed());
-                None
-            }
-        }
-    }
-}
+pub(in crate::startup) use direct::PacedAccept;
 
 /// One admitted ingress event: an accepted local TCP connection or one
 /// tracked SDK open request (`None` = the tracked receiver closed).
@@ -299,6 +267,32 @@ pub(super) async fn run_parts(
         tokio::select! {
             biased;
             () = &mut *shutdown => break,
+            action = actions::next(&mut parts.actions) => {
+                if let Some(action) = action {
+                    // Close worker-only sessions before interrupting opens. The owner
+                    // then closes both installed sides; acknowledge only after drain.
+                    if let ClientAction::Disconnect(reason, _, _) = &action {
+                        parts.actions.as_mut().expect("received action").close_routes(reason);
+                    }
+                    let disconnect = action.interrupt_opens();
+                    let owner = parts.owner.as_deref_mut().expect("live owner");
+                    let answer = action.apply(owner).await;
+                    if disconnect {
+                        parts.lease = None;
+                        parts.waiting = None;
+                        if let Some(openings) = parts.openings.as_mut() {
+                            while openings.try_recv().is_ok() {}
+                        }
+                        parts.workers.shutdown().await;
+                        if let Some(observe) = &parts.path_observer {
+                            observe(None);
+                        }
+                    }
+                    answer();
+                } else {
+                    parts.actions = None;
+                }
+            }
             advanced = async {
                 // Deferred: the stop wins without polling the owner.
                 let owner = parts.owner.as_mut().expect("live parts retain the path owner");
@@ -323,7 +317,7 @@ pub(super) async fn run_parts(
                         .owner
                         .as_ref()
                         .expect("live parts retain the path owner")
-                        .route()
+                        .lease_for_forwarding(parts.actions.as_mut())
                         .map(|route| (kind, route));
                     if let Some(rounds) = rounds.as_deref_mut() {
                         rounds.resumed();
@@ -499,6 +493,7 @@ pub(super) async fn run_parts(
 pub(super) async fn close_parts(mut parts: ClientParts) -> Result<(), StartupError> {
     // Tracked-open ingress and its queued replies end before the ordered close.
     parts.live.openings.take();
+    parts.live.actions.take();
     parts.live.waiting = None;
     let mut first_error = parts.live.outcome.take();
     // Abort+join workers; every worker emits its line, the first fatal error
@@ -677,5 +672,7 @@ mod accept_backoff_tests {
 #[cfg(test)]
 type OpenAnswer = tokio::sync::oneshot::Receiver<Result<(ServiceStream, PathKind), ForwardError>>;
 
+#[cfg(test)]
+mod disconnect_tests;
 #[cfg(test)]
 mod shutdown_denial_tests;

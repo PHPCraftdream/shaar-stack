@@ -11,6 +11,8 @@ use super::*;
 use crate::native_discovery::runtime::owner::RuntimeError;
 use crate::startup::role::client::route_link::PhaseRefusals;
 
+mod actions;
+
 /// Turns red if a dialed link is not told, or an owner given up for a refusal stays told.
 #[tokio::test(start_paused = true)]
 async fn the_path_watch_reports_none_once_the_lane_gives_its_owner_up() {
@@ -390,7 +392,7 @@ async fn a_dropped_lane_drops_its_running_lookup_and_frees_the_turn() {
 async fn a_replaced_standby_is_kept_for_its_streams_and_then_let_go() {
     let (native, standby) = (World::new(Next::Fail), World::new(Next::Link));
     let (script_native, script_standby) = (Rc::clone(&native), Rc::clone(&standby));
-    with_standby_lane(&native, &standby, |opens| async move {
+    with_standby_lane(&native, &standby, |opens, _| async move {
         let (native, standby) = (script_native, script_standby);
         // The first native attempt has failed: the standby serves.
         assert_eq!(open(&opens).await, Ok((1, PathKind::Yggdrasil)));
@@ -415,7 +417,7 @@ async fn a_full_pool_beside_a_standby_link_drops_nothing_and_fails_no_open() {
     let (native, standby) = (World::new(Next::Fail), World::new(Next::Link));
     let script_native = Rc::clone(&native);
     let script_standby = Rc::clone(&standby);
-    with_standby_lane(&native, &standby, |opens| async move {
+    with_standby_lane(&native, &standby, |opens, _| async move {
         let (native, standby) = (script_native, script_standby);
         assert_eq!(open(&opens).await, Ok((1, PathKind::Yggdrasil)));
         // The standby has the last slot: every further native attempt finds none.
@@ -454,7 +456,7 @@ async fn answered(opens: &Opens) -> Result<(u32, PathKind), ForwardError> {
 async fn an_open_on_a_silent_native_link_moves_to_the_standby_after_the_loss_grace() {
     let (native, standby) = (World::new(Next::Link), World::new(Next::Link));
     let (script, side) = (Rc::clone(&native), Rc::clone(&standby));
-    with_standby_lane(&native, &standby, |opens| async move {
+    with_standby_lane(&native, &standby, |opens, _| async move {
         assert_eq!(answered(&opens).await, Ok((1, PathKind::Native)));
         assert_eq!(side.dials(), 0, "no standby beside a healthy path");
         script.next.set(Next::Silent);
@@ -475,7 +477,7 @@ async fn an_open_whose_native_link_ends_silently_is_made_again_on_the_standby() 
     for seen in [false, true] {
         let (native, standby) = (World::new(Next::Link), World::new(Next::Link));
         let script = Rc::clone(&native);
-        with_standby_lane(&native, &standby, |opens| async move {
+        with_standby_lane(&native, &standby, |opens, _| async move {
             assert_eq!(answered(&opens).await, Ok((1, PathKind::Native)));
             script.next.set(Next::Silent);
             let gone = ForwardError::PathUnavailable;
@@ -503,7 +505,7 @@ async fn an_open_whose_native_link_ends_silently_is_made_again_on_the_standby() 
 async fn a_denied_open_is_answered_and_not_tried_over_the_standby() {
     let (native, standby) = (World::new(Next::Link), World::new(Next::Link));
     let (script, side) = (Rc::clone(&native), Rc::clone(&standby));
-    with_standby_lane(&native, &standby, |opens| async move {
+    with_standby_lane(&native, &standby, |opens, _| async move {
         script.denied.set(1);
         script.refuse_open.set(Some(ForwardError::AccessDenied));
         assert_eq!(answered(&opens).await, Err(ForwardError::AccessDenied));
@@ -517,7 +519,7 @@ async fn a_denied_open_is_answered_and_not_tried_over_the_standby() {
 async fn an_open_made_again_ends_at_the_dial_deadline_of_its_call() {
     let (native, standby) = (World::new(Next::Link), World::new(Next::Link));
     let (script, side) = (Rc::clone(&native), Rc::clone(&standby));
-    with_standby_lane(&native, &standby, |opens| async move {
+    with_standby_lane(&native, &standby, |opens, _| async move {
         assert_eq!(answered(&opens).await, Ok((1, PathKind::Native)));
         script.next.set(Next::Silent);
         script.lose_paths();
@@ -534,7 +536,7 @@ async fn an_open_made_again_ends_at_the_dial_deadline_of_its_call() {
 async fn a_link_given_up_is_let_go_before_the_next_route_is_awaited() {
     let (native, standby) = (World::new(Next::Link), World::new(Next::Link));
     let script = Rc::clone(&native);
-    with_standby_lane(&native, &standby, |opens| async move {
+    with_standby_lane(&native, &standby, |opens, _| async move {
         assert_eq!(answered(&opens).await, Ok((1, PathKind::Native)));
         script.next.set(Next::Silent);
         script.refuse_open.set(Some(ForwardError::PathUnavailable));
@@ -556,7 +558,7 @@ async fn a_refusal_noted_while_an_open_is_pending_answers_it() {
     let script = Rc::clone(&native);
     // The standby's link is closed from the start, so no open link outlives the denial.
     standby.close_link(1);
-    with_standby_lane(&native, &standby, |opens| async move {
+    with_standby_lane(&native, &standby, |opens, _| async move {
         assert_eq!(answered(&opens).await, Ok((1, PathKind::Native)));
         script.next.set(Next::Refuse(NetworkError::AccessDenied));
         script.lose_paths();
@@ -573,7 +575,7 @@ async fn a_refusal_noted_while_an_open_is_pending_answers_it() {
 async fn a_denial_beside_an_open_standby_link_keeps_the_owner() {
     let (native, standby) = (World::new(Next::Link), World::new(Next::Link));
     let (script, side) = (Rc::clone(&native), Rc::clone(&standby));
-    with_standby_lane(&native, &standby, |opens| async move {
+    with_standby_lane(&native, &standby, |opens, _| async move {
         assert_eq!(answered(&opens).await, Ok((1, PathKind::Native)));
         script.next.set(Next::Refuse(NetworkError::AccessDenied));
         script.lose_paths();
@@ -593,7 +595,7 @@ async fn a_denial_beside_an_open_standby_link_keeps_the_owner() {
 async fn an_open_on_a_silent_link_of_a_denied_owner_is_made_again_with_a_new_one() {
     let (native, standby) = (World::new(Next::Link), World::new(Next::Link));
     let (script, side) = (Rc::clone(&native), Rc::clone(&standby));
-    with_standby_lane(&native, &standby, |opens| async move {
+    with_standby_lane(&native, &standby, |opens, _| async move {
         assert_eq!(answered(&opens).await, Ok((1, PathKind::Native)));
         side.key_denied.set(true);
         script.mute.set(true);
@@ -616,7 +618,7 @@ async fn an_open_on_a_silent_link_of_a_denied_owner_is_made_again_with_a_new_one
 async fn an_open_that_outlives_the_paths_of_a_denied_owner_is_made_again_when_the_link_closes() {
     let (native, standby) = (World::new(Next::Link), World::new(Next::Link));
     let (script, side) = (Rc::clone(&native), Rc::clone(&standby));
-    with_standby_lane(&native, &standby, |opens| async move {
+    with_standby_lane(&native, &standby, |opens, _| async move {
         assert_eq!(answered(&opens).await, Ok((1, PathKind::Native)));
         side.key_denied.set(true);
         script.mute.set(true);

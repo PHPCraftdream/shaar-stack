@@ -655,6 +655,7 @@ async fn a_stopped_lane_leaves_no_trial_task_and_no_socket() {
         let mut run_b = std::pin::pin!(b.role.run(&mut shutdown_b));
         let mut lane = std::pin::pin!(role.run(
             inbox,
+            tokio::sync::mpsc::channel(1).1,
             stopping,
             watch::channel(None).0,
             watch::channel((None, Vec::new())).0,

@@ -24,7 +24,7 @@ impl RouteLink for Scripted {
     }
 }
 
-fn parts(
+pub(super) fn parts(
     lease: Option<(PathKind, Arc<dyn RouteLink>)>,
 ) -> (LiveParts, OpenAnswer, tokio::sync::mpsc::Sender<OpenReply>) {
     let (openings, receiver) = tokio::sync::mpsc::channel::<OpenReply>(4);
@@ -39,6 +39,7 @@ fn parts(
         lease,
         workers: tokio::task::JoinSet::new(),
         openings: Some(receiver),
+        actions: None,
         pump_finished: false,
         outcome: None,
         #[cfg(test)]
