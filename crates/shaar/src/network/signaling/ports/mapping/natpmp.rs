@@ -5,6 +5,7 @@ use std::net::Ipv4Addr;
 const VERSION: u8 = 0;
 const OP_EXTERNAL_ADDRESS: u8 = 0;
 const OP_MAP_UDP: u8 = 1;
+const OP_MAP_TCP: u8 = 2;
 const REPLY_BIT: u8 = 128;
 
 /// What the gateway granted for a mapping.
@@ -23,9 +24,18 @@ pub(crate) const fn external_address_request() -> [u8; 2] {
 /// The request for a UDP mapping of `internal` to `suggested` (zero: any) for `lifetime` seconds;
 /// a lifetime of zero with a suggested port of zero deletes the mapping.
 pub(crate) fn map_request(internal: u16, suggested: u16, lifetime: u32) -> [u8; 12] {
+    map_request_for(OP_MAP_UDP, internal, suggested, lifetime)
+}
+
+/// The request for a TCP mapping.
+pub(crate) fn map_tcp_request(internal: u16, suggested: u16, lifetime: u32) -> [u8; 12] {
+    map_request_for(OP_MAP_TCP, internal, suggested, lifetime)
+}
+
+fn map_request_for(opcode: u8, internal: u16, suggested: u16, lifetime: u32) -> [u8; 12] {
     let mut request = [0_u8; 12];
     request[0] = VERSION;
-    request[1] = OP_MAP_UDP;
+    request[1] = opcode;
     request[4..6].copy_from_slice(&internal.to_be_bytes());
     request[6..8].copy_from_slice(&suggested.to_be_bytes());
     request[8..12].copy_from_slice(&lifetime.to_be_bytes());
@@ -39,7 +49,15 @@ fn result_code(reply: &[u8]) -> u16 {
 /// The answer to a mapping request for `internal`: `None` for a datagram that is not that answer,
 /// `Some(Err(code))` for a refusal, `Some(Ok(_))` for a grant.
 pub(crate) fn decode_map(reply: &[u8], internal: u16) -> Option<Result<Granted, u16>> {
-    if reply.len() != 16 || reply[0] != VERSION || reply[1] != REPLY_BIT | OP_MAP_UDP {
+    decode_map_for(reply, internal, OP_MAP_UDP)
+}
+
+pub(crate) fn decode_tcp_map(reply: &[u8], internal: u16) -> Option<Result<Granted, u16>> {
+    decode_map_for(reply, internal, OP_MAP_TCP)
+}
+
+fn decode_map_for(reply: &[u8], internal: u16, opcode: u8) -> Option<Result<Granted, u16>> {
+    if reply.len() != 16 || reply[0] != VERSION || reply[1] != REPLY_BIT | opcode {
         return None;
     }
     match result_code(reply) {

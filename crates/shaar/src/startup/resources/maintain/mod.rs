@@ -95,6 +95,8 @@ pub(crate) struct Maintenance {
     pub(super) renewed: watch::Receiver<Option<Reflexive>>,
     /// Nested keeper-state watch; only the Server installs a receiver (PORT-1-3D).
     pub(super) mapping_watch: watch::Sender<Option<watch::Receiver<State>>>,
+    /// Latest Ygg mapping supplied by the Server; maintenance owns publisher installation.
+    pub(super) ygg_mapping: watch::Sender<Option<(&'static str, watch::Receiver<State>)>>,
     /// Nested chain-keeper state watch (PORT-CHAIN C3b); installed by the chain starter.
     pub(super) chain_watch: watch::Sender<Option<watch::Receiver<ChainState>>>,
     pub(super) client_idle: watch::Sender<bool>,
@@ -118,11 +120,15 @@ pub(crate) async fn maintain(
     mut commands: mpsc::Receiver<MaintenanceCommand>,
     mut stop: oneshot::Receiver<()>,
     (mut install, mut chain_install, mut client_idle): Installs,
+    mut ygg_mapping: watch::Receiver<Option<(&'static str, watch::Receiver<State>)>>,
     mut votes: Option<watch::Receiver<Option<std::net::IpAddr>>>,
     (mut withheld, publishes): (bool, bool),
     (restart, renewed): (Option<Restart>, watch::Sender<Option<Reflexive>>),
 ) {
     let mut publisher: PublicationHandle = owner.publication_handle();
+    if let Some((scheme, mapping)) = ygg_mapping.borrow_and_update().clone() {
+        publisher.hand_ygg_mapping(scheme, mapping);
+    }
     let mut events = PublicationEvents::default();
     let mut replacement = Replacement::new(restart, renewed, owner);
     // The control stays available while a resolver or replacement holds the owner lease.
@@ -227,6 +233,12 @@ pub(crate) async fn maintain(
             Ok(()) = client_idle.changed() => {
                 reflexive.set_idle(*client_idle.borrow_and_update());
                 continue;
+            },
+            _ = ygg_mapping.changed() => {
+                if let Some((scheme, mapping)) = ygg_mapping.borrow_and_update().clone() {
+                    publisher.hand_ygg_mapping(scheme, mapping);
+                }
+                Event::VoteIgnored
             },
             _ = install.changed() => {
                 mapping = install.borrow_and_update().clone();
@@ -520,6 +532,9 @@ pub(crate) async fn maintain(
                     }
                     replacement.adopt(leased);
                     publisher = leased.publication_handle();
+                    if let Some((scheme, mapping)) = ygg_mapping.borrow().clone() {
+                        publisher.hand_ygg_mapping(scheme, mapping);
+                    }
                     events.report(crate::PublicationOutcome::Replaced);
                     publisher.observe(events.clone());
                     if publish_mode != PublishAddress::Off {

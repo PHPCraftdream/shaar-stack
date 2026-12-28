@@ -37,9 +37,7 @@ fn kept_with_lookup(source: Source, first: Gateway, stall: bool) -> Kept {
     let (cell, seen) = watch::channel(None);
     let (stop, stopped) = oneshot::channel();
     let task = tokio::spawn(keep(
-        source,
-        INTERNAL,
-        DEFAULT_TIMING,
+        (source, INTERNAL, Transport::Udp, DEFAULT_TIMING),
         sender,
         cell,
         stopped,

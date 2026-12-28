@@ -12,8 +12,51 @@ use crate::native_discovery::runtime::owner::{ResolvedAddresses, RuntimeError, R
 use crate::native_discovery::runtime::publisher::PublicationStatus;
 use crate::network::observe::SinkContext;
 
+use super::super::SharedResources;
 use super::replacement::Restart;
 use super::{COMMANDS, Event, Maintenance, MaintenanceCommand, maintain};
+
+impl SharedResources {
+    /// Returns successful Ygg listener URIs while the retained start is present.
+    /// The values may include private bind addresses and must not enter diagnostics.
+    pub(crate) fn ygg_bound_listeners(&self) -> Vec<String> {
+        let slot = super::super::slot_lock(&self.shared.slot);
+        slot.resources
+            .as_ref()
+            .and_then(|resources| resources.ygg.as_ref())
+            .and_then(|ygg| ygg.start.as_ref())
+            .map(|start| start.bound_listeners())
+            .unwrap_or_default()
+    }
+
+    /// Hands a live TCP mapping watch to signed Ygg listener publication.
+    /// The receiver is absent for Off; this handoff does not alter address publication.
+    pub(crate) fn hand_ygg_mapping_watch(
+        &mut self,
+        scheme: &'static str,
+        watch: tokio::sync::watch::Receiver<crate::network::signaling::ports::mapping::State>,
+    ) -> bool {
+        if !matches!(scheme, "tcp" | "tls") {
+            return false;
+        }
+        let slot = super::super::slot_lock(&self.shared.slot);
+        slot.resources
+            .as_ref()
+            .and_then(|resources| resources.maintenance.as_ref())
+            .is_some_and(|maintenance| maintenance.hand_ygg_mapping_watch(scheme, watch))
+    }
+}
+
+impl Maintenance {
+    pub(crate) fn hand_ygg_mapping_watch(
+        &self,
+        scheme: &'static str,
+        mapping: tokio::sync::watch::Receiver<crate::network::signaling::ports::mapping::State>,
+    ) -> bool {
+        self.ygg_mapping.send_replace(Some((scheme, mapping)));
+        true
+    }
+}
 
 /// Complete a non-discarded flight using its pre-transition retry step.
 pub(super) fn finish_publication(
@@ -167,6 +210,7 @@ impl Maintenance {
         let (stop, stopped) = oneshot::channel();
         let (watcher_stopped_tx, watcher_stopped) = oneshot::channel();
         let (mapping_watch, install) = watch::channel(None);
+        let (ygg_mapping, ygg_mapping_install) = watch::channel(None);
         let (chain_watch, chain_install) = watch::channel(None);
         let (client_idle, idle) = watch::channel(false);
         let votes = owner.public_address_watch();
@@ -187,6 +231,7 @@ impl Maintenance {
                     rx,
                     stopped,
                     (install, chain_install, idle),
+                    ygg_mapping_install,
                     votes,
                     birth,
                     (restart, renewed_tx)
@@ -220,6 +265,7 @@ impl Maintenance {
             task: Some(task),
             watcher_stopped: Some(watcher_stopped),
             mapping_watch,
+            ygg_mapping,
             chain_watch,
             client_idle,
             terminal_failure: None,

@@ -428,3 +428,141 @@ async fn connection(
     }
     let _ = stream.shutdown().await;
 }
+
+#[cfg(test)]
+mod tcp_tests {
+    use super::super::{delete_for, map_noting, renew_tcp};
+    use super::{EXTERNAL, Script, answer, description, external_answer, fault, start};
+    use crate::network::signaling::ports::mapping::{
+        DEFAULT_TIMING, Gateway, RouterMapping, Transport,
+    };
+    use std::{
+        net::{IpAddr, Ipv4Addr},
+        time::Duration,
+    };
+
+    const LOCAL: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    const INTERNAL: u16 = 48_896;
+    const LIFETIME: Duration = Duration::from_secs(7200);
+    const BUDGET: Duration = Duration::from_secs(2);
+
+    #[tokio::test]
+    async fn tcp_upnp_add_renew_and_delete_name_tcp_and_preserve_the_assigned_port() {
+        let _flake =
+            crate::startup::facade::tests::Flake959Guard::new("tcp_upnp_mapping_request", || {
+                "loopback UPnP gateway; TCP mapping action and internal port".to_owned()
+            });
+        let script = Script {
+            description: description(&[(
+                "urn:schemas-upnp-org:service:WANIPConnection:2",
+                "/ctl/IP2",
+            )]),
+            soap: Box::new(|name, body| match name {
+                "AddPortMapping" if body.contains("<NewExternalPort>48896</NewExternalPort>") => {
+                    fault(718)
+                }
+                "AddPortMapping" => (200, answer(name, "")),
+                "AddAnyPortMapping" => (
+                    200,
+                    answer(name, "<NewReservedPort>52345</NewReservedPort>"),
+                ),
+                "GetSpecificPortMappingEntry" => (
+                    200,
+                    answer(
+                        name,
+                        &format!(
+                            "<NewInternalClient>{LOCAL}</NewInternalClient><NewInternalPort>{INTERNAL}</NewInternalPort>"
+                        ),
+                    ),
+                ),
+                "GetExternalIPAddress" => (200, external_answer()),
+                "DeletePortMapping" => (200, answer(name, "")),
+                _ => fault(401),
+            }),
+            ..Script::standard()
+        };
+        let gateway = start(script).await;
+        let (igd, external_port, external, _) = map_noting(
+            (gateway.ssdp, LOCAL, LOCAL, (INTERNAL, INTERNAL)),
+            Transport::Tcp,
+            LIFETIME,
+            BUDGET,
+            &mut None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(external_port, 52_345);
+        assert_eq!(external, Some(IpAddr::V4(EXTERNAL)));
+        assert_eq!(
+            renew_tcp(&igd, LOCAL, (INTERNAL, external_port), LIFETIME, BUDGET)
+                .await
+                .unwrap()
+                .0,
+            52_345
+        );
+        delete_for(&igd, LOCAL, INTERNAL, external_port, Transport::Tcp, BUDGET)
+            .await
+            .unwrap();
+        let posts = gateway.posts();
+        assert!(posts.iter().any(|post| {
+            post.action == "urn:schemas-upnp-org:service:WANIPConnection:2#AddPortMapping"
+                && post.body.contains("<NewProtocol>TCP</NewProtocol>")
+                && post
+                    .body
+                    .contains("<NewInternalPort>48896</NewInternalPort>")
+                && post
+                    .body
+                    .contains("<NewExternalPort>48896</NewExternalPort>")
+        }));
+        assert!(posts.iter().any(|post| {
+            post.action == "urn:schemas-upnp-org:service:WANIPConnection:2#AddPortMapping"
+                && post.body.contains("<NewProtocol>TCP</NewProtocol>")
+                && post
+                    .body
+                    .contains("<NewInternalPort>48896</NewInternalPort>")
+                && post
+                    .body
+                    .contains("<NewExternalPort>52345</NewExternalPort>")
+        }));
+        assert!(posts.iter().any(|post| {
+            post.action == "urn:schemas-upnp-org:service:WANIPConnection:2#AddAnyPortMapping"
+                && post.body.contains("<NewProtocol>TCP</NewProtocol>")
+                && post
+                    .body
+                    .contains("<NewInternalPort>48896</NewInternalPort>")
+                && post.body.contains("<NewExternalPort>0</NewExternalPort>")
+        }));
+        assert!(posts.iter().any(|post| {
+            post.action.ends_with("#GetSpecificPortMappingEntry")
+                && post.body.contains("<NewProtocol>TCP</NewProtocol>")
+        }));
+        assert!(posts.iter().any(|post| {
+            post.action == "urn:schemas-upnp-org:service:WANIPConnection:2#DeletePortMapping"
+                && post.body.contains(
+                    "<NewExternalPort>52345</NewExternalPort><NewProtocol>TCP</NewProtocol>",
+                )
+        }));
+    }
+
+    #[test]
+    fn tcp_router_mapping_start_is_off_or_gated_for_loopback_and_unspecified_port() {
+        let gateway = Gateway {
+            address: "127.0.0.1:9".parse().unwrap(),
+            upnp: "127.0.0.1:9".parse().unwrap(),
+            local: LOCAL,
+        };
+        let setting = RouterMapping::Gateway(gateway, DEFAULT_TIMING);
+        assert!(
+            RouterMapping::Off
+                .start_tcp("192.0.2.4:48896".parse().unwrap())
+                .is_none()
+        );
+        assert!(
+            setting
+                .start_tcp("127.0.0.1:48896".parse().unwrap())
+                .is_none()
+        );
+        assert!(setting.start_tcp("192.0.2.4:0".parse().unwrap()).is_none());
+        assert!(setting.start_tcp("[::1]:48896".parse().unwrap()).is_none());
+    }
+}

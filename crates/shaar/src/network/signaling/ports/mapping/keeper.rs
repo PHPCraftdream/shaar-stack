@@ -12,7 +12,8 @@ use tokio::{
 
 use super::pcp::{EpochObservation, PcpEpoch};
 use super::{
-    Gateway, MapError, Mapping, Protocol, home_gateway, map_any_noting, release, renew_noting,
+    Gateway, MapError, Mapping, Protocol, Transport, home_gateway, map_any_noting, release,
+    renew_noting,
 };
 use crate::network::observe::SinkContext;
 
@@ -96,11 +97,30 @@ pub(super) fn outcome_line(
     })
 }
 
-fn announce(reported: &mut Option<Outcome>, result: &Result<Mapping, MapError>) {
-    if let Some(line) = outcome_line(*reported, result) {
+fn announce(
+    transport: Transport,
+    reported: &mut Option<Outcome>,
+    result: &Result<Mapping, MapError>,
+) {
+    if let Some(line) = reported_line(transport, *reported, result) {
         crate::network::observe::emit(line);
     }
     *reported = Some(Outcome::of(result));
+}
+
+/// A transport-specific line only when the request outcome changed.
+pub(super) fn reported_line(
+    transport: Transport,
+    previous: Option<Outcome>,
+    result: &Result<Mapping, MapError>,
+) -> Option<String> {
+    outcome_line(previous, result).map(|line| {
+        if transport == Transport::Tcp {
+            line.replace("router mapping outcome=", "router TCP mapping outcome=")
+        } else {
+            line
+        }
+    })
 }
 
 /// Which gateway the keeper asks.
@@ -126,6 +146,30 @@ pub enum RouterMapping {
 }
 
 impl RouterMapping {
+    /// Starts keeping the TCP mapping of the port of `bound` when this setting asks for one.
+    /// Only non-loopback IPv4 endpoints are eligible in this interface.
+    #[must_use]
+    pub fn start_tcp(self, bound: SocketAddr) -> Option<Keeper> {
+        if bound.port() == 0 || !bound.is_ipv4() || bound.ip().is_loopback() {
+            return None;
+        }
+        match self {
+            Self::Off => None,
+            Self::HomeRouter => Some(Keeper::spawn(
+                Source::Home,
+                bound.port(),
+                Transport::Tcp,
+                DEFAULT_TIMING,
+            )),
+            Self::Gateway(gateway, timing) => Some(Keeper::spawn(
+                Source::Fixed(gateway),
+                bound.port(),
+                Transport::Tcp,
+                timing,
+            )),
+        }
+    }
+
     /// Starts keeping a mapping of the port of `bound` when this setting asks for one. An
     /// endpoint bound to loopback or to port zero has nothing to map. The gateway is looked up
     /// by the keeper's task, so this does not wait.
@@ -137,15 +181,23 @@ impl RouterMapping {
         match self {
             Self::Off => None,
             Self::HomeRouter if bound.ip().is_loopback() => None,
-            Self::HomeRouter => Some(Keeper::spawn(Source::Home, bound.port(), DEFAULT_TIMING)),
-            Self::Gateway(gateway, timing) => {
-                Some(Keeper::spawn(Source::Fixed(gateway), bound.port(), timing))
-            }
+            Self::HomeRouter => Some(Keeper::spawn(
+                Source::Home,
+                bound.port(),
+                Transport::Udp,
+                DEFAULT_TIMING,
+            )),
+            Self::Gateway(gateway, timing) => Some(Keeper::spawn(
+                Source::Fixed(gateway),
+                bound.port(),
+                Transport::Udp,
+                timing,
+            )),
         }
     }
 }
 
-/// The task that keeps the mapping of one UDP port.
+/// The task that keeps a port mapping alive.
 pub struct Keeper {
     state: watch::Receiver<State>,
     /// The gateway the task uses, published as soon as it is known. The watch is a plain
@@ -159,10 +211,16 @@ impl Keeper {
     /// Starts keeping a mapping of `port` to the same external port at `gateway`.
     #[must_use]
     pub fn start(gateway: Gateway, port: u16, timing: Timing) -> Self {
-        Self::spawn(Source::Fixed(gateway), port, timing)
+        Self::spawn(Source::Fixed(gateway), port, Transport::Udp, timing)
     }
 
-    fn spawn(source: Source, port: u16, timing: Timing) -> Self {
+    /// Starts keeping a TCP mapping of `port` at `gateway`.
+    #[must_use]
+    pub fn start_tcp(gateway: Gateway, port: u16, timing: Timing) -> Self {
+        Self::spawn(Source::Fixed(gateway), port, Transport::Tcp, timing)
+    }
+
+    fn spawn(source: Source, port: u16, transport: Transport, timing: Timing) -> Self {
         let (sender, state) = watch::channel(State::Pending);
         // A named gateway is known before the task runs; a home router only after its lookup.
         let (gateway, seen) = watch::channel(match source {
@@ -173,9 +231,7 @@ impl Keeper {
         // The keeper announces outcome changes through the thread-local sink;
         // carry the role sink captured at this spawn edge into the task.
         let task = tokio::spawn(SinkContext::capture().wrap(keep(
-            source,
-            port,
-            timing,
+            (source, port, transport, timing),
             sender,
             gateway,
             stopped,
@@ -304,9 +360,7 @@ fn is_live(mapping: &Mapping) -> bool {
 /// The task of a keeper; `lookup` names the home router (a parameter so that a test can move the
 /// router between two lookups).
 async fn keep<F, Fut>(
-    source: Source,
-    port: u16,
-    timing: Timing,
+    (source, port, transport, timing): (Source, u16, Transport, Timing),
     state: watch::Sender<State>,
     seen: watch::Sender<Option<Gateway>>,
     mut stopped: oneshot::Receiver<()>,
@@ -350,7 +404,7 @@ async fn keep<F, Fut>(
             };
             check_at = Instant::now() + timing.recheck;
             let Some(found) = found else {
-                announce(&mut reported, &Err(MapError::NoGateway));
+                announce(transport, &mut reported, &Err(MapError::NoGateway));
                 state.send_replace(State::Unavailable(MapError::NoGateway));
                 pending = false;
                 tokio::select! {
@@ -418,6 +472,7 @@ async fn keep<F, Fut>(
                     port,
                     timing.lifetime,
                     timing.request_budget,
+                    transport,
                     &mut made,
                 );
                 tokio::pin!(request);
@@ -471,7 +526,7 @@ async fn keep<F, Fut>(
                 continue;
             }
         }
-        announce(&mut reported, &result);
+        announce(transport, &mut reported, &result);
         let (deadline, wait) = match result {
             Ok(mapping) => {
                 let wait = (mapping.lifetime / 2).max(timing.min_renew);

@@ -11,7 +11,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
 use super::runtime::{self, Ready, Running};
-use super::{Network, SdkLog, network_file};
+use super::{ClientStatus, Lifecycle, Network, SdkLog, network_file};
 use super::{OpenedStream, StreamPath};
 use super::{PeerKey, SdkError, WorkLane, WorkRole};
 pub(super) use super::{answer_open, direct_open, finish_session};
@@ -534,27 +534,6 @@ async fn direct(
     };
     link.shutdown().await;
     outcome
-}
-
-/// Current state of a started Client. Use [`RunningClient::wait`] for the joined outcome.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum ClientStatus {
-    /// The role is running, possibly still looking for a path.
-    Running {
-        /// Current payload path, or `None` while no route is available.
-        path: Option<StreamPath>,
-    },
-    /// The role has ended and will not reconnect.
-    Ended,
-}
-
-struct Lifecycle(watch::Sender<ClientStatus>);
-
-impl Drop for Lifecycle {
-    fn drop(&mut self) {
-        self.0.send_replace(ClientStatus::Ended);
-    }
 }
 
 /// A Client running through the shared generation; the handle is `Send`.

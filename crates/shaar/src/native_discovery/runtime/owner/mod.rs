@@ -104,6 +104,7 @@ mod flight;
 #[path = "../publisher/handle.rs"]
 mod handle;
 pub(crate) use self::handle::PublicationHandle;
+use self::handle::YggMapping;
 #[path = "../publisher/owner_loop.rs"]
 mod loop_state;
 mod options;
@@ -122,6 +123,7 @@ pub(crate) struct RuntimeOwner {
     close_error: Option<RuntimeError>,
     clock: Clock,
     desired: watch::Sender<Desired>,
+    ygg_mapping: watch::Sender<Option<YggMapping>>,
     clock_fault: ClockLatch,
     resolver: ResolverState,
     /// The public pkarr relays that a lookup also reads from (leaf PKARR-4); `None` without any.
@@ -280,6 +282,7 @@ impl RuntimeOwner {
         let clock_fault = ClockLatch::new();
         let (publication_tx, publication) =
             watch::channel(PublicationStatus::Pending { generation: 0 });
+        let (ygg_mapping_tx, ygg_mapping_rx) = watch::channel(None);
         let (reflexive_tx, public_address) = watch::channel(None);
         let (hint_tx, punch_hint) = watch::channel(None);
         // Both role-owned loops emit through the thread-local sink in their
@@ -320,7 +323,7 @@ impl RuntimeOwner {
                     receiver,
                     stop_receiver,
                     (clock, clock_fault.clone()),
-                    publication_tx,
+                    (publication_tx, ygg_mapping_rx),
                 )
                 .with_subscriber(dht_trace.clone()),
                 WorkLane::Worker,
@@ -338,6 +341,7 @@ impl RuntimeOwner {
             close_error: None,
             clock: owner_clock.clone(),
             desired,
+            ygg_mapping: ygg_mapping_tx,
             clock_fault,
             resolver: ResolverState::new(owner_clock, extras.address_key),
             reader: RelayReader::start(extras.mirror),

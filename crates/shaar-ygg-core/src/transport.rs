@@ -147,6 +147,8 @@ pub struct YggTransport {
     peers: Arc<[String]>,
     /// Whether at least one optional listener failed to bind during best-effort startup.
     listen_failed: bool,
+    /// Listener URIs whose binds succeeded, in configuration order.
+    bound_listeners: Vec<String>,
     phases: Arc<Phases>,
 }
 
@@ -190,9 +192,11 @@ impl YggTransport {
             closed: AtomicBool::new(false),
             peers: Arc::clone(&peers),
             listen_failed: false,
+            bound_listeners: Vec::new(),
             phases,
         };
         let mut listen_failed = false;
+        let mut bound_listeners = Vec::new();
         for uri in &config.listen {
             if transport.core.listen(uri).await.is_err() {
                 if best_effort_listen {
@@ -203,8 +207,10 @@ impl YggTransport {
                 let _ = transport.close().await;
                 return Err(YggError::Start { stage: "listen" });
             }
+            bound_listeners.push(uri.clone());
         }
         transport.listen_failed = listen_failed;
+        transport.bound_listeners = bound_listeners;
         for uri in peers.iter() {
             if transport.core.add_peer(uri).await.is_err() {
                 let _ = transport.close().await;
@@ -218,6 +224,13 @@ impl YggTransport {
     /// Whether at least one best-effort listener failed. Does not reveal a URI or OS error.
     pub fn listen_failed(&self) -> bool {
         self.listen_failed
+    }
+
+    /// Listener URIs whose binds succeeded, in configuration order.
+    /// The returned values are the configured URI texts and may include private
+    /// bind addresses; callers must not expose them in diagnostics.
+    pub fn bound_listeners(&self) -> &[String] {
+        &self.bound_listeners
     }
 
     /// A read-only view of this node's links. Drop it before closing the transport.

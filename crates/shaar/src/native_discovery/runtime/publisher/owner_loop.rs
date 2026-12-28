@@ -27,6 +27,8 @@ pub(super) const REFRESH: Duration = Duration::from_secs(60);
 /// Wake-check cadence shared with the reflexive loop's wake detection.
 pub(super) const WAKE_CHECK: Duration = Duration::from_secs(5);
 
+use super::handle::YggMapping;
+
 enum Event {
     Command(Option<Command>),
     Stop,
@@ -45,8 +47,12 @@ pub(super) async fn publisher_loop(
     mut commands: mpsc::Receiver<Command>,
     mut stop: oneshot::Receiver<()>,
     (clock, fault): (Clock, ClockLatch),
-    publication: watch::Sender<PublicationStatus>,
+    watches: (
+        watch::Sender<PublicationStatus>,
+        watch::Receiver<Option<YggMapping>>,
+    ),
 ) {
+    let (publication, mut ygg_mapping_watch) = watches;
     let publication_view = publication.subscribe();
     let mut timer = tokio::time::interval(REFRESH);
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -55,6 +61,7 @@ pub(super) async fn publisher_loop(
     wake.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut previous: Option<ClockSample> = None;
 
+    let mut ygg_mapping: Option<YggMapping> = ygg_mapping_watch.borrow_and_update().clone();
     let mut flight: Option<Flight> = None;
     let mut queued: Option<Queued> = None;
     let mut withdrawal: Option<oneshot::Sender<Result<(), RuntimeError>>> = None;
@@ -67,6 +74,14 @@ pub(super) async fn publisher_loop(
     loop {
         if !state.has_active() {
             previous = None;
+        }
+        // Read before anything is signed; a PUT in flight is not cut for it and the change waits.
+        let signs = flight
+            .as_ref()
+            .is_none_or(|flight| matches!(flight.work, Work::Restart));
+        if signs {
+            let candidate = latest_mapping(&mut ygg_mapping_watch, &mut ygg_mapping);
+            mark_mapping_changed(&mut state, candidate, &mut timer);
         }
         if let Some(mut current) = flight.take() {
             if current.revoked {
@@ -428,6 +443,10 @@ pub(super) async fn publisher_loop(
                 publication.send_replace(PublicationStatus::unavailable(state.generation()));
                 stopping = true;
             }
+            Ok(()) = ygg_mapping_watch.changed() => {
+                // The next turn of the loop takes it.
+                ygg_mapping = ygg_mapping_watch.borrow_and_update().clone();
+            }
             command = commands.recv(), if !commands_closed => match command {
                 Some(Command::Replace(snapshot, deadline, reply, admitted)) => {
                     revoke(&mut state, &mut terminal);
@@ -489,6 +508,11 @@ pub(super) async fn publisher_loop(
                     commands_closed = true;
                 }
             },
+            update = mapping_changed(&mut ygg_mapping), if ygg_mapping.is_some() => {
+                if update.is_err() {
+                    ygg_mapping = None;
+                }
+            }
             _ = wake.tick(), if state.has_active() && !terminal => {
                 let Ok(now) = checked_sample(&mut state, &clock, &fault, &mut terminal, &publication)
                 else {
@@ -558,6 +582,57 @@ fn checked_sample(
         publication.send_replace(PublicationStatus::unavailable(generation));
     }
     result
+}
+
+/// The listener that the router maps now. A watch whose keeper is gone still holds its last
+/// grant, which is no longer true.
+fn latest_mapping(
+    watch: &mut watch::Receiver<Option<YggMapping>>,
+    mapping: &mut Option<YggMapping>,
+) -> Option<String> {
+    if watch.has_changed().unwrap_or(false) {
+        *mapping = watch.borrow_and_update().clone();
+    }
+    let (scheme, receiver) = mapping.as_mut()?;
+    if receiver.has_changed().is_err() {
+        *mapping = None;
+        return None;
+    }
+    mapping_candidate(scheme, receiver)
+}
+
+fn mapping_candidate(
+    scheme: &str,
+    receiver: &mut watch::Receiver<crate::network::signaling::ports::mapping::State>,
+) -> Option<String> {
+    let state = receiver.borrow_and_update();
+    if let crate::network::signaling::ports::mapping::State::Mapped(grant) = &*state
+        && grant.transport == crate::network::signaling::ports::mapping::Transport::Tcp
+        && grant.external_port != 0
+        && let Some(std::net::IpAddr::V4(ip)) = grant.external_ip
+        && crate::config::address_scope::is_public_ipv4(ip)
+    {
+        Some(format!("{scheme}://{ip}:{}", grant.external_port))
+    } else {
+        None
+    }
+}
+
+fn mark_mapping_changed(
+    state: &mut PublisherState,
+    candidate: Option<String>,
+    timer: &mut tokio::time::Interval,
+) {
+    if state.with_ygg_mapping(candidate) && state.has_active() {
+        timer.reset_immediately();
+    }
+}
+
+async fn mapping_changed(mapping: &mut Option<YggMapping>) -> Result<(), watch::error::RecvError> {
+    match mapping.as_mut() {
+        Some((_, receiver)) => receiver.changed().await,
+        None => std::future::pending().await,
+    }
 }
 
 async fn work_event(work: &mut Work) -> Event {

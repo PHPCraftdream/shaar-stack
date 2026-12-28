@@ -3,17 +3,23 @@
 #![forbid(unsafe_code)]
 
 use iroh_base::TransportAddr;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use super::super::owner::{Command, PUBLISH_BOUND, RuntimeError, bounded_replace};
 use super::super::publisher::fault::ClockLatch;
 use super::super::publisher::{Desired, PublicationStatus};
+
+pub(super) type YggMapping = (
+    &'static str,
+    watch::Receiver<crate::network::signaling::ports::mapping::State>,
+);
 
 #[derive(Clone)]
 pub(crate) struct PublicationHandle {
     pub(super) commands: mpsc::Sender<Command>,
     pub(super) clock_fault: ClockLatch,
     desired: tokio::sync::watch::Sender<Desired>,
+    ygg_mapping: tokio::sync::watch::Sender<Option<YggMapping>>,
 }
 
 impl super::RuntimeOwner {
@@ -22,6 +28,7 @@ impl super::RuntimeOwner {
             commands: self.commands.clone(),
             clock_fault: self.clock_fault.clone(),
             desired: self.desired.clone(),
+            ygg_mapping: self.ygg_mapping.clone(),
         }
     }
 }
@@ -46,6 +53,15 @@ impl PublicationHandle {
     #[cfg(test)]
     pub(crate) fn desires_for_tests(&self, snapshot: &[TransportAddr]) -> bool {
         matches!(&*self.desired.borrow(), Desired::Snapshot(list) if list == snapshot)
+    }
+
+    pub(crate) fn hand_ygg_mapping(
+        &self,
+        scheme: &'static str,
+        mapping: tokio::sync::watch::Receiver<crate::network::signaling::ports::mapping::State>,
+    ) -> bool {
+        self.ygg_mapping.send_replace(Some((scheme, mapping)));
+        true
     }
 
     /// cancel-safe: NO — queue admission can precede response delivery; publisher retains cleanup.

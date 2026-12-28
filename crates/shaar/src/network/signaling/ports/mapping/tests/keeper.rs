@@ -44,6 +44,70 @@ pub(super) async fn reaches(state: &mut watch::Receiver<State>, external_port: u
 }
 
 #[tokio::test]
+async fn tcp_keeper_renews_changed_port_and_releases_that_grant_on_stop() {
+    let _flake =
+        crate::startup::facade::tests::Flake959Guard::new("tcp_keeper_renew_release", || {
+            "controlled loopback gateway; TCP mapping renewal and stop deletion".to_owned()
+        });
+    let mut gateway_fake = controlled_gateway().await;
+    let keeper = Keeper::start_tcp(gateway(gateway_fake.address), INTERNAL, FAST);
+    let mut state = keeper.watch();
+    let (request, answer, _) = gateway_fake.request().await;
+    assert_eq!(request[36], 6, "initial request maps TCP");
+    answer_grant(&request, answer, 51_111, 2);
+    mapped_state(&mut state, 51_111).await;
+
+    let (renewal, answer, _) = gateway_fake.request().await;
+    assert_eq!(renewal[36], 6, "renewal preserves TCP");
+    answer_grant(&renewal, answer, 52_222, 2);
+    mapped_state(&mut state, 52_222).await;
+    assert!(matches!(keeper.state(), State::Mapped(mapping)
+        if mapping.transport == Transport::Tcp && mapping.external_port == 52_222));
+
+    keeper.stop().await;
+    let releases = gateway_fake.releases.lock().unwrap();
+    assert!(
+        releases.iter().any(|request| {
+            request.len() == 60
+                && request[36] == 6
+                && request[4..8] == [0, 0, 0, 0]
+                && request[40..42] == INTERNAL.to_be_bytes()
+                && request[42..44] == [0, 0]
+        }),
+        "stop releases the TCP mapping"
+    );
+}
+#[tokio::test]
+async fn tcp_keeper_reports_loss_after_a_renewal_is_silent() {
+    let _flake =
+        crate::startup::facade::tests::Flake959Guard::new("tcp_keeper_silent_renewal", || {
+            "loopback gateway answers initial grant then stays silent".to_owned()
+        });
+    let answer_first = Arc::new(AtomicBool::new(true));
+    let answers = Arc::clone(&answer_first);
+    let gateway_fake = fake(move |_, request| {
+        if answers.swap(false, Ordering::SeqCst) {
+            vec![grant(request, 51_111, 1)]
+        } else {
+            Vec::new()
+        }
+    })
+    .await;
+    let keeper = Keeper::start_tcp(gateway(gateway_fake.address), INTERNAL, FAST);
+    let mut state = keeper.watch();
+    mapped_state(&mut state, 51_111).await;
+    tokio::time::timeout(
+        Duration::from_secs(4),
+        state.wait_for(|now| matches!(now, State::Unavailable(_))),
+    )
+    .await
+    .expect("silent renewal becomes unavailable after the lease ends")
+    .expect("keeper remains alive");
+    assert!(matches!(keeper.state(), State::Unavailable(_)));
+    keeper.stop().await;
+}
+
+#[tokio::test]
 async fn a_silent_home_gateway_is_looked_up_again() {
     let first_answers = Arc::new(AtomicBool::new(true));
     let answering = Arc::clone(&first_answers);
@@ -63,9 +127,7 @@ async fn a_silent_home_gateway_is_looked_up_again() {
     let (gateway, _seen) = watch::channel(None);
     let (stop, stopped) = oneshot::channel();
     let task = tokio::spawn(keep(
-        Source::Home,
-        INTERNAL,
-        FAST,
+        (Source::Home, INTERNAL, Transport::Udp, FAST),
         sender,
         gateway,
         stopped,
@@ -105,9 +167,7 @@ async fn a_named_gateway_is_never_looked_up() {
     let (gateway, _seen) = watch::channel(Some(named));
     let (stop, stopped) = oneshot::channel();
     let task = tokio::spawn(keep(
-        Source::Fixed(named),
-        INTERNAL,
-        FAST,
+        (Source::Fixed(named), INTERNAL, Transport::Udp, FAST),
         sender,
         gateway,
         stopped,
@@ -541,9 +601,7 @@ async fn a_home_keeper_exposes_the_gateway_only_after_its_lookup() {
     let (sender, mut state) = watch::channel(State::Pending);
     let (stop, stopped) = oneshot::channel();
     let task = tokio::spawn(keep(
-        Source::Home,
-        INTERNAL,
-        FAST,
+        (Source::Home, INTERNAL, Transport::Udp, FAST),
         sender,
         gateway,
         stopped,
@@ -581,9 +639,7 @@ async fn a_stop_after_a_failed_renewal_still_deletes_at_the_granting_router() {
         ..FAST
     };
     let task = tokio::spawn(keep(
-        Source::Home,
-        INTERNAL,
-        timing,
+        (Source::Home, INTERNAL, Transport::Udp, timing),
         sender,
         gateway,
         stopped,

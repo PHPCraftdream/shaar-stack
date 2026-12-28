@@ -40,6 +40,8 @@ use super::{
     helpers::assert_key_released_once,
 };
 
+#[path = "server_wire.rs"]
+mod server_wire;
 const CLIENT: u8 = 0xc2;
 const CLIENT_TRANSIT: u8 = 0xc3;
 const SERVER: u8 = 0xc4;

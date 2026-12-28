@@ -5,6 +5,9 @@ use std::sync::Mutex;
 use super::super::replacement::{Backoff, Pauses, Restart};
 use super::*;
 use crate::native_discovery::runtime::owner::TestClock;
+use crate::native_discovery::ygg_peers_from_signed_record;
+use crate::network::signaling::ports::mapping::tests::{fake, pcp_answer};
+use crate::network::signaling::ports::mapping::{Gateway, RouterMapping, State, Timing};
 
 const WALL: i64 = 1_700_000_000_000_000;
 const HOUR: Duration = Duration::from_secs(3600);
@@ -27,6 +30,15 @@ struct Replacing {
 /// The real maintenance loop over owners with controlled clocks; the first `refused`
 /// replacements fail to start.
 async fn replacing(seed: u8, first_pause: Duration, refused: usize) -> Replacing {
+    replacing_with_mode(seed, first_pause, refused, PublishAddress::Off).await
+}
+
+async fn replacing_with_mode(
+    seed: u8,
+    first_pause: Duration,
+    refused: usize,
+    publish: PublishAddress,
+) -> Replacing {
     let peer = LoopbackPeer::bind().await;
     let SocketAddr::V4(bootstrap) = peer.address else {
         panic!("IPv4 loopback bootstrap");
@@ -76,7 +88,7 @@ async fn replacing(seed: u8, first_pause: Duration, refused: usize) -> Replacing
     let maintenance = Maintenance::spawn_replacing(
         owner,
         native.native_addr_watcher(),
-        PublishAddress::Off,
+        publish,
         false,
         Some(restart),
     );
@@ -88,6 +100,53 @@ async fn replacing(seed: u8, first_pause: Duration, refused: usize) -> Replacing
         attempts,
         first_fault,
     }
+}
+
+async fn public_tcp_keeper(
+    internal: u16,
+    external: u16,
+) -> (Held, watch::Sender<State>, watch::Receiver<State>) {
+    let fake_gateway = fake(move |_, request| {
+        let mut answer = pcp_answer(request, 0, external);
+        answer[44..60].copy_from_slice(&Ipv4Addr::new(8, 8, 8, 8).to_ipv6_mapped().octets());
+        vec![answer]
+    })
+    .await;
+    let timing = Timing {
+        lifetime: Duration::from_secs(7200),
+        request_budget: Duration::from_secs(2),
+        min_renew: Duration::from_secs(30),
+        retry: Duration::from_millis(100),
+        silent_retry: Duration::from_millis(100),
+        recheck: Duration::from_secs(60),
+    };
+    let bound = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), internal);
+    let gateway = Gateway {
+        address: fake_gateway.address,
+        upnp: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9),
+        local: IpAddr::V4(Ipv4Addr::LOCALHOST),
+    };
+    let keeper = RouterMapping::Gateway(gateway, timing)
+        .start_tcp(bound)
+        .expect("TCP mapping keeper starts");
+    let mut observed = keeper.watch();
+    let state = tokio::time::timeout(
+        BUDGET,
+        observed.wait_for(|state| matches!(state, State::Mapped(_))),
+    )
+    .await
+    .expect("mapping grant arrives")
+    .expect("keeper remains alive")
+    .clone();
+    let (watch_tx, watch) = watch::channel(state);
+    (
+        Held {
+            _keeper: keeper,
+            _gateway: fake_gateway,
+        },
+        watch_tx,
+        watch,
+    )
 }
 
 impl Replacing {
@@ -132,6 +191,134 @@ impl Replacing {
         owner.close().await.expect("the last owner is joined");
         self.native.close().await.expect("native endpoint joined");
     }
+}
+
+#[tokio::test]
+async fn a_live_ygg_mapping_is_replayed_to_each_replacement_owner() {
+    let failure_seed = 0xE4;
+    let mut guard =
+        crate::startup::facade::tests::Flake959Guard::new("live_ygg_mapping", move || {
+            format!("live mapping replacement seed={failure_seed:#x}")
+        });
+    let seed = failure_seed;
+    let mut rig =
+        replacing_with_mode(seed, Duration::from_millis(50), 0, PublishAddress::Plain).await;
+    rig.publishes(seed).await;
+    guard.mark("base_record");
+    let (keeper, mapping_tx, mapping) = public_tcp_keeper(52_340, 52_341).await;
+    assert!(rig.maintenance.hand_ygg_mapping_watch("tcp", mapping));
+    guard.mark("mapped_listener_put");
+    let (source, transaction, held, _) =
+        tokio::time::timeout(BUDGET, rig.peer.capture_put_record())
+            .await
+            .expect("mapped listener PUT starts");
+    assert_eq!(
+        ygg_peers_from_signed_record(held.as_bytes(), endpoint_id_of(seed), None)
+            .expect("signed Ygg listener record decodes"),
+        vec!["tcp://8.8.8.8:52341".to_owned()]
+    );
+    let held_sequence = sequence_of(&held);
+    let mut changed = mapping_tx.borrow().clone();
+    let State::Mapped(ref mut grant) = changed else {
+        unreachable!("installed mapping starts mapped");
+    };
+    grant.external_port = 52_342;
+    mapping_tx.send_replace(changed.clone());
+    assert!(
+        tokio::time::timeout(QUIET, rig.peer.capture_put_record_after(held_sequence))
+            .await
+            .is_err(),
+        "mapping change does not replace the held PUT"
+    );
+    rig.peer.acknowledge(source, &transaction).await;
+    let (source, transaction, changed_packet, _) =
+        tokio::time::timeout(BUDGET, rig.peer.capture_put_record_after(held_sequence))
+            .await
+            .expect("latest mapping refresh follows held PUT");
+    rig.peer.acknowledge(source, &transaction).await;
+    assert_eq!(
+        ygg_peers_from_signed_record(changed_packet.as_bytes(), endpoint_id_of(seed), None)
+            .expect("changed mapping's signed Ygg listener record decodes"),
+        vec!["tcp://8.8.8.8:52342".to_owned()]
+    );
+
+    let newest = rig.clocks.lock().expect("clock list").last().cloned();
+    newest.expect("initial owner").0.set_wall(WALL - 1);
+    let State::Mapped(ref mut grant) = changed else {
+        unreachable!("changed mapping remains mapped");
+    };
+    grant.external_port = 52_343;
+    mapping_tx.send_replace(changed.clone());
+    let (source, transaction, replacement_packet, _) =
+        tokio::time::timeout(BUDGET, rig.peer.capture_put_record())
+            .await
+            .expect("replacement publishes the changed listener");
+    rig.peer.acknowledge(source, &transaction).await;
+    assert_eq!(
+        rig.attempts.load(Ordering::SeqCst),
+        2,
+        "one replacement owner started"
+    );
+    let replacement_sequence = sequence_of(&replacement_packet);
+    assert_eq!(
+        ygg_peers_from_signed_record(replacement_packet.as_bytes(), endpoint_id_of(seed), None)
+            .expect("replacement's signed Ygg listener record decodes"),
+        vec!["tcp://8.8.8.8:52343".to_owned()]
+    );
+
+    mapping_tx.send_replace(State::Pending);
+    let (source, transaction, withdrawn, _) = tokio::time::timeout(
+        BUDGET,
+        rig.peer.capture_put_record_after(replacement_sequence),
+    )
+    .await
+    .expect("pending mapping withdraws the listener");
+    rig.peer.acknowledge(source, &transaction).await;
+    assert_eq!(
+        ygg_peers_from_signed_record(withdrawn.as_bytes(), endpoint_id_of(seed), None)
+            .expect("withdrawn Ygg listener record decodes"),
+        Vec::<String>::new()
+    );
+
+    // A keeper that is gone leaves its last grant in the watch: the next owner must not sign it.
+    guard.mark("keeper_gone");
+    let withdrawn_sequence = sequence_of(&withdrawn);
+    mapping_tx.send_replace(changed);
+    let (source, transaction, again, _) = tokio::time::timeout(
+        BUDGET,
+        rig.peer.capture_put_record_after(withdrawn_sequence),
+    )
+    .await
+    .expect("the mapping returns");
+    rig.peer.acknowledge(source, &transaction).await;
+    assert_eq!(
+        ygg_peers_from_signed_record(again.as_bytes(), endpoint_id_of(seed), None)
+            .expect("the returned listener record decodes"),
+        vec!["tcp://8.8.8.8:52343".to_owned()]
+    );
+    drop(mapping_tx);
+    let newest = rig.clocks.lock().expect("clock list").last().cloned();
+    newest.expect("second owner").0.set_wall(WALL - 1);
+    // The second owner may still withdraw it before the third one starts.
+    loop {
+        let (source, transaction, last, _) =
+            tokio::time::timeout(BUDGET, rig.peer.capture_put_record())
+                .await
+                .expect("the third owner publishes");
+        rig.peer.acknowledge(source, &transaction).await;
+        assert_eq!(
+            ygg_peers_from_signed_record(last.as_bytes(), endpoint_id_of(seed), None)
+                .expect("the last listener record decodes"),
+            Vec::<String>::new()
+        );
+        // Read after the capture: the record that ends the case may be the only one.
+        if rig.attempts.load(Ordering::SeqCst) == 3 {
+            break;
+        }
+    }
+    drop(keeper);
+    guard.mark("replacement_listener_put");
+    rig.stop().await;
 }
 
 #[tokio::test]

@@ -39,7 +39,7 @@ use tokio::{
 use super::{
     mapping::{
         EXTERNAL_BUDGET, GATEWAY_PORT, Gateway, MapError, Mapping, MappingDetails, Protocol,
-        natpmp, pcp, upnp,
+        Transport, natpmp, pcp, upnp,
     },
     trace::{Hop, HopClass, classify},
 };
@@ -233,6 +233,7 @@ pub(crate) async fn next_gateway(
             let mapping = Mapping {
                 protocol: Protocol::Upnp,
                 internal_port: p1,
+                transport: Transport::Udp,
                 external_port,
                 external_ip,
                 lifetime,
@@ -360,6 +361,7 @@ fn pcp_mapping(internal: u16, granted: pcp::Granted, nonce: pcp::Nonce) -> Mappi
     Mapping {
         protocol: Protocol::Pcp,
         internal_port: internal,
+        transport: Transport::Udp,
         external_port: granted.external_port,
         external_ip: Some(granted.external_ip).filter(|ip| !ip.is_unspecified()),
         lifetime,
@@ -382,6 +384,7 @@ fn natpmp_mapping(
     Mapping {
         protocol: Protocol::NatPmp,
         internal_port: internal,
+        transport: Transport::Udp,
         external_port: granted.external_port,
         external_ip: external.map(IpAddr::V4),
         lifetime,

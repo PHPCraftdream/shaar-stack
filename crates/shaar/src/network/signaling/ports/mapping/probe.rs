@@ -2,13 +2,145 @@
 
 use std::{
     fmt,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     time::Duration,
 };
 
 use super::{GATEWAY_PORT, map_udp, map_upnp, release, upnp};
 use crate::config::address_scope::{Ipv4Scope, ipv4_scope, is_public_ip};
 use crate::network::observe::SinkContext;
+use tokio::{
+    net::UdpSocket,
+    time::{Instant, timeout_at},
+};
+
+/// Strict error classes for read-only router-fact queries.
+///
+/// Errors do not contain router addresses or produce a router fact.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FactError {
+    Malformed,
+    WrongVersion,
+    WrongOpcode,
+    WrongSource,
+    Refused(u16),
+    Silent,
+    Io,
+}
+
+impl fmt::Display for FactError {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Malformed => out.write_str("malformed"),
+            Self::WrongVersion => out.write_str("wrong-version"),
+            Self::WrongOpcode => out.write_str("wrong-opcode"),
+            Self::WrongSource => out.write_str("wrong-source"),
+            Self::Refused(_) => out.write_str("refused"),
+            Self::Silent => out.write_str("silent"),
+            Self::Io => out.write_str("io"),
+        }
+    }
+}
+
+/// PCP ANNOUNCE confirms router presence and epoch without an external address or port tuple.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PcpAnnouncement {
+    pub epoch: u32,
+}
+
+async fn fact_exchange<T>(
+    gateway: SocketAddr,
+    request: &[u8],
+    decode: impl Fn(&[u8]) -> Result<T, FactError>,
+) -> Result<T, FactError> {
+    let bind_ip = if gateway.is_ipv4() {
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+    } else {
+        IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+    };
+    let socket = UdpSocket::bind(SocketAddr::new(bind_ip, 0))
+        .await
+        .map_err(|_| FactError::Io)?;
+    let deadline = Instant::now() + super::FIRST_WAIT;
+    timeout_at(deadline, socket.send_to(request, gateway))
+        .await
+        .map_err(|_| FactError::Silent)?
+        .map_err(|_| FactError::Io)?;
+    let mut buffer = [0_u8; 128];
+    let (length, source) = timeout_at(deadline, socket.recv_from(&mut buffer))
+        .await
+        .map_err(|_| FactError::Silent)?
+        .map_err(|_| FactError::Io)?;
+    if source != gateway {
+        return Err(FactError::WrongSource);
+    }
+    decode(&buffer[..length])
+}
+
+fn decode_natpmp_fact(reply: &[u8]) -> Result<Ipv4Addr, FactError> {
+    if reply.len() != 12 {
+        return Err(FactError::Malformed);
+    }
+    if reply[0] != 0 {
+        return Err(FactError::WrongVersion);
+    }
+    if reply[1] != 128 {
+        return Err(FactError::WrongOpcode);
+    }
+    // The epoch is informational and is intentionally not exposed by this fact.
+    let _epoch = u32::from_be_bytes([reply[4], reply[5], reply[6], reply[7]]);
+    let code = u16::from_be_bytes([reply[2], reply[3]]);
+    if code != 0 {
+        return Err(FactError::Refused(code));
+    }
+    Ok(Ipv4Addr::new(reply[8], reply[9], reply[10], reply[11]))
+}
+
+fn decode_pcp_fact(reply: &[u8]) -> Result<PcpAnnouncement, FactError> {
+    match super::pcp::decode_announce(reply) {
+        Ok(epoch) => Ok(PcpAnnouncement { epoch }),
+        Err(super::pcp::AnnounceError::Malformed) => Err(FactError::Malformed),
+        Err(super::pcp::AnnounceError::WrongVersion) => Err(FactError::WrongVersion),
+        Err(super::pcp::AnnounceError::WrongOpcode) => Err(FactError::WrongOpcode),
+        Err(super::pcp::AnnounceError::Refused(code)) => Err(FactError::Refused(code.into())),
+    }
+}
+
+/// Queries NAT-PMP for the external IPv4 address; this read-only query does not map or delete.
+pub async fn query_natpmp_external(gateway: SocketAddr) -> Result<Ipv4Addr, FactError> {
+    fact_exchange(
+        gateway,
+        &super::natpmp::external_address_request(),
+        decode_natpmp_fact,
+    )
+    .await
+}
+
+/// Selects the local source address for the route to a gateway without sending a datagram.
+async fn local_address_for(gateway: SocketAddr) -> Result<IpAddr, FactError> {
+    let unspecified = if gateway.is_ipv4() {
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+    } else {
+        IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+    };
+    let socket = UdpSocket::bind(SocketAddr::new(unspecified, 0))
+        .await
+        .map_err(|_| FactError::Io)?;
+    socket.connect(gateway).await.map_err(|_| FactError::Io)?;
+    Ok(socket.local_addr().map_err(|_| FactError::Io)?.ip())
+}
+
+/// Queries PCP ANNOUNCE for router presence and epoch only; no external tuple is returned.
+pub async fn query_pcp_announce(gateway: SocketAddr) -> Result<PcpAnnouncement, FactError> {
+    let client = local_address_for(gateway).await?;
+    fact_exchange(
+        gateway,
+        &super::pcp::announce_request(client),
+        decode_pcp_fact,
+    )
+    .await
+}
 
 /// Lifetime asked for by the measurement: short, so that a mapping that is not released expires
 /// soon by itself.

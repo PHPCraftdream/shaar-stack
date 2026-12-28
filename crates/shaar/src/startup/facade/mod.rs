@@ -59,7 +59,7 @@ pub(crate) use budget::{TaskHandle, WorkLane, WorkRole, WorkRoute, program_hard_
 pub(crate) use budget::{attach_builder_budget, attach_config_budget};
 #[cfg(test)]
 pub(crate) use client::tracked_open;
-pub use client::{Client, ClientBuilder, ClientStatus, RunningClient};
+pub use client::{Client, ClientBuilder, RunningClient};
 #[doc(hidden)]
 pub use peers::{AllowAction, allowlist_command};
 pub use peers::{AllowList, AllowListError};
@@ -560,5 +560,27 @@ impl std::error::Error for SdkError {
             Self::Io(error) => Some(error),
             Self::AccessDenied | Self::Setup(_) | Self::Closed | Self::RolePanicked => None,
         }
+    }
+}
+
+/// Current state of a started Client. Use [`RunningClient::wait`] for the joined outcome.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ClientStatus {
+    /// The role is running, possibly still looking for a path.
+    Running {
+        /// Current payload path, or `None` while no route is available.
+        path: Option<StreamPath>,
+    },
+    /// The role has ended and will not reconnect.
+    Ended,
+}
+
+/// Tells the end of the role when it drops.
+struct Lifecycle(tokio::sync::watch::Sender<ClientStatus>);
+
+impl Drop for Lifecycle {
+    fn drop(&mut self) {
+        self.0.send_replace(ClientStatus::Ended);
     }
 }

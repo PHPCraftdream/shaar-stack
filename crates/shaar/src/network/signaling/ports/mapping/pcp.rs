@@ -9,6 +9,7 @@ const VERSION: u8 = 2;
 const OPCODE_MAP: u8 = 1;
 const RESPONSE: u8 = 0x80;
 const PROTOCOL_UDP: u8 = 17;
+const PROTOCOL_TCP: u8 = 6;
 const HEADER_LEN: usize = 24;
 const MAP_LEN: usize = 60;
 const UNSUPPORTED_VERSION: u8 = 1;
@@ -93,13 +94,35 @@ pub(crate) fn map_request(
     suggested: u16,
     lifetime: u32,
 ) -> [u8; MAP_LEN] {
+    map_request_for(PROTOCOL_UDP, client, nonce, internal, suggested, lifetime)
+}
+
+/// The MAP request for a TCP mapping.
+pub(crate) fn map_tcp_request(
+    client: IpAddr,
+    nonce: &Nonce,
+    internal: u16,
+    suggested: u16,
+    lifetime: u32,
+) -> [u8; MAP_LEN] {
+    map_request_for(PROTOCOL_TCP, client, nonce, internal, suggested, lifetime)
+}
+
+fn map_request_for(
+    protocol: u8,
+    client: IpAddr,
+    nonce: &Nonce,
+    internal: u16,
+    suggested: u16,
+    lifetime: u32,
+) -> [u8; MAP_LEN] {
     let mut request = [0_u8; MAP_LEN];
     request[0] = VERSION;
     request[1] = OPCODE_MAP;
     request[4..8].copy_from_slice(&lifetime.to_be_bytes());
     request[8..24].copy_from_slice(&mapped(client));
     request[24..36].copy_from_slice(nonce);
-    request[36] = PROTOCOL_UDP;
+    request[36] = protocol;
     request[40..42].copy_from_slice(&internal.to_be_bytes());
     request[42..44].copy_from_slice(&suggested.to_be_bytes());
     request
@@ -108,6 +131,14 @@ pub(crate) fn map_request(
 /// Reads a datagram as the answer to the MAP request with this `nonce` and `internal` port;
 /// `None` when it is anything else.
 pub(crate) fn decode(reply: &[u8], nonce: &Nonce, internal: u16) -> Option<Reply> {
+    decode_for(reply, nonce, internal, PROTOCOL_UDP)
+}
+
+pub(crate) fn decode_tcp(reply: &[u8], nonce: &Nonce, internal: u16) -> Option<Reply> {
+    decode_for(reply, nonce, internal, PROTOCOL_TCP)
+}
+
+fn decode_for(reply: &[u8], nonce: &Nonce, internal: u16, protocol: u8) -> Option<Reply> {
     let version = *reply.first()?;
     if version == 0 {
         let unsupported = reply.len() >= 4 && u16::from_be_bytes([reply[2], reply[3]]) == 1;
@@ -125,7 +156,7 @@ pub(crate) fn decode(reply: &[u8], nonce: &Nonce, internal: u16) -> Option<Reply
         code => return Some(Reply::Refused(code)),
     }
     if reply.len() < MAP_LEN
-        || reply[36] != PROTOCOL_UDP
+        || reply[36] != protocol
         || u16::from_be_bytes([reply[40], reply[41]]) != internal
     {
         return None;

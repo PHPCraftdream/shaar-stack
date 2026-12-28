@@ -188,6 +188,7 @@ pub(super) struct PublisherState {
     active_snapshot: Vec<TransportAddr>,
     active: Option<Vec<SocketAddr>>,
     ygg_peers: Vec<String>,
+    ygg_mapping: Option<String>,
     seal: Option<AddressKey>,
     mirror: Option<RelayMirror>,
 }
@@ -208,6 +209,7 @@ impl PublisherState {
             active_snapshot: Vec::new(),
             active: None,
             ygg_peers: Vec::new(),
+            ygg_mapping: None,
             seal: None,
             mirror: None,
         }
@@ -234,6 +236,44 @@ impl PublisherState {
     pub(super) fn with_ygg_peers(mut self, peers: Vec<String>) -> Self {
         self.ygg_peers = peers;
         self
+    }
+
+    pub(super) fn with_ygg_mapping(&mut self, candidate: Option<String>) -> bool {
+        let mut peers = Vec::with_capacity(2);
+        for peer in &self.ygg_peers {
+            if !peers.contains(peer) {
+                peers.push(peer.clone());
+                if peers.len() == 2 {
+                    break;
+                }
+            }
+        }
+        // One endpoint may be spelled in two ways, `:05000` and `:5000`.
+        let same = |a: &str, b: &str| url::Url::parse(a).ok() == url::Url::parse(b).ok();
+        let candidate = candidate
+            .filter(|candidate| peers.len() < 2 && !peers.iter().any(|peer| same(peer, candidate)));
+        let changed = self.ygg_mapping != candidate;
+        self.ygg_mapping = candidate;
+        changed
+    }
+
+    pub(super) fn current_ygg_peers(&self) -> Vec<String> {
+        let mut peers = Vec::with_capacity(2);
+        for peer in &self.ygg_peers {
+            if !peers.contains(peer) {
+                peers.push(peer.clone());
+                if peers.len() == 2 {
+                    break;
+                }
+            }
+        }
+        if let Some(peer) = &self.ygg_mapping
+            && !peers.contains(peer)
+            && peers.len() < 2
+        {
+            peers.push(peer.clone());
+        }
+        peers
     }
 
     pub(super) fn with_desired(mut self, desired: tokio::sync::watch::Receiver<Desired>) -> Self {
@@ -330,19 +370,14 @@ impl PublisherState {
         addresses: &[SocketAddr],
         timestamp: u64,
     ) -> Result<Vec<u8>, PublishError> {
+        let peers = self.current_ygg_peers();
         let data = if let Some(seal) = &self.seal {
-            let value = seal_payload(
-                seal,
-                self.key.as_bytes(),
-                timestamp,
-                addresses,
-                &self.ygg_peers,
-            )
-            .map_err(PublishError::Seal)?;
+            let value = seal_payload(seal, self.key.as_bytes(), timestamp, addresses, &peers)
+                .map_err(PublishError::Seal)?;
             EndpointData::new(Vec::new())
                 .with_user_data(UserData::try_from(value).map_err(|_| PublishError::Oversize)?)
         } else {
-            if let Some(txt) = encode_ygg_advertisements(&self.ygg_peers) {
+            if let Some(txt) = encode_ygg_advertisements(&peers) {
                 return advertised_packet(identity, timestamp, addresses, txt);
             }
             EndpointData::new(addresses.iter().copied().map(TransportAddr::Ip).collect())

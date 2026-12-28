@@ -1,7 +1,125 @@
 use super::super::upnp::fake::{self, Script};
-use super::super::{Gateway, MapError, Mapping};
-use super::{BUDGET, INTERNAL, LIFETIME, LOCAL};
+use super::super::{Gateway, MapError, Mapping, Transport};
+use super::{BUDGET, INTERNAL, LIFETIME, LOCAL, fake as udp_fake, is_pcp, pcp_answer};
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+#[tokio::test]
+async fn concurrent_udp_and_tcp_mappings_keep_their_independent_pcp_answers() {
+    let _flake =
+        crate::startup::facade::tests::Flake959Guard::new("concurrent_udp_tcp_mapping", || {
+            "loopback PCP gateway; expecting independent UDP and TCP answers".to_owned()
+        });
+    let gateway = udp_fake(|_, request| {
+        let port = if request.get(36) == Some(&6) {
+            52_002
+        } else {
+            51_001
+        };
+        vec![pcp_answer(request, 0, port)]
+    })
+    .await;
+    let target = Gateway {
+        address: gateway.address,
+        upnp: std::net::SocketAddr::new(LOCAL, 9),
+        local: LOCAL,
+    };
+    let (udp, tcp) = tokio::join!(
+        super::super::map_udp(gateway.address, LOCAL, INTERNAL, INTERNAL, LIFETIME, BUDGET,),
+        super::super::map_tcp(target, INTERNAL, LIFETIME, BUDGET),
+    );
+    let udp = udp.unwrap();
+    let tcp = tcp.unwrap();
+    assert_eq!(udp.transport, Transport::Udp);
+    assert_eq!(tcp.transport, Transport::Tcp);
+    assert_eq!((udp.external_port, tcp.external_port), (51_001, 52_002));
+    let requests = gateway.requests();
+    assert!(
+        requests
+            .iter()
+            .any(|request| { is_pcp(request) && request.len() == 60 && request[36] == 17 })
+    );
+    assert!(requests.iter().any(|request| {
+        is_pcp(request)
+            && request.len() == 60
+            && request[36] == 6
+            && request[40..42] == INTERNAL.to_be_bytes()
+    }));
+}
+
+#[tokio::test]
+async fn tcp_nat_pmp_uses_the_tcp_opcode_for_mapping_and_release() {
+    let _flake =
+        crate::startup::facade::tests::Flake959Guard::new("tcp_natpmp_mapping_release", || {
+            "loopback gateway rejects PCP and answers TCP NAT-PMP".to_owned()
+        });
+    let gateway = udp_fake(|_, request| {
+        if is_pcp(request) {
+            vec![vec![0, 129, 0, 1, 0, 0, 0, 0]]
+        } else if request[1] == 0 {
+            vec![super::natpmp_external_answer()]
+        } else {
+            let mut answer = super::natpmp_map_answer(request, 0, 50_002);
+            answer[1] = 130;
+            vec![answer]
+        }
+    })
+    .await;
+    let target = Gateway {
+        address: gateway.address,
+        upnp: std::net::SocketAddr::new(LOCAL, 9),
+        local: LOCAL,
+    };
+    let mapping = super::super::map_tcp(target, INTERNAL, LIFETIME, BUDGET)
+        .await
+        .unwrap();
+    assert_eq!(mapping.transport, Transport::Tcp);
+    assert_eq!(mapping.protocol, super::super::Protocol::NatPmp);
+    super::super::release(gateway.address, LOCAL, &mapping)
+        .await
+        .unwrap();
+    let requests = gateway.requests();
+    assert!(requests.iter().any(|request| {
+        request.len() == 12
+            && request[..2] == [0, 2]
+            && request[4..6] == INTERNAL.to_be_bytes()
+            && request[8..12] == 7200_u32.to_be_bytes()
+    }));
+    assert!(requests.iter().any(|request| {
+        request.len() == 12
+            && request[..2] == [0, 2]
+            && request[4..6] == INTERNAL.to_be_bytes()
+            && request[6..8] == [0, 0]
+            && request[8..12] == [0, 0, 0, 0]
+    }));
+}
+
+#[tokio::test]
+async fn a_pcp_tcp_mapping_is_released_as_tcp() {
+    let _flake = crate::startup::facade::tests::Flake959Guard::new("tcp_pcp_release", || {
+        "loopback PCP gateway; expecting TCP MAP deletion".to_owned()
+    });
+    let gateway = udp_fake(|_, request| vec![pcp_answer(request, 0, 51_111)]).await;
+    let target = Gateway {
+        address: gateway.address,
+        upnp: std::net::SocketAddr::new(LOCAL, 9),
+        local: LOCAL,
+    };
+    let mapping = super::super::map_tcp(target, INTERNAL, LIFETIME, BUDGET)
+        .await
+        .unwrap();
+    assert_eq!(mapping.transport, Transport::Tcp);
+    super::super::release(gateway.address, LOCAL, &mapping)
+        .await
+        .unwrap();
+    let requests = gateway.requests();
+    assert!(requests.iter().any(|request| {
+        is_pcp(request)
+            && request.len() == 60
+            && request[36] == 6
+            && request[4..8] == [0, 0, 0, 0]
+            && request[42..44] == [0, 0]
+    }));
+}
 
 const IP1: &str = "urn:schemas-upnp-org:service:WANIPConnection:1";
 const IP2: &str = "urn:schemas-upnp-org:service:WANIPConnection:2";

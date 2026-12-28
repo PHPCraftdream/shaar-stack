@@ -26,9 +26,22 @@ use tokio::{
     time::{Instant, timeout_at},
 };
 
-use super::{FIRST_WAIT, MapError, Mapping};
+use super::{FIRST_WAIT, MapError, Mapping, Transport};
+#[cfg(test)]
 pub(super) use entry::delete;
-use entry::{add, remove};
+
+pub(super) async fn delete_for(
+    igd: &Igd,
+    local: IpAddr,
+    internal: u16,
+    external: u16,
+    transport: Transport,
+    budget: Duration,
+) -> Result<(), MapError> {
+    entry::delete_for(igd, local, internal, external, transport, budget).await
+}
+
+use entry::add;
 
 /// The UDP port of SSDP on the gateway.
 pub(crate) const SSDP_PORT: u16 = 1900;
@@ -447,24 +460,29 @@ pub(crate) async fn map(
     budget: Duration,
 ) -> Result<(Igd, u16, Option<IpAddr>, Option<Instant>), MapError> {
     let mut made = None;
-    map_noting(ssdp, bind, client, ports, lifetime, budget, &mut made).await
+    map_noting(
+        (ssdp, bind, client, ports),
+        Transport::Udp,
+        lifetime,
+        budget,
+        &mut made,
+    )
+    .await
 }
 
 /// [`map`] that notes in `made` the mapping the gateway granted, before the follow-up queries,
 /// so that a caller that drops this call can still release it. A grant whose readback failed is
 /// deleted here and not noted; an entry that reads back as another client's is left alone.
 pub(super) async fn map_noting(
-    ssdp: SocketAddr,
-    bind: IpAddr,
-    client: IpAddr,
-    ports: (u16, u16),
+    (ssdp, bind, client, ports): (SocketAddr, IpAddr, IpAddr, (u16, u16)),
+    transport: Transport,
     lifetime: Duration,
     budget: Duration,
     made: &mut Option<Mapping>,
 ) -> Result<(Igd, u16, Option<IpAddr>, Option<Instant>), MapError> {
     let deadline = Instant::now() + budget;
     let igd = discover(ssdp, bind, deadline).await?;
-    let granted = add(&igd, client, ports, lifetime, deadline, made).await;
+    let granted = add(&igd, client, ports, transport, lifetime, deadline, made).await;
     let (external_port, lease_deadline) = match granted {
         Ok(granted) => granted,
         Err(error) => {
@@ -474,7 +492,13 @@ pub(super) async fn map_noting(
                 MapError::ForeignMapping | MapError::Refused(NO_SUCH_ENTRY)
             );
             if let Some(mapping) = made.as_ref().filter(|_| ours) {
-                let _ = remove(&igd, mapping.external_port, super::RELEASE_BUDGET).await;
+                let _ = entry::remove_for(
+                    &igd,
+                    mapping.external_port,
+                    transport,
+                    super::RELEASE_BUDGET,
+                )
+                .await;
             }
             *made = None;
             return Err(error);
@@ -494,9 +518,37 @@ pub(super) async fn renew(
     budget: Duration,
 ) -> Result<(u16, Option<Instant>), MapError> {
     let deadline = Instant::now() + budget;
-    add(igd, local, ports, lifetime, deadline, &mut None).await
+    add(
+        igd,
+        local,
+        ports,
+        Transport::Udp,
+        lifetime,
+        deadline,
+        &mut None,
+    )
+    .await
 }
 
+pub(super) async fn renew_tcp(
+    igd: &Igd,
+    local: IpAddr,
+    ports: (u16, u16),
+    lifetime: Duration,
+    budget: Duration,
+) -> Result<(u16, Option<Instant>), MapError> {
+    let deadline = Instant::now() + budget;
+    add(
+        igd,
+        local,
+        ports,
+        Transport::Tcp,
+        lifetime,
+        deadline,
+        &mut None,
+    )
+    .await
+}
 async fn external_address(igd: &Igd, deadline: Instant) -> Option<IpAddr> {
     let body = soap(igd, "GetExternalIPAddress", "", deadline).await.ok()?;
     let address: IpAddr = xml::text(&body, "NewExternalIPAddress")?.parse().ok()?;

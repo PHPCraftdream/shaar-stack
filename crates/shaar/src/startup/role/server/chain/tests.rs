@@ -53,6 +53,7 @@ fn inner_grant(external_ip: IpAddr) -> Mapping {
     Mapping {
         protocol: Protocol::Pcp,
         internal_port: PORT,
+        transport: mapping::Transport::Udp,
         external_port: P1,
         external_ip: Some(external_ip),
         lifetime: LIFETIME,

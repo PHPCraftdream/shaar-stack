@@ -4,7 +4,7 @@ use std::{net::IpAddr, time::Duration};
 
 use tokio::time::Instant;
 
-use super::super::{MapError, Mapping, upnp_mapping};
+use super::super::{MapError, Mapping, Transport, upnp_mapping};
 use super::{Igd, NO_SUCH_ENTRY, soap, xml};
 
 const MAPPING_NAME: &str = "shaar";
@@ -13,11 +13,31 @@ const ONLY_PERMANENT_LEASES: u16 = 725;
 
 /// Deletes the mapping of `external_port`; a mapping that is already gone counts as deleted.
 /// cancel-safe: yes.
+#[cfg(test)]
 pub(in super::super) async fn delete(
     igd: &Igd,
     local: IpAddr,
     internal_port: u16,
     external_port: u16,
+    budget: Duration,
+) -> Result<(), MapError> {
+    delete_for(
+        igd,
+        local,
+        internal_port,
+        external_port,
+        Transport::Udp,
+        budget,
+    )
+    .await
+}
+
+pub(in super::super) async fn delete_for(
+    igd: &Igd,
+    local: IpAddr,
+    internal_port: u16,
+    external_port: u16,
+    transport: Transport,
     budget: Duration,
 ) -> Result<(), MapError> {
     if is_v2(igd) {
@@ -26,6 +46,7 @@ pub(in super::super) async fn delete(
             local,
             internal_port,
             external_port,
+            transport,
             Instant::now() + budget,
         )
         .await
@@ -35,18 +56,20 @@ pub(in super::super) async fn delete(
             Err(error) => return Err(error),
         }
     }
-    remove(igd, external_port, budget).await
+    remove_for(igd, external_port, transport, budget).await
 }
 
 /// Deletes without reading the entry back: only for a port that this client was just granted.
-pub(super) async fn remove(
+pub(super) async fn remove_for(
     igd: &Igd,
     external_port: u16,
+    transport: Transport,
     budget: Duration,
 ) -> Result<(), MapError> {
     let arguments = format!(
         "<NewRemoteHost></NewRemoteHost><NewExternalPort>{external_port}</NewExternalPort>\
-         <NewProtocol>UDP</NewProtocol>"
+         <NewProtocol>{}</NewProtocol>",
+        transport.token()
     );
     match soap(
         igd,
@@ -65,24 +88,33 @@ pub(super) async fn add(
     igd: &Igd,
     local: IpAddr,
     (internal, external): (u16, u16),
+    transport: Transport,
     lifetime: Duration,
     deadline: Instant,
     made: &mut Option<Mapping>,
 ) -> Result<(u16, Option<Instant>), MapError> {
     let seconds = u32::try_from(lifetime.as_secs()).unwrap_or(u32::MAX);
-    match add_port_mapping(igd, local, internal, external, seconds, deadline).await {
+    match add_port_mapping(igd, local, internal, external, transport, seconds, deadline).await {
         Ok((sent, granted_lease)) => {
             let end =
                 (granted_lease != 0).then(|| sent + Duration::from_secs(granted_lease.into()));
-            let noted = upnp_mapping(igd.clone(), internal, external, None, lifetime, end);
+            let noted = upnp_mapping(
+                igd.clone(),
+                internal,
+                external,
+                None,
+                transport,
+                lifetime,
+                end,
+            );
             *made = Some(noted);
             if is_v2(igd) {
-                verify_entry(igd, local, internal, external, deadline).await?;
+                verify_entry(igd, local, internal, external, transport, deadline).await?;
             }
             Ok((external, end))
         }
         Err(MapError::Refused(718)) if is_v2(igd) => {
-            add_any(igd, local, internal, lifetime, deadline, made).await
+            add_any(igd, local, internal, transport, lifetime, deadline, made).await
         }
         Err(error) => Err(error),
     }
@@ -93,6 +125,7 @@ async fn add_port_mapping(
     local: IpAddr,
     internal: u16,
     external: u16,
+    transport: Transport,
     lease: u32,
     deadline: Instant,
 ) -> Result<(Instant, u32), MapError> {
@@ -100,10 +133,11 @@ async fn add_port_mapping(
     loop {
         let arguments = format!(
             "<NewRemoteHost></NewRemoteHost><NewExternalPort>{external}</NewExternalPort>\
-             <NewProtocol>UDP</NewProtocol><NewInternalPort>{internal}</NewInternalPort>\
+             <NewProtocol>{}</NewProtocol><NewInternalPort>{internal}</NewInternalPort>\
              <NewInternalClient>{local}</NewInternalClient><NewEnabled>1</NewEnabled>\
              <NewPortMappingDescription>{MAPPING_NAME}</NewPortMappingDescription>\
-             <NewLeaseDuration>{lease}</NewLeaseDuration>"
+             <NewLeaseDuration>{lease}</NewLeaseDuration>",
+            transport.token(),
         );
         let sent = Instant::now();
         match soap(igd, "AddPortMapping", &arguments, deadline).await {
@@ -118,6 +152,7 @@ async fn add_any(
     igd: &Igd,
     local: IpAddr,
     internal: u16,
+    transport: Transport,
     lifetime: Duration,
     deadline: Instant,
     made: &mut Option<Mapping>,
@@ -126,19 +161,21 @@ async fn add_any(
     for _ in 0..3 {
         let arguments = format!(
             "<NewRemoteHost></NewRemoteHost><NewExternalPort>0</NewExternalPort>\
-             <NewProtocol>UDP</NewProtocol><NewInternalPort>{internal}</NewInternalPort>\
+             <NewProtocol>{}</NewProtocol><NewInternalPort>{internal}</NewInternalPort>\
              <NewInternalClient>{local}</NewInternalClient><NewEnabled>1</NewEnabled>\
              <NewPortMappingDescription>{MAPPING_NAME}</NewPortMappingDescription>\
-             <NewLeaseDuration>{lease}</NewLeaseDuration>"
+             <NewLeaseDuration>{lease}</NewLeaseDuration>",
+            transport.token(),
         );
         let sent = Instant::now();
         match soap(igd, "AddAnyPortMapping", &arguments, deadline).await {
             Ok(body) => {
                 let port = parse_reserved_port(&body)?;
                 let end = (lease != 0).then(|| sent + Duration::from_secs(lease.into()));
-                let noted = upnp_mapping(igd.clone(), internal, port, None, lifetime, end);
+                let noted =
+                    upnp_mapping(igd.clone(), internal, port, None, transport, lifetime, end);
                 *made = Some(noted);
-                verify_entry(igd, local, internal, port, deadline).await?;
+                verify_entry(igd, local, internal, port, transport, deadline).await?;
                 return Ok((port, end));
             }
             Err(MapError::Refused(ONLY_PERMANENT_LEASES)) if lease != 0 => lease = 0,
@@ -168,11 +205,13 @@ async fn verify_entry(
     local: IpAddr,
     internal: u16,
     external: u16,
+    transport: Transport,
     deadline: Instant,
 ) -> Result<(), MapError> {
     let arguments = format!(
         "<NewRemoteHost></NewRemoteHost><NewExternalPort>{external}</NewExternalPort>\
-         <NewProtocol>UDP</NewProtocol>"
+         <NewProtocol>{}</NewProtocol>",
+        transport.token()
     );
     let body = soap(igd, "GetSpecificPortMappingEntry", &arguments, deadline)
         .await

@@ -1,5 +1,6 @@
 // Leaf LOG-1: the keeper's one line per change of the outcome class.
 
+use super::super::Transport;
 use super::super::keeper::{Outcome, outcome_line};
 use super::super::*;
 use super::{
@@ -10,6 +11,7 @@ fn granted(protocol: Protocol, lifetime: Duration) -> Result<Mapping, MapError> 
     Ok(Mapping {
         protocol,
         internal_port: INTERNAL,
+        transport: Transport::Udp,
         external_port: 51_234,
         external_ip: Some(IpAddr::V4(EXTERNAL_IP)),
         lifetime,

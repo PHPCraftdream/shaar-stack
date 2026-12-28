@@ -11,7 +11,10 @@
 //! Dropping the role restores owners into the retained composition, closed in order
 //! (watcher stop, withdraw, Mainline close, payload before bridge, native endpoint last).
 
+use std::net::SocketAddr;
+
 use shaar_p2p::RelayAddr;
+use url::Url;
 
 pub(super) use super::server_close::ServerParts;
 use super::server_close::{RELAY_RESERVE_ATTEMPTS, ServerCloseContinuation, reserve_pause};
@@ -40,6 +43,21 @@ pub(in crate::startup) mod dispatch;
 pub(in crate::startup) mod overlay;
 mod serve;
 use serve::attach_budget;
+
+fn server_ygg_tcp_bind(bound: &[String]) -> Option<(&'static str, SocketAddr)> {
+    bound.iter().find_map(|actual| {
+        let parsed = Url::parse(actual).ok()?;
+        let scheme = match parsed.scheme() {
+            "tcp" => "tcp",
+            "tls" => "tls",
+            _ => return None,
+        };
+        let host = parsed.host_str()?.parse::<std::net::Ipv4Addr>().ok()?;
+        let port = parsed.port()?;
+        let address = SocketAddr::new(host.into(), port);
+        (!address.ip().is_loopback() && port != 0).then_some((scheme, address))
+    })
+}
 
 /// Bounded test-only log of the EXACT worker-completion labels: fed from each joined
 /// session task's `(kind, result)`, capped at [`super::server_close::WORKER_LABEL_LOG_CAP`].
@@ -452,7 +470,21 @@ impl ServerRole {
                         Some((endpoint, relay_ops)) => {
                             // Starting the keeper does not wait, so the phase
                             // below stays cancel-safe.
-                            let keeper = self.options.router_mapping.start(endpoint.local_addr());
+                            let bound = endpoint.local_addr();
+                            let keeper = self.options.router_mapping.start(bound);
+                            let tcp_listeners = parts.resources.ygg_bound_listeners();
+                            let tcp_bind = server_ygg_tcp_bind(&tcp_listeners);
+                            let tcp_keeper = tcp_bind.and_then(|(_, listen)| {
+                                self.options.router_mapping.start_tcp(listen)
+                            });
+                            if self.config.publish_address() != crate::config::PublishAddress::Off
+                                && let (Some((scheme, _)), Some(keeper)) =
+                                    (tcp_bind, tcp_keeper.as_ref())
+                            {
+                                parts
+                                    .resources
+                                    .hand_ygg_mapping_watch(scheme, keeper.watch());
+                            }
                             let watch = keeper.as_ref().map(|keeper| keeper.watch());
                             parts.resources.hand_router_mapping_watch(watch);
                             // The chain orchestrator (leaf PORT-CHAIN C3c-3) watches the
@@ -469,6 +501,7 @@ impl ServerRole {
                                 )
                             });
                             parts.mapping = keeper;
+                            parts.tcp_mapping = tcp_keeper;
                             parts.endpoint = Some(endpoint);
                             parts.relay_ops = relay_ops;
                             // The account counts toward the shares only while its role can serve.

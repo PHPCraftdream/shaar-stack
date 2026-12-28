@@ -1,6 +1,6 @@
 //! Driver tests of the chain step against fake gateways on the loopback.
 
-use crate::network::signaling::ports::recv_past_reset;
+use crate::network::signaling::ports::{mapping::Transport, recv_past_reset};
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{Arc, Mutex},
@@ -181,6 +181,7 @@ fn inner_grant(lease: Option<Instant>) -> Mapping {
     Mapping {
         protocol: Protocol::Pcp,
         internal_port: PORT,
+        transport: Transport::Udp,
         external_port: P1,
         external_ip: Some(IpAddr::V4(A)),
         lifetime: LIFETIME,

@@ -17,7 +17,7 @@ use tokio::{
 use super::{ChainGrant, ChainKeeper, ChainState};
 use crate::network::observe::{SinkHandle, install_sink};
 use crate::network::signaling::ports::mapping::{
-    Gateway, Mapping, MappingDetails, Protocol, Timing,
+    Gateway, Mapping, MappingDetails, Protocol, Timing, Transport,
     tests::{INTERNAL, LOCAL, pcp_answer},
 };
 
@@ -55,6 +55,7 @@ fn grant(
         mapping: Mapping {
             protocol: Protocol::Pcp,
             internal_port,
+            transport: Transport::Udp,
             external_port,
             external_ip: Some(external_ip),
             lifetime,

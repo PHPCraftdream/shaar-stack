@@ -290,6 +290,8 @@ RULES = (
         "crates/shaar/src/network/signaling/spray/run.rs",
         ("sdk-work-gate-b1b", "sdk-signaling"),
     ),
+    ("crates/shaar/src/network/signaling/ports/mapping/tests/", ("sdk-signaling",)),
+    ("crates/shaar/src/network/signaling/ports/mapping/", ("sdk-signaling",)),
     ("crates/shaar/src/network/signaling/", ("sdk-signaling",)),
     ("crates/shaar/src/network/admission/budget/", ("sdk-admission",)),
     ("crates/shaar/src/network/admission/", ("sdk-admission",)),

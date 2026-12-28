@@ -115,6 +115,8 @@ pub(in crate::startup::role) struct ServerParts {
     /// The keeper of the router mapping of the endpoint's port (leaf PORT-1, step 3c); stopped,
     /// which deletes the mapping, by the joined close, and ended by `Drop` otherwise.
     pub(in crate::startup::role) mapping: Option<crate::network::ports::mapping::Keeper>,
+    /// The TCP mapping keeper, stopped alongside the UDP keeper.
+    pub(in crate::startup::role) tcp_mapping: Option<crate::network::ports::mapping::Keeper>,
     /// The chain orchestrator of the role (leaf PORT-CHAIN C3c-3): it watches the
     /// single-gateway keeper, starts the chain keeper on a granted outer step and hands
     /// its watch to the publication maintenance. The joined close stops it BEFORE the
@@ -222,6 +224,7 @@ impl ServerParts {
             hit_parked: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             parked_notify: watch::channel(0).0,
             mapping: None,
+            tcp_mapping: None,
             chain: None,
             overlay: AdapterRegistryBuilder::new().build(),
             overlay_returned: crate::startup::role::server::overlay::returned_adapters(),
@@ -477,6 +480,9 @@ pub(in crate::startup::role) async fn close_parts(
     }
     // Delete the router mapping of the endpoint's port, within the keeper's short bound.
     if let Some(keeper) = parts.mapping.take() {
+        keeper.stop().await;
+    }
+    if let Some(keeper) = parts.tcp_mapping.take() {
         keeper.stop().await;
     }
     // Release the reservation while signaling is still alive.

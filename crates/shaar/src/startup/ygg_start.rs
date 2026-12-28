@@ -63,6 +63,8 @@ enum Status {
 /// recorded even when no waiter is subscribed.
 struct StartupShared {
     slot: Mutex<Option<YggTransport>>,
+    /// Successful listener URIs, captured before the transport enters the slot.
+    bound_listeners: Mutex<Vec<String>>,
     status_rx: watch::Receiver<Status>,
     status_tx: watch::Sender<Status>,
     /// Test-only fault flag read at the real close-result boundary.
@@ -147,6 +149,16 @@ impl Drop for RetainedYggStart {
 }
 
 impl RetainedYggStart {
+    /// Successful listener URIs in configuration order. Values may include private bind
+    /// addresses; callers must not expose them in diagnostics.
+    pub(crate) fn bound_listeners(&self) -> Vec<String> {
+        self.shared
+            .bound_listeners
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     /// Resolves admission. Cancel-safe: YES — no transport crosses this
     /// await and terminal statuses are recorded even for later subscribers,
     /// so cancelling and retrying can neither strand a running core nor
@@ -246,6 +258,7 @@ impl RetainedYggStart {
         Self {
             shared: Arc::new(StartupShared {
                 slot: Mutex::new(None),
+                bound_listeners: Mutex::new(Vec::new()),
                 status_rx,
                 status_tx,
                 close_fault_for_tests: std::sync::atomic::AtomicBool::new(false),
@@ -333,6 +346,7 @@ pub(crate) fn start_ygg_same_identity_with_listener(
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let shared = Arc::new(StartupShared {
         slot: Mutex::new(None),
+        bound_listeners: Mutex::new(Vec::new()),
         status_rx,
         status_tx,
         #[cfg(test)]
@@ -372,6 +386,11 @@ pub(crate) fn start_ygg_same_identity_with_listener(
             if transport.listen_failed() {
                 emit("shaar-server: ygg listener outcome=bind-failed".to_owned());
             }
+            let listeners = transport.bound_listeners().to_vec();
+            *task_shared
+                .bound_listeners
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = listeners;
             let watch = transport.link_watch();
             *slot_lock(&task_shared.slot) = Some(transport);
             task_shared.set_status(Status::Admitted);

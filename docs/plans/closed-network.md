@@ -47,8 +47,7 @@ reached; a small virtual server with a public address is the natural place.
    standby, two devices reach each other through a third one that only listens, a stranger is refused, and
    a busy port leaves the Server serving. Non-goals: a Client that listens, limits of transit, mapping.
 2. **OWN-ADVERTISE-2.** `network.ygg.advertise` and `NetworkSpec.ygg_advertise` let a Server advertise 0 to 2 numeric public TCP/TLS listener URIs, and only when `listen` is configured. Advertisement is in the same signed record: `plain` makes the endpoint readable by anyone looking up the record, while `encrypted` reveals it only to openers; omission of the corresponding publication omits it from the record. A pinned Client using standby reconciles advertised peers alongside configured peers. No share-code changes, router mapping or persistence are included.
-3. **OWN-MAP-3.** The port of the listener is offered to the router with the mapping that the Server already
-   uses for its own port.
+3. **OWN-MAP-3.** Request TCP mapping only for the first successfully bound non-loopback IPv4 `tcp` or `tls` listener, in configuration order. If granted, its external address may be published through the existing refresh path, subject to configured first-two-address selection and duplicate suppression; `publish_address: off` excludes it.
 4. **OWN-LIMITS-4.** Links per key, links in all and bytes per second inside the core; needs a change of
    the pinned core, so its hooks are read first.
 5. **OWN-ADDRESS-5.** A connected device asks the node which address it sees.

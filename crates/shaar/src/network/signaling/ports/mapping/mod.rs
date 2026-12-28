@@ -20,8 +20,9 @@ pub(crate) mod upnp;
 pub use keeper::{DEFAULT_TIMING, Keeper, RouterMapping, State, Timing};
 pub use pcp::{EpochObservation, PcpEpoch};
 pub use probe::{
-    AddressComparison, Gateway, MEASURE_BUDGET, MEASURE_LIFETIME, compare_router_vote,
-    home_gateway, measure, measure_upnp, measure_within,
+    AddressComparison, FactError, Gateway, MEASURE_BUDGET, MEASURE_LIFETIME, PcpAnnouncement,
+    compare_router_vote, home_gateway, measure, measure_upnp, measure_within,
+    query_natpmp_external, query_pcp_announce,
 };
 
 use std::{
@@ -69,13 +70,31 @@ impl Protocol {
     }
 }
 
+/// The transport of a port mapping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Transport {
+    Udp,
+    Tcp,
+}
+
+impl Transport {
+    const fn token(self) -> &'static str {
+        match self {
+            Self::Udp => "UDP",
+            Self::Tcp => "TCP",
+        }
+    }
+}
+
 /// A mapping that the gateway granted.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Mapping {
     /// The protocol the gateway answered when granting this mapping.
     pub protocol: Protocol,
-    /// The local UDP port forwarded by the gateway.
+    /// The local port forwarded by the gateway.
     pub internal_port: u16,
+    /// The transport forwarded by the gateway.
+    pub transport: Transport,
     /// The external port the gateway assigned; it may differ from the one asked for.
     pub external_port: u16,
     /// The external address of the gateway when it told it.
@@ -94,35 +113,6 @@ pub(crate) struct MappingDetails {
     pub(crate) nonce: pcp::Nonce,
     /// The control endpoint of a UPnP mapping.
     pub(crate) igd: Option<Arc<upnp::Igd>>,
-}
-
-/// Strict error classes for read-only router-fact queries.
-///
-/// Errors do not contain router addresses or produce a router fact.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum FactError {
-    Malformed,
-    WrongVersion,
-    WrongOpcode,
-    WrongSource,
-    Refused(u16),
-    Silent,
-    Io,
-}
-
-impl fmt::Display for FactError {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Malformed => out.write_str("malformed"),
-            Self::WrongVersion => out.write_str("wrong-version"),
-            Self::WrongOpcode => out.write_str("wrong-opcode"),
-            Self::WrongSource => out.write_str("wrong-source"),
-            Self::Refused(_) => out.write_str("refused"),
-            Self::Silent => out.write_str("silent"),
-            Self::Io => out.write_str("io"),
-        }
-    }
 }
 
 /// Why no mapping was made.
@@ -235,100 +225,6 @@ async fn exchange<T>(
     }
 }
 
-/// PCP ANNOUNCE confirms router presence and epoch without an external address or port tuple.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PcpAnnouncement {
-    pub epoch: u32,
-}
-
-async fn fact_exchange<T>(
-    gateway: SocketAddr,
-    request: &[u8],
-    decode: impl Fn(&[u8]) -> Result<T, FactError>,
-) -> Result<T, FactError> {
-    let bind_ip = if gateway.is_ipv4() {
-        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
-    } else {
-        IpAddr::V6(Ipv6Addr::UNSPECIFIED)
-    };
-    let socket = UdpSocket::bind(SocketAddr::new(bind_ip, 0))
-        .await
-        .map_err(|_| FactError::Io)?;
-    let deadline = Instant::now() + FIRST_WAIT;
-    timeout_at(deadline, socket.send_to(request, gateway))
-        .await
-        .map_err(|_| FactError::Silent)?
-        .map_err(|_| FactError::Io)?;
-    let mut buffer = [0_u8; 128];
-    let (length, source) = timeout_at(deadline, socket.recv_from(&mut buffer))
-        .await
-        .map_err(|_| FactError::Silent)?
-        .map_err(|_| FactError::Io)?;
-    if source != gateway {
-        return Err(FactError::WrongSource);
-    }
-    decode(&buffer[..length])
-}
-
-fn decode_natpmp_fact(reply: &[u8]) -> Result<Ipv4Addr, FactError> {
-    if reply.len() != 12 {
-        return Err(FactError::Malformed);
-    }
-    if reply[0] != 0 {
-        return Err(FactError::WrongVersion);
-    }
-    if reply[1] != 128 {
-        return Err(FactError::WrongOpcode);
-    }
-    // The epoch is informational and is intentionally not exposed by this fact.
-    let _epoch = u32::from_be_bytes([reply[4], reply[5], reply[6], reply[7]]);
-    let code = u16::from_be_bytes([reply[2], reply[3]]);
-    if code != 0 {
-        return Err(FactError::Refused(code));
-    }
-    Ok(Ipv4Addr::new(reply[8], reply[9], reply[10], reply[11]))
-}
-
-fn decode_pcp_fact(reply: &[u8]) -> Result<PcpAnnouncement, FactError> {
-    match pcp::decode_announce(reply) {
-        Ok(epoch) => Ok(PcpAnnouncement { epoch }),
-        Err(pcp::AnnounceError::Malformed) => Err(FactError::Malformed),
-        Err(pcp::AnnounceError::WrongVersion) => Err(FactError::WrongVersion),
-        Err(pcp::AnnounceError::WrongOpcode) => Err(FactError::WrongOpcode),
-        Err(pcp::AnnounceError::Refused(code)) => Err(FactError::Refused(code.into())),
-    }
-}
-
-/// Queries NAT-PMP for the external IPv4 address; this read-only query does not map or delete.
-pub async fn query_natpmp_external(gateway: SocketAddr) -> Result<Ipv4Addr, FactError> {
-    fact_exchange(
-        gateway,
-        &natpmp::external_address_request(),
-        decode_natpmp_fact,
-    )
-    .await
-}
-
-/// Selects the local source address for the route to a gateway without sending a datagram.
-async fn local_address_for(gateway: SocketAddr) -> Result<IpAddr, FactError> {
-    let unspecified = if gateway.is_ipv4() {
-        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
-    } else {
-        IpAddr::V6(Ipv6Addr::UNSPECIFIED)
-    };
-    let socket = UdpSocket::bind(SocketAddr::new(unspecified, 0))
-        .await
-        .map_err(|_| FactError::Io)?;
-    socket.connect(gateway).await.map_err(|_| FactError::Io)?;
-    Ok(socket.local_addr().map_err(|_| FactError::Io)?.ip())
-}
-
-/// Queries PCP ANNOUNCE for router presence and epoch only; no external tuple is returned.
-pub async fn query_pcp_announce(gateway: SocketAddr) -> Result<PcpAnnouncement, FactError> {
-    let client = local_address_for(gateway).await?;
-    fact_exchange(gateway, &pcp::announce_request(client), decode_pcp_fact).await
-}
-
 /// Asks `gateway` (its address with [`GATEWAY_PORT`]) to forward UDP `external_port` to
 /// `internal_port` of this host, whose address on the gateway's network is `local`, for
 /// `lifetime`. Gives up after `budget`; PCP gets two fifths of it, NAT-PMP the rest.
@@ -343,14 +239,34 @@ pub async fn map_udp(
 ) -> Result<Mapping, MapError> {
     let ports = (internal_port, external_port);
     let nonce = fresh_nonce();
-    map_with(nonce, gateway, local, ports, lifetime, budget, &mut None)
-        .await
-        .map(|(mapping, _)| mapping)
-        .map_err(|failure| failure.error)
+    map_with(
+        (nonce, gateway, local),
+        ports,
+        Transport::Udp,
+        lifetime,
+        budget,
+        &mut None,
+    )
+    .await
+    .map(|(mapping, _)| mapping)
+    .map_err(|failure| failure.error)
 }
 
-/// Maps `port` to the same external port at `gateway` by PCP or NAT-PMP, and when both failed by
-/// UPnP; each stage gets `budget`. The error reported is the most telling of the two.
+/// Maps TCP `port` by PCP or NAT-PMP, then UPnP as fallback; each stage gets `budget`.
+/// cancel-safe: yes — a cancelled call may leave a mapping that the gateway expires.
+pub async fn map_tcp(
+    gateway: Gateway,
+    port: u16,
+    lifetime: Duration,
+    budget: Duration,
+) -> Result<Mapping, MapError> {
+    map_any_noting(gateway, port, lifetime, budget, Transport::Tcp, &mut None)
+        .await
+        .map(|(mapping, _)| mapping)
+}
+
+/// Maps `port` to the same external port at `gateway` by PCP or NAT-PMP, and when both fail by
+/// UPnP; each stage gets `budget`. The error reported is the most telling of the failures.
 /// cancel-safe: yes — a cancelled call may leave a mapping that the gateway expires.
 pub async fn map_any(
     gateway: Gateway,
@@ -358,7 +274,7 @@ pub async fn map_any(
     lifetime: Duration,
     budget: Duration,
 ) -> Result<Mapping, MapError> {
-    map_any_noting(gateway, port, lifetime, budget, &mut None)
+    map_any_noting(gateway, port, lifetime, budget, Transport::Udp, &mut None)
         .await
         .map(|(mapping, _)| mapping)
 }
@@ -371,24 +287,25 @@ async fn map_any_noting(
     port: u16,
     lifetime: Duration,
     budget: Duration,
+    transport: Transport,
     made: &mut Option<Mapping>,
 ) -> Result<(Mapping, Option<u32>), MapError> {
     let nonce = fresh_nonce();
     let ports = (port, port);
-    let udp = map_with(
-        nonce,
-        gateway.address,
-        gateway.local,
+    let first = match map_with(
+        (nonce, gateway.address, gateway.local),
         ports,
+        transport,
         lifetime,
         budget,
         made,
-    );
-    let first = match udp.await {
+    )
+    .await
+    {
         Ok(grant) => return Ok(grant),
         Err(failure) => failure.error,
     };
-    match map_upnp_noting(gateway, port, lifetime, budget, made).await {
+    match map_upnp_noting(gateway, port, lifetime, budget, transport, made).await {
         Ok(mapping) => Ok((mapping, None)),
         Err(second) if second.weight() > first.weight() => Err(second),
         Err(_) => Err(first),
@@ -404,7 +321,7 @@ pub async fn map_upnp(
     lifetime: Duration,
     budget: Duration,
 ) -> Result<Mapping, MapError> {
-    map_upnp_noting(gateway, port, lifetime, budget, &mut None).await
+    map_upnp_noting(gateway, port, lifetime, budget, Transport::Udp, &mut None).await
 }
 
 async fn map_upnp_noting(
@@ -412,13 +329,13 @@ async fn map_upnp_noting(
     port: u16,
     lifetime: Duration,
     budget: Duration,
+    transport: Transport,
     made: &mut Option<Mapping>,
 ) -> Result<Mapping, MapError> {
+    let ports = (port, port);
     let (igd, external_port, external_ip, lease_deadline) = upnp::map_noting(
-        gateway.upnp,
-        gateway.local,
-        gateway.local,
-        (port, port),
+        (gateway.upnp, gateway.local, gateway.local, ports),
+        transport,
         lifetime,
         budget,
         made,
@@ -429,6 +346,7 @@ async fn map_upnp_noting(
         port,
         external_port,
         external_ip,
+        transport,
         lifetime,
         lease_deadline,
     ))
@@ -439,12 +357,14 @@ fn upnp_mapping(
     internal_port: u16,
     external_port: u16,
     external_ip: Option<IpAddr>,
+    transport: Transport,
     lifetime: Duration,
     lease_deadline: Option<Instant>,
 ) -> Mapping {
     Mapping {
         protocol: Protocol::Upnp,
         internal_port,
+        transport,
         external_port,
         external_ip,
         lifetime,
@@ -482,8 +402,10 @@ async fn renew_noting(
 ) -> Result<(Mapping, Option<u32>), MapFailure> {
     let ports = (mapping.internal_port, mapping.external_port);
     if let Some(igd) = &mapping.details.igd {
-        let (external_port, lease_deadline) =
-            upnp::renew(igd, local, ports, lifetime, budget).await?;
+        let (external_port, lease_deadline) = match mapping.transport {
+            Transport::Udp => upnp::renew(igd, local, ports, lifetime, budget).await?,
+            Transport::Tcp => upnp::renew_tcp(igd, local, ports, lifetime, budget).await?,
+        };
         let renewed = Mapping {
             external_port,
             lifetime,
@@ -496,10 +418,9 @@ async fn renew_noting(
         return Ok((renewed, None));
     }
     map_with(
-        mapping.details.nonce,
-        gateway,
-        local,
+        (mapping.details.nonce, gateway, local),
         ports,
+        mapping.transport,
         lifetime,
         budget,
         &mut None,
@@ -524,10 +445,9 @@ impl From<MapError> for MapFailure {
 }
 
 async fn map_with(
-    nonce: pcp::Nonce,
-    gateway: SocketAddr,
-    local: IpAddr,
+    (nonce, gateway, local): (pcp::Nonce, SocketAddr, IpAddr),
     (internal_port, external_port): (u16, u16),
+    transport: Transport,
     lifetime: Duration,
     budget: Duration,
     made: &mut Option<Mapping>,
@@ -535,11 +455,19 @@ async fn map_with(
     let socket = socket_for(gateway).await?;
     let seconds = u32::try_from(lifetime.as_secs()).unwrap_or(u32::MAX);
     let started = Instant::now();
-    let request = pcp::map_request(local, &nonce, internal_port, external_port, seconds);
+    let request = match transport {
+        Transport::Udp => pcp::map_request(local, &nonce, internal_port, external_port, seconds),
+        Transport::Tcp => {
+            pcp::map_tcp_request(local, &nonce, internal_port, external_port, seconds)
+        }
+    };
     let pcp_deadline = started + budget * 2 / 5;
     let sent = Instant::now();
     match exchange(&socket, &request, pcp_deadline, |reply| {
-        let decoded = pcp::decode(reply, &nonce, internal_port)?;
+        let decoded = match transport {
+            Transport::Udp => pcp::decode(reply, &nonce, internal_port)?,
+            Transport::Tcp => pcp::decode_tcp(reply, &nonce, internal_port)?,
+        };
         let epoch = reply
             .get(8..12)
             .and_then(|bytes| bytes.try_into().ok())
@@ -552,6 +480,7 @@ async fn map_with(
             let mapping = Mapping {
                 protocol: Protocol::Pcp,
                 internal_port,
+                transport,
                 external_port: granted.external_port,
                 external_ip: Some(granted.external_ip).filter(|ip| !ip.is_unspecified()),
                 lifetime: Duration::from_secs(granted.lifetime.into()),
@@ -572,10 +501,16 @@ async fn map_with(
         Ok((pcp::Reply::NatPmpOnly, _)) | Err(MapError::Silent) => {}
         Err(error) => return Err(error.into()),
     }
-    let request = natpmp::map_request(internal_port, external_port, seconds);
+    let request = match transport {
+        Transport::Udp => natpmp::map_request(internal_port, external_port, seconds),
+        Transport::Tcp => natpmp::map_tcp_request(internal_port, external_port, seconds),
+    };
     let sent = Instant::now();
     let granted = exchange(&socket, &request, started + budget, |reply| {
-        let decoded = natpmp::decode_map(reply, internal_port)?;
+        let decoded = match transport {
+            Transport::Udp => natpmp::decode_map(reply, internal_port)?,
+            Transport::Tcp => natpmp::decode_tcp_map(reply, internal_port)?,
+        };
         let epoch = u32::from_be_bytes([reply[4], reply[5], reply[6], reply[7]]);
         Some(decoded.map_err(|code| MapFailure {
             error: MapError::Refused(code),
@@ -587,6 +522,7 @@ async fn map_with(
     let mut mapping = Mapping {
         protocol: Protocol::NatPmp,
         internal_port,
+        transport,
         external_port: granted.external_port,
         external_ip: None,
         lifetime: Duration::from_secs(granted.lifetime.into()),
@@ -622,11 +558,12 @@ pub async fn release(
 ) -> Result<(), MapError> {
     let external_port = mapping.external_port;
     if let Some(igd) = &mapping.details.igd {
-        return upnp::delete(
+        return upnp::delete_for(
             igd,
             local,
             mapping.internal_port,
             external_port,
+            mapping.transport,
             RELEASE_BUDGET,
         )
         .await;
@@ -636,9 +573,17 @@ pub async fn release(
     let internal = mapping.internal_port;
     match mapping.protocol {
         Protocol::Pcp => {
-            let request = pcp::map_request(local, &mapping.details.nonce, internal, 0, 0);
+            let request = match mapping.transport {
+                Transport::Udp => pcp::map_request(local, &mapping.details.nonce, internal, 0, 0),
+                Transport::Tcp => {
+                    pcp::map_tcp_request(local, &mapping.details.nonce, internal, 0, 0)
+                }
+            };
             match exchange(&socket, &request, deadline, |reply| {
-                pcp::decode(reply, &mapping.details.nonce, internal)
+                match mapping.transport {
+                    Transport::Udp => pcp::decode(reply, &mapping.details.nonce, internal),
+                    Transport::Tcp => pcp::decode_tcp(reply, &mapping.details.nonce, internal),
+                }
             })
             .await?
             {
@@ -648,9 +593,15 @@ pub async fn release(
             }
         }
         Protocol::NatPmp => {
-            let request = natpmp::map_request(internal, 0, 0);
+            let request = match mapping.transport {
+                Transport::Udp => natpmp::map_request(internal, 0, 0),
+                Transport::Tcp => natpmp::map_tcp_request(internal, 0, 0),
+            };
             exchange(&socket, &request, deadline, |reply| {
-                natpmp::decode_map(reply, internal)
+                match mapping.transport {
+                    Transport::Udp => natpmp::decode_map(reply, internal),
+                    Transport::Tcp => natpmp::decode_tcp_map(reply, internal),
+                }
             })
             .await?
             .map(|_| ())

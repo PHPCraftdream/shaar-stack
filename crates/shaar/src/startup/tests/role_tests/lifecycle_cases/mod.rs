@@ -15,3 +15,5 @@ mod ipv6;
 mod listener;
 #[path = "endpoints/mapping.rs"]
 mod mapping;
+#[path = "endpoints/signed_record.rs"]
+mod signed_record;
