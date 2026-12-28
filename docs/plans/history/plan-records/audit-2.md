@@ -94,59 +94,67 @@ shutdown case; then the deadline. Each with a run of its own and the eight contr
 **Why it waits:** it changes socket ownership in the bridge and about twenty tests for a report that reads wrong on the
 peer's side. It is below the work that changes whether or how fast a path opens.
 
-## Slower idle checks: the agreement of two ends (design, 2026-12-28, not implemented)
+## Control of a connection (design, 2026-12-28)
 
-**Verdict.** Changing timers cannot do it. It needs an engine patch: a transport parameter for consent
-and a probe with its own response deadline. Recommended: keep the leaf deferred until a phone
-measurement shows that the 1.5 s checks cost something that matters.
+**Decision of the owner (2026-12-28):** the user controls the connections fully: how often the ends check
+each other, how long a silence may last, which path is used, and actions on a live connection, through the
+SDK and the ktav file. The defaults and the 10 s failover stay for everyone who sets nothing.
 
-**Why timers are not enough.** Today: keep-alive 1.5 s, path idle 4 s, connection idle 5 s
-(`network/admission/mod.rs`, `udp_transport` and the constants below it, with two compile-time rules:
-two intervals fit into the path idle, the path idle precedes the connection idle). The nominal time
-from a block to the first byte on the standby is 5 s idle + 1.5 s interval + 2 s grace = 8.5 s plus
-the first byte; the north-star limit is 10 s. At least 40% fewer checks needs an interval of 2.5 s or
-more. The rules then need a connection idle above 5 s: at 2.5 s the sum is already above 9.5 s before
-the standby carries a byte, and at 3 s (connection idle above 6 s) it is above 11 s. Keeping the 5 s
-idle with a 3 s interval leaves no room for a second regular check inside the idle time.
+**What exists.** The path policy is a validated struct (`PolicyConfig`, `path/model.rs`: grace 2 s, attempt
+3 s, pauses 0.5 to 4 s, maintenance up to 60 s, six attempts, hold 5 s), but only code inside the crate and
+fixtures reach it. The transport timers are constants (`network/admission/mod.rs`: check 1.5 s, path idle
+4 s, connection idle 5 s, with the rules "two checks fit into the path idle" and "path idle before
+connection idle"). A Client reports `status()`, a Server has pause, resume and events, a Peer reports the
+path of a key (`watch_path`). Nobody can ask for the round trip, for the last sign of life, for a check
+now, or for another path.
 
-**Carrier of the consent.**
-- A new QUIC transport parameter, sent only by an end that opted in. An unknown parameter is ignored
-  (noq-proto 1.7.0 `transport_parameters.rs`, the arm commented "unknown transport parameters are
-  ignored"), so an old or not opted-in peer behaves as today. It needs no new ALPN and no round trip,
-  and both ends know the answer when the handshake ends. Cost: a second engine hunk.
-- The control channel is rejected. It is a separate `shaar/control/1` connection, opened for a key
-  rotation and admitted only for an active contact (`network/session/control/mod.rs`, `wire.rs`); an
-  ordinary session has none, and an old peer answers an unknown kind as malformed.
-- A new message inside the session stream is rejected: it changes the forwarding protocol.
-- `PATH_RESPONSE` is not consent: any peer answers a valid challenge by itself.
+**Settings.** One object `connection` in the ktav file of both roles and one struct in both SDK builders;
+omitted fields keep today's values.
 
-**The probe.** While both ends consented, the connection has exactly one validated direct path and
-nothing waits for an acknowledgement, a `PATH_CHALLENGE` goes out every 3 s and its response is due
-within 1 s. The challenge is repeated once inside that second, so one lost datagram is not a loss.
-Without a response the path is reported lost through the existing route-loss signal. Block to first
-byte: 3 s + 1 s + 0.5 s scheduling + 2 s grace = 6.5 s plus the first byte. These are budgets to prove,
-not measurements. The connection and path idle timeouts stay; whether they tolerate a 3 s interval on
-both ends at once must be proven on the engine, and the 4 s path idle leaves only 1 s of room.
+| Field | Default | Bounds |
+|---|---|---|
+| `check_interval_ms` | 1500 | 500 to 15000 |
+| `path_idle_ms` | 4000 | above two check intervals |
+| `idle_ms` | 5000 | above the path idle, at most 60000 |
+| `loss_grace_ms` | 2000 | 100 to 10000 (zero stays refused by the policy) |
+| `retry_base_ms`, `retry_cap_ms`, `maintenance_cap_ms` | 500, 4000, 60000 | 100 to 300000, in this order |
+| `max_attempts` | 6 | 1 to 32 |
+| `slow_failover` | false | - |
 
-**Runtime setters.** noq-proto has `set_path_max_idle_timeout` and `set_path_keep_alive_interval`
-(`connection/mod.rs`); iroh 1.7.0 does not surface them to a caller. They would not add the response
-deadline anyway.
+- With a payload standby, `idle_ms` + `check_interval_ms` + `loss_grace_ms` above 8500 is refused unless
+  `slow_failover: true` says that the user accepts a longer interruption. A role without a payload standby
+  (`fallback` direct or signal) is not affected, so every file of today stays valid. The sum is a nominal
+  budget: the transport may extend an idle time to three probe timeouts on a slow path.
+- **Slower checks need no engine patch in this form.** The connection idle time is the smaller value of the
+  two ends. An end that keeps the default still sends its own checks every 1.5 s, so a pair is slow only
+  when both ends set it: that is the consent, without a new message on the wire.
+- The values belong to a role. A value per contact comes later and only for what is decided after the
+  handshake: the Server learns the contact when the handshake is over.
 
-**When it applies and stops.** Per connection, from the handshake on. A second validated path, a
-network change or a resume returns the connection to 1.5 s until one direct path is validated again;
-a reconnect negotiates anew. Withdrawal is a configuration change that the next connection carries;
-an end that must withdraw at once closes and dials again. A role handover changes nothing. Hit, mixed
-and spare paths, relay paths and the Yggdrasil carrier are out of scope.
+**Actions on a live connection.** For the connection of a Client and for the one of a key of a Server or a
+Peer: read a snapshot (state, path in use, usable paths, round trip, counters of received and sent
+datagrams, time since the received counter last moved); try the direct path now; prefer a path or give the
+choice back; close with a reason. Pause and resume of one contact follow the pause of a Server. Streams
+that are open never move to another path.
 
-**A lying or silent peer.** It cannot slow an end that did not opt in. It cannot choose the interval:
-3 s is a constant of our side, not a value read from the peer. Silence is the loss case above and
-costs what it costs today.
+**Leaves**, each with tests in the ordinary CI:
 
-**Tests that must fail without each part.** (1) Idle datagrams of an opted-in pair are at least 40%
-fewer than at 1.5 s, both directions, all QUIC traffic. (2) With one end not opted in, the timing is
-that of `main`. (3) One lost probe keeps the path. (4) A silent block reaches the first byte on the
-standby within 10 s, p95 on both systems. (5) A second path, a network change and a resume return to
-1.5 s. (6) The peer's parameter is read only from the authenticated handshake.
+1. **CONTROL-STATE-1.** The snapshot and its watch, both roles. Accepted when a loopback pair shows the path
+   it really uses, a round trip, growing counters, and a silence that grows after the peer is cut off.
+2. **CONTROL-SETTINGS-2.** The object `connection`, both roles, SDK and ktav. Accepted when the values reach
+   the transport and the policy, today's files give today's values, each rule names its field, and a pair
+   with both ends slow sends at least 40% fewer idle datagrams while a pair with one slow end does not break.
+3. **CONTROL-ACTIONS-3.** Try direct now, prefer, give back, close with a reason. Accepted when a preferred
+   standby carries the next stream while direct is up, and a manual attempt starts without waiting for the
+   maintenance pause and stays inside the limits of the birthday trial.
+4. **CONTROL-CONTACT-4.** Pause, resume and policy values for one contact.
+5. **CONTROL-FAST-SLOW-5, engine patch.** Slow checks together with a failover inside 10 s: a transport
+   parameter for the consent (unknown ones are skipped by noq-proto, `transport_parameters.rs`) and a
+   `PATH_CHALLENGE` every 3 s with one repeat after 0.5 s and a deadline of 1 s counted from the moment it is
+   due, not from the first send, so that a blocked send cannot extend it. Budget 3 + 1 + 0.5 + 2 = 6.5 s
+   before the first byte, to be proven. Setters alone cannot do it: the idle timers restart on other traffic
+   and on an eligible send, and they are never below three probe timeouts. It is the last leaf because every
+   update of noq has to carry it.
 
-**Not proven.** The engine timer and acknowledgement hooks for the probe are not traced, the battery
-effect of halving the checks is not measured, and every future noq update has to carry the two hunks.
+**Non-goals:** payload through a libp2p relay, moving open streams, a claim about the battery before a
+measurement on a phone.
