@@ -191,3 +191,116 @@ fn recorders_behind_a_held_mutex_coalesce_exactly_while_the_table_mutates() {
     assert!(Arc::ptr_eq(&again.log, &receiver.log));
     assert_eq!(again.overflow_count(), RECORDERS as u64);
 }
+
+/// The native SDK denial keeps the same peer-visible close in every observer
+/// state, including a contended log which must not block admission.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_denial_peer_outcome_is_unchanged_by_observer_state() {
+    use crate::network::ALPN;
+    use crate::network::admission::{Endpoint, Limits, NetworkError};
+    use iroh::endpoint::{ConnectionError, VarInt};
+    use iroh::{EndpointAddr, TransportAddr};
+
+    const DEADLINE: Duration = Duration::from_secs(120);
+    let server_id = crate::identity::Identity::generate();
+    let allowlist = Allowlist::default();
+    let mut server = Endpoint::bind(
+        &server_id,
+        (std::net::Ipv4Addr::LOCALHOST, 0).into(),
+        allowlist.clone(),
+        Limits::new(1).unwrap(),
+    )
+    .await
+    .unwrap();
+
+    async fn denied_dial(server: &mut Endpoint) -> PeerKey {
+        let identity = crate::identity::Identity::generate();
+        let peer_key = PeerKey::of(&identity);
+        let client = Endpoint::bind(
+            &identity,
+            (std::net::Ipv4Addr::LOCALHOST, 0).into(),
+            Allowlist::default(),
+            Limits::new(1).unwrap(),
+        )
+        .await
+        .unwrap();
+        let target = EndpointAddr::from_parts(
+            server.id().to_iroh(),
+            [TransportAddr::Ip(server.local_addr())],
+        );
+        let (outbound, denied) = tokio::join!(client.inner.connect(target, ALPN), server.accept());
+        assert!(matches!(denied, Err(NetworkError::AccessDenied)));
+        let closed = outbound.unwrap().closed().await;
+        match closed {
+            ConnectionError::ApplicationClosed(close) => {
+                assert_eq!(close.error_code, VarInt::from_u32(1));
+                assert!(close.reason.is_empty(), "the denial reason must be empty");
+            }
+            other => panic!("expected the application denial close, got {other:?}"),
+        }
+        client.close().await;
+        peer_key
+    }
+
+    tokio::time::timeout(DEADLINE, async {
+        // The first real denial has no installed observer.
+        denied_dial(&mut server).await;
+
+        // An installed empty observer records this real denial.
+        let receiver = allowlist.install_refusal_observer();
+        let first_recorded_key = denied_dial(&mut server).await;
+        let recorded = receiver.take();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].key, first_recorded_key);
+
+        let initial_capacity = {
+            let records = receiver.log.records.lock().unwrap();
+            assert_eq!(records.queue.len(), 0);
+            records.queue.capacity()
+        };
+        let mut retained_keys = Vec::with_capacity(REFUSAL_LOG_LIMIT);
+        for _ in 0..REFUSAL_LOG_LIMIT {
+            retained_keys.push(denied_dial(&mut server).await);
+        }
+        assert_eq!(receiver.overflow_count(), 0);
+        for _ in 0..3 {
+            denied_dial(&mut server).await;
+        }
+        assert_eq!(receiver.overflow_count(), 3);
+        {
+            let records = receiver.log.records.lock().unwrap();
+            assert_eq!(records.queue.len(), REFUSAL_LOG_LIMIT);
+            assert_eq!(records.queue.capacity(), initial_capacity);
+        }
+
+        let log = Arc::clone(&receiver.log);
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let held = log.records.try_lock().expect("records mutex is free");
+            ready_tx.send(()).unwrap();
+            release_rx
+                .recv_timeout(COMPLETION_TIMEOUT)
+                .expect("test releases the held records mutex");
+            drop(held);
+        });
+        ready_rx.await.expect("records mutex holder is ready");
+        denied_dial(&mut server).await;
+        assert_eq!(
+            receiver.overflow_count(),
+            4,
+            "the blocked-mutex refusal also coalesces"
+        );
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        let retained = receiver.take();
+        assert_eq!(retained.len(), REFUSAL_LOG_LIMIT);
+        assert_eq!(
+            retained.iter().map(|record| record.key).collect::<Vec<_>>(),
+            retained_keys
+        );
+        server.close().await;
+    })
+    .await
+    .expect("bounded native denial observer fixture");
+}

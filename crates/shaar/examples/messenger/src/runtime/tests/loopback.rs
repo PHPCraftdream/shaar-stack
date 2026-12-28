@@ -2,6 +2,8 @@
 //! exchange one text each way to `delivered` and shut down. The clock runs.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering::SeqCst;
+use std::time::Duration;
 
 use shaar::identity::Identity;
 use shaar::{AllowList, SdkError};
@@ -17,6 +19,7 @@ use crate::core::{proto, state};
 use crate::runtime::Runtime;
 use crate::runtime::data::{MemoryClock, MemoryPicker};
 use crate::runtime::net::{Directory, Inbox, Net, SdkNet};
+use crate::runtime::{CommandSender, KeysSender, Pictures, Requests, RuntimeHandle};
 
 use MessageDirection::{Incoming, Outgoing};
 
@@ -98,8 +101,7 @@ async fn until(app: &mut App, wanted: impl Fn(&EventBody) -> bool) -> Event {
 }
 
 /// A runtime with one serving address, and the code of it.
-async fn serving(directory: &Directory) -> (App, ShareCodeText) {
-    let mut app = boot(directory);
+async fn serve(mut app: App) -> (App, ShareCodeText) {
     app.send(Action::PageReady);
     app.send(Action::AddressCreate {
         name: DisplayName::new("Home").expect("the name is valid"),
@@ -126,6 +128,10 @@ async fn serving(directory: &Directory) -> (App, ShareCodeText) {
     })
     .await;
     (app, view.code)
+}
+
+async fn serving(directory: &Directory) -> (App, ShareCodeText) {
+    serve(boot(directory)).await
 }
 
 /// The mark of the one contact, as a reloaded page gets it.
@@ -248,6 +254,147 @@ async fn two_runtimes_exchange_texts_when_the_second_adds_first() {
 #[tokio::test]
 async fn two_runtimes_exchange_texts_when_both_add_together() {
     exchange(Order::Together).await;
+}
+
+async fn paused_owner_app(
+    directory: Directory,
+) -> (
+    App,
+    ShareCodeText,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let keys = Arc::<TestKeys>::default();
+    let journal = Arc::<TestJournal>::default();
+    let (input, commands) = tokio::sync::mpsc::channel(crate::runtime::INPUT_QUEUE);
+    let (events, output) = tokio::sync::mpsc::channel(crate::runtime::OUTPUT_QUEUE);
+    let (qr, qr_keys) = tokio::sync::watch::channel(crate::runtime::QrKeys::new());
+    let (keys_sender, keys_requests) = tokio::sync::mpsc::channel(1);
+    let (requests, recipient) = tokio::sync::mpsc::channel(crate::runtime::INPUT_QUEUE);
+    let (pause_tx, pause_rx) = tokio::sync::oneshot::channel();
+    let (parked_tx, parked_rx) = tokio::sync::oneshot::channel();
+    let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+    let owner_keys = Arc::clone(&keys);
+    let owner_journal = Arc::clone(&journal);
+    let owner = tokio::spawn(async move {
+        let run = crate::runtime::owner::run(
+            (
+                SdkNet::direct(directory),
+                owner_keys,
+                owner_journal,
+                MemoryPicker::default(),
+                MemoryClock::default(),
+            ),
+            commands,
+            events,
+            qr,
+            keys_requests,
+            recipient,
+        );
+        tokio::pin!(run);
+        tokio::select! {
+            () = &mut run => return,
+            _ = pause_rx => {}
+        }
+        parked_tx.send(()).expect("test waits for parked owner");
+        let _ = resume_rx.await;
+        run.await;
+    });
+    let app = App {
+        handle: RuntimeHandle {
+            input: CommandSender(input),
+            output,
+            pictures: Pictures(qr_keys),
+            keys: KeysSender(keys_sender),
+            requests: Requests(requests),
+            owner,
+        },
+        keys,
+        journal,
+        sent: 0,
+    };
+    let (app, code) = serve(app).await;
+    (app, code, pause_tx, parked_rx, resume_tx)
+}
+
+#[tokio::test]
+async fn loopback_denials_are_observed_while_the_owner_and_journal_are_held() {
+    use crate::runtime::RequestAction::Read;
+
+    let directory = Directory::default();
+    let (app, code, pause, parked, resume) = paused_owner_app(directory.clone()).await;
+    let target = shaar::PeerKey::from_share_code(code.as_str()).expect("a share code");
+    let first = super::start(&SdkNet::direct(directory.clone()), 214, 1, &[target]).await;
+    let second = super::start(&SdkNet::direct(directory), 215, 1, &[target]).await;
+    let address = state::AddressId::new(1);
+    let requests = app.handle.requests();
+    let durable = <Arc<TestJournal> as crate::runtime::data::Journal>::durable(&app.journal);
+    let durable_before = *durable.borrow();
+
+    pause.send(()).expect("owner pause is sent");
+    within(parked).await.expect("owner stopped polling");
+    first.refused(target).await;
+    assert_eq!(
+        app.journal.request_puts.load(SeqCst),
+        0,
+        "the parked owner cannot append the observed refusal"
+    );
+
+    app.journal.held.store(true, SeqCst);
+    resume.send(()).expect("resume owner after first refusal");
+    let first_rows = within(async {
+        loop {
+            let view = requests.apply(address, Read).await.unwrap();
+            if !view.rows.is_empty() {
+                return view.rows;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert_eq!(first_rows.len(), 1);
+    assert_eq!(first_rows[0].key, first.key);
+    assert_eq!(app.journal.request_puts.load(SeqCst), 1);
+    assert_eq!(
+        *durable.borrow(),
+        durable_before,
+        "held durability did not advance"
+    );
+    let before_second = app.journal.revision();
+    assert!(
+        durable_before < before_second,
+        "the first request put is unsaved"
+    );
+
+    second.refused(target).await;
+    let rows = within(async {
+        loop {
+            let view = requests.apply(address, Read).await.unwrap();
+            if view.rows.len() == 2 {
+                return view.rows;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(rows.iter().any(|row| row.key == first.key));
+    assert!(rows.iter().any(|row| row.key == second.key));
+    assert_eq!(
+        app.journal.request_puts.load(SeqCst),
+        2,
+        "the second denial was appended before the inbox read returned"
+    );
+    assert_eq!(
+        *durable.borrow(),
+        durable_before,
+        "second denial remains unsaved"
+    );
+
+    app.journal.release();
+    first.join().await;
+    second.join().await;
+    within(app.handle.shutdown()).await;
 }
 
 #[tokio::test]
