@@ -226,12 +226,10 @@ async fn failed_acceptance_sync_can_recover_the_whole_accepted_model() {
             key: row.key,
         })
         .unwrap();
-    model
-        .apply(Command::SetTrust {
-            contact,
-            trust: TrustState::Accepted,
-        })
-        .unwrap();
+    assert_eq!(
+        model.contact(contact).unwrap().trust(),
+        TrustState::Accepted
+    );
     let accepted = model.snapshot();
     assert!(accepted.requests.is_empty());
     assert_eq!(accepted.contacts.len(), 1);

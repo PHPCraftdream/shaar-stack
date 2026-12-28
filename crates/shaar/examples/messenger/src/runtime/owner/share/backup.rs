@@ -56,9 +56,6 @@ impl<E: Env> Owner<E> {
     pub(in crate::runtime::owner) fn on_keys(&mut self, request: KeysRequest) {
         match request {
             KeysRequest::Export(password, reply) => self.export_keys(password, reply),
-            KeysRequest::Import(_, reply) if self.requests.accepting.is_some() => {
-                let _ = reply.send(Err(KeysError::Busy));
-            }
             KeysRequest::Import(password, reply) => self.import_keys(password, reply),
         }
     }
@@ -84,7 +81,16 @@ impl<E: Env> Owner<E> {
     }
 
     fn export_keys(&mut self, password: Zeroizing<String>, reply: KeysReply<()>) {
-        if let Some(error) = self.keys_refusal(&password) {
+        // An acceptance whose save is not confirmed yet, or was never
+        // confirmed: the keys file could name a contact the saved state does
+        // not. The user may retry the export once it is settled.
+        // Asked first: whatever else is busy, the person has to know about the acceptance.
+        let refusal = if self.requests.acceptance_pending() {
+            Some(KeysError::AcceptancePending)
+        } else {
+            self.keys_refusal(&password)
+        };
+        if let Some(error) = refusal {
             // Refused only when nobody waits any more.
             let _ = reply.send(Err(error));
             return;
@@ -185,9 +191,7 @@ impl<E: Env> Owner<E> {
             contact: self.contacts.next_contact,
             conversation: self.contacts.next_conversation,
         };
-        let merged = if self.requests.accepting.is_some() {
-            Err(KeysError::Busy)
-        } else if !self.can_save() || self.behind() {
+        let merged = if !self.can_save() || self.behind() {
             Err(KeysError::Failed)
         } else {
             let changes = &self.changes;

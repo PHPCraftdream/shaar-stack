@@ -61,6 +61,7 @@ fn an_answer_is_a_script_of_fixed_words_and_counts() {
         (KeysError::TooLarge, "too_large"),
         (KeysError::Limit, "limit"),
         (KeysError::Unavailable, "unavailable"),
+        (KeysError::AcceptancePending, "acceptance_pending"),
         (KeysError::Failed, "failed"),
     ] {
         let answer = Answer {

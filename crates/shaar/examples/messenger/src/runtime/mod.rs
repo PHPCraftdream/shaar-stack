@@ -155,6 +155,10 @@ pub enum KeysError {
     Limit,
     /// There is no file dialog here, or the runtime has ended.
     Unavailable,
+    /// An acceptance is waiting for its save, or its save was never
+    /// confirmed; the keys file could name a contact the saved state does
+    /// not. Try again once it is settled.
+    AcceptancePending,
     Failed,
 }
 
@@ -169,6 +173,7 @@ impl fmt::Display for KeysError {
             Self::TooLarge => "the keys file is too large",
             Self::Limit => "the import is above a bound",
             Self::Unavailable => "keys cannot be exported or imported here",
+            Self::AcceptancePending => "an acceptance is not saved yet; try again",
             Self::Failed => "the keys were not exported or imported",
         })
     }
@@ -239,9 +244,11 @@ pub struct RequestView {
     pub rows: Vec<crate::core::state::RequestRow>,
     pub full: u64,
     pub overflow: u64,
+    /// True while the acceptance of this address waits for a durable save.
     pub accepting: bool,
-    /// A failed sync does not prove the acceptance frame was lost.
-    pub may_be_accepted_on_restart: Option<PeerKey>,
+    /// The keys of this address whose acceptance failed to save: a failed save does not
+    /// prove the frame was lost, so each may be an accepted contact after a restart.
+    pub may_be_accepted_on_restart: Vec<PeerKey>,
 }
 
 pub enum RequestAction {

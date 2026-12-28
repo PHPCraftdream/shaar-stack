@@ -220,7 +220,7 @@ fn an_acceptance_takes_the_contact_and_the_row_in_one_step() {
     assert_eq!(model.requests_of(ADDRESS_A).unwrap().count(), 0);
     let held = model.contact(cid(9)).unwrap();
     assert_eq!(held.keys().current(), contact_key(20));
-    assert_eq!(held.trust(), TrustState::Pending);
+    assert_eq!(held.trust(), TrustState::Accepted);
     // Without a row there is nothing to accept.
     assert_eq!(
         model.apply(Command::AcceptRequest {

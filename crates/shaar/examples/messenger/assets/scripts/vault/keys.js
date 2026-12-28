@@ -15,6 +15,7 @@ const PROBLEM_KEYS = {
   'too_large': 'keys.error.too_large',
   'limit': 'keys.error.limit',
   'unavailable': 'keys.error.unavailable',
+  'acceptance_pending': 'keys.error.acceptance_pending',
   'failed': 'keys.error.failed',
   'bridge_unavailable': 'error.bridge_unavailable',
 };

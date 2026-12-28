@@ -5,8 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use shaar::PeerKey;
 
 use super::super::{Command, Env, ErrorCode, MAX_UNSAVED, Model, OWN_UNSAVED, Owner, Record};
-use crate::core::contacts::{ContactId, ContactSnapshot, ConversationId, TrustState};
+use crate::core::contacts::{ContactId, ConversationId};
 use crate::core::state::{AddressId, ModelError, RequestRow};
+use crate::runtime::data::Revision;
 use crate::runtime::net::{Host, Progress};
 use crate::runtime::{Recipient, RequestAction, RequestReply, RequestView};
 
@@ -24,33 +25,27 @@ struct Loss {
 
 #[derive(Default)]
 pub(in crate::runtime::owner) struct State {
-    pub(in crate::runtime::owner) accepting: Option<AddressId>,
+    /// Acceptances in flight, counted by address: several accepts may wait
+    /// for their saves at once, on the same address too. Each entry ends when
+    /// every acceptance of the address is durable or has failed for good.
+    pub(in crate::runtime::owner) accepting: BTreeMap<AddressId, usize>,
     pub(in crate::runtime::owner) closing: bool,
     // One edit per retiring address; reads remain available.
     after_drain: BTreeMap<AddressId, Recipient>,
-    pending: Option<ContactSnapshot>,
-    uncertain: Option<(AddressId, PeerKey)>,
+    /// Acceptances whose save the writer could not confirm. The frame may or
+    /// may not be in the saved state: nothing is rolled back, and the key may
+    /// come back as an accepted contact after a restart.
+    pub(in crate::runtime::owner) uncertain: BTreeSet<(AddressId, PeerKey)>,
     loss: BTreeMap<AddressId, Loss>,
     known: BTreeSet<PeerKey>,
     spent: BTreeSet<PeerKey>,
 }
 
 impl State {
-    pub(in crate::runtime::owner) fn reserves(&self, key: PeerKey) -> bool {
-        self.pending.as_ref().is_some_and(|c| c.current == key)
-    }
-
-    // The journal already contains this contact, even though the live model
-    // does not. Carry just that delta through every later whole-model write.
-    pub(in crate::runtime::owner) fn overlay(&self, snapshot: &mut crate::core::state::Snapshot) {
-        let Some(contact) = &self.pending else {
-            return;
-        };
-        snapshot
-            .requests
-            .retain(|row| row.address != contact.address || row.key != contact.current);
-        let at = snapshot.contacts.partition_point(|c| c.id < contact.id);
-        snapshot.contacts.insert(at, contact.clone());
+    /// Whether an acceptance is still waiting for its save, or a save was
+    /// never confirmed: keys may not be exported while it is.
+    pub(in crate::runtime::owner) fn acceptance_pending(&self) -> bool {
+        !self.accepting.is_empty() || !self.uncertain.is_empty()
     }
 
     // Rebuilt only alongside a whole-model write, never on the observer path.
@@ -83,11 +78,14 @@ impl<E: Env> Owner<E> {
                 .collect(),
             full: loss.map_or(0, |l| l.full),
             overflow: loss.map_or(0, |l| l.overflow),
-            accepting: self.requests.accepting == Some(address),
+            accepting: self.requests.accepting.contains_key(&address),
             may_be_accepted_on_restart: self
                 .requests
                 .uncertain
-                .and_then(|(id, key)| (id == address).then_some(key)),
+                .iter()
+                .filter(|(id, _)| *id == address)
+                .map(|(_, key)| *key)
+                .collect(),
         })
     }
 
@@ -196,10 +194,7 @@ impl<E: Env> Owner<E> {
             self.request_view(address)
         } else if !self.loaded || !self.can_save() {
             Err(ErrorCode::Internal)
-        } else if self.requests.accepting.is_some()
-            || self.behind()
-            || self.requests.after_drain.contains_key(&address)
-        {
+        } else if self.behind() || self.requests.after_drain.contains_key(&address) {
             Err(ErrorCode::ContactBusy)
         } else if matches!(
             self.lifecycle.stage_mut(address),
@@ -214,33 +209,31 @@ impl<E: Env> Owner<E> {
                 .insert(address, (address, action, reply));
             return;
         } else if let RequestAction::Accept(key, name) = action {
-            match self.stage(address, key, name) {
+            match self.accept_request(address, key, name) {
                 Err(code) => Err(code),
-                Ok(pending) => {
-                    let contact = pending.id;
-                    self.contacts.next_contact = contact.get().saturating_add(1);
-                    self.contacts.next_conversation = pending.conversation.get().saturating_add(1);
-                    self.requests.accepting = Some(address);
-                    self.requests.pending = Some(pending.clone());
-                    let revision = self.commit();
-                    self.after_durable(revision, move |owner, saved| {
-                        owner.requests.accepting = None;
-                        owner.requests.pending = None;
-                        if !saved || Self::publish(&mut owner.model, &pending).is_err() {
-                            owner.requests.uncertain = Some((address, key));
-                        } else {
-                            owner.requests.index(&owner.model);
-                            owner.contacts.load(&owner.model);
-                            if !owner.requests.closing {
-                                owner.output.contacts.insert(address);
-                                owner.admit_contact(contact);
+                Ok(revision) => {
+                    // The reply waits for the save of the acceptance itself.
+                    self.after_durable(revision, move |owner: &mut Self, saved| {
+                        match owner.requests.accepting.get_mut(&address) {
+                            Some(1) => {
+                                owner.requests.accepting.remove(&address);
                             }
+                            Some(count) => *count -= 1,
+                            None => {}
                         }
-                        if !owner.requests.closing {
-                            owner.rotations_changed();
+                        if !saved {
+                            // The writer could not confirm the frame. Nothing
+                            // is rolled back: the contact stays in the live
+                            // model, and the key may come back as an accepted
+                            // contact after a restart.
+                            owner.requests.uncertain.insert((address, key));
+                        } else if !owner.requests.closing {
+                            owner.output.contacts.insert(address);
                         }
                         let _ = reply.send(owner.request_view(address));
                     });
+                    // A move that waited for the contact to be accepted is made now.
+                    self.rotations_changed();
                     return;
                 }
             }
@@ -250,15 +243,17 @@ impl<E: Env> Owner<E> {
         let _ = reply.send(result);
     }
 
-    fn stage(
-        &self,
+    /// Accepts the request at once, the way a manual contact is added: the
+    /// live model takes the accepted contact and drops the row in one atomic
+    /// command, which [`Owner::save_accept`] saves and follows with the
+    /// admission once the save is durable. No refusal holds the answer back
+    /// but the model's own.
+    fn accept_request(
+        &mut self,
         address: AddressId,
         key: PeerKey,
         name: crate::core::DisplayName,
-    ) -> Result<ContactSnapshot, ErrorCode> {
-        if !self.gate.is_empty() {
-            return Err(ErrorCode::ContactBusy);
-        }
+    ) -> Result<Revision, ErrorCode> {
         let held = self
             .model
             .address(address)
@@ -272,39 +267,12 @@ impl<E: Env> Owner<E> {
         if self.admitted(address).len() >= self.contacts.key_capacity {
             return Err(ErrorCode::LimitExceeded);
         }
-        let mut staged = self.model.clone();
         let contact = ContactId::new(self.contacts.next_contact);
         let conversation = ConversationId::new(self.contacts.next_conversation);
         if contact.get() == u64::MAX || conversation.get() == u64::MAX {
             return Err(ErrorCode::LimitExceeded);
         }
-        Self::apply_accept(&mut staged, address, key, name, contact, conversation)?;
-        Ok(staged
-            .contact(contact)
-            .ok_or(ErrorCode::Internal)?
-            .snapshot())
-    }
-
-    fn publish(model: &mut Model, pending: &ContactSnapshot) -> Result<(), ErrorCode> {
-        Self::apply_accept(
-            model,
-            pending.address,
-            pending.current,
-            pending.name.clone(),
-            pending.id,
-            pending.conversation,
-        )
-    }
-
-    fn apply_accept(
-        model: &mut Model,
-        address: AddressId,
-        key: PeerKey,
-        name: crate::core::DisplayName,
-        contact: ContactId,
-        conversation: ConversationId,
-    ) -> Result<(), ErrorCode> {
-        model
+        self.model
             .apply(Command::AcceptRequest {
                 address,
                 key,
@@ -313,13 +281,38 @@ impl<E: Env> Owner<E> {
                 conversation,
             })
             .map_err(|e| ErrorCode::from(&e))?;
-        model
-            .apply(Command::SetTrust {
-                contact,
-                trust: TrustState::Accepted,
-            })
-            .map_err(|e| ErrorCode::from(&e))?;
-        Ok(())
+        self.contacts.next_contact = contact.get().saturating_add(1);
+        self.contacts.next_conversation = conversation.get().saturating_add(1);
+        let revision = self.save_accept(contact);
+        *self.requests.accepting.entry(address).or_insert(0) += 1;
+        Ok(revision)
+    }
+
+    /// Saves the accept of `contact` and admits it once it is saved.
+    pub(in crate::runtime::owner) fn admit_once_saved(&mut self, contact: ContactId) {
+        self.save_accept(contact);
+        // A move that waited for the contact to be accepted is made now.
+        self.rotations_changed();
+    }
+
+    /// Saves the accept of `contact`, admits it once it is saved and gives the revision of
+    /// that save. The caller lets the waiting moves run after it has queued what hangs on
+    /// the same revision: a move that fails to save must not count against the accept.
+    pub(in crate::runtime::owner) fn save_accept(&mut self, contact: ContactId) -> Revision {
+        let revision = self.commit();
+        self.contacts.unsaved.insert(contact, revision);
+        self.after_durable(revision, move |owner: &mut Self, saved| {
+            // A block, a removal or a later accept may have taken its place.
+            if saved && owner.contacts.unsaved.get(&contact) == Some(&revision) {
+                owner.contacts.unsaved.remove(&contact);
+                // Nothing is admitted while the runtime is closing: the saved
+                // state holds the contact, and a restart admits it from there.
+                if !owner.requests.closing {
+                    owner.admit_contact(contact);
+                }
+            }
+        });
+        revision
     }
 
     fn edit_requests(&mut self, address: AddressId, action: RequestAction) -> RequestReply {

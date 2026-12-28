@@ -13,7 +13,7 @@ use shaar::PeerKey;
 
 use super::{Address, AddressId, Model, ModelError, Offered, ensure};
 use super::{Change, Contact, DisplayName, MAX_CONTACTS_PER_ADDRESS};
-use crate::core::contacts::{ContactId, ContactPhase, ConversationId};
+use crate::core::contacts::{ContactId, ContactPhase, ConversationId, TrustState};
 
 /// Which contacts hold a key as one of their keys, spent or not, and which contacts
 /// offer it. Maintained on every change, so a knock looks the holders up instead of
@@ -232,13 +232,14 @@ impl Model {
         // Revalidated even though the row exists: a row never outlives the facts
         // it was knocked under, and the acceptance refuses what the gate refuses.
         self.request_admissible(address, key)?;
-        // Staged whole or not at all: the contact and the row removal go together,
-        // and a refusal above leaves the request.
+        // Whole or not at all: the accepted contact and the row removal go
+        // together, and a refusal above leaves the request.
+        let mut added = Contact::new(contact, conversation, address, name, key);
+        // An accepted request is a contact from the start: the same trust a
+        // typed contact gets with its add, saved in the same frame.
+        added.set_trust(TrustState::Accepted);
         self.key_index.add_holder(key, contact);
-        self.contacts.insert(
-            contact,
-            Contact::new(contact, conversation, address, name, key),
-        );
+        self.contacts.insert(contact, added);
         self.address_mut(address)?.requests.take(key);
         Ok(vec![
             Change::ContactAdded { contact },

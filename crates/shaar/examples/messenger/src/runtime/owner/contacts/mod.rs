@@ -290,21 +290,6 @@ impl<E: Env> Owner<E> {
         Ok(address)
     }
 
-    /// Saves the accept of `contact` and admits it once it is saved.
-    fn admit_once_saved(&mut self, contact: ContactId) {
-        let revision = self.commit();
-        self.contacts.unsaved.insert(contact, revision);
-        self.after_durable(revision, move |owner: &mut Self, saved| {
-            // A block, a removal or a later accept may have taken its place.
-            if saved && owner.contacts.unsaved.get(&contact) == Some(&revision) {
-                owner.contacts.unsaved.remove(&contact);
-                owner.admit_contact(contact);
-            }
-        });
-        // A move that waited for the contact to be accepted is made now.
-        self.rotations_changed();
-    }
-
     /// Admits a contact whose accept is saved, and has it dialed. It is taken where it is
     /// now: a key change may have moved it since the accept.
     pub(super) fn admit_contact(&mut self, contact: ContactId) {

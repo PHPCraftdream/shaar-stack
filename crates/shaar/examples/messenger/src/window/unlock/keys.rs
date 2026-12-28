@@ -65,6 +65,7 @@ impl Answer {
                     KeysError::TooLarge => "too_large",
                     KeysError::Limit => "limit",
                     KeysError::Unavailable => "unavailable",
+                    KeysError::AcceptancePending => "acceptance_pending",
                     KeysError::Failed => "failed",
                 };
                 (code, ImportReport::default())

@@ -654,7 +654,7 @@ test('every refusal of the keys has its text in every language', (context) => {
   const { box, tell, submit, problem } = keysDialog(context);
   context.after(() => strings.setLanguage('en'));
   box('keys-import').click();
-  const codes = ['busy', 'wrong', 'newer', 'too_large', 'limit', 'unavailable', 'failed'];
+  const codes = ['busy', 'wrong', 'newer', 'too_large', 'limit', 'unavailable', 'acceptance_pending', 'failed'];
   for (const language of ['en', 'ru', 'he']) {
     strings.setLanguage(language);
     for (const code of codes) {

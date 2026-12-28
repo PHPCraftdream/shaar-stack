@@ -347,7 +347,7 @@ impl<E: Env> Owner<E> {
         target: PeerKey,
     ) -> bool {
         // A refused key replaces the saved offer all the same: the old key offers it now.
-        if self.requests.reserves(target) || check_target(&self.model, old, target).is_err() {
+        if check_target(&self.model, old, target).is_err() {
             self.drop_offer(contact, false);
             self.tell_once(contact, target, FollowResult::RefusedOtherContact);
             return false;

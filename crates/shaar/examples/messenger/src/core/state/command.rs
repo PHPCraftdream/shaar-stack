@@ -113,7 +113,7 @@ pub enum Command {
     },
     /// Removes one retained row even while requests are off. Later knocks remain eligible.
     RefuseRequest { address: AddressId, key: PeerKey },
-    /// Accepts a request: adds the pending contact with the requested key and takes the row
+    /// Accepts a request: adds the contact with the requested key and takes the row
     /// away in one step. Any refusal leaves the request.
     AcceptRequest {
         contact: ContactId,

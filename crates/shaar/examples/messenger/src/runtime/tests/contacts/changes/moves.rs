@@ -300,8 +300,12 @@ async fn a_shutdown_during_an_advance_ends_cleanly() {
     gone(peer).await;
 }
 
+/// The last key slot of the target goes to an ordinary acceptance: the model commits it
+/// like a manual add while the offer of the source contact completes, with no reservation
+/// and no deferred completion. The source keeps the contact; the reply waits for the save
+/// like any acceptance; the live list and the recovered model agree.
 #[tokio::test]
-async fn held_acceptance_keeps_the_last_slot_when_an_offer_completes() {
+async fn an_ordinary_acceptance_takes_the_last_slot_while_an_offer_completes() {
     use crate::core::contacts::{ContactId, ConversationId};
     use crate::runtime::RequestAction::{Accept, Read};
     let folder = Folder::new();
@@ -362,6 +366,12 @@ async fn held_acceptance_keeps_the_last_slot_when_an_offer_completes() {
         }
     })
     .await;
+    // An ordinary acceptance: its row is spent at once, the view keeps `accepting` while
+    // the save is delayed, and nothing is marked uncertain.
+    let view = requests.apply(address, Read).await.unwrap();
+    assert!(view.accepting);
+    assert!(view.rows.is_empty());
+    assert!(view.may_be_accepted_on_restart.is_empty());
     assert_eq!(accept_move(&peer, &directory, source).await, target);
     until(&mut app, |body| {
         assert!(!matches!(body, EventBody::ContactMoved(_)));
@@ -371,10 +381,12 @@ async fn held_acceptance_keeps_the_last_slot_when_an_offer_completes() {
     assert!(!accept.is_finished());
     journal.release();
     let reply = within(accept).await.unwrap().unwrap();
-    assert_eq!(reply.may_be_accepted_on_restart, None);
+    assert!(reply.may_be_accepted_on_restart.is_empty());
     assert!(reply.rows.is_empty());
     gone(peer).await;
     within(app.handle.shutdown()).await;
+    // Live and recovered agree: no ContactMoved was pushed above and the snapshot keeps
+    // contact 1 on the source with the acceptance on the target's last slot.
     let recovered = Model::from_snapshot(journal.saved().await.model.unwrap()).unwrap();
     assert_eq!(recovered.contacts_of(address).count(), 256);
     assert!(

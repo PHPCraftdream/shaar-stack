@@ -293,6 +293,7 @@ export const en = {
   'keys.error.too_large': 'The file is too large to be a keys file.',
   'keys.error.limit': 'The import would pass the limit of addresses, contacts or admitted keys. Nothing was added.',
   'keys.error.unavailable': 'Keys cannot be exported or imported here.',
+  'keys.error.acceptance_pending': 'The keys were not exported: an accepted contact is not saved yet. Retry once it is saved.',
   'keys.error.failed': 'The keys were not exported or imported. Nothing was changed.',
   'chat.path.direct': 'Connected directly.',
   'chat.path.standby': 'Connected over standby.',

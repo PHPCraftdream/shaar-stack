@@ -133,7 +133,7 @@ pub(super) async fn run<N: Net, K: KeyStore, J: Journal, P: PicturePicker, C: Cl
     let mut drain = tokio::time::interval(std::time::Duration::from_millis(250));
     drain.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
-        if owner.requests.accepting.is_some() && sink.is_closed() {
+        if !owner.requests.accepting.is_empty() && sink.is_closed() {
             break;
         }
         let saved = *durable.borrow();
@@ -310,22 +310,6 @@ impl<E: Env> Owner<E> {
         if !self.loaded {
             return self.output.fail(ticket, ErrorCode::Internal);
         }
-        // Reserve the pending contact slot and key. Never queue safety commands
-        // behind storage; only conflicting mutations need a retry.
-        if let Some(address) = self.requests.accepting {
-            let conflict = match &command.action {
-                Action::AddressRemove { address_id }
-                | Action::ContactAdd { address_id, .. }
-                | Action::ContactAccept { address_id, .. } => {
-                    crate::core::state::AddressId::try_from(address_id).ok() == Some(address)
-                }
-                Action::RotationStart { .. } => true,
-                _ => false,
-            };
-            if conflict {
-                return self.output.fail(ticket, ErrorCode::ContactBusy);
-            }
-        }
         if self.behind() && adds(&command.action) {
             return self.output.fail(ticket, ErrorCode::LimitExceeded);
         }
@@ -460,12 +444,12 @@ impl<E: Env> Owner<E> {
     }
 
     /// Hands records to the journal, in order.
-    fn append(&mut self, mut records: Vec<Record>) -> Revision {
-        for record in &mut records {
-            if let Record::Model(snapshot) | Record::Import(snapshot) = record {
-                self.requests.index(&self.model);
-                self.requests.overlay(snapshot);
-            }
+    fn append(&mut self, records: Vec<Record>) -> Revision {
+        if records
+            .iter()
+            .any(|record| matches!(record, Record::Model(_) | Record::Import(_)))
+        {
+            self.requests.index(&self.model);
         }
         self.revision = self.journal.append(records);
         self.revision

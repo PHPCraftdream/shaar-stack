@@ -1,7 +1,7 @@
 //! Export and import of the keys through the runtime: from one installation to another, what
 //! refuses, and that a refusal or a failed save leaves the installation as it was.
 
-mod held;
+mod pending;
 
 use std::collections::VecDeque;
 use std::io::{Cursor, Read};
@@ -345,66 +345,6 @@ async fn an_import_that_only_adds_a_cut_mark_is_saved() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn export_during_failed_acceptance_sees_only_published_contacts() {
-    use crate::runtime::RequestAction::{Accept, Read};
-    let keys = Arc::<TestKeys>::default();
-    let journal = Arc::<TestJournal>::default();
-    let mut model = saved_addresses(&keys, &[(1, "Home", RunState::Running)]).await;
-    let address = state::AddressId::new(1);
-    let host = model.address(address).unwrap().key();
-    let key = crate::runtime::tests::key(191, 1);
-    model
-        .apply(Command::ObserveRequest {
-            address,
-            key,
-            first: 23,
-        })
-        .unwrap();
-    save(&journal, &model);
-    journal.release();
-    let source = Installation::over(keys, journal.clone()).await;
-    assert!(source.net.places(host).is_some());
-    journal.held.store(true, SeqCst);
-    let requests = source.app.handle.requests();
-    let sender = requests.clone();
-    let accept =
-        tokio::spawn(async move { sender.apply(address, Accept(key, named("New"))).await });
-    within(async {
-        while !requests.apply(address, Read).await.unwrap().accepting {
-            assert!(!accept.is_finished());
-            settle().await;
-        }
-    })
-    .await;
-    let staged = journal.saved().await.model.unwrap();
-    assert_eq!(staged.contacts.len(), 1);
-    assert!(staged.requests.is_empty());
-    assert_eq!(source.export("pw").await, Ok(()));
-    let file = lock(&source.picker.saved)[0].clone();
-    let target = Installation::empty().await;
-    let report = target.import(&file, "pw").await.unwrap();
-    assert_eq!((report.addresses, report.contacts), (1, 0));
-    assert!(target.model().await.snapshot().requests.is_empty());
-    assert!(!accept.is_finished());
-    assert!(!source.net.allowed(host).contains(&key));
-    journal.lose();
-    let outcome = within(accept).await.unwrap().unwrap();
-    assert_eq!(outcome.may_be_accepted_on_restart, Some(key));
-    assert_eq!(outcome.rows, model.snapshot().requests);
-    let view = requests.apply(address, Read).await.unwrap();
-    assert!(!view.accepting);
-    assert_eq!(view.may_be_accepted_on_restart, Some(key));
-    let recovered = Model::from_snapshot(journal.saved().await.model.unwrap()).unwrap();
-    let contact = recovered.contacts_of(address).next().unwrap();
-    assert_eq!(contact.keys().current(), key);
-    assert_eq!(contact.trust(), TrustState::Accepted);
-    assert_eq!(view.rows, model.snapshot().requests);
-    assert!(!source.net.allowed(host).contains(&key));
-    within(source.app.handle.shutdown()).await;
-    within(target.app.handle.shutdown()).await;
-}
-
-#[tokio::test(start_paused = true)]
 async fn delayed_maximum_model_flood_leaves_the_user_reserve() {
     use crate::core::contacts::{ContactPhase, ContactSnapshot, MAX_CONTACTS_PER_ADDRESS};
     use crate::runtime::data::{Journal, Record};
@@ -657,7 +597,7 @@ async fn held_acceptance_does_not_delay_revocation_or_stop_or_replace_newer_edit
     assert_eq!(saved.contacts[1].current, new);
     journal.release();
     assert!(within(accept).await.unwrap().unwrap().rows.is_empty());
-    // Force a fresh snapshot from the published model, not the pending overlay.
+    // The rename writes the whole model, so the saved snapshot is fresh.
     source.app.ask(super::rename("1", "Renamed")).await;
     let published = journal.saved().await.model.unwrap();
     assert_eq!(published.contacts, saved.contacts);
