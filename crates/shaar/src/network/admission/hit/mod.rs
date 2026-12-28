@@ -98,6 +98,9 @@ pub(crate) struct HitEndpoint {
     peer: Option<SocketAddrV4>,
     allowlist: Allowlist,
     slots: AdmissionSlots,
+    // Test observation of the built QUIC transport, before it is moved into the builder.
+    #[cfg(test)]
+    transport_debug: String,
     // Only the policy's bounded answer history is used; hit handshakes never park.
     answers: std::sync::Mutex<Box<Answered>>,
     control: Option<ControlPort>,
@@ -109,15 +112,36 @@ impl HitEndpoint {
     /// Binds with no socket attached: nothing is sent or received until [`Self::attach_shared`].
     /// `slots` is the admission pool shared with the main endpoints; it is never closed here.
     /// cancel-safe: NO — cancellation does not prove bind completion.
+    #[cfg(test)]
     pub(crate) async fn bind(
         identity: &Identity,
         allowlist: Allowlist,
         limits: Limits,
         slots: AdmissionSlots,
     ) -> Result<Self, NetworkError> {
-        let (transport, handle) = HitTransport::new();
-        let inner = custom_only_builder(identity, limits, true)
-            .add_custom_transport(transport)
+        Self::bind_with_settings(
+            identity,
+            allowlist,
+            limits,
+            slots,
+            crate::ConnectionSettings::default(),
+        )
+        .await
+    }
+
+    pub(crate) async fn bind_with_settings(
+        identity: &Identity,
+        allowlist: Allowlist,
+        limits: Limits,
+        slots: AdmissionSlots,
+        settings: crate::ConnectionSettings,
+    ) -> Result<Self, NetworkError> {
+        let (hit_transport, handle) = HitTransport::new();
+        let quic = super::ygg::custom_transport_with_settings(true, settings);
+        #[cfg(test)]
+        let transport_debug = format!("{quic:?}");
+        let inner = custom_only_builder(identity, limits, quic)
+            .add_custom_transport(hit_transport)
             .bind()
             .await
             .map_err(|error| NetworkError::Bind {
@@ -135,6 +159,8 @@ impl HitEndpoint {
             slots,
             answers: std::sync::Mutex::new(Box::new(Answered::new())),
             control: None,
+            #[cfg(test)]
+            transport_debug,
             #[cfg(test)]
             gate: None,
         })

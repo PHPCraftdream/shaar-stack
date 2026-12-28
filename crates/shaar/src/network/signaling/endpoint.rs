@@ -78,16 +78,10 @@ impl RelayOperations {
     }
 }
 
-/// Slotless probe capability for NAT-hole-punch bursts (leaf L4 review
-/// Finding 3): shares the endpoint's UDP socket through a clone of the
-/// underlying iroh handle; takes no admission slot, consults no
-/// allowlist and never builds a `Session`. Burst volume is bounded by
-/// the responder's `BURST_CONCURRENCY_CAP` and the per-peer interval.
+/// Slotless, bounded NAT-hole-punch probes over the endpoint socket. They take no admission
+/// slot, consult no allowlist, and never build a `Session`.
 ///
-/// Cloning the handle keeps the iroh endpoint object alive, but
-/// `Endpoint::close` does not depend on remaining clones (it closes the
-/// shared socket state); the responder is aborted AND joined before the
-/// composition closes the endpoint, so no handle outlives the close.
+/// The responder is aborted and joined before endpoint close; close also works with handle clones.
 #[derive(Clone)]
 pub(crate) struct ProbeHandle {
     inner: iroh::Endpoint,
@@ -106,14 +100,8 @@ impl ProbeHandle {
         Self { inner }
     }
 
-    /// One bounded punch probe of the peer-claimed `addresses` of one peer (leaf BURST-2): the
-    /// addresses that pass the dial policy are offered to ONE connect of the raw inner endpoint
-    /// under [`crate::network::signaling::punch::PROBE_SLICE`], which sends its first flight once
-    /// to each of them and keeps the path that answers first, and any completed connection is
-    /// closed at once with application code 0. Returns the address on which the handshake
-    /// completed (the NAT mapping opened), `None` when none did. One connect per address would
-    /// make every connect send its flight to the addresses of all the others, so the datagrams
-    /// would grow with the square of the number of addresses.
+    /// Offers allowed addresses in one bounded connect; closes a completed connection.
+    /// Returns the answering address, or `None` if no handshake completed.
     pub(crate) async fn probe_any(
         &self,
         peer: PublicKey,
@@ -295,6 +283,7 @@ impl SignaledEndpoint {
             limits,
             None,
             None,
+            crate::ConnectionSettings::default(),
         )
         .await
     }
@@ -318,20 +307,18 @@ impl SignaledEndpoint {
             limits,
             None,
             slots,
+            crate::ConnectionSettings::default(),
         )
         .await
     }
 
-    /// Binds composed native IPv4 plus optional IPv6 using the caller's immutable allowlist
-    /// backing, preserving that exact storage in native authentication. `signaling` starts the
-    /// carrier, which admits only the keys that hold a fallback place; `None` starts none.
-    /// cancel-safe: NO — cancellation does not prove joined backend destruction.
-    pub(crate) async fn bind_composed_with_allowlist(
+    pub(crate) async fn bind_composed_with_allowlist_and_settings(
         identity: &Identity,
         signaling: Option<SocketAddr>,
         allowlist: Allowlist,
         limits: Limits,
         slots: Option<AdmissionSlots>,
+        settings: crate::ConnectionSettings,
     ) -> Result<Self, NetworkError> {
         let peers: Vec<PublicKey> = allowlist
             .places()
@@ -347,6 +334,7 @@ impl SignaledEndpoint {
             limits,
             None,
             slots,
+            settings,
         )
         .await
     }
@@ -364,6 +352,7 @@ impl SignaledEndpoint {
         allowlist: Allowlist,
         limits: Limits,
         slots: Option<AdmissionSlots>,
+        settings: crate::ConnectionSettings,
     ) -> Result<Self, NetworkError> {
         let peers: Vec<PublicKey> = allowlist
             .places()
@@ -379,6 +368,7 @@ impl SignaledEndpoint {
             limits,
             None,
             slots,
+            settings,
         )
         .await
     }
@@ -403,6 +393,7 @@ impl SignaledEndpoint {
             limits,
             Some(discovery),
             None,
+            crate::ConnectionSettings::default(),
         )
         .await
     }
@@ -421,6 +412,7 @@ impl SignaledEndpoint {
         limits: Limits,
         discovery: Option<DiscoveryConfig>,
         slots: Option<AdmissionSlots>,
+        settings: crate::ConnectionSettings,
     ) -> Result<Self, NetworkError> {
         let (native, dual_stack) = match native {
             #[cfg(test)]
@@ -452,7 +444,7 @@ impl SignaledEndpoint {
         };
         let slots = slots.unwrap_or_else(|| AdmissionSlots::of(limits.sessions));
         // Without a carrier no custom transport is attached: UDP segmentation stays the socket's.
-        let endpoint_result = Endpoint::bind_custom_shared(
+        let endpoint_result = Endpoint::bind_custom_shared_with_settings(
             identity,
             native,
             allowlist,
@@ -460,6 +452,7 @@ impl SignaledEndpoint {
             signaling.as_ref().map(|(owner, _)| owner.factory.clone()),
             slots,
             dual_stack,
+            settings,
         )
         .await;
         let endpoint = match endpoint_result {

@@ -1,19 +1,11 @@
 //! The destination lanes of a messenger peer: one lazily built lane per
-//! distinct destination key, driven by one control task with a bounded open
-//! queue and a separate stop signal.
+//! distinct destination key. Each is driven by one control task with a bounded
+//! queue and a separate stop signal. A failed Direct lane answers
+//! [`PeerError::PeerDown`] to queued opens and is rebuilt on the next open;
+//! attached lanes retry their paths. Server stop ends every lane.
 //!
-//! A Direct lane whose Client role ended on its own (the destination went
-//! away) clears its handle and answers [`PeerError::PeerDown`] to the open
-//! and every queued one (a session closed as denied answers
-//! [`SdkError::AccessDenied`] instead); the next open rebuilds the lane,
-//! so a destination that returns under the same key is reachable again. A key-only (attached)
-//! lane needs no rebuild because its role dials a lost path again, at the latest
-//! at the next open; its errors stay forwarding errors. A stop request of the
-//! Server, also one through its control, ends every lane as a stop of the Peer
-//! does.
-//!
-//! A lane leaves the map in two ways: `Peer::forget` retires and joins it, or
-//! the last [`Claim`] of a lane that never got a handle or task drops it.
+//! `Peer::forget` retires and joins a lane. Otherwise, the last [`Claim`] of a
+//! lane without a handle or task drops it.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -394,11 +386,13 @@ pub(super) async fn start_client(
     identity: &Identity,
     key: PeerKey,
     address: SocketAddr,
+    connection: crate::ConnectionSettings,
     server_stopped: watch::Receiver<bool>,
 ) -> Result<RunningClient, SdkError> {
     let client = Client::builder(identity.clone(), key)
         .server_address(address)
         .network(Network::Direct)
+        .connection(connection)
         .build()?;
     unless_stopped(server_stopped, client.start()).await?
 }

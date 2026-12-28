@@ -32,9 +32,10 @@ pub(crate) use owner::{DialError, Dialer};
 pub(crate) use standby::NativeObservation;
 pub(crate) use standby::{Rounds, Route, StandbyError, StandbyOwner};
 
+pub use model::PolicyConfig;
 #[cfg(test)]
 pub(crate) use model::RegistryBuilder;
-pub(crate) use model::{BackupId, ConfigError, Mode, PathKind, PolicyConfig};
+pub(crate) use model::{BackupId, ConfigError, Mode, PathKind};
 pub(crate) use owner::{
     AdapterError, AdapterRegistry, AdapterRegistryBuilder, AdmissionSlots, Bearer, OverlayAdapter,
 };

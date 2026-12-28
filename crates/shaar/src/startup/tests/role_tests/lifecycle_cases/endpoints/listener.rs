@@ -102,13 +102,15 @@ const RETRY_SERVICE: Wide = Wide(0xE7, 0x03);
 
 /// Attempts that fail by their short deadline, with `pause` as the first and longest round pause.
 fn unreachable_options(pause: u64) -> RoleOptions {
+    let pause = pause.clamp(100, 300_000);
     RoleOptions {
-        policy: PolicyConfig {
+        policy: Some(PolicyConfig {
             attempt_timeout: 300,
+            backoff_base: 100,
             backoff_cap: pause,
             maintenance_cap: pause,
-            ..tuned_policy().policy
-        },
+            ..tuned_policy().policy.expect("fixture policy")
+        }),
         ..RoleOptions::default()
     }
 }

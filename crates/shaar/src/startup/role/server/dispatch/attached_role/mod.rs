@@ -62,6 +62,7 @@ pub(crate) struct AttachedRole {
     claim: Option<DeskClaim>,
     /// The hold on the peer's payload binding and the dial side that uses it.
     standby: Option<(YggClaim, YggDial)>,
+    policy: PolicyConfig,
 }
 
 impl AttachedRole {
@@ -77,6 +78,7 @@ impl AttachedRole {
             standby,
             turn,
             refreshes,
+            policy,
         } = stack;
         let guard = gate.attach();
         Self {
@@ -89,6 +91,7 @@ impl AttachedRole {
             refreshes,
             claim: desk.map(|desk| desk.claim(peer)),
             standby: standby.map(|dial| (dial.claim(peer.to_iroh()), dial)),
+            policy,
         }
     }
 
@@ -117,6 +120,7 @@ impl AttachedRole {
             refreshes,
             claim,
             standby,
+            policy,
         } = self;
         let peer = peer.to_iroh();
         let trials = claim.as_ref().map(DeskClaim::trials);
@@ -139,7 +143,7 @@ impl AttachedRole {
                 None => (None, Mode::Signal),
             };
             let ygg = LaneYgg::new(ygg, peer, report.clone());
-            let mut owner = StandbyOwner::new(native, ygg, mode, PolicyConfig::default())
+            let mut owner = StandbyOwner::new(native, ygg, mode, policy)
                 .expect("the default path policy is valid")
                 .on_demand();
             owner.install_connections(

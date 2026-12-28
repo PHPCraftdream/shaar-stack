@@ -74,6 +74,7 @@ pub struct ServerBuilder {
     bind: Option<SocketAddr>,
     router_mapping: RouterMapping,
     log_sink: Option<SinkHandle>,
+    connection: super::ConnectionSettings,
     budget: Option<(ProgramBudget, u32)>,
     totals: Option<ProgramTotals>,
     /// Optional slowdown applied to this Server's per-session gates.
@@ -103,6 +104,7 @@ impl ServerBuilder {
             bind: None,
             router_mapping: RouterMapping::Off,
             log_sink: None,
+            connection: super::ConnectionSettings::default(),
             budget: None,
             totals: None,
             slow: None,
@@ -156,6 +158,12 @@ impl ServerBuilder {
     /// Fallback mode of the composed shape (default `standby`).
     pub fn fallback(mut self, fallback: Fallback) -> Self {
         self.fallback = fallback;
+        self
+    }
+
+    /// Sets connection timing and failover settings.
+    pub fn connection(mut self, settings: super::ConnectionSettings) -> Self {
+        self.connection = settings;
         self
     }
 
@@ -356,6 +364,7 @@ impl ServerBuilder {
             key_file: None,
             allowlist_path: None,
             network: network_file(&self.network),
+            connection: self.connection,
             program_streams: Ok(totals.and_then(|totals| totals.streams)),
             program_threads: Ok(totals.and_then(|totals| totals.threads)),
             // A zero weight is refused by the budget attachment below.
@@ -401,6 +410,58 @@ fn missing(field: &'static str) -> SdkError {
 }
 
 impl Server {
+    /// Whether this Server draws on a program stream budget.
+    #[cfg(test)]
+    pub(crate) fn has_stream_budget(&self) -> bool {
+        self.budget.is_some()
+    }
+
+    /// Sets or replaces the synchronous per-instance [`LogSink`] for this configured
+    /// Server and its SDK threads. With a sink configured, [`Server::run`] serves through
+    /// the shared generation like [`Server::start`]; without one, it retains caller-runtime
+    /// behavior. Successful joined shutdown releases it; dropping while running is
+    /// best-effort and may allow calls until exit.
+    pub fn with_log_sink(mut self, sink: impl LogSink) -> Self {
+        self.log_sink = SdkLog::Explicit(SinkHandle::new(sink));
+        self
+    }
+
+    /// The public key clients use to find this Server.
+    pub fn key(&self) -> PeerKey {
+        PeerKey::of(&self.identity)
+    }
+
+    /// The validated configuration.
+    pub fn config(&self) -> &ServerConfig {
+        &self.config
+    }
+
+    /// The in-memory key that seals an encrypted address record, when the
+    /// builder was given one instead of a key file.
+    #[cfg(test)]
+    pub(crate) fn address_key(&self) -> Option<&AddressKey> {
+        self.address_key.as_ref()
+    }
+
+    /// Crate-private: replaces the admission gate (open by default).
+    pub(in crate::startup) fn with_admission_gate(mut self, gate: AdmissionGate) -> Self {
+        self.admission = gate;
+        self
+    }
+
+    /// Crate-private: starts a composed Server with publication withheld.
+    pub(in crate::startup) fn with_publication_withheld(mut self, withheld: bool) -> Self {
+        self.publication_withheld = withheld;
+        self
+    }
+
+    #[cfg(test)]
+    pub(in crate::startup::facade) fn test_live_allowlist(
+        &self,
+    ) -> Result<crate::network::Allowlist, SdkError> {
+        self.live_allowlist()
+    }
+
     /// Starts collecting settings for a Server with this identity.
     pub fn builder(identity: Identity) -> ServerBuilder {
         ServerBuilder::new(identity)

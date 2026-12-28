@@ -1,4 +1,4 @@
-## Direct-only Server (no network object): see docs/guide/configuration.md.
+## Direct-only Server example; see docs/guide/configuration.md.
 ## Forward accepted client streams only to this loopback TCP service.
 target: 127.0.0.1:8080
 ## Direct QUIC endpoint; with port 0 the endpoint tries 100 key-ordered ports first,
@@ -8,3 +8,9 @@ bind: 0.0.0.0:0
 key_file:: server.key
 allowlist_path:: allowed.txt
 fallback: signal
+connection: {
+    check_interval_ms: 3000
+    path_idle_ms: 7000
+    idle_ms: 9000
+    slow_failover: true
+}

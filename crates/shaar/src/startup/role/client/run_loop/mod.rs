@@ -181,7 +181,7 @@ impl ClientRole {
     #[doc(hidden)]
     #[must_use]
     pub fn retrying_after_exhaustion(mut self) -> Self {
-        self.rounds = Some(Rounds::new(self.options.policy));
+        self.rounds = Some(Rounds::new(self.policy));
         self
     }
 

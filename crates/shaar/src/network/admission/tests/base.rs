@@ -36,7 +36,10 @@ fn endpoint_stays_send_and_sync() {
 fn policy_bounds_and_native_address_denial() {
     // The pinned Noq backend exposes the configured RTT through Debug, not a getter.
     for (path, config) in [
-        ("native", native_transport().build()),
+        (
+            "native",
+            native_transport(crate::ConnectionSettings::default()).build(),
+        ),
         ("hit", ygg::custom_transport(true)),
     ] {
         assert!(

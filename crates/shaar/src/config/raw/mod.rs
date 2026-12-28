@@ -19,6 +19,7 @@ use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use super::error::{ConfigError, ValidationKind};
 
 pub(crate) mod address_scope;
+pub(crate) mod connection;
 
 /// Fallback transport selection.
 ///
@@ -373,6 +374,119 @@ impl<'de> Deserialize<'de> for RawInteger {
     }
 }
 
+/// A raw boolean scalar with a distinct missing state.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum RawBoolean {
+    #[default]
+    Missing,
+    Valid(bool),
+    InvalidBoolean,
+}
+
+impl<'de> Deserialize<'de> for RawBoolean {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct RawBooleanVisitor;
+
+        impl<'de> Visitor<'de> for RawBooleanVisitor {
+            type Value = RawBoolean;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a boolean")
+            }
+
+            fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(RawBoolean::Valid(value))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(RawBoolean::InvalidBoolean)
+            }
+
+            fn visit_str<E>(self, _value: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(RawBoolean::InvalidBoolean)
+            }
+
+            fn visit_i64<E>(self, _value: i64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(RawBoolean::InvalidBoolean)
+            }
+
+            fn visit_u64<E>(self, _value: u64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(RawBoolean::InvalidBoolean)
+            }
+
+            fn visit_i128<E>(self, _value: i128) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(RawBoolean::InvalidBoolean)
+            }
+
+            fn visit_u128<E>(self, _value: u128) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(RawBoolean::InvalidBoolean)
+            }
+
+            fn visit_f64<E>(self, _value: f64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(RawBoolean::InvalidBoolean)
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(RawBoolean::InvalidBoolean)
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                while map.next_key::<IgnoredAny>()?.is_some() {
+                    map.next_value::<IgnoredAny>()?;
+                }
+                Ok(RawBoolean::InvalidBoolean)
+            }
+        }
+
+        deserializer.deserialize_any(RawBooleanVisitor)
+    }
+}
+
+pub(crate) fn parse_boolean(
+    field: &'static str,
+    raw: RawBoolean,
+) -> Result<Option<bool>, ConfigError> {
+    match raw {
+        RawBoolean::Missing => Ok(None),
+        RawBoolean::Valid(value) => Ok(Some(value)),
+        RawBoolean::InvalidBoolean => Err(ConfigError::validation(
+            field,
+            ValidationKind::InvalidBoolean,
+        )),
+    }
+}
+
 /// Validate a classified integer field; a missing field stays missing,
 /// which lets callers apply their own defaults. A present `null` or unit
 /// value is wrong-shaped, not missing, and yields `InvalidInteger`.
@@ -405,6 +519,25 @@ mod tests {
         let field: Field = ktav::from_str(&format!("value: {text}\n"))
             .expect("scalar classification must not fail deserialization");
         field.value
+    }
+
+    #[test]
+    fn invalid_boolean_is_named_and_missing_remains_distinct() {
+        assert_eq!(
+            parse_boolean("connection.slow_failover", RawBoolean::Missing).unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_boolean("connection.slow_failover", RawBoolean::Valid(true)).unwrap(),
+            Some(true)
+        );
+        assert!(matches!(
+            parse_boolean("connection.slow_failover", RawBoolean::InvalidBoolean),
+            Err(ConfigError::Validation {
+                field: "connection.slow_failover",
+                kind: ValidationKind::InvalidBoolean
+            })
+        ));
     }
 
     #[test]

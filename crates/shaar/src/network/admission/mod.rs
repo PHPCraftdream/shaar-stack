@@ -40,15 +40,8 @@ pub(crate) mod budget;
 pub(crate) mod hit;
 pub(crate) mod ygg;
 
-/// The ONE shared peer endpoint TLS policy (PQ-S1): every peer-facing endpoint starts from
-/// the ring provider and replaces the key-exchange groups with ONLY the AWS-LC post-quantum
-/// hybrid `X25519MLKEM768`. The provider stays per endpoint and is wrapped in an `Arc` for
-/// the iroh builder; no process-global provider is installed. Mixing ring cipher suites,
-/// random and keys with the AWS-LC hybrid group is an allowed cross-provider composition
-/// (rustls `crypto::CryptoProvider` field docs). Boundary note: the iroh builder feeds this
-/// provider into ALL of the endpoint's TLS roles, including the default DNS resolver client
-/// config and the relay/pkarr HTTPS paths built at bind; under the Minimal preset no such
-/// lookup traffic runs; the explicit-ring secure-DNS and pkarr HTTP clients stay untouched.
+/// TLS policy: ring with AWS-LC X25519MLKEM768; the per-endpoint provider
+/// serves all roles. Minimal performs no lookup; explicit-ring clients stay untouched.
 pub(in crate::network) fn pq_peer_builder(identity: &Identity) -> iroh::endpoint::Builder {
     let mut provider = rustls::crypto::ring::default_provider();
     provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
@@ -74,31 +67,27 @@ pub(crate) mod negotiation_frames;
 mod negotiation_tests;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-fn udp_transport() -> QuicTransportConfigBuilder {
+fn udp_transport_with_settings(settings: crate::ConnectionSettings) -> QuicTransportConfigBuilder {
     QuicTransportConfig::builder()
         .initial_rtt(Duration::from_millis(100))
-        .max_idle_timeout(Some(VarInt::from_u32(NATIVE_IDLE_TIMEOUT_MS).into()))
-        .default_path_max_idle_timeout(NATIVE_PATH_IDLE_TIMEOUT)
-        .default_path_keep_alive_interval(NATIVE_PATH_KEEPALIVE)
+        .max_idle_timeout(Some(VarInt::from_u32(settings.idle_ms as u32).into()))
+        .default_path_max_idle_timeout(Duration::from_millis(settings.path_idle_ms))
+        .default_path_keep_alive_interval(Duration::from_millis(settings.check_interval_ms))
 }
 
-fn native_transport() -> QuicTransportConfigBuilder {
-    udp_transport().application_data_filter(|path| policy::native_ip(path.remote().ip()))
+fn native_transport(settings: crate::ConnectionSettings) -> QuicTransportConfigBuilder {
+    udp_transport_with_settings(settings)
+        .application_data_filter(|path| policy::native_ip(path.remote().ip()))
 }
 
-/// Receive window of one stream on every data endpoint. The connection window stays 1 MiB, so
-/// one stream with a stopped reader leaves 256 KiB to the others and two leave nothing.
+/// Receive window per data stream. A stopped reader leaves 256 KiB for others;
+/// two stopped readers exhaust the 1 MiB connection window.
 const STREAM_RECEIVE_WINDOW: u32 = 768 * 1024;
-// First post-RX eliciting send can reset idle within the 1.5 s keepalive.
-// 5 s idle + 1.5 s keepalive + default 2 s grace leaves payload headroom.
-// The SDK handshake limit stays 10 s; backend idle timeout can expire first.
+// Idle windows leave time for keep-alive and payload.
 const NATIVE_IDLE_TIMEOUT_MS: u32 = 5_000;
 // Retire a silent path before connection idle can kill a usable backup.
 const NATIVE_PATH_IDLE_TIMEOUT: Duration = Duration::from_secs(4);
 const NATIVE_PATH_KEEPALIVE: Duration = Duration::from_millis(1500);
-// A received PING restarts the keep-alive of the side that got it, and its ACK leaves on the
-// selected path. So on a spare path one side sends, and the other only one interval later:
-// both must hear each other before the path idles, also when the selected path just died.
 const _: () = assert!(
     2 * NATIVE_PATH_KEEPALIVE.as_millis() < NATIVE_PATH_IDLE_TIMEOUT.as_millis(),
     "two keep-alive intervals must fit into the path idle timeout"
@@ -108,16 +97,23 @@ const _: () = assert!(
     "path idle must precede connection idle"
 );
 
-/// Native sockets and immutable admission policy. Not Clone.
-/// No SDK task is spawned: callers own/poll handshakes and shutdown themselves.
+/// The native connection timing defaults, in check/path-idle/connection-idle order.
+pub(crate) fn connection_defaults() -> (u64, u64, u64) {
+    (
+        NATIVE_PATH_KEEPALIVE.as_millis() as u64,
+        NATIVE_PATH_IDLE_TIMEOUT.as_millis() as u64,
+        u64::from(NATIVE_IDLE_TIMEOUT_MS),
+    )
+}
+
+/// Native endpoint with immutable admission policy. Not Clone; callers own tasks.
 pub struct Endpoint {
     inner: iroh::Endpoint,
     address: SocketAddr,
     allowlist: Allowlist,
     slots: AdmissionSlots,
     custom: Option<Arc<SignalingTransport>>,
-    /// The shared control-channel state, attached when a Server opens its
-    /// control channel; `None` endpoints accept no control connection.
+    /// Shared control-channel state; `None` endpoints accept no control connection.
     control: Option<ControlPort>,
     /// Concurrent inbound handshakes allowed before authentication.
     pending_cap: usize,
@@ -137,9 +133,7 @@ pub(crate) use preflight_oracle::{
     arm_native_accept_probe_for_tests, native_accept_probe_report_for_tests,
 };
 
-/// The fewest pending places of a native endpoint. A failed attempt keeps its place until the
-/// engine lets its connection go, so a smaller set would let one refused stranger shut every
-/// other peer out for that time.
+/// Least pending places; failed attempts hold a place until released.
 const MIN_PENDING: usize = 8;
 
 fn pending_places(limits: Limits) -> usize {
@@ -147,30 +141,23 @@ fn pending_places(limits: Limits) -> usize {
 }
 
 impl Endpoint {
-    /// Narrow crate-private view of the already-bound admission pool, so
-    /// other components can share it instead of building a second pool. The
-    /// raw semaphore stays encapsulated in the `AdmissionSlots` handle.
+    /// Crate-private view of the bound admission pool; raw semaphore remains encapsulated.
     pub(crate) fn admission_slots(&self) -> AdmissionSlots {
         self.slots.clone()
     }
 
-    /// Slotless NAT-punch probe capability over the same native socket: no
-    /// admission slot, no allowlist consult, no `Session` is built.
+    /// Slotless NAT-punch probe on the native socket; it takes no admission slot.
     pub(in crate::network) fn probe_handle(&self) -> ProbeHandle {
         ProbeHandle::new(self.inner.clone())
     }
 
-    /// The shared live allowlist of this endpoint: the ONE table every
-    /// inbound check reads. Mutations stay behind the Server's access
-    /// control; tests use it to install the #963.2 refusal observer.
+    /// Shared live allowlist; mutations stay behind Server access control.
     #[cfg(test)]
     pub(crate) fn allowlist(&self) -> &Allowlist {
         &self.allowlist
     }
 
-    /// The native dial handle of a live endpoint (MES-1a): the socket clone, local address, ONE
-    /// admission pool and custom-transport view, without taking the endpoint. As with the probe
-    /// handle, close does not depend on remaining clones.
+    /// Dial handle with socket clone, address, shared pool and custom transport.
     pub(crate) fn dial_handle(&self) -> super::signaling::NativeDial {
         super::signaling::NativeDial::new(
             self.inner.clone(),
@@ -180,17 +167,44 @@ impl Endpoint {
         )
     }
 
-    /// Binds without n0, relays, port mapping or external address lookup. With a port of zero on an
-    /// address that is not loopback, the first free port of the endpoint's key-ordered port set is
-    /// taken (leaf SET-1b), and an ephemeral port only when the whole set is busy.
-    /// cancel-safe: NO — a cancelled bind must not be treated as successful startup.
+    /// Native-only bind; non-loopback zero ports try the key-ordered set first.
+    /// cancel-safe: NO — cancellation cannot prove startup.
     pub async fn bind(
         identity: &Identity,
         address: SocketAddr,
         allowlist: Allowlist,
         limits: Limits,
     ) -> Result<Self, NetworkError> {
-        Self::bind_custom(identity, address, allowlist, limits, None).await
+        Self::bind_with_settings(
+            identity,
+            address,
+            allowlist,
+            limits,
+            crate::ConnectionSettings::default(),
+        )
+        .await
+    }
+
+    /// Binds with caller-provided native connection timing settings.
+    /// cancel-safe: NO — cancellation does not prove completed startup or drain.
+    pub async fn bind_with_settings(
+        identity: &Identity,
+        address: SocketAddr,
+        allowlist: Allowlist,
+        limits: Limits,
+        settings: crate::ConnectionSettings,
+    ) -> Result<Self, NetworkError> {
+        Self::bind_custom_shared_with_settings(
+            identity,
+            address,
+            allowlist,
+            limits,
+            None,
+            AdmissionSlots::of(limits.sessions),
+            false,
+            settings,
+        )
+        .await
     }
 
     pub(in crate::network) fn validate_bind(address: SocketAddr) -> Result<(), NetworkError> {
@@ -200,37 +214,17 @@ impl Endpoint {
         Ok(())
     }
 
-    /// cancel-safe: NO — cancellation does not prove completed backend startup or drain.
-    pub(in crate::network) async fn bind_custom(
-        identity: &Identity,
-        address: SocketAddr,
-        allowlist: Allowlist,
-        limits: Limits,
-        custom: Option<Arc<SignalingTransport>>,
-    ) -> Result<Self, NetworkError> {
-        // Fresh per-endpoint admission pool; a shared pool opts in explicitly.
-        Self::bind_custom_shared(
-            identity,
-            address,
-            allowlist,
-            limits,
-            custom,
-            AdmissionSlots::of(limits.sessions),
-            false,
-        )
-        .await
-    }
-
-    /// One bind of the native endpoint on `address`.
-    /// cancel-safe: NO — cancellation does not prove completed backend startup or drain.
+    /// One native endpoint bind at `address`.
+    /// cancel-safe: NO — cancellation does not prove completed startup or drain.
     async fn bind_endpoint(
         identity: &Identity,
         address: SocketAddr,
         limits: Limits,
         custom: Option<&Arc<SignalingTransport>>,
         dual_stack: bool,
+        settings: crate::ConnectionSettings,
     ) -> Result<iroh::Endpoint, NetworkError> {
-        let transport = native_transport()
+        let transport = native_transport(settings)
             .max_concurrent_bidi_streams(VarInt::from_u32(u32::from(STREAM_TRANSPORT_LIMIT)))
             .max_concurrent_uni_streams(VarInt::from_u32(0))
             .stream_receive_window(VarInt::from_u32(STREAM_RECEIVE_WINDOW))
@@ -269,13 +263,12 @@ impl Endpoint {
         })
     }
 
-    /// Binds over a caller-provided admission pool. The shared pool bounds LIVE
-    /// admission (outbound handshakes, authenticated sessions and live handles)
-    /// across every endpoint built over it; the numeric iroh incoming/connection
-    /// limits stay per endpoint as transport-level guards.
-    /// Inbound handshakes are bounded per endpoint by the pending cap before authentication.
-    /// cancel-safe: NO — cancellation does not prove completed backend startup or drain.
-    pub(in crate::network) async fn bind_custom_shared(
+    /// Shared pool bounds live admission; other limits are per endpoint.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "every public binder is a thin shape over this one constructor"
+    )]
+    pub(in crate::network) async fn bind_custom_shared_with_settings(
         identity: &Identity,
         address: SocketAddr,
         allowlist: Allowlist,
@@ -283,7 +276,13 @@ impl Endpoint {
         custom: Option<Arc<SignalingTransport>>,
         slots: AdmissionSlots,
         dual_stack: bool,
+        settings: crate::ConnectionSettings,
     ) -> Result<Self, NetworkError> {
+        settings
+            .validate(false)
+            .map_err(|field| NetworkError::InvalidConnectionSetting {
+                field: field.rsplit('.').next().unwrap_or(field),
+            })?;
         Self::validate_bind(address)?;
         if dual_stack && address != SocketAddr::from(([0, 0, 0, 0], 0)) {
             return Err(NetworkError::InvalidAddress);
@@ -291,7 +290,15 @@ impl Endpoint {
         let mut attempts = super::free_attempts(identity, address).peekable();
         let mut bound = None;
         while let Some(attempt) = attempts.next() {
-            match Self::bind_endpoint(identity, attempt, limits, custom.as_ref(), dual_stack).await
+            match Self::bind_endpoint(
+                identity,
+                attempt,
+                limits,
+                custom.as_ref(),
+                dual_stack,
+                settings,
+            )
+            .await
             {
                 Ok(inner) => {
                     bound = Some(inner);
@@ -360,8 +367,7 @@ impl Endpoint {
         admit_slot(&self.inner, self.address, &self.slots)
     }
 
-    /// Read-only saturation preflight: it takes and drops no permit, so a
-    /// refused attempt cannot perturb the pool nor race a peer's admission.
+    /// Read-only saturation preflight: takes no permit and cannot perturb or race admission.
     fn offer(&self) -> Option<Offer> {
         if self.inner.is_closed() {
             return None;
@@ -369,8 +375,7 @@ impl Endpoint {
         Offer::of(&self.slots, self.control.as_ref())
     }
 
-    /// Attaches the shared control-channel state; once attached, the endpoint
-    /// advertises the control ALPN and admits control connections.
+    /// Attaches control-channel state and enables the control ALPN.
     pub(crate) fn attach_control(&mut self, control: ControlContext) {
         self.control = Some(ControlPort::new(&self.inner, control));
     }
@@ -380,8 +385,7 @@ impl Endpoint {
     pub(crate) fn raw_endpoint(&self) -> &iroh::Endpoint {
         &self.inner
     }
-    /// Pins the exact TLS identity at a native address; does not enable early data.
-    /// This authenticates the server, not its acceptance of a later TCP request.
+    /// Pins the TLS identity at a native address; early data is disabled.
     /// cancel-safe: NO — dropping the future abandons the attempt, releases its SDK
     /// slot and drops its connection handles; protocol metadata may remain until drain.
     pub async fn connect(
@@ -449,8 +453,8 @@ impl Endpoint {
         .await
     }
 
-    /// The local provenance recorded in every session this endpoint admits:
-    /// this endpoint's own key and the exact admission pool it shares.
+    /// Local provenance recorded in each admitted session: this endpoint's key
+    /// and its exact shared admission pool.
     pub(crate) fn origin(&self) -> super::session::Origin {
         super::session::Origin::new(self.id(), &self.slots)
     }
@@ -479,17 +483,14 @@ impl Endpoint {
         })
     }
 
-    /// Closes all connections, waits for the backend drain boundary and drops the
-    /// only SDK endpoint owner. Sessions do not hold endpoint clones.
-    /// cancel-safe: NO — cancellation drops the owner but does not finish async drain.
+    /// Closes connections and waits for backend drain; sessions hold no endpoint clone.
     pub async fn close(self) {
         self.slots.close();
         self.inner.close().await;
     }
 }
 
-/// One non-queued admission against the shared pool while the socket is open;
-/// the test oracle counts against the bound endpoint's local address.
+/// Admission against the shared pool while open.
 pub(in crate::network) fn admit_slot(
     inner: &iroh::Endpoint,
     address: SocketAddr,
@@ -507,8 +508,7 @@ pub(in crate::network) fn admit_slot(
     Ok(permit)
 }
 
-/// One outbound route of [`Endpoint::connect`], under a slot of its own.
-/// cancel-safe: NO — a cancelled handshake is abandoned, not replayed.
+/// One outbound route under its own slot.
 pub(in crate::network) async fn dial_route(
     inner: &iroh::Endpoint,
     address: SocketAddr,
@@ -592,11 +592,8 @@ pub(in crate::network) async fn dial_route(
         .map_err(|_| NetworkError::Deadline)?
 }
 
-/// One candidate of a dial handle: [`dial_route`] under the slot that the candidates of the
-/// dial share. The checks and the path setup come before the session takes the slot, so a
-/// candidate that fails leaves it to the others, and a denial that surfaces during the path
-/// setup stays a denial.
-/// cancel-safe: NO — a cancelled handshake is abandoned, not replayed.
+/// One dial candidate under the shared slot; failed candidates leave it available.
+/// A surfaced denial remains a denial. cancel-safe: NO — abandoned, not replayed.
 pub(in crate::network) async fn dial_reserved(
     inner: &iroh::Endpoint,
     slots: &AdmissionSlots,
@@ -628,7 +625,7 @@ pub(in crate::network) async fn dial_reserved(
         .map_err(|_| NetworkError::Deadline)?
 }
 
-/// Why a dial got no native path: a denial that had arrived is the answer, not the path.
+/// Why a dial got no native path: an arrived denial wins over the path.
 fn path_failure(connection: &iroh::endpoint::Connection, error: std::io::Error) -> NetworkError {
     if super::session::denied(connection) {
         NetworkError::AccessDenied
@@ -637,7 +634,7 @@ fn path_failure(connection: &iroh::endpoint::Connection, error: std::io::Error) 
     }
 }
 
-/// Refuses, and closes, a connection whose remote key or source is not the dialed one.
+/// Refuses and closes mismatched remote identity or source.
 fn check_remote(
     custom: Option<&Arc<SignalingTransport>>,
     connection: &iroh::endpoint::Connection,
@@ -651,8 +648,7 @@ fn check_remote(
     Ok(())
 }
 
-/// Finishes one outbound handshake: the identity/source check, the session
-/// provenance and the custom-path pruning retention.
+/// Finish outbound handshake: identity/source check, provenance and custom-path retention.
 async fn finish_dial(
     inner: &iroh::Endpoint,
     slots: &AdmissionSlots,
@@ -677,8 +673,7 @@ async fn finish_dial(
     Ok(session)
 }
 
-/// The source check shared by the inbound finish and the outbound finish: a
-/// native IP source, or an authenticated link of the custom transport.
+/// Native IP or authenticated custom link source check.
 fn source_matches_custom(
     custom: Option<&Arc<SignalingTransport>>,
     source: &IncomingAddr,

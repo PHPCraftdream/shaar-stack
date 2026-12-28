@@ -528,6 +528,7 @@ pub(super) fn verdict(error: &SdkError) -> Verdict {
         SdkError::AccessDenied => Verdict::Refused,
         SdkError::Network(
             NetworkError::InvalidAddress
+            | NetworkError::InvalidConnectionSetting { .. }
             | NetworkError::InvalidLimits
             | NetworkError::AllowlistTooLarge,
         )

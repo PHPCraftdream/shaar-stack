@@ -77,6 +77,24 @@ slot and the program total (including stale-generation guards) is always enforce
 | `address_key_file` | no | none | Raw 32-byte key file that opens the Server's `encrypted` record and seals this Client's own endpoint snapshot (the same file the Server was given). Composed shape only: with no `network` object it is rejected (``NotApplicable``). Without it an encrypted record yields no address and the other paths are used. |
 | `network` | no | absent | Composed settings, see below. |
 
+## Connection settings (both roles)
+
+An optional top-level `connection` object applies to either role. In ktav, use an object with unquoted field names and positive decimal integer scalars (not `::` string scalars). Omitted members keep the current defaults. To reduce periodic checks and save traffic, both communicating ends must set a slower `check_interval_ms`; each end sends checks on its own schedule, so a default end keeps sending faster checks. `check_interval_ms` is limited to 500..=5000; iroh ignores higher check intervals. `path_idle_ms` must be greater than twice `check_interval_ms` and at most 15000; iroh clamps higher path-idle values. `idle_ms` must be greater than `path_idle_ms` and at most 60000. Longer idle or loss-grace settings, and slower checks, can mean a longer interruption before a dead direct path is detected. The nominal 8500 limit applies only to payload standby (`fallback: standby` in the composed shape): a nominal `idle_ms + check_interval_ms + loss_grace_ms` above 8500 requires `slow_failover: true`. For both ends to accept the longer interruption, use compatible values and opt in at both ends. Direct-only roles have no payload standby and are not subject to this budget check.
+
+| Member | Default | Constraint |
+|---|---:|---|
+| `check_interval_ms` | 1500 | 500..=5000; iroh ignores higher values |
+| `path_idle_ms` | 4000 | Greater than twice `check_interval_ms`, at most 15000; iroh clamps higher values |
+| `idle_ms` | 5000 | Greater than `path_idle_ms`, at most 60000 |
+| `loss_grace_ms` | 2000 | 100..=10000 |
+| `retry_base_ms` | 500 | 100..=300000 |
+| `retry_cap_ms` | 4000 | 100..=300000 and at least `retry_base_ms` |
+| `maintenance_cap_ms` | 60000 | 100..=300000 and at least `retry_cap_ms` |
+| `max_attempts` | 6 | 1..=32 |
+| `slow_failover` | false | Boolean opt-in for a nominal payload-standby budget above 8500 |
+
+See the complete direct-server ktav example, [`server-direct.ktav`](examples/server-direct.ktav). Existing files that omit `connection` retain current defaults.
+
 ## The `network` object (both roles)
 
 If `network` is present, **all three sections are required** and are checked in this order: `mainline`, `signaling`, `ygg`.

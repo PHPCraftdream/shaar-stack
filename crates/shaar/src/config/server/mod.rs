@@ -62,6 +62,8 @@ pub(crate) struct ServerFile {
     /// classified against the full positive `u64` range (not `RawInteger`).
     #[serde(default)]
     slow_bytes_per_second: RawRate,
+    #[serde(default)]
+    connection: Option<super::raw::connection::ConnectionFile>,
 }
 
 /// Explicit server CLI overrides; supplied values win over file values
@@ -102,6 +104,7 @@ pub(crate) struct ServerParts {
     /// `None`: the allowlist is held in memory.
     pub allowlist_path: Option<PathBuf>,
     pub network: Option<NetworkFile>,
+    pub connection: crate::ConnectionSettings,
     pub program_streams: Result<Option<NonZeroU32>, ConfigError>,
     pub program_threads: Result<Option<NonZeroU32>, ConfigError>,
     pub weight: Result<Option<NonZeroU32>, ConfigError>,
@@ -125,6 +128,7 @@ pub struct ServerConfig {
     weight: Option<NonZeroU32>,
     soft_streams: Option<NonZeroU32>,
     slow_bytes_per_second: Option<NonZeroU64>,
+    connection: crate::ConnectionSettings,
 }
 
 /// Validates a parsed target address with the one shared rule set (loopback
@@ -182,6 +186,10 @@ impl ServerConfig {
     /// direct-only contract.
     pub fn network(&self) -> Option<&NetworkSettings> {
         self.network.as_ref()
+    }
+
+    pub fn connection(&self) -> crate::ConnectionSettings {
+        self.connection
     }
 
     /// Configured program stream slot count, when the schema field is present.
@@ -302,6 +310,11 @@ impl ServerConfig {
                 allow_raw.unwrap_or_else(|| PathBuf::from(DEFAULT_ALLOWLIST_PATH)),
             ),
             network: file.network,
+            connection: file
+                .connection
+                .map(super::raw::connection::ConnectionFile::settings)
+                .transpose()?
+                .unwrap_or_default(),
             program_streams: parse_count("program_streams", file.program_streams),
             program_threads: parse_count("program_threads", file.program_threads),
             weight: parse_count("weight", file.weight),
@@ -358,6 +371,10 @@ impl ServerConfig {
         }
 
         let network = super::network::parse(parts.network)?;
+        let connection = parts.connection;
+        connection
+            .validate(network.is_some() && parts.fallback == Fallback::Standby)
+            .map_err(|field| ConfigError::validation(field, ValidationKind::OutOfRange))?;
         let program_streams = parts.program_streams?;
         let program_threads = parts.program_threads?;
         let weight = parts.weight?;
@@ -395,6 +412,7 @@ impl ServerConfig {
             weight,
             soft_streams,
             slow_bytes_per_second,
+            connection,
         })
     }
 }

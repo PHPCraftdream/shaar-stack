@@ -350,7 +350,14 @@ async fn run_configured(
     } else {
         "[::]:0".parse()?
     };
-    let endpoint = Endpoint::bind(&identity, bind, Allowlist::default(), Limits::new(1)?).await?;
+    let endpoint = Endpoint::bind_with_settings(
+        &identity,
+        bind,
+        Allowlist::default(),
+        Limits::new(1)?,
+        config.connection(),
+    )
+    .await?;
     println!("listening={}", listener.local_addr()?);
     print_announce(announce);
     coordinate(listener, endpoint, key_hex, address, program).await

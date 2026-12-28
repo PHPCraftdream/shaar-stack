@@ -4,7 +4,9 @@ use tokio::sync::{Semaphore, mpsc};
 
 use super::super::persist;
 use super::*;
-use crate::network::{Acceptance, Allowlist, Endpoint, Limits, MAX_SESSIONS_PER_KEY, Request};
+use crate::network::{
+    Acceptance, Allowlist, Endpoint, Limits, MAX_SESSIONS_PER_KEY, NetworkError, Request,
+};
 use crate::startup::facade::PeerError;
 use crate::startup::facade::server::flex::rotation::desk::acceptance_message;
 use crate::{Domain, RotationConfirm, RotationFailure, RotationPhase};
@@ -436,4 +438,46 @@ async fn an_offer_is_bound_to_the_keys_it_was_verified_for() {
     stop_peer(second).await;
     stop_server(old).await;
     stop_server(target).await;
+}
+
+/// Regression: the socket of a request once had the default timings, whatever the Peer set.
+#[tokio::test]
+async fn the_socket_of_a_request_has_the_timings_of_the_peer() {
+    const QUICK: u8 = 80;
+    const PLAIN: u8 = 81;
+    const SILENT: u8 = 82;
+    let silent = tokio::net::UdpSocket::bind(loopback())
+        .await
+        .expect("the silent socket binds");
+    let address = silent.local_addr().expect("a bound socket has an address");
+    let target = || PeerTarget::direct(cl_key(SILENT), address);
+    let settings = crate::ConnectionSettings {
+        check_interval_ms: 500,
+        path_idle_ms: 1_100,
+        idle_ms: 1_200,
+        ..crate::ConnectionSettings::default()
+    };
+    let server = echo_server(QUICK, &[SILENT])
+        .connection(settings)
+        .build()
+        .expect("the test Server builds");
+    let quick = timeout(WAIT, Peer::start(server))
+        .await
+        .expect("the Peer starts in time")
+        .expect("the Peer starts");
+    let plain = peer_of(PLAIN, SILENT).await;
+
+    // Both ask a silent address at once; the shorter idle limit gives up first.
+    let outcome = tokio::select! {
+        biased;
+        outcome = ask(&quick, target()) => outcome,
+        outcome = ask(&plain, target()) => panic!("the default timings ended first: {outcome:?}"),
+    };
+    assert!(
+        matches!(outcome, Err(SdkError::Network(NetworkError::Deadline))),
+        "{outcome:?}"
+    );
+
+    stop_peer(quick).await;
+    stop_peer(plain).await;
 }

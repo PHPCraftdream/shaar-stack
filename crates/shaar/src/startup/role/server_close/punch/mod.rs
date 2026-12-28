@@ -140,6 +140,7 @@ pub(in crate::startup::role) fn spawn_responders(
     identity: &Identity,
     allowlist: &crate::network::Allowlist,
     limits: Limits,
+    settings: crate::ConnectionSettings,
 ) {
     // Live-role invariant (B1): the hit sessions of the composition share the already-bound
     // admission pool of the live native endpoint. A second pool here would let hits through past
@@ -152,7 +153,8 @@ pub(in crate::startup::role) fn spawn_responders(
         .as_ref()
         .expect("the live server holds its native endpoint in its parts")
         .admission_slots();
-    let handover = Handover::with_allowlist(identity, allowlist.clone(), limits, pool);
+    let handover =
+        Handover::with_allowlist(identity, allowlist.clone(), limits, pool).with_settings(settings);
     // Leaf L4a: when a control context is attached, the hit endpoints it binds
     // admit control handshakes too; their connections reach the accept loop
     // through `hit_controls`.
@@ -186,7 +188,7 @@ pub(in crate::startup::role) fn spawn_responders(
         let own = *PeerKey::of(identity).as_bytes();
         spawn_responder(parts, allowlist, Some(sink), own);
         if let Some(desk) = &parts.desk
-            && let Some(kit) = TrialKit::of(parts, identity, allowlist, limits)
+            && let Some(kit) = TrialKit::of(parts, identity, allowlist, limits, settings)
         {
             desk.arm(kit);
         }

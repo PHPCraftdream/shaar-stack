@@ -1,10 +1,7 @@
 // Copyright 2026 PHPCraftdream
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Controlled fixtures of the overlay ingress cases: a unique identity
-//! cohort, scripted adapters, shared-pool loopback endpoints, a counted
-//! handler, the detached `ServerParts` harness for the unit-only cases, and
-//! the real live-role fixtures (`standby_role_config`, `transit_listener`,
-//! `echo_target`) used by the role-path cases.
+//! Overlay ingress fixtures: scripted adapters, shared-pool endpoints, and
+//! live-role helpers.
 
 use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
@@ -71,6 +68,7 @@ pub(super) async fn shared_endpoint(
         Allowlist::new(allowed).expect("the allowlist builds"),
         limits,
         Some(slots),
+        crate::ConnectionSettings::default(),
     )
     .await
     .expect("the shared endpoint binds")
@@ -148,8 +146,7 @@ pub(super) async fn refusal_receipt(client: &Session) -> ExchangeAttempt {
     }
 }
 
-/// One request over one session, answered to the end; the positive cases
-/// assert the exact reply, so any failure is a panic.
+/// A request whose exact reply is asserted by positive cases.
 pub(super) async fn exchange(client: &mut Session, request: &[u8]) -> Vec<u8> {
     let mut stream = client
         .open_stream()
@@ -165,8 +162,7 @@ pub(super) async fn exchange(client: &mut Session, request: &[u8]) -> Vec<u8> {
     reply
 }
 
-/// One handshake that answers from `receiver`: the scripted carrier yields
-/// exactly one authenticated `Session`.
+/// One handshake that yields exactly one authenticated `Session`.
 pub(super) fn yielding_handshake(receiver: mpsc::Receiver<Session>) -> QuicHandshake {
     Box::new(move |_deadline: Instant, _slots: AdmissionSlots| {
         let mut receiver = receiver;
@@ -201,8 +197,7 @@ impl Drop for Gate {
     }
 }
 
-/// One handshake that never completes and OWNS an explicit gate that releases
-/// on drop, so a cancelled pending carrier future is provably cleaned up.
+/// A pending handshake owns a gate released when it is dropped.
 pub(super) fn gated_pending_handshake(flag: GateFlag) -> QuicHandshake {
     Box::new(move |_deadline: Instant, _slots: AdmissionSlots| {
         Box::pin(async move {
@@ -277,6 +272,7 @@ pub(super) fn fixture_parts(
         SharedResources::detached_for_tests(),
         None,
         crate::network::signaling::spray::remember_nodes(&[]),
+        crate::path::PolicyConfig::default(),
         Some(events),
     );
     parts.endpoint = endpoint;
@@ -285,8 +281,7 @@ pub(super) fn fixture_parts(
     parts
 }
 
-/// A scripted adapter: its acceptance yields one stored bearer (after its
-/// release gate, if any) and its close counts once per call.
+/// Scripted adapter: yields its bearer once and counts closes.
 pub(super) struct ScriptedAdapter {
     id: BackupId,
     bearer: Option<Bearer>,
@@ -480,10 +475,8 @@ fn transit_seed(tag: u8) -> [u8; 32] {
     seed
 }
 
-/// One real loopback Yggdrasil transit core on a free reserved port (the
-/// `ygg_start_tests` listener pattern, retrying on a lost bind race). The
-/// caller RETAINS the transport for the whole role's life: dropping it closes
-/// the listener the role's Yggdrasil core dials. Nothing dials any public peer.
+/// Loopback Ygg transit core on a reserved port. Keep the transport alive
+/// while the role runs; nothing dials a public peer.
 pub(super) async fn transit_listener(seed: u8) -> (YggTransport, u16) {
     for _ in 0..50 {
         let port = reserve_tcp_port();
@@ -524,14 +517,7 @@ pub(super) fn standby_role_config(target: SocketAddr, transit_port: u16) -> Serv
         .expect("the standby role config parses")
 }
 
-/// One echo TCP target: every accepted connection is counted once and answered
-/// with exactly the bytes it sent before its half-close (the same pattern the
-/// role fixtures use). The accept loop owns its connection handlers in a
-/// [`tokio::task::JoinSet`] (never detached tasks) and exits when the stop
-/// watch flips — draining the listener backlog first (drained sockets count
-/// as accepts, unserved); [`stop_echo_target`] closes acceptance, joins the
-/// loop and drains every handler, so a case that reads the counter afterwards
-/// observes a final, frozen count with no pending accept or handler left.
+/// Echo target. The accept loop owns handlers and drains them on stop.
 pub(super) struct EchoTarget {
     /// The stop signal: flipping it to `true` breaks the accept loop.
     stop: watch::Sender<bool>,
@@ -587,9 +573,7 @@ pub(super) async fn echo_target() -> (SocketAddr, Arc<AtomicUsize>, EchoTarget) 
     (address, accepts, EchoTarget { stop, accept_loop })
 }
 
-/// Stops the echo target: signals the accept loop, joins it, then drains the
-/// owned handler `JoinSet`, so the acceptance counter is final and frozen
-/// and no connection handler is left running before the case reads it.
+/// Stops the target and joins its accept loop and handlers.
 pub(super) async fn stop_echo_target(target: EchoTarget) {
     let _ = target.stop.send(true);
     let mut handlers = target

@@ -51,6 +51,7 @@ pub(crate) struct Handover {
     allowed: Allowed,
     limits: Limits,
     slots: AdmissionSlots,
+    settings: crate::ConnectionSettings,
     control: Option<ControlContext>,
 }
 
@@ -78,6 +79,7 @@ impl Handover {
             allowed: Allowed::Raw(allowed.into()),
             limits,
             slots,
+            settings: crate::ConnectionSettings::default(),
             control: None,
         }
     }
@@ -97,8 +99,15 @@ impl Handover {
             allowed: Allowed::Shared(allowlist),
             limits,
             slots,
+            settings: crate::ConnectionSettings::default(),
             control: None,
         }
+    }
+
+    /// Uses the role's connection timing for the hit socket transport.
+    pub(crate) fn with_settings(mut self, settings: crate::ConnectionSettings) -> Self {
+        self.settings = settings;
+        self
     }
 
     /// [`Self::with_allowlist`] plus the control-pool context, so the hit
@@ -229,13 +238,18 @@ impl Handover {
             Ok(allowlist) => allowlist,
             Err(error) => return (Err(error), HitCounts::default()),
         };
-        let mut endpoint =
-            match HitEndpoint::bind(&self.identity, allowlist, self.limits, self.slots.clone())
-                .await
-            {
-                Ok(endpoint) => endpoint,
-                Err(error) => return (Err(error), HitCounts::default()),
-            };
+        let mut endpoint = match HitEndpoint::bind_with_settings(
+            &self.identity,
+            allowlist,
+            self.limits,
+            self.slots.clone(),
+            self.settings,
+        )
+        .await
+        {
+            Ok(endpoint) => endpoint,
+            Err(error) => return (Err(error), HitCounts::default()),
+        };
         if let Some(control) = &self.control {
             endpoint.attach_control(control.clone());
         }

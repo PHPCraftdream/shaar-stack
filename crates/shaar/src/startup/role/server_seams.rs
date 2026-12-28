@@ -7,6 +7,85 @@ use crate::identity::PeerKey;
 use crate::network::{NetworkError, Session};
 use crate::startup::resources::SharedResources;
 
+#[test]
+fn server_constructor_resolves_policy_over_composed_config() {
+    use crate::config::{Fallback, ServerConfig, ServerOverrides};
+    use crate::path::PolicyConfig;
+
+    let text = format!(
+        "{}\nconnection: {{\n    loss_grace_ms: 200\n}}\n",
+        include_str!("../../../../../docs/guide/examples/server-composed.ktav")
+    );
+    let config =
+        ServerConfig::from_text(&text, &ServerOverrides::default()).expect("server config");
+    assert_eq!(config.fallback(), Fallback::Standby);
+    let identity = Identity::from_seed([0xA8; 32]);
+    let limits = Limits::default();
+    let allowlist = Allowlist::default();
+
+    let role = ServerRole::new(
+        config.clone(),
+        &identity,
+        allowlist.clone(),
+        limits,
+        RoleOptions::default(),
+    )
+    .expect("config policy accepted");
+    assert_eq!(role.policy.loss_grace, 200);
+
+    let role = ServerRole::new(
+        config.clone(),
+        &identity,
+        allowlist.clone(),
+        limits,
+        RoleOptions {
+            policy: Some(PolicyConfig::default()),
+            ..RoleOptions::default()
+        },
+    )
+    .expect("explicit default policy accepted");
+    assert_eq!(role.policy, PolicyConfig::default());
+    assert_ne!(role.policy.loss_grace, config.connection().loss_grace_ms);
+
+    let custom = PolicyConfig {
+        attempt_timeout: 1_234,
+        loss_grace: 456,
+        ..PolicyConfig::default()
+    };
+    let role = ServerRole::new(
+        config.clone(),
+        &identity,
+        allowlist.clone(),
+        limits,
+        RoleOptions {
+            policy: Some(custom),
+            ..RoleOptions::default()
+        },
+    )
+    .expect("custom policy accepted");
+    assert_eq!(role.policy, custom);
+
+    let over_budget = PolicyConfig {
+        loss_grace: 2_001,
+        ..PolicyConfig::default()
+    };
+    assert!(matches!(
+        ServerRole::new(
+            config,
+            &identity,
+            allowlist,
+            limits,
+            RoleOptions {
+                policy: Some(over_budget),
+                ..RoleOptions::default()
+            }
+        ),
+        Err(StartupError::InvalidConnectionSetting(
+            "connection.slow_failover"
+        ))
+    ));
+}
+
 #[cfg(test)]
 impl ServerParts {
     pub(super) async fn note_hit_receiver_closed_for_tests(&mut self) {
@@ -34,7 +113,10 @@ impl ServerRole {
         cleanup_hold: bool,
         pause_after_bridge: bool,
     ) -> Result<(Self, crate::startup::resources::StageControls), StartupError> {
-        options.validate()?;
+        let _policy = options.effective_policy(
+            config.connection(),
+            config.network().is_some() && config.fallback() == crate::config::Fallback::Standby,
+        )?;
         let keys: Vec<PeerKey> = allowlist.keys().collect();
         let plan = preflight_server(&config, identity, &keys)?;
         let (start, controls) = SharedResourcesStart::start_shared_seamed_for_tests(
@@ -63,7 +145,10 @@ impl ServerRole {
         options: RoleOptions,
         events: RoleEventLog,
     ) -> Result<Self, StartupError> {
-        options.validate()?;
+        let _policy = options.effective_policy(
+            config.connection(),
+            config.network().is_some() && config.fallback() == crate::config::Fallback::Standby,
+        )?;
         let keys: Vec<PeerKey> = allowlist.keys().collect();
         let plan = preflight_server(&config, identity, &keys)?;
         let start = SharedResourcesStart::start_ipv6_only_for_tests(identity, &plan, limits, true);

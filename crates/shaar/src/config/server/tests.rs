@@ -6,6 +6,71 @@ fn parse(extra: &str) -> Result<ServerConfig, ConfigError> {
 }
 
 #[test]
+fn signal_fallback_parses_with_direct_connection_settings() {
+    let config = parse("fallback: signal\nconnection: {\n    idle_ms: 9000\n}\n").unwrap();
+    assert_eq!(config.fallback(), Fallback::Signal);
+    assert_eq!(
+        config.connection(),
+        crate::ConnectionSettings {
+            idle_ms: 9000,
+            ..crate::ConnectionSettings::default()
+        }
+    );
+}
+
+#[test]
+fn connection_settings_parse_and_reject_bad_integers() {
+    let config = parse(concat!(
+        "fallback: signal\n",
+        "connection: {\n",
+        "    check_interval_ms: 3000\n",
+        "    path_idle_ms: 7000\n",
+        "    idle_ms: 9000\n",
+        "}\n",
+    ))
+    .unwrap();
+    assert_eq!(
+        config.connection(),
+        crate::ConnectionSettings {
+            check_interval_ms: 3000,
+            path_idle_ms: 7000,
+            idle_ms: 9000,
+            ..crate::ConnectionSettings::default()
+        }
+    );
+
+    assert_eq!(
+        parse("").unwrap().connection(),
+        crate::ConnectionSettings::default()
+    );
+    assert_eq!(
+        parse("connection: { retry_base_ms: 700 }\n")
+            .unwrap()
+            .connection()
+            .retry_base_ms,
+        700
+    );
+
+    for (value, expected_kind) in [
+        ("0", ValidationKind::OutOfRange),
+        ("-1", ValidationKind::OutOfRange),
+        ("slow", ValidationKind::InvalidInteger),
+    ] {
+        let error = parse(&format!("connection: {{ max_attempts: {value} }}\n")).unwrap_err();
+        assert!(matches!(
+            error,
+            ConfigError::Validation {
+                field: "connection.max_attempts",
+                kind
+            } if kind == expected_kind
+        ));
+        assert!(error.to_string().contains("connection.max_attempts"));
+        assert!(!error.to_string().contains(value));
+        assert!(!format!("{error:?}").contains(value));
+    }
+}
+
+#[test]
 fn publish_address_defaults_to_off_and_accepts_both_modes() {
     assert_eq!(parse("").unwrap().publish_address(), PublishAddress::Off);
     assert_eq!(

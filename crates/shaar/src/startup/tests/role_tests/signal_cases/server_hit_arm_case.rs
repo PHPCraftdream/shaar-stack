@@ -180,6 +180,7 @@ async fn the_hit_accept_arm_admits_serves_and_joins_a_delivered_hit_session() {
             SharedResources::detached_for_tests(),
             None,
             crate::network::signaling::spray::remember_nodes(&[]),
+            crate::path::PolicyConfig::default(),
             Some(events.clone()),
         );
         parts.endpoint = Some(endpoint);

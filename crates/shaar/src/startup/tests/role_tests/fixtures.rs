@@ -1,32 +1,16 @@
-//! Shared controlled-5c role fixture helpers (no tests in this module).
+//! Controlled role fixtures using production startup entrypoints and real
+//! loopback Mainline, Yggdrasil transit, signaling relay, and echo services.
+//! Role futures are pinned and polled in-body; event logs remain lossless.
+//! I/O helpers continuously drive both roles to keep the data plane moving.
 //!
-//! Everything here reuses the proven 5b fixture machinery
-//! (`crate::startup::tests::resources`): same seed discipline, same
-//! budget/timeout style, same owned-loopback-fixture patterns. Role futures
-//! are PINNED and driven inside the test body (the client role future is not
-//! `Send`, so nothing here `tokio::spawn`s a role); role observations come
-//! from the lossless `RoleEventLog` — no synthetic seed events, an absent
-//! event is absent and every recorded event stays observable in order.
+//! Unique seed-byte discipline (same-key exclusion across this test binary):
+//! - location cases: 0x51-0x56
+//! - denial case: 0x57-0x5A
+//! - punch role: 0x21-0x23
+//! - cancellation: 0x72-0x74
+//! - stream budget: 0x48-0x50, 0x4D, 0x28, 0x2A, 0xAD-0xAF, 0x47, 0x49, 0x4A
 //!
-//! Every I/O-adjacent helper here (the arming barrier, the forwarded echo,
-//! the held stream) CONTINUOUSLY drives BOTH relevant pinned role futures
-//! while its I/O progresses — parking a role deadlocks the data plane.
-//! Arming against a bootstrap peer requires the client started (it publishes
-//! nothing) plus the listener ready before any record server is armed; the
-//! arming policy is an explicit `RoleOptions` parameter.
-//!
-//! Unique seed-byte discipline (process-wide same-key exclusion — every
-//! `#[tokio::test]` in this directory runs in one binary):
-//! - location case 1: identity 0x51, client identity 0x52, transit 0x53
-//! - location case 2: identity 0x54, client identity 0x55, transit 0x56
-//! - denial case 5:   identity 0x57, allowed client 0x58, denied client
-//!   0x59, transit 0x5A
-//! - punch role test: service 0x21, client 0x22, transit 0x23
-//! - cancellation cases: 0x72, 0x73, 0x74 (see `lifecycle_cases/cancellation.rs`)
-//! - stream budget: lifecycle 0x48, 0x4E, 0x4F, 0x50; hit sessions 0x4D, 0x28, 0x2A;
-//!   resumed hit 0xAD-0xAF; composed plain connect 0x47, 0x49, 0x4A
-//!
-//! The 5b suites own 0xB* and 0xE* ranges; no overlap.
+//! The 5b suites own 0xB* and 0xE* ranges.
 
 use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
@@ -42,7 +26,7 @@ use tokio::task::JoinSet;
 /// Re-exported resource helpers so case files can import them through
 /// `super::fixtures` alongside the fixture API.
 pub(super) use super::super::resources::{
-    identity, probe_claim_free, reserve_tcp_port, reserve_udp_port, start_listener,
+    Wide, identity, probe_claim_free, reserve_tcp_port, reserve_udp_port, start_listener,
 };
 use crate::config::{ClientConfig, ClientOverrides, ServerConfig, ServerOverrides};
 use crate::identity::Identity;
@@ -52,39 +36,27 @@ use crate::path::PolicyConfig;
 use crate::startup::StartupError;
 use crate::startup::role::{ClientRole, RoleEvent, RoleEventLog, RoleOptions};
 
-/// Generous wall-clock bound around one whole role composition (real transit
-/// start, real Mainline PUT/GET, real relay reservation and negotiation,
-/// tuned retry policy and joined shutdowns). One condition-synchronized test
-/// body fits far inside it; the timeout exists only to fail loudly instead
-/// of hanging CI.
+/// Generous wall-clock bound for one role composition.
 pub(super) const ROLE_BUDGET: Duration = Duration::from_secs(30);
 
-/// Tight but legal policy per `PolicyConfig::validate`
-/// (crates/shaar/src/path/model.rs): every field nonzero and
-/// `backoff_base <= backoff_cap`. `attempt_timeout` stays above the 5s
-/// per-resolve Mainline budget (`dialers::resolve::RESOLVE_BUDGET`) plus one relay
-/// negotiation, so a single cold attempt can complete even when the resolve
-/// must first time out against the silent bootstrap; `max_attempts: 2`
-/// bounds worst-case retry latency far inside [`ROLE_BUDGET`].
+/// Tight legal policy: all fields are nonzero, backoff base is within cap,
+/// and attempts allow a cold resolve to finish within the role budget.
 pub(super) fn tuned_policy() -> RoleOptions {
     RoleOptions {
-        policy: PolicyConfig {
+        policy: Some(PolicyConfig {
             loss_grace: 200,
             attempt_timeout: 15_000,
-            backoff_base: 20,
+            backoff_base: 100,
             backoff_cap: 200,
             maintenance_cap: 200,
             max_attempts: 2,
             stable_hold: 200,
-        },
+        }),
         ..RoleOptions::default()
     }
 }
 
-/// An owned echo server on a loopback ephemeral port: every accepted
-/// connection is echoed byte-for-byte and counted. Regression caught by the
-/// count: any case that claims a payload path while the fixed server target
-/// was never reached (or was reached twice) fails loudly.
+/// Owned loopback echo server; counts each accepted connection.
 pub(super) struct EchoTarget {
     count: Arc<AtomicUsize>,
     stop: watch::Sender<bool>,
@@ -288,6 +260,34 @@ pub(super) fn client_role_config(
     fallback: &str,
     direct_hint: Option<SocketAddr>,
 ) -> ClientConfig {
+    client_role_config_with_connection(
+        server_key_hex,
+        bootstrap,
+        relay_id,
+        relay_address,
+        transit_uri,
+        fallback,
+        direct_hint,
+        None,
+        false,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the fixture specifies both the route and its connection settings"
+)]
+pub(super) fn client_role_config_with_connection(
+    server_key_hex: &str,
+    bootstrap: SocketAddrV4,
+    relay_id: &str,
+    relay_address: SocketAddr,
+    transit_uri: &str,
+    fallback: &str,
+    direct_hint: Option<SocketAddr>,
+    loss_grace_ms: Option<u64>,
+    slow_failover: bool,
+) -> ClientConfig {
     let mainline_bind = SocketAddrV4::new(Ipv4Addr::LOCALHOST, reserve_udp_port());
     let signaling_bind: SocketAddr = format!("127.0.0.1:{}", reserve_tcp_port())
         .parse()
@@ -295,8 +295,13 @@ pub(super) fn client_role_config(
     let hint_line = direct_hint
         .map(|address| format!("server_address: {address}\n"))
         .unwrap_or_default();
+    let connection_line = loss_grace_ms
+        .map(|millis| format!(
+            "connection: {{\n    loss_grace_ms: {millis}\n    slow_failover: {slow_failover}\n}}\n"
+        ))
+        .unwrap_or_default();
     let text = format!(
-        "server: {server_key_hex}\nlisten: 127.0.0.1:0\n{hint_line}fallback: {fallback}\n\
+        "server: {server_key_hex}\nlisten: 127.0.0.1:0\n{hint_line}{connection_line}fallback: {fallback}\n\
          network: {{\n    mainline: {{\n        bind: {mainline_bind}\n        bootstrap: [\n    \
          {bootstrap}\n        ]\n    }}\n    signaling: {{\n        bind: {signaling_bind}\n    \
          relay: {relay_id}\n        relay_address: {relay_address}\n    }}\n    ygg: {{\n        \
@@ -358,10 +363,7 @@ where
     }
 }
 
-/// Bounded graceful shutdown of one pinned role after its stop sender fired:
-/// drives the role to completion and asserts a truthful `Ok(())` — a role
-/// that "succeeded" while leaking its owners fails here.
-/// cancel-safe: NO — completed borrowed roles must not be polled again on retry.
+/// Bounded graceful role shutdown; both futures must return `Ok(())`.
 pub(super) async fn shutdown_roles(server: &mut RoleFuture, client: &mut RoleFuture) {
     tokio::time::timeout(ROLE_BUDGET, async {
         let mut server_done = false;

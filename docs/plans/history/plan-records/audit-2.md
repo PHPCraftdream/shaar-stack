@@ -113,13 +113,15 @@ omitted fields keep today's values.
 
 | Field | Default | Bounds |
 |---|---|---|
-| `check_interval_ms` | 1500 | 500 to 15000 |
-| `path_idle_ms` | 4000 | above two check intervals |
+| `check_interval_ms` | 1500 | 500 to 5000 |
+| `path_idle_ms` | 4000 | above two check intervals, at most 15000 |
 | `idle_ms` | 5000 | above the path idle, at most 60000 |
 | `loss_grace_ms` | 2000 | 100 to 10000 (zero stays refused by the policy) |
 | `retry_base_ms`, `retry_cap_ms`, `maintenance_cap_ms` | 500, 4000, 60000 | 100 to 300000, in this order |
 | `max_attempts` | 6 | 1 to 32 |
 | `slow_failover` | false | - |
+
+Iroh ignores check intervals above 5000 ms and clamps path-idle values above 15000 ms.
 
 - With a payload standby, `idle_ms` + `check_interval_ms` + `loss_grace_ms` above 8500 is refused unless
   `slow_failover: true` says that the user accepts a longer interruption. A role without a payload standby

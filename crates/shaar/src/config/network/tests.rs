@@ -1,9 +1,5 @@
 //! Regression tests for the shared `network` settings schema (both roles).
-//!
-//! Oracles follow `tests/config.rs`: exact field strings and validation
-//! kinds, plus Display/Debug redaction checks. All values are RFC 5737 /
-//! RFC 8032 fixtures; nothing binds ports, touches the clock, or the
-//! filesystem.
+//! Oracles check field strings, validation kinds, and redaction using RFC fixtures.
 
 use std::net::{SocketAddr, SocketAddrV4};
 use std::path::Path;
@@ -110,6 +106,9 @@ fn assert_shared(network: &NetworkSettings) {
         ]
     );
 }
+
+#[path = "../raw/connection_tests.rs"]
+mod connection;
 
 #[test]
 fn full_network_object_parses_for_server() {

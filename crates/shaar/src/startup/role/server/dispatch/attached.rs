@@ -142,6 +142,7 @@ pub(crate) struct AttachedStack {
     pub(crate) turn: Arc<Semaphore>,
     /// The rest between the refresh walks of the lanes that share this stack.
     pub(crate) refreshes: Arc<Refreshes>,
+    pub(crate) policy: crate::path::PolicyConfig,
 }
 
 /// Builds the stack from the live parts; `None` without a live endpoint.
@@ -162,6 +163,7 @@ pub(in crate::startup::role) fn stack_of(parts: &ServerParts) -> Option<Attached
                 .map(|(endpoint, _)| endpoint.dial_handle()),
             turn: Arc::new(Semaphore::new(1)),
             refreshes: Arc::default(),
+            policy: parts.policy,
         })
 }
 

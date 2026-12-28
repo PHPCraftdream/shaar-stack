@@ -94,8 +94,9 @@ impl YggEndpoint {
         let (carrier, pump) = YggCarrier::attach(bridge, local_key, &peers, HANDSHAKE_TIMEOUT)
             .await
             .map_err(NetworkError::signaling_operation)?;
+        let quic = custom_transport_with_settings(false, crate::ConnectionSettings::default());
         let builder =
-            custom_only_builder(identity, limits, false).add_custom_transport(carrier.clone());
+            custom_only_builder(identity, limits, quic).add_custom_transport(carrier.clone());
         let inner = builder.bind().await.map_err(|error| NetworkError::Bind {
             kind: FailureKind::from_bind(&error),
         })?;
@@ -460,9 +461,18 @@ fn source_matches(carrier: &YggCarrier, source: &IncomingAddr, peer: &PublicKey)
     carrier.authenticated_peer(address).ok().as_ref() == Some(peer.as_bytes())
 }
 
+#[cfg(test)]
 pub(super) fn custom_transport(keep_alive: bool) -> QuicTransportConfig {
+    custom_transport_with_settings(keep_alive, crate::ConnectionSettings::default())
+}
+
+pub(super) fn custom_transport_with_settings(
+    keep_alive: bool,
+    settings: crate::ConnectionSettings,
+) -> QuicTransportConfig {
     let transport = if keep_alive {
-        super::udp_transport().keep_alive_interval(super::NATIVE_PATH_KEEPALIVE)
+        super::udp_transport_with_settings(settings)
+            .keep_alive_interval(Duration::from_millis(settings.check_interval_ms))
     } else {
         QuicTransportConfig::builder()
     };
@@ -487,7 +497,7 @@ pub(super) fn custom_transport(keep_alive: bool) -> QuicTransportConfig {
 pub(super) fn custom_only_builder(
     identity: &Identity,
     limits: Limits,
-    keep_alive: bool,
+    transport: QuicTransportConfig,
 ) -> iroh::endpoint::Builder {
     super::pq_peer_builder(identity)
         .alpns(vec![ALPN.to_vec(), CONTROL_ALPN.to_vec()])
@@ -496,7 +506,7 @@ pub(super) fn custom_only_builder(
         .net_report_config(NetReportConfig::minimal())
         .incoming_limits(limits.sessions, 16 * 1024, 512 * 1024)
         .connection_limit(limits.sessions * 2 + CONTROL_CONNECTIONS)
-        .transport_config(custom_transport(keep_alive))
+        .transport_config(transport)
 }
 
 fn custom_mapped(address: std::net::SocketAddr) -> bool {

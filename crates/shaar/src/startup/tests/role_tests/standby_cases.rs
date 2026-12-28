@@ -85,7 +85,7 @@ fn task32_case_bound() -> Duration {
 /// Opens one tracked SDK stream through the production composed opener
 /// (`tracked_open`, the composed branch of `connect_with_path`) while driving
 /// both pinned roles and the barrier future `until`.
-async fn tracked<S, C, W>(
+pub(super) async fn tracked<S, C, W>(
     opener: &tokio::sync::mpsc::Sender<crate::startup::OpenReply>,
     until: W,
     server: &mut S,
@@ -329,10 +329,6 @@ async fn mainline_outage_leaves_the_alternate_transport_owned_and_standby_carrie
     .expect("case A completes within the standby budget");
 }
 
-// ---------------------------------------------------------------------------
-// C3 — idle policy progress restores native without disturbing active streams
-// ---------------------------------------------------------------------------
-
 /// Task32 replaces the earlier tuned native restore with the true default-budget
 /// exhaustion case; the production startup and forwarding oracles stay in place.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -401,7 +397,7 @@ async fn idle_policy_progress_restores_native_without_disturbing_active_streams(
                 client_identity,
                 &mut client_peer,
                 RoleOptions {
-                    policy,
+                    policy: Some(policy),
                     ..RoleOptions::default()
                 },
                 super::fixtures::ROLE_BUDGET,

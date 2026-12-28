@@ -97,6 +97,16 @@ fn direct_server_example_parses_with_documented_values() {
     assert_eq!(config.allowlist_file(), Some(Path::new("allowed.txt")));
     assert_eq!(config.fallback(), Fallback::Signal);
     assert!(config.network().is_none());
+    assert_eq!(
+        config.connection(),
+        crate::ConnectionSettings {
+            check_interval_ms: 3000,
+            path_idle_ms: 7000,
+            idle_ms: 9000,
+            slow_failover: true,
+            ..crate::ConnectionSettings::default()
+        }
+    );
 }
 
 #[test]

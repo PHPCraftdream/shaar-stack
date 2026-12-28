@@ -44,6 +44,7 @@ pub(super) async fn run_startup(
         address_key,
         shared_admission,
         withheld,
+        connection,
         names,
     } = settings;
     #[cfg(test)]
@@ -119,6 +120,7 @@ pub(super) async fn run_startup(
         allowlist.clone(),
         limits,
         shared_slots.clone(),
+        connection,
         #[cfg(test)]
         native_bind,
     )

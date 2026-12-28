@@ -67,6 +67,7 @@ struct StartupSettings {
     shared_admission: bool,
     /// Whether publication starts withheld (paused at birth).
     withheld: bool,
+    connection: crate::ConnectionSettings,
     /// The bootstrap nodes still to come, when the settings name hosts.
     names: Option<oneshot::Receiver<Names>>,
 }
@@ -80,6 +81,8 @@ pub(super) struct StartOptions {
     pub(super) allowlist: Option<Allowlist>,
     /// Publication starts paused.
     pub(super) withheld: bool,
+    /// Connection timing and policy for the composed endpoints.
+    pub(super) connection: crate::ConnectionSettings,
     #[cfg(test)]
     pub(super) payload_fault: bool,
     #[cfg(test)]
@@ -133,12 +136,29 @@ impl SharedResourcesStart {
         limits: Limits,
         shared_admission: bool,
     ) -> Self {
+        Self::start_shared_with_connection(
+            identity,
+            plan,
+            limits,
+            shared_admission,
+            crate::ConnectionSettings::default(),
+        )
+    }
+
+    pub(crate) fn start_shared_with_connection(
+        identity: &Identity,
+        plan: &ComposedStartupPlan<'_>,
+        limits: Limits,
+        shared_admission: bool,
+        connection: crate::ConnectionSettings,
+    ) -> Self {
         Self::start_seamed(
             identity,
             plan,
             limits,
             StartOptions {
                 shared_admission,
+                connection,
                 ..StartOptions::default()
             },
         )
@@ -154,6 +174,7 @@ impl SharedResourcesStart {
         shared_admission: bool,
         allowlist: Allowlist,
         withheld: bool,
+        connection: crate::ConnectionSettings,
     ) -> Self {
         Self::start_seamed(
             identity,
@@ -163,6 +184,7 @@ impl SharedResourcesStart {
                 shared_admission,
                 allowlist: Some(allowlist),
                 withheld,
+                connection,
                 ..StartOptions::default()
             },
         )
@@ -217,6 +239,7 @@ impl SharedResourcesStart {
             ),
             shared_admission: options.shared_admission,
             withheld: options.withheld,
+            connection: options.connection,
             names: pending_names,
         };
         let (status_tx, status_rx) = watch::channel(Status::Pending);

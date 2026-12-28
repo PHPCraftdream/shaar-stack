@@ -35,8 +35,7 @@ const BACKOFF: Duration = Duration::from_millis(250);
 /// Queued `connect` calls waiting for the role.
 pub(super) const OPEN_QUEUE: usize = 8;
 
-/// Collects the settings of a [`Client`]; every value is validated by
-/// [`ClientBuilder::build`] with the same rules as a configuration file.
+/// Collects the settings of a [`Client`].
 #[derive(Debug)]
 pub struct ClientBuilder {
     identity: Identity,
@@ -48,6 +47,7 @@ pub struct ClientBuilder {
     address_key_file: Option<PathBuf>,
     address_key: Option<AddressKey>,
     log_sink: Option<SinkHandle>,
+    connection: super::ConnectionSettings,
 }
 
 impl ClientBuilder {
@@ -62,6 +62,7 @@ impl ClientBuilder {
             address_key_file: None,
             address_key: None,
             log_sink: None,
+            connection: super::ConnectionSettings::default(),
         }
     }
 
@@ -90,6 +91,12 @@ impl ClientBuilder {
     /// this Client's identity.
     pub fn listen(mut self, listen: SocketAddr) -> Self {
         self.listen = Some(listen);
+        self
+    }
+
+    /// Sets connection timing and failover settings.
+    pub fn connection(mut self, settings: super::ConnectionSettings) -> Self {
+        self.connection = settings;
         self
     }
 
@@ -136,6 +143,7 @@ impl ClientBuilder {
             // The identity is held in memory.
             key_file: None,
             fallback: self.fallback,
+            connection: self.connection,
             address_key_file: self.address_key_file,
             network: network_file(&self.network),
         })
@@ -458,9 +466,16 @@ async fn direct(
         "[::]:0".parse().expect("static wildcard literal parses")
     };
     let limits = Limits::new(1).map_err(SdkError::from)?;
-    let endpoint = Endpoint::bind(identity, bind, Allowlist::default(), limits)
-        .await
-        .map_err(SdkError::from)?;
+    // Binds the native endpoint with the validated connection settings.
+    let endpoint = Endpoint::bind_with_settings(
+        identity,
+        bind,
+        Allowlist::default(),
+        limits,
+        config.connection(),
+    )
+    .await
+    .map_err(SdkError::from)?;
     let server = PeerKey::from_bytes(*config.server_key_bytes())
         .expect("a validated configuration holds a valid server key");
     let session = tokio::select! {
@@ -569,9 +584,8 @@ impl RunningClient {
     }
 
     /// Watches the current path and terminal state without consuming the outcome.
-    /// Copy the status and drop the guard from `borrow`, `borrow_and_update` or
-    /// `wait_for` before any `.await` or blocking work. A held guard can block
-    /// publication and stall other roles on the shared host.
+    /// Drop the guard from `borrow`, `borrow_and_update` or `wait_for` before
+    /// awaiting or doing blocking work; a held guard can stall role publication.
     pub fn status(&self) -> watch::Receiver<ClientStatus> {
         let mut status = self.status.clone();
         status.mark_unchanged();
@@ -589,25 +603,19 @@ impl RunningClient {
         self.running.ready.listen
     }
 
-    /// Opens one stream to the Server's service and reports which payload
-    /// path opened it.
+    /// Opens one stream to the Server's service and reports its payload path.
     ///
-    /// Resolves only after the Server acknowledges the stream setup: the
-    /// returned [`OpenedStream`] carries the path of this stream's lease
-    /// ([`StreamPath::Native`] for the direct shape). An error carries neither
-    /// a stream nor a path. The composed stream behaves like a TCP hop:
-    /// dropping it without `shutdown` ends it like a closed connection, and a
-    /// Server reset after partial data reads as end-of-file, so frame messages
-    /// when truncation matters.
+    /// Resolves after the Server acknowledges setup. The returned stream carries
+    /// the path of its lease (`Native` for the direct shape). An error carries
+    /// neither stream nor path. Dropping a composed stream without `shutdown`
+    /// ends it like a closed connection; a reset after partial data reads as
+    /// EOF, so frame messages when truncation matters.
     ///
-    /// The composed shape keeps an open waiting until a path is up. A Server
-    /// that refuses this key is [`SdkError::AccessDenied`]; one that no path
-    /// reaches within the attempt budget ends the role, and the waiting opens
-    /// answer `ForwardError::PathUnavailable` in [`SdkError::Forward`], as is
-    /// any other refusal of the stream. A later call answers
-    /// [`SdkError::Closed`], or `AccessDenied` for a refused key.
-    /// cancel-safe: NO — cancellation abandons the caller's result; the Server
-    /// may still observe the open.
+    /// Composed opens wait until a path is up. A refusal is `AccessDenied`; if
+    /// no path reaches within the attempt budget, waiting opens get
+    /// `PathUnavailable`. Later calls yield `Closed` or `AccessDenied`.
+    /// cancel-safe: NO — cancellation abandons the result; the Server may still
+    /// observe the open.
     pub async fn connect_with_path(&self) -> Result<OpenedStream, SdkError> {
         let mut stop = self.stop.subscribe();
         tokio::select! {
@@ -652,12 +660,7 @@ impl RunningClient {
     pub(super) fn denial_evidence(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.running.ready.denied)
     }
-    /// Stops the Client and waits for its ordered shutdown.
-    ///
-    /// Because this consumes `self`, a cancelled `shutdown` future loses the
-    /// handle: the stop signal is sent, but a dropped future cannot resume the
-    /// joined wait. To keep the handle, prefer [`RunningClient::request_stop`]
-    /// followed by [`RunningClient::wait`], which survive cancellation.
+    /// Stops the Client and waits for ordered shutdown.
     /// cancel-safe: NO — consuming cancellation cannot resume the wait.
     pub async fn shutdown(mut self) -> Result<(), SdkError> {
         self.running.shutdown().await
@@ -673,12 +676,9 @@ impl RunningClient {
         self.running.request_stop();
     }
 
-    /// Resolves when the Client ends on its own, with its outcome, exactly
-    /// once; a call after the outcome was returned yields
-    /// [`SdkError::Closed`]. The role is joined through the shared generation
-    /// before the outcome is returned, and both the outcome and the join are
-    /// retained across cancellation, so a cancelled wait can be resumed.
-    /// cancel-safe: YES — the outcome is kept until it is received.
+    /// Resolves once the Client ends and joins the role. The outcome and join
+    /// are retained across cancellation; later calls yield `Closed`.
+    /// cancel-safe: YES — the outcome is kept until received.
     pub async fn wait(&mut self) -> Result<(), SdkError> {
         self.running.wait().await
     }

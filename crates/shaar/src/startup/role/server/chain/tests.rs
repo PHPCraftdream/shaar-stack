@@ -473,6 +473,7 @@ async fn c3c4_the_close_stops_the_chain_before_the_single_gateway_keeper() {
         SharedResources::detached_for_tests(),
         None,
         crate::network::signaling::spray::remember_nodes(&[]),
+        crate::path::PolicyConfig::default(),
         None,
     );
     parts.mapping = Some(Keeper::start(

@@ -152,6 +152,7 @@ pub enum NetworkError {
     InvalidLimits,
     AllowlistTooLarge,
     InvalidAddress,
+    InvalidConnectionSetting { field: &'static str },
     Capacity,
     Closed,
     Deadline,
@@ -257,6 +258,10 @@ impl fmt::Display for NetworkError {
             Self::InvalidLimits => "session limit must be between 1 and 32",
             Self::AllowlistTooLarge => "allowlist exceeds 256 entries",
             Self::InvalidAddress => "a usable native unicast address is required",
+            Self::InvalidConnectionSetting { field } => {
+                write!(f, "invalid connection setting: {field}")?;
+                return Ok(());
+            }
             Self::Capacity => "session admission limit reached",
             Self::Closed => "endpoint or session is closed",
             Self::Deadline => "handshake deadline exceeded",

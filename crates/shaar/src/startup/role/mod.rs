@@ -21,12 +21,18 @@ use dialers::ErasedClientOwner;
 pub(in crate::startup) use dialers::LaneAddresses;
 use dialers::RouteLink;
 
-/// Tuning for the client path policy. Production binaries use
-/// [`RoleOptions::default`]; controlled fixtures tighten the same validated
-/// struct, never bypass it.
+/// Tuning for a composed role's path policy. `policy: None` derives policy
+/// fields from the role's connection settings; `Some(policy)` replaces the
+/// policy exactly, including when it is `PolicyConfig::default()`. Both
+/// choices are validated against the same field limits and the role's
+/// connection settings. The 8500 ms interruption budget is checked only when
+/// the role has payload standby, using its connection idle/check settings and
+/// the chosen policy's loss grace; `slow_failover` controls that budget.
+/// Production binaries use [`RoleOptions::default`]; controlled fixtures
+/// tighten the same validated struct, never bypass it.
 #[derive(Clone, Debug, Default)]
 pub struct RoleOptions {
-    pub policy: PolicyConfig,
+    pub policy: Option<PolicyConfig>,
     /// Whether the role asks its router to forward the port of its endpoint (leaf PORT-1, step
     /// 3c). The library default is off; the products turn it on.
     pub router_mapping: crate::network::ports::mapping::RouterMapping,
@@ -48,17 +54,36 @@ impl RoleOptions {
         }
     }
 
-    /// Validates the embedded policy so both roles reject degenerate tuning
-    /// before any network I/O.
-    pub(crate) fn validate(&self) -> Result<(), StartupError> {
-        self.policy.validate().map_err(Self::redact)?;
-        Ok(())
-    }
-
-    /// Redacted: names no parameter values, only that validation rejected
-    /// the policy.
-    fn redact(_: ConfigError) -> StartupError {
-        StartupError::InvalidPolicy
+    /// Resolves and validates the role policy against the connection settings.
+    /// An explicit policy is honored exactly, including an explicit default.
+    pub(crate) fn effective_policy(
+        &self,
+        settings: crate::ConnectionSettings,
+        payload_standby: bool,
+    ) -> Result<PolicyConfig, StartupError> {
+        let policy = self.policy.unwrap_or_else(|| settings.policy());
+        let chosen_settings = crate::ConnectionSettings {
+            loss_grace_ms: policy.loss_grace,
+            retry_base_ms: policy.backoff_base,
+            retry_cap_ms: policy.backoff_cap,
+            maintenance_cap_ms: policy.maintenance_cap,
+            max_attempts: u64::from(policy.max_attempts),
+            ..settings
+        };
+        chosen_settings
+            .validate(payload_standby)
+            .map_err(StartupError::InvalidConnectionSetting)?;
+        policy.validate().map_err(|error| match error {
+            ConfigError::Zero(field) => StartupError::InvalidConnectionSetting(match field {
+                "attempt_timeout" => "connection.attempt_timeout",
+                "stable_hold" => "connection.stable_hold",
+                _ => return StartupError::InvalidPolicy,
+            }),
+            ConfigError::BackoffAboveCap => {
+                StartupError::InvalidConnectionSetting("connection.retry_cap_ms")
+            }
+        })?;
+        Ok(policy)
     }
 }
 
@@ -456,6 +481,60 @@ mod options_tests {
         for off in ["off", "OFF", " Off ", "0", "no", "false", "False"] {
             assert_eq!(mapping_setting(Some(off)), RouterMapping::Off, "{off:?}");
         }
+    }
+
+    #[test]
+    fn zero_attempt_timeout_is_reported_as_a_connection_setting() {
+        let options = RoleOptions {
+            policy: Some(PolicyConfig {
+                attempt_timeout: 0,
+                ..PolicyConfig::default()
+            }),
+            ..RoleOptions::default()
+        };
+        assert!(matches!(
+            options.effective_policy(crate::ConnectionSettings::default(), true),
+            Err(StartupError::InvalidConnectionSetting(
+                "connection.attempt_timeout"
+            ))
+        ));
+    }
+
+    #[test]
+    fn zero_stable_hold_is_reported_as_a_connection_setting() {
+        let options = RoleOptions {
+            policy: Some(PolicyConfig {
+                stable_hold: 0,
+                ..PolicyConfig::default()
+            }),
+            ..RoleOptions::default()
+        };
+        assert!(matches!(
+            options.effective_policy(crate::ConnectionSettings::default(), true),
+            Err(StartupError::InvalidConnectionSetting(
+                "connection.stable_hold"
+            ))
+        ));
+    }
+
+    #[test]
+    fn explicit_policy_overbudget_is_allowed_for_slow_failover_or_without_standby() {
+        let slow_failover = crate::ConnectionSettings {
+            idle_ms: 20_000,
+            slow_failover: true,
+            ..crate::ConnectionSettings::default()
+        };
+        let no_slow_failover = crate::ConnectionSettings {
+            idle_ms: 20_000,
+            slow_failover: false,
+            ..crate::ConnectionSettings::default()
+        };
+        let options = RoleOptions {
+            policy: Some(PolicyConfig::default()),
+            ..RoleOptions::default()
+        };
+        assert!(options.effective_policy(slow_failover, true).is_ok());
+        assert!(options.effective_policy(no_slow_failover, false).is_ok());
     }
 
     #[test]

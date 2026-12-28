@@ -23,6 +23,8 @@ use crate::startup::role::server_close::{Offer, TrialBook};
 pub(in crate::startup) struct TrialKit {
     identity: Identity,
     limits: Limits,
+    /// The Server's connection timers.
+    settings: crate::ConnectionSettings,
     /// The Server's one pool.
     pool: AdmissionSlots,
     resources: SharedResources,
@@ -38,10 +40,12 @@ impl TrialKit {
         identity: &Identity,
         members: &Allowlist,
         limits: Limits,
+        settings: crate::ConnectionSettings,
     ) -> Option<Self> {
         Some(Self {
             identity: identity.clone(),
             limits,
+            settings,
             pool: parts.endpoint.as_ref()?.admission_slots(),
             resources: parts.resources.clone(),
             nodes: parts.nodes.clone(),
@@ -57,7 +61,8 @@ impl TrialKit {
         book: TrialBook,
         trials: LaneTrials,
     ) -> SprayDial<Real> {
-        let handover = Handover::new(&self.identity, &[peer], self.limits, self.pool.clone());
+        let handover = Handover::new(&self.identity, &[peer], self.limits, self.pool.clone())
+            .with_settings(self.settings);
         let ground = Real {
             nodes: self.nodes.clone(),
             resources: self.resources.clone(),

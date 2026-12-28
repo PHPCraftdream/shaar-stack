@@ -41,6 +41,7 @@ pub(in crate::startup::role) const WORKER_LABEL_LOG_CAP: usize = 64;
 pub(in crate::startup::role) struct ServerParts {
     pub(in crate::startup::role) start: SharedResourcesStart,
     pub(in crate::startup::role) resources: SharedResources,
+    pub(in crate::startup::role) policy: crate::path::PolicyConfig,
     /// This Server identity's bootstrap hosts, carried to its spray responder independently of the
     /// process-global Mainline/NAT vote observation.
     pub(in crate::startup::role) nodes: crate::network::signaling::spray::KnownNodes,
@@ -183,6 +184,7 @@ impl ServerParts {
         resources: SharedResources,
         relay_addr: Option<RelayAddr>,
         nodes: crate::network::signaling::spray::KnownNodes,
+        policy: crate::path::PolicyConfig,
         #[cfg(test)] events: Option<RoleEventLog>,
     ) -> Self {
         let desk =
@@ -192,6 +194,7 @@ impl ServerParts {
             activation: None,
             start,
             resources,
+            policy,
             nodes,
             endpoint: None,
             payload: None,

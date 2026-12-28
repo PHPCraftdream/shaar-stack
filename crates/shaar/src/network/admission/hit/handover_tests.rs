@@ -81,10 +81,10 @@ struct Opened {
 
 /// The two ends of a hit: the dial side with `key(0xD2)` as its peer, the accept side with
 /// `key(0xD1)` allowed, while each side's injector sends datagrams of the trial to the other.
-async fn open_pair() -> Opened {
+async fn open_pair(settings: crate::ConnectionSettings) -> Opened {
     let (client_slots, server_slots) = (AdmissionSlots::of(2), AdmissionSlots::of(2));
-    let client = handover(0xD1, 0xD2, client_slots.clone());
-    let server = handover(0xD2, 0xD1, server_slots);
+    let client = handover(0xD1, 0xD2, client_slots.clone()).with_settings(settings);
+    let server = handover(0xD2, 0xD1, server_slots).with_settings(settings);
     let (client_socket, client_address) = socket().await;
     let (server_socket, server_address) = socket().await;
     let (client_socket, client_injector) = with_injector(client_socket);
@@ -117,9 +117,63 @@ async fn open_pair() -> Opened {
 }
 
 #[tokio::test]
+async fn configured_transport_settings_reach_both_bound_hit_endpoints() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let settings = crate::ConnectionSettings {
+            check_interval_ms: 2_500,
+            path_idle_ms: 6_000,
+            idle_ms: 9_000,
+            ..crate::ConnectionSettings::default()
+        };
+        assert!(settings.validate(false).is_ok());
+        let opened = open_pair(settings).await;
+        assert_eq!(opened.client.peer_id(), PeerKey::from_iroh(key(0xD2)));
+        assert_eq!(opened.server.peer_id(), PeerKey::from_iroh(key(0xD1)));
+        for session in [&opened.client, &opened.server] {
+            let endpoint = session.owner.as_ref().expect("hit endpoint owns session");
+            assert!(
+                endpoint
+                    .transport_debug
+                    .split(", ")
+                    .any(|field| field == "default_path_keep_alive_interval: Some(2.5s)"),
+                "{}",
+                endpoint.transport_debug
+            );
+            assert!(
+                endpoint
+                    .transport_debug
+                    .split(", ")
+                    .any(|field| field == "default_path_max_idle_timeout: Some(6s)"),
+                "{}",
+                endpoint.transport_debug
+            );
+            assert!(
+                endpoint
+                    .transport_debug
+                    .split(", ")
+                    .any(|field| field == "max_idle_timeout: Some(9000)"),
+                "{}",
+                endpoint.transport_debug
+            );
+            assert!(
+                endpoint
+                    .transport_debug
+                    .split(", ")
+                    .any(|field| field == "keep_alive_interval: Some(2.5s)"),
+                "{}",
+                endpoint.transport_debug
+            );
+        }
+        echo(&opened.client, &opened.server).await;
+    })
+    .await
+    .expect("configured hit handover deadline");
+}
+
+#[tokio::test]
 async fn two_hits_become_sessions_that_carry_a_stream_while_the_trial_datagrams_keep_coming() {
     tokio::time::timeout(Duration::from_secs(60), async {
-        let opened = open_pair().await;
+        let opened = open_pair(crate::ConnectionSettings::default()).await;
         assert_eq!(opened.client.peer_id(), PeerKey::from_iroh(key(0xD2)));
         assert_eq!(opened.server.peer_id(), PeerKey::from_iroh(key(0xD1)));
         // A session of a handover knows when it was established, and the age grows.
@@ -151,7 +205,7 @@ async fn two_hits_become_sessions_that_carry_a_stream_while_the_trial_datagrams_
 #[tokio::test]
 async fn dropping_a_session_releases_the_hit_socket() {
     tokio::time::timeout(Duration::from_secs(60), async {
-        let opened = open_pair().await;
+        let opened = open_pair(crate::ConnectionSettings::default()).await;
         let address = opened.client_address;
         drop(opened.client);
         // The endpoint of the session closes in the background, after the close frame went out.
@@ -174,7 +228,7 @@ async fn dropping_a_session_releases_the_hit_socket() {
 #[tokio::test]
 async fn an_idle_hit_session_stays_alive_on_its_keep_alive() {
     tokio::time::timeout(Duration::from_secs(60), async {
-        let opened = open_pair().await;
+        let opened = open_pair(crate::ConnectionSettings::default()).await;
         // Longer than the idle timeout of the native endpoint (5 s): only the keep-alive holds it.
         tokio::time::sleep(Duration::from_secs(8)).await;
         assert!(opened.client.connection.close_reason().is_none());

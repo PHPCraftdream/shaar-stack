@@ -348,11 +348,12 @@ async fn run_configured_inner(
     // on only one of the two startup shapes.
     let budget = shaar::startup::attach_server_budget(&config, &identity)
         .map_err(|error| format!("program budget attachment failed: {error}"))?;
-    let mut endpoint = Endpoint::bind(
+    let mut endpoint = Endpoint::bind_with_settings(
         &identity,
         bind,
         allowlist,
         Limits::new(MAX_SESSIONS).unwrap(),
+        config.connection(),
     )
     .await
     .map_err(|error| format!("endpoint bind failed: {error}"))?;

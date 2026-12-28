@@ -71,7 +71,7 @@ use std::time::Duration;
 
 use crate::config::{Fallback, ServerConfig};
 use crate::identity::Identity;
-use crate::path::PolicyConfig;
+pub use crate::path::PolicyConfig;
 use crate::startup::facade::{SdkError, attach_config_budget};
 
 /// Explicit direct-only notice: names the configured fallback as inactive
@@ -162,6 +162,8 @@ pub enum StartupError {
     /// The path policy configuration was rejected by validation. Names no
     /// parameter values.
     InvalidPolicy,
+    /// A connection setting failed validation; names only the setting field.
+    InvalidConnectionSetting(&'static str),
     /// No usable path remained within the attempt budget.
     Exhausted,
     /// The Server denied this key: nothing more is dialed.
@@ -218,6 +220,9 @@ impl fmt::Display for StartupError {
             Self::Close { stage } => write!(f, "shutdown failed at the {stage} stage"),
             Self::Listener => write!(f, "local listener bind failed"),
             Self::InvalidPolicy => write!(f, "path policy configuration rejected"),
+            Self::InvalidConnectionSetting(field) => {
+                write!(f, "invalid connection setting: {field}")
+            }
             Self::Exhausted => write!(f, "no usable path remained within the attempt budget"),
             Self::AccessDenied => write!(f, "the Server denied this key"),
             Self::RelayReserve => write!(f, "relay reservation failed at startup"),

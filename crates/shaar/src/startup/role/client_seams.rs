@@ -16,6 +16,75 @@ fn live_role_requires_ingress() {
     ));
 }
 
+#[test]
+fn client_constructor_resolves_policy_over_composed_config() {
+    use crate::config::{ClientOverrides, Fallback};
+    use crate::path::PolicyConfig;
+
+    let text = format!(
+        "{}\nconnection: {{\n    loss_grace_ms: 200\n}}\n",
+        include_str!("../../../../../docs/guide/examples/client-composed.ktav")
+    );
+    let config =
+        ClientConfig::from_text(&text, &ClientOverrides::default()).expect("client config");
+    assert_eq!(config.fallback(), Fallback::Standby);
+    let identity = Identity::from_seed([0xA7; 32]);
+    let limits = Limits::default();
+
+    let role = ClientRole::new(config.clone(), &identity, limits, RoleOptions::default())
+        .expect("config policy accepted");
+    assert_eq!(role.policy.loss_grace, 200);
+
+    let role = ClientRole::new(
+        config.clone(),
+        &identity,
+        limits,
+        RoleOptions {
+            policy: Some(PolicyConfig::default()),
+            ..RoleOptions::default()
+        },
+    )
+    .expect("explicit default policy accepted");
+    assert_eq!(role.policy, PolicyConfig::default());
+    assert_ne!(role.policy.loss_grace, config.connection().loss_grace_ms);
+
+    let custom = PolicyConfig {
+        attempt_timeout: 1_234,
+        loss_grace: 456,
+        ..PolicyConfig::default()
+    };
+    let role = ClientRole::new(
+        config.clone(),
+        &identity,
+        limits,
+        RoleOptions {
+            policy: Some(custom),
+            ..RoleOptions::default()
+        },
+    )
+    .expect("custom policy accepted");
+    assert_eq!(role.policy, custom);
+
+    let over_budget = PolicyConfig {
+        loss_grace: 2_001,
+        ..PolicyConfig::default()
+    };
+    assert!(matches!(
+        ClientRole::new(
+            config,
+            &identity,
+            limits,
+            RoleOptions {
+                policy: Some(over_budget),
+                ..RoleOptions::default()
+            }
+        ),
+        Err(StartupError::InvalidConnectionSetting(
+            "connection.slow_failover"
+        ))
+    ));
+}
+
 impl ClientRole {
     /// Real retained composition with only the controlled IPv6 native socket.
     pub(crate) fn with_events_ipv6_only_for_tests(
@@ -25,7 +94,10 @@ impl ClientRole {
         options: RoleOptions,
         events: RoleEventLog,
     ) -> Result<Self, StartupError> {
-        options.validate()?;
+        let _policy = options.effective_policy(
+            config.connection(),
+            config.network().is_some() && config.fallback() == crate::config::Fallback::Standby,
+        )?;
         let key = PublicKey::from_bytes(config.server_key_bytes())
             .map_err(|_| StartupError::InvalidPolicy)?;
         let keys = [PeerKey::from_iroh(key)];
@@ -99,7 +171,10 @@ impl ClientRole {
         events: RoleEventLog,
         pause_after_bridge: bool,
     ) -> Result<(Self, StageControls), StartupError> {
-        options.validate()?;
+        let _policy = options.effective_policy(
+            config.connection(),
+            config.network().is_some() && config.fallback() == crate::config::Fallback::Standby,
+        )?;
         let service_key = PublicKey::from_bytes(config.server_key_bytes())
             .map_err(|_| StartupError::InvalidPolicy)?;
         let service_keys = [PeerKey::from_iroh(service_key)];

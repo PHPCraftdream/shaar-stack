@@ -68,6 +68,7 @@ pub(super) async fn bind(
     allowlist: Allowlist,
     limits: Limits,
     slots: Option<AdmissionSlots>,
+    connection: crate::ConnectionSettings,
     #[cfg(test)] native: Option<SocketAddr>,
 ) -> Result<SignaledEndpoint, NetworkError> {
     let endpoint = open(
@@ -76,6 +77,7 @@ pub(super) async fn bind(
         allowlist,
         limits,
         slots,
+        connection,
         #[cfg(test)]
         native,
     )
@@ -95,18 +97,21 @@ async fn open(
     allowlist: Allowlist,
     limits: Limits,
     slots: Option<AdmissionSlots>,
+    connection: crate::ConnectionSettings,
     #[cfg(test)] native: Option<SocketAddr>,
 ) -> Result<SignaledEndpoint, NetworkError> {
     // Signaling and native authentication derive from the exact supplied list.
     #[cfg(test)]
     if let Some(native) = native {
         return SignaledEndpoint::bind_native_for_tests_with_allowlist(
-            identity, native, signaling, allowlist, limits, slots,
+            identity, native, signaling, allowlist, limits, slots, connection,
         )
         .await;
     }
-    SignaledEndpoint::bind_composed_with_allowlist(identity, signaling, allowlist, limits, slots)
-        .await
+    SignaledEndpoint::bind_composed_with_allowlist_and_settings(
+        identity, signaling, allowlist, limits, slots, connection,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -159,6 +164,7 @@ mod tests {
             Allowlist::new(&[]).expect("the empty allowlist is valid"),
             Limits::default(),
             None,
+            crate::ConnectionSettings::default(),
             Some(native),
         )
         .await

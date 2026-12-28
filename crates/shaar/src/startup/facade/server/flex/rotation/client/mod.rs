@@ -23,8 +23,7 @@ use super::desk::{MAX_PROOF_VALIDITY, acceptance_message, unix_now};
 use super::{KeyRotationProof, RotationError};
 use crate::identity::{Identity, PeerKey};
 use crate::network::{
-    Acceptance, Allowlist, Answer, Endpoint, FailureKind, Limits, NetworkError, Request,
-    RotationOffer,
+    Acceptance, Answer, Endpoint, FailureKind, Limits, NetworkError, Request, RotationOffer,
 };
 use crate::startup::facade::{Peer, PeerError, PeerTarget, SdkError};
 
@@ -271,7 +270,7 @@ impl Peer {
         };
         let answer = match route {
             Route::Direct(address) => {
-                from_own_socket(self.identity(), peer, *address, request).await
+                from_own_socket(self.identity(), self.connection, peer, *address, request).await
             }
             Route::Native(dial, addresses) => {
                 walk(addresses, |address| {
@@ -335,6 +334,7 @@ fn target_failure(error: SdkError) -> SdkError {
 /// A request from a socket of its own, closed before this returns.
 async fn from_own_socket(
     identity: &Identity,
+    settings: crate::ConnectionSettings,
     peer: PeerKey,
     address: SocketAddr,
     request: &Request,
@@ -344,7 +344,13 @@ async fn from_own_socket(
     } else {
         (Ipv6Addr::UNSPECIFIED, 0).into()
     };
-    let binding = Endpoint::bind(identity, bind, Allowlist::default(), Limits::new(1)?);
+    let binding = Endpoint::bind_with_settings(
+        identity,
+        bind,
+        crate::network::Allowlist::default(),
+        Limits::new(1)?,
+        settings,
+    );
     let endpoint = timeout(EXCHANGE_BOUND, binding)
         .await
         .map_err(|_| NetworkError::Deadline)??;

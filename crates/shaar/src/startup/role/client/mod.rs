@@ -204,6 +204,7 @@ pub struct ClientRole {
     identity: Identity,
     limits: Limits,
     options: RoleOptions,
+    policy: crate::path::PolicyConfig,
     #[cfg(test)]
     events: Option<RoleEventLog>,
     /// Bound local listener address, published once by the run loop.
@@ -233,7 +234,7 @@ impl ClientRole {
         }
     }
 
-    /// Builds the retained role. Sync validation only (`RoleOptions::validate`).
+    /// Builds the retained role. Policy resolution happens once at construction.
     pub fn new(
         config: ClientConfig,
         identity: &Identity,
@@ -276,12 +277,16 @@ impl ClientRole {
         options: RoleOptions,
         #[cfg(test)] events: Option<RoleEventLog>,
     ) -> Result<Self, StartupError> {
-        options.validate()?;
+        let policy = options.effective_policy(
+            config.connection(),
+            config.network().is_some() && config.fallback() == Fallback::Standby,
+        )?;
         Ok(Self {
             config,
             identity: identity.clone(),
             limits,
             options,
+            policy,
             #[cfg(test)]
             events,
             listening: tokio::sync::watch::channel(None).0,
@@ -305,7 +310,13 @@ impl ClientRole {
                 let service_keys_peer = [PeerKey::from_iroh(service_key)];
                 let mut plan = preflight_client(&self.config, &self.identity, &service_keys_peer)?;
                 plan.install_in_memory_address_key(self.address_key.as_ref());
-                SharedResourcesStart::start_shared(&self.identity, &plan, self.limits, false)
+                SharedResourcesStart::start_shared_with_connection(
+                    &self.identity,
+                    &plan,
+                    self.limits,
+                    false,
+                    self.config.connection(),
+                )
             };
             self.phase = ClientPhase::Starting(start);
             return self.resume_start().await;
@@ -399,7 +410,7 @@ impl ClientRole {
         else {
             unreachable!("resume_start is only called on Starting")
         };
-        let policy = self.options.policy;
+        let policy = self.policy;
         let mut seed: Option<StartupError> = None;
         // Live-role transfer; `None` is a truthful failure, never a fallback; the ops handle keeps relay reserve/release possible.
         let (native, ops) = match resources.take_native_live() {
@@ -470,12 +481,15 @@ impl ClientRole {
             .with_carrier_punch(carrier_punch)
             // A birthday-trial hit becomes a session that the next dial returns (leaf BDAY-2c-3);
             // its pool is its own, as the pool of any endpoint that does not share one.
-            .with_hit_handover(crate::network::Handover::new(
-                &self.identity,
-                &[service_key],
-                self.limits,
-                crate::network::AdmissionSlots::of(self.limits.sessions),
-            ));
+            .with_hit_handover(
+                crate::network::Handover::new(
+                    &self.identity,
+                    &[service_key],
+                    self.limits,
+                    crate::network::AdmissionSlots::of(self.limits.sessions),
+                )
+                .with_settings(self.config.connection()),
+            );
             let built = match ygg_arc {
                 // Never dialed when absent: the standby gate blocks the fallback in `Mode::Signal`.
                 Some(ygg) => {

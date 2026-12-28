@@ -13,6 +13,7 @@ use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 pub(crate) use admission::AllowlistObserver;
+pub(crate) use admission::connection_defaults;
 pub use admission::{Allowlist, Endpoint, KeyAccess, Limits};
 // The live allowlist mutations and their typed refusal (L3a/L3b) stay crate-private.
 pub(crate) use admission::AccessError;

@@ -64,6 +64,7 @@ pub struct ServerRole {
     allowlist: Allowlist,
     limits: Limits,
     options: RoleOptions,
+    policy: crate::path::PolicyConfig,
     /// Serves admitted streams in-process instead of the configured TCP target.
     handler: Option<StreamHandler>,
     /// The facade builder's in-memory address key, if any.
@@ -126,10 +127,13 @@ impl ServerRole {
         limits: Limits,
         options: RoleOptions,
     ) -> Result<Self, StartupError> {
-        options.validate()?;
+        let policy = options.effective_policy(
+            config.connection(),
+            config.network().is_some() && config.fallback() == Fallback::Standby,
+        )?;
         let budget = attach_budget(&config, identity)?;
         Ok(Self::composed(
-            config, identity, allowlist, limits, options, budget,
+            config, identity, allowlist, limits, options, policy, budget,
         ))
     }
 
@@ -146,9 +150,12 @@ impl ServerRole {
         options: RoleOptions,
         budget: Option<ServerBudget>,
     ) -> Result<Self, StartupError> {
-        options.validate()?;
+        let policy = options.effective_policy(
+            config.connection(),
+            config.network().is_some() && config.fallback() == Fallback::Standby,
+        )?;
         Ok(Self::composed(
-            config, identity, allowlist, limits, options, budget,
+            config, identity, allowlist, limits, options, policy, budget,
         ))
     }
 
@@ -159,6 +166,7 @@ impl ServerRole {
         allowlist: Allowlist,
         limits: Limits,
         options: RoleOptions,
+        policy: crate::path::PolicyConfig,
         budget: Option<ServerBudget>,
     ) -> Self {
         Self {
@@ -167,6 +175,7 @@ impl ServerRole {
             allowlist,
             limits,
             options,
+            policy,
             handler: None,
             address_key: None,
             budget,
@@ -326,15 +335,13 @@ impl ServerRole {
             }
             match std::mem::replace(&mut self.phase, ServerPhase::New) {
                 ServerPhase::New => {
-                    // Idempotent: already validated at construction.
-                    self.options.validate()?;
+                    // Policy was resolved once at role construction.
                     if self.handler.is_none() && self.config.forward_target().is_none() {
                         return Err(StartupError::ServiceRequired);
                     }
                     let keys: Vec<PeerKey> = self.allowlist.keys().collect();
                     let mut plan = preflight_server(&self.config, &self.identity, &keys)?;
                     plan.install_in_memory_address_key(self.address_key.as_ref());
-                    // The Server shares its pool and one live allowlist across endpoints.
                     let start = SharedResourcesStart::start_shared_with_allowlist(
                         &self.identity,
                         &plan,
@@ -342,6 +349,7 @@ impl ServerRole {
                         true,
                         self.allowlist.clone(),
                         self.publication_withheld,
+                        self.config.connection(),
                     );
                     self.phase = ServerPhase::Starting(start);
                 }
@@ -414,6 +422,7 @@ impl ServerRole {
                         resources,
                         relay_addr,
                         nodes,
+                        self.policy,
                         #[cfg(test)]
                         self.events.clone(),
                     );

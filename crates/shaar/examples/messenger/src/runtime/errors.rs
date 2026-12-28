@@ -144,12 +144,14 @@ pub(super) fn lasting(error: &SdkError) -> bool {
                 NetworkError::InvalidLimits
                     | NetworkError::AllowlistTooLarge
                     | NetworkError::InvalidAddress
+                    | NetworkError::InvalidConnectionSetting { .. }
             )
             | SdkError::Startup(
                 StartupError::NetworkRequired
                     | StartupError::TooManyAppPeers { .. }
                     | StartupError::IdentityConflict { .. }
                     | StartupError::InvalidPolicy
+                    | StartupError::InvalidConnectionSetting(_)
                     | StartupError::AddressKey
                     | StartupError::Budget(_)
             )

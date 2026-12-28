@@ -23,9 +23,10 @@ mod budget;
 mod client;
 mod peers;
 mod runtime;
-pub(crate) use runtime::layout_for_total;
+pub use crate::config::ConnectionSettings;
 pub(in crate::startup) mod server;
 
+pub(crate) use runtime::layout_for_total;
 #[cfg(test)]
 pub(crate) mod tests;
 

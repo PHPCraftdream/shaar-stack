@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[path = "live_idle.rs"]
+mod live_idle;
+
 use super::*;
 use crate::identity::PeerKey;
 use crate::network::{
@@ -8,6 +11,30 @@ use crate::network::{
 };
 use shaar_p2p::CarrierHandle;
 use std::{cell::Cell, future::Future, io};
+
+impl Endpoint {
+    /// cancel-safe: NO — cancellation does not prove completed startup or drain.
+    pub(in crate::network) async fn bind_custom(
+        identity: &Identity,
+        address: SocketAddr,
+        allowlist: Allowlist,
+        limits: Limits,
+        custom: Option<Arc<SignalingTransport>>,
+    ) -> Result<Self, NetworkError> {
+        Self::bind_custom_shared_with_settings(
+            identity,
+            address,
+            allowlist,
+            limits,
+            custom,
+            AdmissionSlots::of(limits.sessions),
+            false,
+            crate::ConnectionSettings::default(),
+        )
+        .await
+    }
+}
+
 use tokio::{
     net::{TcpListener, UdpSocket},
     sync::oneshot,

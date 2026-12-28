@@ -36,6 +36,7 @@ fn peer_with_lane(caller: [u8; 2], target: PeerKey, handle: LaneHandle) -> (Peer
             address,
             identity,
             direct: true,
+            connection: crate::ConnectionSettings::default(),
             server: None,
             stack: None,
             lanes: Arc::new(std::sync::Mutex::new(lanes)),

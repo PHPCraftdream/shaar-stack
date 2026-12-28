@@ -15,6 +15,8 @@ use crate::startup::facade::{
 
 const BOOT: &str = "192.0.2.10:6881";
 const PEER: &str = "tcp://192.0.2.30:1514";
+const OK: &str = "127.0.0.1:9000";
+const REMOTE: &str = "198.51.100.8:49152";
 
 fn verdict<T>(built: Result<T, SdkError>) -> Option<String> {
     match built {
@@ -63,7 +65,6 @@ fn server(target: &str) -> ServerBuilder {
 
 #[tokio::test]
 async fn a_server_file_and_the_builder_give_the_same_verdict() {
-    const OK: &str = "127.0.0.1:9000";
     let relay_id = key(3).peer_id().to_string();
     let good = spec(&[BOOT], &[PEER], Some((&relay_id, "192.0.2.20:4001")));
     let mut rows: Vec<(String, ServerBuilder)> = vec![
@@ -135,7 +136,6 @@ async fn a_server_file_and_the_builder_give_the_same_verdict() {
 
 #[tokio::test]
 async fn a_client_file_and_the_builder_give_the_same_verdict() {
-    const REMOTE: &str = "198.51.100.8:49152";
     let server = key(1);
     let client = |address: &str| {
         Client::builder(identity(2), server).server_address(address.parse().unwrap())
@@ -178,6 +178,133 @@ async fn a_client_file_and_the_builder_give_the_same_verdict() {
         assert_eq!(loaded, verdict(builder.build()), "{text}");
     }
     assert_eq!(refused, 5);
+}
+
+#[test]
+fn connection_settings_match_file_validation_for_both_builders() {
+    use crate::ConnectionSettings;
+
+    let settings = ConnectionSettings {
+        check_interval_ms: 1_000,
+        ..ConnectionSettings::default()
+    };
+    let invalid = ConnectionSettings {
+        check_interval_ms: 5_001,
+        ..settings
+    };
+    let composed = ConnectionSettings {
+        loss_grace_ms: 2_501,
+        ..settings
+    };
+    let network = spec(&[BOOT], &[PEER], None);
+    let connection_text = |check, loss| {
+        format!("connection: {{\n    check_interval_ms: {check}\n    loss_grace_ms: {loss}\n}}\n")
+    };
+    let server_text = |extra: &str| format!("target:: {OK}\n{extra}");
+    let client_text = |extra: &str| {
+        format!(
+            "server:: {}\nserver_address:: {REMOTE}\nlisten:: 127.0.0.1:0\n{extra}",
+            key(1)
+        )
+    };
+    let server_rows = [
+        (server_text(&connection_text(1_000, 2_000)), settings, None),
+        (
+            server_text(&connection_text(5_001, 2_000)),
+            invalid,
+            Some("connection.check_interval_ms"),
+        ),
+        (
+            server_text(&format!(
+                "fallback:: standby\n{}{}",
+                network_text(&network),
+                connection_text(1_000, 2_501)
+            )),
+            composed,
+            Some("connection.slow_failover"),
+        ),
+    ];
+    for (text, value, expected_field) in server_rows {
+        let file = crate::config::ServerConfig::from_text(&text, &ServerOverrides::default());
+        let built = server(OK)
+            .network(if value == composed {
+                Network::Custom(network.clone())
+            } else {
+                Network::Direct
+            })
+            .connection(value)
+            .build();
+        assert_eq!(
+            file.as_ref().ok().map(|config| config.connection()),
+            built
+                .as_ref()
+                .ok()
+                .map(|config| config.config().connection()),
+            "{text}"
+        );
+        if expected_field.is_none() {
+            assert_eq!(
+                built.as_ref().unwrap().config().connection(),
+                settings,
+                "{text}"
+            );
+        }
+        let file_error = file.as_ref().err().map(|error| error.to_string());
+        assert_eq!(file_error, verdict(built), "{text}");
+        if let Some(field) = expected_field {
+            assert!(file_error.as_ref().unwrap().contains(field), "{text}");
+        }
+    }
+
+    let client_rows = [
+        (client_text(&connection_text(1_000, 2_000)), settings, None),
+        (
+            client_text(&connection_text(5_001, 2_000)),
+            invalid,
+            Some("connection.check_interval_ms"),
+        ),
+        (
+            client_text(&format!(
+                "fallback:: standby\n{}{}",
+                network_text(&network),
+                connection_text(1_000, 2_501)
+            )),
+            composed,
+            Some("connection.slow_failover"),
+        ),
+    ];
+    for (text, value, expected_field) in client_rows {
+        let file = crate::config::ClientConfig::from_text(&text, &ClientOverrides::default());
+        let built = Client::builder(identity(2), key(1))
+            .server_address(REMOTE.parse().unwrap())
+            .network(if value == composed {
+                Network::Custom(network.clone())
+            } else {
+                Network::Direct
+            })
+            .connection(value)
+            .build();
+        assert_eq!(
+            file.as_ref().ok().map(|config| config.connection()),
+            built
+                .as_ref()
+                .ok()
+                .map(|config| config.config().connection()),
+            "{text}"
+        );
+        if expected_field.is_none() {
+            assert_eq!(
+                built.as_ref().unwrap().config().connection(),
+                settings,
+                "{text}"
+            );
+        }
+        let file_error = file.as_ref().err().map(|error| error.to_string());
+        assert_eq!(file_error, verdict(built), "{text}");
+        if let Some(field) = expected_field {
+            assert!(file_error.as_ref().unwrap().contains(field), "{text}");
+        }
+    }
 }
 
 #[test]

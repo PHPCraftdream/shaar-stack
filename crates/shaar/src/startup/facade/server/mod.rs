@@ -22,6 +22,7 @@ use tokio::task::JoinSet;
 use self::flex::address::lease::KeyLease;
 use self::flex::control::{ControlCell, ServerControl, StopGuard, stop_requested};
 use self::flex::rotation::desk::RotationSettings;
+use super::ConnectionSettings;
 use super::SdkLog;
 use super::runtime::{self, Ready, Running};
 use super::{
@@ -30,7 +31,7 @@ use super::{
 };
 use crate::config::{PublishAddress, ServerConfig};
 use crate::identity::{AddressKey, Identity};
-use crate::network::observe::{self, LogSink, SinkContext, SinkHandle};
+use crate::network::observe::{self, SinkContext};
 use crate::network::ports::mapping::RouterMapping;
 use crate::network::{
     Accepted, Allowlist, ControlContext, ControlSlots, Endpoint, ForwardError, Limits,
@@ -78,55 +79,6 @@ pub struct Server {
 }
 
 impl Server {
-    /// Whether this Server draws on a program stream budget.
-    #[cfg(test)]
-    pub(crate) fn has_stream_budget(&self) -> bool {
-        self.budget.is_some()
-    }
-
-    /// Sets or replaces the synchronous per-instance [`LogSink`] for this configured
-    /// Server and its SDK threads. With a sink configured, [`Server::run`] serves through
-    /// the shared generation like [`Server::start`]; without one, it retains caller-runtime
-    /// behavior. Successful joined shutdown releases it; dropping while running is
-    /// best-effort and may allow calls until exit.
-    pub fn with_log_sink(mut self, sink: impl LogSink) -> Self {
-        self.log_sink = SdkLog::Explicit(SinkHandle::new(sink));
-        self
-    }
-
-    /// The public key clients use to find this Server.
-    pub fn key(&self) -> PeerKey {
-        PeerKey::of(&self.identity)
-    }
-    /// The validated configuration.
-    pub fn config(&self) -> &ServerConfig {
-        &self.config
-    }
-
-    /// The in-memory key that seals an encrypted address record, when the
-    /// builder was given one instead of a key file.
-    #[cfg(test)]
-    pub(crate) fn address_key(&self) -> Option<&AddressKey> {
-        self.address_key.as_ref()
-    }
-
-    /// Crate-private: replaces the admission gate (open by default).
-    pub(in crate::startup) fn with_admission_gate(mut self, gate: AdmissionGate) -> Self {
-        self.admission = gate;
-        self
-    }
-
-    /// Crate-private: starts a composed Server with publication withheld.
-    pub(in crate::startup) fn with_publication_withheld(mut self, withheld: bool) -> Self {
-        self.publication_withheld = withheld;
-        self
-    }
-
-    #[cfg(test)]
-    pub(super) fn test_live_allowlist(&self) -> Result<Allowlist, SdkError> {
-        self.live_allowlist()
-    }
-
     /// The one live allowed-key table of this Server: the start list, the
     /// Server's own key and, on a composed Server, the pinned relay's peer
     /// identity refused by later mutations, within `MAX_ENTRIES` entries.
@@ -461,9 +413,16 @@ async fn direct(
     ready: impl FnOnce(Option<SocketAddr>, Option<SharedResources>, Option<AttachedStack>),
 ) -> Result<(), SdkError> {
     let limits = Limits::new(MAX_SESSIONS).map_err(SdkError::from)?;
-    let mut endpoint = Endpoint::bind(identity, config.bind(), live.clone(), limits)
-        .await
-        .map_err(SdkError::from)?;
+    // Binds the native endpoint using this role's validated connection settings.
+    let mut endpoint = Endpoint::bind_with_settings(
+        identity,
+        config.bind(),
+        live.clone(),
+        limits,
+        config.connection(),
+    )
+    .await
+    .map_err(SdkError::from)?;
     // The control connections share the SAME gate clone as the ControlCell:
     // pause/resume closes and opens control admission with session admission.
     let control = ControlContext::new(ControlSlots::of(), admission.clone());

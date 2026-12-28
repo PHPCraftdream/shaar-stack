@@ -483,7 +483,13 @@ impl ServerRole {
         // side channel (leaf L4b); the responder owns burst execution END TO
         // END, off the accept loop and capped (Finding 1).
         if parts.punch_task.is_none() {
-            server_close::spawn_responders(parts, &self.identity, &self.allowlist, self.limits);
+            server_close::spawn_responders(
+                parts,
+                &self.identity,
+                &self.allowlist,
+                self.limits,
+                self.config.connection(),
+            );
         }
         // In standby the Yggdrasil payload bindings follow the live table and the lanes (PDN-3).
         if parts.bindings_task.is_none() {

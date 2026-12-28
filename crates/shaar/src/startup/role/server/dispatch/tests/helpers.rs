@@ -82,6 +82,7 @@ pub(super) async fn bound_shared(
         Allowlist::new(allowed).expect("allowlist builds"),
         limits,
         Some(slots),
+        crate::ConnectionSettings::default(),
     )
     .await
     .expect("the shared endpoint binds")

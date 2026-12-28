@@ -136,6 +136,7 @@ pub struct Peer {
     address: PeerKey,
     identity: Identity,
     direct: bool,
+    pub(in crate::startup::facade) connection: crate::ConnectionSettings,
     server: Option<RunningServer>,
     /// The composed Server's attach seam; `None` for a Direct Server.
     pub(in crate::startup::facade) stack: Option<AttachedStack>,
@@ -194,6 +195,7 @@ impl Peer {
         let address = server.key();
         let identity = server.identity.clone();
         let direct = server.config().network().is_none();
+        let connection = server.config().connection();
         let sink = server.log_sink.sink();
         let server = server.start().await?;
         // The attached roles print through the Server's sink and look up in the Peer's turn.
@@ -209,6 +211,7 @@ impl Peer {
             address,
             identity,
             direct,
+            connection,
             server: Some(server),
             stack,
             lanes: Arc::new(Mutex::new(Lanes::new(destinations))),
@@ -604,7 +607,7 @@ impl Peer {
         let key = target.key();
         if let Some(address) = target.address() {
             let stop = self.server_stop.clone();
-            let client = start_client(&self.identity, key, address, stop)
+            let client = start_client(&self.identity, key, address, self.connection, stop)
                 .await
                 .map_err(|error| {
                     if peer_down(&error) {

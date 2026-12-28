@@ -7,6 +7,7 @@ use serde::Deserialize;
 
 use super::error::{ConfigError, ValidationKind};
 use super::network::{NetworkFile, NetworkSettings};
+use super::raw::connection::ConnectionFile;
 use super::raw::{
     Fallback, merge, parse_fallback, parse_socket_addr, require_dial_destination, require_loopback,
     require_nonempty_path,
@@ -68,6 +69,8 @@ pub(crate) struct ClientFile {
     address_key_file: Option<String>,
     #[serde(default)]
     network: Option<super::network::NetworkFile>,
+    #[serde(default)]
+    connection: Option<ConnectionFile>,
 }
 
 /// Explicit client CLI overrides; supplied values win over file values
@@ -101,6 +104,7 @@ pub(crate) struct ClientParts {
     pub fallback: Fallback,
     pub address_key_file: Option<PathBuf>,
     pub network: Option<NetworkFile>,
+    pub connection: crate::ConnectionSettings,
 }
 
 /// Validated client startup configuration.
@@ -119,6 +123,7 @@ pub struct ClientConfig {
     fallback: Fallback,
     address_key_file: Option<PathBuf>,
     network: Option<NetworkSettings>,
+    connection: crate::ConnectionSettings,
 }
 
 impl ClientConfig {
@@ -157,6 +162,10 @@ impl ClientConfig {
     /// yields no address and the other paths are used.
     pub fn address_key_file(&self) -> Option<&Path> {
         self.address_key_file.as_deref()
+    }
+
+    pub fn connection(&self) -> crate::ConnectionSettings {
+        self.connection
     }
 
     /// Optional shared network settings; absence keeps the legacy
@@ -240,6 +249,11 @@ impl ClientConfig {
             fallback,
             address_key_file: file.address_key_file.map(PathBuf::from),
             network: file.network,
+            connection: file
+                .connection
+                .map(ConnectionFile::settings)
+                .transpose()?
+                .unwrap_or_default(),
         })
     }
 
@@ -278,6 +292,10 @@ impl ClientConfig {
             }
         }
         let network = super::network::parse(parts.network)?;
+        let connection = parts.connection;
+        connection
+            .validate(network.is_some() && parts.fallback == Fallback::Standby)
+            .map_err(|field| ConfigError::validation(field, ValidationKind::OutOfRange))?;
         let address_key_file = parts.address_key_file;
         if let Some(path) = &address_key_file {
             require_nonempty_path("address_key_file", path)?;
@@ -298,6 +316,7 @@ impl ClientConfig {
             fallback: parts.fallback,
             address_key_file,
             network,
+            connection,
         })
     }
 }

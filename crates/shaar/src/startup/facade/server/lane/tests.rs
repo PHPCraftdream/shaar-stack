@@ -275,9 +275,15 @@ async fn an_open_after_the_drain_of_a_denied_lane_keeps_the_denial() {
         .expect("the Server starts");
     let (_server_stop, server_stopped) = watch::channel(false);
     let at = server.local_addr().expect("a bound address");
-    let client = start_client(&caller, server.key(), at, server_stopped.clone())
-        .await
-        .expect("the allowed key starts");
+    let client = start_client(
+        &caller,
+        server.key(),
+        at,
+        crate::ConnectionSettings::default(),
+        server_stopped.clone(),
+    )
+    .await
+    .expect("the allowed key starts");
     // The Server holds the session before the key is removed.
     direct::exchange(&client, b"live").await;
     server
