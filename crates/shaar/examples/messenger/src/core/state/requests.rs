@@ -267,7 +267,7 @@ impl Model {
             .addresses
             .get(&address)
             .into_iter()
-            .flat_map(|held| held.requests.with_address(address)))
+            .flat_map(move |held| held.requests.with_address(address)))
     }
 
     /// Duplicate knocks still have to pass the current rotation rules. A redirect
