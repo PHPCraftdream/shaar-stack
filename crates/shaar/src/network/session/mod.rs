@@ -41,6 +41,7 @@ pub(in crate::network) fn record_close(
 }
 
 mod lease;
+pub(super) mod observe;
 
 // The FLEX-L4a control channel: most items are now live; the remaining
 // client-only items carry their own per-item expects.
@@ -58,6 +59,7 @@ pub(crate) use lease::SessionLease;
 pub(crate) struct Origin {
     pub(crate) local: PeerKey,
     pub(crate) pool: usize,
+    pub(crate) path: crate::path::PathKind,
 }
 
 impl Origin {
@@ -74,7 +76,13 @@ impl Origin {
         Self {
             local,
             pool: Self::pool_token(slots),
+            path: crate::path::PathKind::Native,
         }
+    }
+
+    pub(crate) fn for_path(mut self, path: crate::path::PathKind) -> Self {
+        self.path = path;
+        self
     }
 }
 
@@ -86,6 +94,7 @@ pub struct Session {
     /// registry never holds an entry whose permit was already released.
     pub(super) lease: Option<SessionLease>,
     pub(super) connection: Connection,
+    pub(crate) observer: observe::ConnectionObserver,
     pub(super) streams: tokio::sync::Semaphore,
     pub(super) _admission: AdmissionPermit,
     /// Set only by the hit endpoint: its one custom path is the direct path of the session.
@@ -150,6 +159,10 @@ impl Session {
     /// whose constructor did not record it.
     pub(crate) fn accepted_by(&self) -> Option<Origin> {
         self.origin
+    }
+
+    pub(crate) fn connection_observer(&self) -> observe::ConnectionObserver {
+        self.observer.clone()
     }
 
     /// A clone of the connection handle the live-session registry holds to

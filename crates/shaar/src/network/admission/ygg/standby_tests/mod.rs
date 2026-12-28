@@ -18,6 +18,7 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use iroh_base::{CustomAddr, PublicKey, TransportAddr};
 use shaar_ygg::{YggBridge, YggTransport};
@@ -30,11 +31,91 @@ use super::partial_trace::{Leg, LegTrace, PartialTrace, Phase};
 use super::tests::{config, dialer, identity, listener};
 use crate::identity::Identity;
 use crate::identity::PeerKey;
-use crate::network::{AdmissionSlots, Endpoint, ForwardStats, Session};
+use crate::network::{AdmissionSlots, Endpoint, ForwardError, ForwardStats, Session};
 use crate::path::{DialError, Dialer, PolicyConfig};
 
 use servers::{NativeServer, YggServer};
 use target::Target;
+
+/// Ends an idle forward with an exact exchange on that same connection.
+async fn release_exact(
+    app: TcpStream,
+    forward: Pin<&mut impl Future<Output = Result<ForwardStats, ForwardError>>>,
+    bytes: &[u8],
+) {
+    let (mut read, mut write) = app.into_split();
+    let writing = async {
+        write.write_all(bytes).await.expect("app writes");
+        write.shutdown().await.expect("app half-closes");
+    };
+    let reading = async {
+        let mut echoed = Vec::new();
+        read.read_to_end(&mut echoed).await.expect("app reads");
+        assert_eq!(echoed.as_slice(), bytes);
+    };
+    let (stats, (), ()) = tokio::join!(forward, writing, reading);
+    let stats = stats.expect("held forward completed");
+    let size = u64::try_from(bytes.len()).expect("payload length");
+    assert_eq!(stats.to_peer, size);
+    assert_eq!(stats.from_peer, size);
+}
+
+/// Asserts that the owner view selects a live Ygg standby with RTT.
+pub(super) fn assert_ygg_view(
+    owner_view: &crate::network::ConnectionObserver,
+    native_view: &crate::network::ConnectionObserver,
+) {
+    let aggregate = owner_view.snapshot();
+    assert!(
+        aggregate.is_open()
+            && aggregate.path == Some(crate::StreamPath::YggdrasilStandby)
+            && aggregate
+                .usable_paths
+                .contains(&crate::StreamPath::YggdrasilStandby)
+            && aggregate.rtt.is_some(),
+        "owner observation did not select live Ygg standby: {aggregate:?}; native={:?}",
+        native_view.snapshot()
+    );
+}
+
+/// Waits boundedly for the independent native observer to report connection close.
+pub(super) async fn wait_native_closed(
+    owner_view: &crate::network::ConnectionObserver,
+    native_view: &crate::network::ConnectionObserver,
+    silence_growth: Duration,
+) {
+    let native_closed = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let snapshot = native_view.snapshot();
+            if !snapshot.is_open() {
+                break snapshot;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!(
+        "native observer did not close after failover: owner={:?}; native={:?}; silence_growth={silence_growth:?}",
+        owner_view.snapshot(), native_view.snapshot()
+    ));
+    assert!(
+        !native_closed.is_open(),
+        "native observer remains open: {native_closed:?}"
+    );
+}
+
+/// Polls native silence while a caller polls the independent owner future.
+fn sample_native_silence(
+    observer: &crate::network::ConnectionObserver,
+    baseline: Duration,
+    max_growth: &mut Duration,
+) -> crate::network::ConnectionSnapshot {
+    let snapshot = observer.snapshot();
+    if let Some(silence) = snapshot.silence {
+        *max_growth = (*max_growth).max(silence.saturating_sub(baseline));
+    }
+    snapshot
+}
 
 /// Native client dialer toward one server address.
 ///

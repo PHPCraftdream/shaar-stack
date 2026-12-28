@@ -47,8 +47,14 @@ use crate::identity::{AddressKey, Identity, PeerKey};
 use crate::network::observe;
 use crate::network::signaling::punch;
 use crate::network::{
-    ForwardError, ForwardStats, Limits, LocalForward, ServiceStream, SignaledEndpoint, YggEndpoint,
+    ConnectionObserver, ForwardError, ForwardStats, Limits, LocalForward, ServiceStream, Session,
+    SignaledEndpoint, YggEndpoint,
 };
+
+fn missing_ygg_observer(_: &()) -> ConnectionObserver {
+    ConnectionObserver::dynamic(|| Some((None, Vec::new())))
+}
+
 use crate::path::{Mode, PathKind, Rounds, StandbyError, StandbyOwner};
 use crate::startup::StartupError;
 use crate::startup::preflight::preflight_client;
@@ -207,9 +213,16 @@ pub struct ClientRole {
     /// `Some` when a spent attempt budget starts a new round instead of ending the role.
     rounds: Option<Rounds>,
     phase: ClientPhase,
+    connection_observer: Option<ConnectionObserver>,
 }
 
 impl ClientRole {
+    /// The view of the route owner; it has ended for a role without one.
+    pub(crate) fn connection_observer(&self) -> ConnectionObserver {
+        let observer = self.connection_observer.clone();
+        observer.unwrap_or_else(ConnectionObserver::ended)
+    }
+
     pub(crate) fn observe_path(&mut self, observe: impl Fn(Option<PathKind>) + 'static) {
         // cfg(test) callback probe: a registered Client key gets a local task
         // that owns the same callback and serves scripted, acknowledged kinds.
@@ -275,6 +288,7 @@ impl ClientRole {
             address_key: None,
             rounds: None,
             phase: ClientPhase::New,
+            connection_observer: None,
         })
     }
 
@@ -465,18 +479,33 @@ impl ClientRole {
             let built = match ygg_arc {
                 // Never dialed when absent: the standby gate blocks the fallback in `Mode::Signal`.
                 Some(ygg) => {
-                    let owner = StandbyOwner::new(
+                    let mut owner = StandbyOwner::new(
                         native_dialer,
                         YggDialer::new(ygg, service_key, fallback_note),
                         mode,
                         policy,
                     );
+                    if let Ok(owner) = owner.as_mut() {
+                        self.connection_observer = Some(owner.observe_connections(
+                            Session::connection_observer,
+                            Session::connection_observer,
+                        ));
+                    }
                     #[cfg(test)]
                     let owner = super::observe_owner(owner, self.events.clone());
                     owner.map(super::boxed_owner)
                 }
-                None => StandbyOwner::new(native_dialer, MissingYggDialer, mode, policy)
-                    .map(super::boxed_owner),
+                None => {
+                    let mut owner =
+                        StandbyOwner::new(native_dialer, MissingYggDialer, mode, policy);
+                    if let Ok(owner) = owner.as_mut() {
+                        self.connection_observer = Some(owner.observe_connections(
+                            Session::connection_observer,
+                            missing_ygg_observer,
+                        ));
+                    }
+                    owner.map(super::boxed_owner)
+                }
             };
             match built {
                 Ok(built) => owner = Some(built),

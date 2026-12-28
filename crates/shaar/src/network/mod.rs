@@ -6,12 +6,13 @@
 mod admission;
 mod error;
 mod forwarding;
-mod session;
+pub(crate) mod session;
 pub(crate) mod signaling;
 use crate::identity::Identity;
 use std::net::SocketAddr;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+pub(crate) use admission::AllowlistObserver;
 pub use admission::{Allowlist, Endpoint, KeyAccess, Limits};
 // The live allowlist mutations and their typed refusal (L3a/L3b) stay crate-private.
 pub(crate) use admission::AccessError;
@@ -132,6 +133,8 @@ pub use forwarding::{
     SendStart, ServeReport, ServiceStream, observe,
 };
 pub use session::Session;
+pub(crate) use session::observe::RouteLinks;
+pub use session::observe::{ConnectionObserver, ConnectionSnapshot, ConnectionState};
 // The FLEX-L4a control channel: admission, serve loop and shared context.
 pub(crate) use session::control::{
     Accepted, AdmissionGate, CONTROL_CONNECTIONS, ControlConnection, ControlContext, ControlPort,

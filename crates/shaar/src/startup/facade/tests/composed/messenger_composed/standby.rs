@@ -183,6 +183,36 @@ async fn a_lane_on_standby_reports_native_once_the_direct_path_returns_without_a
     let mut paths = pair.a.watch_path(key(B)).expect("a key-only lane");
     let standby = Some(StreamPath::YggdrasilStandby);
     assert_eq!(*paths.borrow_and_update(), standby);
+    let connection = pair.a.watch_connection(key(B));
+    let initial = connection.snapshot();
+    assert!(initial.is_open(), "initial outbound snapshot: {initial:?}");
+    assert_eq!(
+        initial.path, standby,
+        "initial outbound snapshot: {initial:?}"
+    );
+    assert!(
+        initial.usable_paths.contains(&StreamPath::YggdrasilStandby),
+        "initial outbound snapshot: {initial:?}"
+    );
+    assert!(
+        initial.rtt.is_some(),
+        "initial outbound snapshot: {initial:?}"
+    );
+    let inbound = pair.b.connection_snapshot(key(A));
+    assert!(inbound.is_open(), "initial inbound snapshot: {inbound:?}");
+    assert_eq!(
+        inbound.path,
+        Some(StreamPath::YggdrasilStandby),
+        "initial inbound snapshot: {inbound:?}"
+    );
+    assert!(
+        inbound.usable_paths.contains(&StreamPath::YggdrasilStandby),
+        "initial inbound snapshot: {inbound:?}"
+    );
+    assert!(
+        inbound.rtt.is_some(),
+        "initial inbound snapshot: {inbound:?}"
+    );
     let written = held.stream_mut().write_all(b"held ");
     timeout(WAIT, written)
         .await
@@ -199,6 +229,18 @@ async fn a_lane_on_standby_reports_native_once_the_direct_path_returns_without_a
     })
     .await
     .expect("the watch reports Native");
+    let native = connection.snapshot();
+    assert!(native.is_open(), "native outbound snapshot: {native:?}");
+    assert_eq!(
+        native.path,
+        Some(StreamPath::Native),
+        "native outbound snapshot: {native:?}"
+    );
+    assert!(
+        native.usable_paths.contains(&StreamPath::Native),
+        "native outbound snapshot: {native:?}"
+    );
+    assert!(native.rtt.is_some(), "native outbound snapshot: {native:?}");
 
     let reply = exchange(held, b"stream").await;
     assert_reply(&reply, key(A), b"held stream");
@@ -480,5 +522,98 @@ async fn two_first_dials_that_are_both_given_up_leave_no_place_taken() {
         .await
         .expect("the transit closes in time")
         .expect("the transit closes");
+    drop(bootstrap);
+}
+
+/// Turns red if the view of a Client stays on a path that is dead, or if the silence of a cut
+/// path does not show before the route moves.
+#[tokio::test]
+async fn the_view_of_a_client_follows_a_cut_from_direct_to_standby() {
+    const SERVER: u8 = 238;
+    const CLIENT: u8 = 239;
+    let (bootstrap, bootstrap_address) = bootstrap_loopback().await;
+    let (socket, address) = super::own_listener::socket().await;
+    drop(socket);
+    let (served_probe, _served) = Probe::new(None);
+    let mut server = started(super::own_listener::server(
+        SERVER,
+        vec![key(CLIENT)],
+        bootstrap_address.into(),
+        address,
+        vec![],
+        served_probe,
+        None,
+    ))
+    .await;
+    let network = crate::startup::facade::NetworkSpec::new(
+        vec![bootstrap_address.to_string()],
+        vec![format!("tcp://{address}")],
+    );
+    let client = crate::startup::facade::Client::builder(
+        super::super::messenger::marked(CLIENT),
+        key(SERVER),
+    )
+    .server_address(server.local_addr().expect("the Server's direct address"))
+    .network(crate::startup::facade::Network::Custom(network))
+    .fallback(Fallback::Standby)
+    .build()
+    .expect("the Client builds");
+    let client = tokio::time::timeout(WAIT, client.start())
+        .await
+        .expect("the Client starts in time")
+        .expect("the Client starts");
+    let view = client.watch_connection();
+    let seen = std::cell::RefCell::new(Vec::new());
+    let mut flake = crate::startup::facade::tests::Flake959Guard::new("direct_open", || {
+        format!("seen={:?}", seen.borrow())
+    });
+    let direct = tokio::time::timeout(WAIT, client.connect_with_path())
+        .await
+        .expect("the direct open resolves")
+        .expect("the direct open");
+    assert_eq!(direct.path(), StreamPath::Native);
+    assert_reply(&exchange(direct, b"before").await, key(CLIENT), b"before");
+    assert_eq!(view.snapshot().path, Some(StreamPath::Native));
+
+    let stack = server.stack.as_ref().expect("a composed Peer");
+    let gate = stack.dial.native_packet_gate();
+    gate.set_blocked(true);
+    flake.mark("cut");
+    let mut longest = std::time::Duration::ZERO;
+    let moved = async {
+        loop {
+            let now = view.snapshot();
+            match now.path {
+                Some(StreamPath::Native) => longest = longest.max(now.silence.unwrap()),
+                Some(StreamPath::YggdrasilStandby) => break,
+                _ => {}
+            }
+            if seen.borrow().last() != Some(&(now.state, now.path)) {
+                seen.borrow_mut().push((now.state, now.path));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    };
+    tokio::time::timeout(WAIT, moved)
+        .await
+        .expect("the view moves to the standby");
+    assert!(longest.as_secs() >= 2, "the silence showed: {longest:?}");
+    flake.mark("standby_open");
+    let standby = tokio::time::timeout(WAIT, client.connect_with_path())
+        .await
+        .expect("the standby open resolves")
+        .expect("the standby open");
+    assert_eq!(standby.path(), StreamPath::YggdrasilStandby);
+    assert_reply(&exchange(standby, b"after").await, key(CLIENT), b"after");
+
+    flake.mark("shutdown");
+    gate.set_blocked(false);
+    tokio::time::timeout(WAIT, client.shutdown())
+        .await
+        .expect("the Client stops in time")
+        .expect("the Client stops");
+    assert_eq!(view.snapshot().state, crate::ConnectionState::Ended);
+    drop(flake);
+    stop(&mut server).await;
     drop(bootstrap);
 }

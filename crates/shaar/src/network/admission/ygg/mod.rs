@@ -171,6 +171,7 @@ impl YggEndpoint {
     /// the payload endpoint's own key and the shared admission pool it binds.
     fn origin(&self) -> super::super::session::Origin {
         super::super::session::Origin::new(PeerKey::from_iroh(self.inner.id()), &self.slots)
+            .for_path(crate::path::PathKind::Yggdrasil)
     }
 
     /// Clone of the admission pool handle, for slot accounting assertions in tests.

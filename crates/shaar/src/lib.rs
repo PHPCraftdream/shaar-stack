@@ -14,7 +14,8 @@ pub mod startup;
 
 pub use identity::Identity;
 pub use network::{
-    DEFAULT_MAX_FRAME, FrameError, FrameReader, FrameWriter, Framed, SendStart, ServiceStream,
+    ConnectionObserver, ConnectionSnapshot, ConnectionState, DEFAULT_MAX_FRAME, FrameError,
+    FrameReader, FrameWriter, Framed, SendStart, ServiceStream,
 };
 pub use startup::facade::{
     AccessError, AddressError, AddressId, AddressInfo, AddressRegistry, AllowList, AllowListError,

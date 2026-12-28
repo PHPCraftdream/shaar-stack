@@ -165,7 +165,7 @@ fn answered_address(connection: &iroh::endpoint::Connection) -> Option<SocketAdd
 /// close answers the typed [`NetworkError::Closed`].
 #[derive(Clone)]
 pub(crate) struct NativeDial {
-    inner: iroh::Endpoint,
+    pub(super) inner: iroh::Endpoint,
     address: SocketAddr,
     slots: AdmissionSlots,
     custom: Option<Arc<SignalingTransport>>,

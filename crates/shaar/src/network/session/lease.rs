@@ -15,6 +15,7 @@ use iroh::endpoint::Connection;
 
 use crate::identity::PeerKey;
 use crate::network::admission::policy::Table;
+use crate::network::session::observe::ConnectionObserver;
 
 /// Defensive cap on registered live sessions: the largest admission pool
 /// (`Limits` accepts 1..=32), so a registered session never lacks a permit.
@@ -35,6 +36,8 @@ struct LiveSession {
     /// `None` once a removal revoked the session. It is not live then, but it keeps its
     /// place until its lease drops, which is when its admission permit is free.
     handle: Option<Connection>,
+    observer: Option<ConnectionObserver>,
+    path: crate::StreamPath,
 }
 
 /// The live sessions of one allowlist table: monotonic ids, one close handle
@@ -51,6 +54,33 @@ impl Registry {
     /// The caller holds the table's write lock, so the registration is
     /// ordered with every live-table mutation.
     pub(in crate::network) fn insert(&mut self, key: PeerKey, handle: Connection) -> Option<u64> {
+        self.insert_with(key, handle, None, crate::StreamPath::Native)
+    }
+
+    /// [`Self::insert`] for a data session: `None` also while `key` holds
+    /// [`MAX_SESSIONS_PER_KEY`] entries. A closed or revoked session counts until its
+    /// lease drops, because its admission permit is held until then.
+    pub(in crate::network) fn insert_session_path(
+        &mut self,
+        key: PeerKey,
+        handle: Connection,
+        observer: ConnectionObserver,
+        path: crate::StreamPath,
+    ) -> Option<u64> {
+        let held = self.by_key.get(&key).map_or(0, Vec::len);
+        if held >= MAX_SESSIONS_PER_KEY {
+            return None;
+        }
+        self.insert_with(key, handle, Some(observer), path)
+    }
+
+    fn insert_with(
+        &mut self,
+        key: PeerKey,
+        handle: Connection,
+        observer: Option<ConnectionObserver>,
+        path: crate::StreamPath,
+    ) -> Option<u64> {
         if self.sessions.len() >= MAX_LIVE_SESSIONS {
             return None;
         }
@@ -60,24 +90,11 @@ impl Registry {
             id,
             key,
             handle: Some(handle),
+            observer,
+            path,
         });
         self.by_key.entry(key).or_default().push(id);
         Some(id)
-    }
-
-    /// [`Self::insert`] for a data session: `None` also while `key` holds
-    /// [`MAX_SESSIONS_PER_KEY`] entries. A closed or revoked session counts until its
-    /// lease drops, because its admission permit is held until then.
-    pub(in crate::network) fn insert_session(
-        &mut self,
-        key: PeerKey,
-        handle: Connection,
-    ) -> Option<u64> {
-        let held = self.by_key.get(&key).map_or(0, Vec::len);
-        if held >= MAX_SESSIONS_PER_KEY {
-            return None;
-        }
-        self.insert(key, handle)
     }
 
     /// Unregisters `id`, idempotently: this frees its place, revoked or not, and
@@ -121,6 +138,23 @@ impl Registry {
         self.sessions
             .binary_search_by_key(&id, |live| live.id)
             .is_ok_and(|at| self.sessions[at].handle.is_some())
+    }
+
+    /// Open observers for `key`, newest first.
+    pub(in crate::network) fn observers_of(
+        &self,
+        key: &PeerKey,
+    ) -> Vec<(crate::StreamPath, ConnectionObserver)> {
+        self.sessions
+            .iter()
+            .rev()
+            .filter_map(|live| {
+                let handle = live.handle.as_ref()?;
+                let observer = live.observer.as_ref()?;
+                (live.key == *key && handle.close_reason().is_none())
+                    .then(|| (live.path, observer.clone()))
+            })
+            .collect()
     }
 
     /// Whether `key` has an entry whose connection is still open. An entry of a closed

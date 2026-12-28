@@ -390,6 +390,164 @@ fn an_embedded_program_runs_the_sdk_on_a_one_mib_main_thread() {
     embedded.join().expect("the embedded round ends cleanly");
 }
 
+async fn echo_client(client: &RunningClient, payload: &[u8]) {
+    let mut stream = client.connect().await.unwrap();
+    stream.write_all(payload).await.unwrap();
+    stream.shutdown().await.unwrap();
+    let mut echoed = Vec::new();
+    stream.read_to_end(&mut echoed).await.unwrap();
+    assert_eq!(echoed, payload);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn live_client_and_server_connection_snapshots_are_demand_driven() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let client_key = key(0xa1);
+        let second_key = key(0xa2);
+        let server_key = key(0xa0);
+        let server = Server::builder(identity(0xa0))
+            .allow(AllowList::new([client_key, second_key]).unwrap())
+            .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .handler(|_peer, mut stream: ServiceStream| async move {
+                let mut request = Vec::new();
+                if stream.read_to_end(&mut request).await.is_ok() {
+                    let _ = stream.write_all(&request).await;
+                    let _ = stream.shutdown().await;
+                }
+            })
+            .build()
+            .unwrap()
+            .start()
+            .await
+            .unwrap();
+        let address = server.local_addr().expect("the bound loopback address");
+        let client = Client::builder(identity(0xa1), server_key)
+            .server_address(address)
+            .build()
+            .unwrap()
+            .start()
+            .await
+            .unwrap();
+        let second_client = Client::builder(identity(0xa2), server_key)
+            .server_address(address)
+            .build()
+            .unwrap()
+            .start()
+            .await
+            .unwrap();
+
+        let mut observer = client.watch_connection();
+        let initial = observer.snapshot();
+        assert!(initial.is_open(), "initial Client snapshot: {initial:#?}");
+        assert_eq!(initial.path, Some(shaar::StreamPath::Native), "initial: {initial:#?}");
+        assert!(initial.usable_paths.contains(&shaar::StreamPath::Native), "initial: {initial:#?}");
+        assert!(initial.rtt.is_some(), "initial: {initial:#?}");
+        let server_snapshot = server.connection_snapshot(client_key);
+        let second_server_snapshot = server.connection_snapshot(second_key);
+        assert!(server_snapshot.is_open(), "first server snapshot: {server_snapshot:#?}");
+        assert!(second_server_snapshot.is_open(), "second server snapshot: {second_server_snapshot:#?}");
+
+        let traffic_before = observer.snapshot();
+        echo_client(&client, b"observed live bytes").await;
+        let traffic_after = observer.snapshot();
+        assert!(traffic_after.tx_datagrams.unwrap_or(0) > traffic_before.tx_datagrams.unwrap_or(0), "traffic TX: {traffic_after:#?}");
+        assert!(traffic_after.rx_datagrams.unwrap_or(0) > traffic_before.rx_datagrams.unwrap_or(0), "traffic RX: {traffic_after:#?}");
+
+        // Distinct contacts are identified by substantial, independently moving traffic deltas.
+        let first_server_observer = server.watch_connection(client_key);
+        let second_server_observer = server.watch_connection(second_key);
+        let first_before = first_server_observer.snapshot();
+        let second_before = second_server_observer.snapshot();
+        let first_contact_payload = vec![0x71; 64 * 1024];
+        echo_client(&client, &first_contact_payload).await;
+        let first_after = first_server_observer.snapshot();
+        let second_idle = second_server_observer.snapshot();
+        let first_rx_delta = first_after.rx_datagrams.unwrap_or(0) - first_before.rx_datagrams.unwrap_or(0);
+        let second_idle_rx_delta = second_idle.rx_datagrams.unwrap_or(0) - second_before.rx_datagrams.unwrap_or(0);
+        assert!(first_rx_delta > second_idle_rx_delta + 8, "first contact must move distinctly while second is idle: first={first_after:#?}, first_before={first_before:#?}, second_idle={second_idle:#?}, second_before={second_before:#?}");
+        assert!(first_after.tx_datagrams.unwrap_or(0) > first_before.tx_datagrams.unwrap_or(0), "first contact TX: {first_after:#?}");
+        assert!(first_after.rx_datagrams.unwrap_or(0) > first_before.rx_datagrams.unwrap_or(0), "first contact RX: {first_after:#?}");
+        let second_payload = vec![0x5a; 64 * 1024];
+        echo_client(&second_client, &second_payload).await;
+        let second_after = second_server_observer.snapshot();
+        assert!(second_after.tx_datagrams.unwrap_or(0) > second_before.tx_datagrams.unwrap_or(0), "second contact TX: {second_after:#?}");
+        assert!(second_after.rx_datagrams.unwrap_or(0) > second_before.rx_datagrams.unwrap_or(0), "second contact RX: {second_after:#?}");
+
+        // A keyed observer follows the current contact for a key, then returns to the older
+        // concurrent contact when the newer one closes.
+        let held_keyed_observer = server.watch_connection(client_key);
+        let first_payload = vec![0x33; 64 * 1024];
+        echo_client(&client, &first_payload).await;
+        let earlier = held_keyed_observer.snapshot();
+        let newer_client = Client::builder(identity(0xa1), server_key)
+            .server_address(address)
+            .build().unwrap().start().await.unwrap();
+        echo_client(&newer_client, b"new contact").await;
+        let newest = held_keyed_observer.snapshot();
+        assert!(newest.is_open(), "newer keyed contact: {newest:#?}");
+        assert!(newest.tx_datagrams.unwrap_or(0) < earlier.tx_datagrams.unwrap_or(0), "newest contact was not distinguished from earlier traffic: earlier={earlier:#?}, newest={newest:#?}");
+        newer_client.shutdown().await.unwrap();
+        let returned = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let current = held_keyed_observer.snapshot();
+                if current.is_open() && current.tx_datagrams.unwrap_or(0) >= earlier.tx_datagrams.unwrap_or(0) {
+                    break current;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }).await.expect("keyed observer returns to earlier live contact");
+        assert!(returned.is_open(), "earlier contact did not return: {returned:#?}");
+
+        // changed() reports traffic-counter changes, not elapsed silence.
+        let before_change = observer.snapshot();
+        let (changed, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(observer.changed(), async {
+                echo_client(&client, b"change notification payload").await;
+            })
+        })
+        .await
+        .expect("changed() observes live traffic");
+        assert!(
+            changed.tx_datagrams.unwrap_or(0) > before_change.tx_datagrams.unwrap_or(0)
+                || changed.rx_datagrams.unwrap_or(0) > before_change.rx_datagrams.unwrap_or(0),
+            "changed() returned without moved traffic counters: before={before_change:#?}, after={changed:#?}"
+        );
+
+        second_client.shutdown().await.unwrap();
+        let latest_closed = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let current = second_server_observer.snapshot();
+                if !current.is_open() {
+                    break current;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }).await.expect("second contact observer sees shutdown");
+        let older_still_open = server.connection_snapshot(client_key);
+        assert!(!latest_closed.is_open(), "latest contact did not close: {latest_closed:#?}");
+        assert!(older_still_open.is_open(), "older contact was hidden when latest closed: {older_still_open:#?}");
+        assert_eq!(latest_closed.state, shaar::ConnectionState::Waiting, "the key may come back");
+        client.shutdown().await.unwrap();
+        let ended = observer.snapshot();
+        assert_eq!(ended.state, shaar::ConnectionState::Ended, "ended Client: {ended:#?}");
+        let told = tokio::time::timeout(Duration::from_secs(1), observer.changed()).await;
+        assert_eq!(told.expect("an ended view answers at once"), ended);
+        assert!(!ended.is_open(), "ended Client: {ended:#?}");
+        assert_eq!(ended.path, None, "ended Client retained path: {ended:#?}");
+        assert!(ended.usable_paths.is_empty(), "ended Client retained usable paths: {ended:#?}");
+        assert_eq!(ended.rtt, None, "ended Client retained RTT: {ended:#?}");
+        assert_eq!(ended.tx_datagrams, None, "ended Client retained TX: {ended:#?}");
+        assert_eq!(ended.rx_datagrams, None, "ended Client retained RX: {ended:#?}");
+        assert_eq!(ended.silence, None, "ended Client retained silence: {ended:#?}");
+        // Retain the observer across Server shutdown; only then is its address reusable.
+        server.shutdown().await.unwrap();
+        let server_ended = first_server_observer.snapshot();
+        assert_eq!(server_ended.state, shaar::ConnectionState::Ended, "stopped Server: {server_ended:#?}");
+        let rebound = UdpSocket::bind(address).await.expect("Server shutdown released its socket");
+        drop(rebound);
+    }).await.expect("live observation deadline");
+}
+
 fn scratch_dir(tag: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("shaar-guide-{tag}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

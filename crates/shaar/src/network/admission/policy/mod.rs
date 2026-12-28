@@ -14,6 +14,7 @@ mod observer;
 pub(super) mod pending;
 mod places;
 pub use access::Allowlist;
+pub(crate) use access::AllowlistObserver;
 use observer::RefusalLog;
 pub use observer::{RefusalReceiver, UnlistedRefusal};
 pub(super) use pending::Verdict;

@@ -129,8 +129,15 @@ where
     dialer_closed: bool,
     fallback_closed: bool,
     closed: bool,
+    connections: Option<Connections<D, F>>,
     #[cfg(test)]
     observer: Option<Box<dyn FnMut(NativeObservation)>>,
+}
+
+struct Connections<D: Dialer, F: Dialer> {
+    sender: tokio::sync::watch::Sender<crate::network::RouteLinks>,
+    read_native: fn(&D::Link) -> crate::ConnectionObserver,
+    read_fallback: fn(&F::Link) -> crate::ConnectionObserver,
 }
 
 impl<D, F> StandbyOwner<D, F>
@@ -166,6 +173,7 @@ where
             dialer_closed: false,
             fallback_closed: false,
             closed: false,
+            connections: None,
             #[cfg(test)]
             observer: None,
         })
@@ -289,6 +297,70 @@ where
         self.policy.attempts_used()
     }
 
+    /// Installs observers for a standalone owner and returns a live aggregate observer.
+    pub(crate) fn observe_connections(
+        &mut self,
+        read_native: fn(&D::Link) -> crate::ConnectionObserver,
+        read_fallback: fn(&F::Link) -> crate::ConnectionObserver,
+    ) -> crate::ConnectionObserver {
+        let (sender, receiver) = tokio::sync::watch::channel((None, Vec::new()));
+        self.connections = Some(Connections {
+            sender,
+            read_native,
+            read_fallback,
+        });
+        self.publish_connections();
+        crate::ConnectionObserver::dynamic(move || {
+            if receiver.has_changed().is_err() {
+                None
+            } else {
+                Some(receiver.borrow().clone())
+            }
+        })
+    }
+
+    /// Installs observers for a session-attached owner.
+    pub(crate) fn install_connections(
+        &mut self,
+        sender: tokio::sync::watch::Sender<crate::network::RouteLinks>,
+        read_native: fn(&D::Link) -> crate::ConnectionObserver,
+        read_fallback: fn(&F::Link) -> crate::ConnectionObserver,
+    ) {
+        self.connections = Some(Connections {
+            sender,
+            read_native,
+            read_fallback,
+        });
+        self.publish_connections();
+    }
+
+    /// Publishes the active route and observers for all currently held links.
+    pub(crate) fn publish_connections(&self) {
+        let Some(connections) = &self.connections else {
+            return;
+        };
+        let route = self
+            .policy
+            .active()
+            .map(crate::StreamPath::from_kind)
+            .filter(|path| match path {
+                crate::StreamPath::Native => self.native.link.is_some(),
+                crate::StreamPath::YggdrasilStandby => self.fallback.link.is_some(),
+                _ => false,
+            });
+        let mut links = Vec::with_capacity(2);
+        if let Some(link) = self.native.link.as_deref() {
+            links.push((crate::StreamPath::Native, (connections.read_native)(link)));
+        }
+        if let Some(link) = self.fallback.link.as_deref() {
+            links.push((
+                crate::StreamPath::YggdrasilStandby,
+                (connections.read_fallback)(link),
+            ));
+        }
+        let _ = connections.sender.send((route, links));
+    }
+
     /// Shut down in dependency order: the policy is told first, then each side's
     /// task is cancelled and joined (which returns its dialer), then the native and
     /// the fallback dialer are closed. A failing close does not skip the other
@@ -309,6 +381,7 @@ where
         self.fallback.cancel();
         self.fallback.join().await;
         self.fallback.link = None;
+        self.publish_connections();
 
         let native = if self.dialer_closed {
             Ok(())

@@ -261,7 +261,8 @@ impl YggDial {
         }
         let address = self.address(peer.as_bytes()).await?;
         let admission = self.slots.try_admit().map_err(|_| NetworkError::Capacity)?;
-        let origin = Origin::new(PeerKey::from_iroh(self.inner.id()), &self.slots);
+        let origin = Origin::new(PeerKey::from_iroh(self.inner.id()), &self.slots)
+            .for_path(crate::path::PathKind::Yggdrasil);
         let mut session =
             handshake(&self.inner, &self.carrier, origin, admission, peer, address).await?;
         self.bindings

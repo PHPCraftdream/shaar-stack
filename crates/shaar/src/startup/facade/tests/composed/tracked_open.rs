@@ -105,6 +105,24 @@ async fn connect_with_path_composed_target_failure_returns_no_path() {
         .expect("tracked open answers in time")
         .expect("tracked open succeeds after the target listens");
     assert_eq!(opened.path(), StreamPath::Native);
+    let connection = client.connection_snapshot();
+    assert!(
+        connection.is_open(),
+        "tracked-open snapshot: {connection:?}"
+    );
+    assert_eq!(
+        connection.path,
+        Some(opened.path()),
+        "tracked-open snapshot: {connection:?}"
+    );
+    assert!(
+        connection.usable_paths.contains(&opened.path()),
+        "tracked-open snapshot: {connection:?}"
+    );
+    assert!(
+        connection.rtt.is_some(),
+        "tracked-open snapshot: {connection:?}"
+    );
     assert_eq!(
         *status.borrow(),
         crate::ClientStatus::Running {

@@ -15,7 +15,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use shaar_ygg::YggBridge;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
 use tokio::time::{Instant, timeout};
 
@@ -24,8 +23,9 @@ use super::super::partial_trace::{FailureTimeline, Phase, await_second_admission
 use super::super::tests::Frames;
 use super::{
     CountedFallback, Endpoint, NativeDial, NativeServer, Probe, Target, YggFallback, YggServer,
-    assert_same_identity, counted, forward_exact, forward_exact_traced, identity, native_only,
-    native_released, tcp_pair, test_config, ygg_pair, ygg_released,
+    assert_same_identity, assert_ygg_view, counted, forward_exact, forward_exact_traced, identity,
+    native_only, native_released, release_exact, sample_native_silence, tcp_pair, test_config,
+    wait_native_closed, ygg_pair, ygg_released,
 };
 use crate::identity::{Identity, PeerKey};
 use crate::network::{Allowlist, ForwardError, ForwardStats, Limits, STREAM_LIMIT, Session};
@@ -166,30 +166,6 @@ async fn until_accepted(
         () = target.wait_accepted(n) => {}
         ended = forward.as_mut() => panic!("forward ended before target accept {n}: {ended:?}"),
     }
-}
-
-/// Ends a held idle forward with a real exchange: the same connection that stayed
-/// open across the route change must still echo exactly.
-async fn release_exact(
-    app: tokio::net::TcpStream,
-    forward: Pin<&mut impl Future<Output = Result<ForwardStats, ForwardError>>>,
-    bytes: &[u8],
-) {
-    let (mut read, mut write) = app.into_split();
-    let writing = async {
-        write.write_all(bytes).await.expect("app writes");
-        write.shutdown().await.expect("app half-closes");
-    };
-    let reading = async {
-        let mut echoed = Vec::new();
-        read.read_to_end(&mut echoed).await.expect("app reads");
-        assert_eq!(echoed.as_slice(), bytes);
-    };
-    let (stats, (), ()) = tokio::join!(forward, writing, reading);
-    let stats = stats.expect("held forward completed");
-    let size = u64::try_from(bytes.len()).expect("payload length");
-    assert_eq!(stats.to_peer, size);
-    assert_eq!(stats.from_peer, size);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -449,9 +425,17 @@ async fn silent_native_packet_loss_measures_twenty_first_byte_failovers() {
                 PolicyConfig::default(),
             )
             .await;
-            owner.set_observer(move |event| eprintln!("P10 trial={trial} actual_owner={event:?}"));
+            let owner_view = owner.observe_connections(
+                Session::connection_observer,
+                Session::connection_observer,
+            );
             assert_eq!(owner.follow().await, Ok(PathKind::Native));
             let native = native_lease(&owner);
+            let native_view = native.connection_observer();
+            let native_engine = native.connection.weak_handle();
+            let initial_view = owner_view.snapshot();
+            assert_eq!(initial_view.path, Some(crate::StreamPath::Native));
+            assert!(initial_view.rtt.is_some(), "native observation lacks RTT: {initial_view:?}");
             let (_, (ordinal, byte, _)) =
                 tokio::join!(forward_exact(&native, b"n"), target.first_byte());
             assert_eq!((ordinal, byte), (trial * 2 + 1, b'n'));
@@ -477,41 +461,47 @@ async fn silent_native_packet_loss_measures_twenty_first_byte_failovers() {
             target.wait_closed(trial * 2 + 1).await;
             writeln!(rows, "{trial},healthy,true,Native,0").expect("String formatting");
             let ygg_server = ygg_server(&server_id, &client_id, &server_bridge, target.addr).await;
-            // Silent bidirectional packet loss, not an announced endpoint close.
+            let silence_before_block = native_view.snapshot().silence.unwrap_or(Duration::ZERO);
             let blocked_at = Instant::now();
             gate.set_blocked(true);
+            let mut silence_growth = Duration::ZERO;
             let followed = timeout(Duration::from_secs(30), async {
                 loop {
-                    match owner.follow().await {
-                        Ok(PathKind::Native) => {
-                            // Same-kind recovery is legitimate progress, not failover.
-                            // Keep the ORIGINAL block timestamp and outer deadline.
-                            let recovered = native_lease(&owner);
-                            let paths: Vec<_> = recovered
-                                .connection
-                                .paths()
-                                .iter()
-                                .map(|path| {
-                                    (path.remote_addr().clone(), path.is_selected(), path.rtt())
-                                })
-                                .collect();
-                            eprintln!(
-                                concat!(
-                                    "P10 trial={trial} intermediate_native elapsed={:?} ",
-                                    "endpoint_ip_gate=true paths={paths:?}"
-                                ),
-                                blocked_at.elapsed(),
-                                trial = trial,
-                                paths = paths,
-                            );
+                    let outcome = {
+                        let follow = owner.follow();
+                        tokio::pin!(follow);
+                        loop {
+                            tokio::select! {
+                                result = follow.as_mut() => match result {
+                                    Ok(PathKind::Native) => break None,
+                                    result => break Some(result),
+                                },
+                                () = tokio::time::sleep(Duration::from_millis(50)) => {
+                                    let _ = sample_native_silence(&native_view, silence_before_block, &mut silence_growth);
+                                }
+                            }
                         }
-                        result => break result,
+                    };
+                    if let Some(result) = outcome {
+                        break result;
                     }
+                    let recovered = native_lease(&owner);
+                    let paths: Vec<_> = recovered.connection.paths().iter()
+                        .map(|path| (path.remote_addr().clone(), path.is_selected(), path.rtt()))
+                        .collect();
+                    eprintln!("P10 trial={trial} intermediate_native elapsed={:?} paths={paths:?}", blocked_at.elapsed());
                 }
             })
             .await;
             if matches!(followed, Ok(Ok(PathKind::Yggdrasil))) {
                 let ygg = ygg_lease(&owner);
+                assert_ygg_view(&owner_view, &native_view);
+                assert!(
+                    silence_growth > Duration::ZERO,
+                    "native receive silence did not grow during gate cut: before={silence_before_block:?}; after={silence_growth:?}; native={:?}",
+                    native_view.snapshot()
+                );
+                eprintln!("P10 trial={trial} native_silence_growth_during_cut={silence_growth:?} native_snapshot={:?}", native_view.snapshot());
                 let (ordinal, byte, at) = timeout(Duration::from_secs(30), async {
                     let (_, first) = tokio::join!(forward_exact(&ygg, b"y"), target.first_byte());
                     first
@@ -530,6 +520,7 @@ async fn silent_native_packet_loss_measures_twenty_first_byte_failovers() {
                 .expect("String formatting");
                 drop(ygg);
                 target.wait_closed(trial * 2 + 2).await;
+                wait_native_closed(&owner_view, &native_view, silence_growth).await;
             }
             let counts = gate.counts();
             eprintln!(
@@ -550,10 +541,17 @@ async fn silent_native_packet_loss_measures_twenty_first_byte_failovers() {
             let native_summary = native_server.stop().await;
             let ygg_summary = ygg_server.stop().await;
             native_released(&[server_addr, client_addr]).await;
+            assert!(
+                native_engine.upgrade().is_none(),
+                "native engine still upgrades after owner and endpoint close; observer={:?}",
+                native_view.snapshot()
+            );
             assert!(native_summary.accepted >= 1);
             assert!(
                 matches!(followed, Ok(Ok(PathKind::Yggdrasil))),
-                "silent loss did not fail over: {followed:?}"
+                "silent loss did not fail over: {followed:?}; owner={:?}; native={:?}",
+                owner_view.snapshot(),
+                native_view.snapshot()
             );
             assert!(ygg_summary.accepted >= 1);
             assert_eq!(probe.slots.available_permits(), SLOTS);

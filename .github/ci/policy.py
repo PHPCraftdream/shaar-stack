@@ -153,6 +153,7 @@ RULES = (
     ("crates/shaar-p2p/src/carrier/relay/tests/budget.rs", ("relay-server",)),
     ("crates/shaar-p2p/tests/relay_expiry/codec.rs", ("carrier-relay",)),
     ("crates/shaar/src/network/mod.rs", ("sdk-network",)),
+    ("crates/shaar/src/network/session/observe.rs", ("sdk-network",)),
     ("crates/shaar/src/network/session", ("sdk-network",)),
     ("crates/shaar/src/network/error.rs", ("sdk-network",)),
     ("crates/shaar-p2p/src/carrier/driver/runtime/protocols/", ("protocols",)),
@@ -200,6 +201,7 @@ RULES = (
     ("crates/shaar/src/startup/preflight/resolve/downgrade_tests.rs", ("sdk-bootstrap-dns",)),
     ("crates/shaar/src/startup/preflight/resolve/early_tests.rs", ("sdk-bootstrap-dns",)),
     ("crates/shaar/src/startup/preflight/resolve/a3_", ("sdk-bootstrap-dns",)),
+    ("crates/shaar/src/startup/facade/server/peer/watch.rs", ("sdk-startup",)),
     ("crates/shaar/src/startup/facade/server/flex/", ("sdk-flex",)),
     ("crates/shaar/src/startup/role/server/dispatch/tests/", ("server-dispatch",)),
     (

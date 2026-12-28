@@ -105,6 +105,7 @@ impl AttachedRole {
         requests: mpsc::Receiver<OpenReply>,
         stop: impl Future<Output = ()>,
         paths: watch::Sender<Option<StreamPath>>,
+        connections: watch::Sender<crate::network::RouteLinks>,
     ) {
         let Self {
             _guard,
@@ -121,6 +122,7 @@ impl AttachedRole {
         let trials = claim.as_ref().map(DeskClaim::trials);
         let (report, refusals) = watch::channel(None);
         let (known, lookups) = (addresses.clone(), resources.clone());
+        let build_connections = connections.clone();
         let build = move || {
             let early = addresses.is_missing();
             let lane = LaneDial {
@@ -137,9 +139,14 @@ impl AttachedRole {
                 None => (None, Mode::Signal),
             };
             let ygg = LaneYgg::new(ygg, peer, report.clone());
-            let owner = StandbyOwner::new(native, ygg, mode, PolicyConfig::default())
+            let mut owner = StandbyOwner::new(native, ygg, mode, PolicyConfig::default())
                 .expect("the default path policy is valid")
                 .on_demand();
+            owner.install_connections(
+                build_connections.clone(),
+                crate::network::Session::connection_observer,
+                crate::network::Session::connection_observer,
+            );
             if early { owner.before_native() } else { owner }
         };
         let finding = known.find(RELOOKUP_PAUSE, RELOOKUP_CAP, || {

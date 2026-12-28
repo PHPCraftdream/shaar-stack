@@ -653,7 +653,12 @@ async fn a_stopped_lane_leaves_no_trial_task_and_no_socket() {
         let mut shutdown_b = std::pin::pin!(std::future::pending::<()>());
         let mut run_a = std::pin::pin!(a.role.run(&mut shutdown_a));
         let mut run_b = std::pin::pin!(b.role.run(&mut shutdown_b));
-        let mut lane = std::pin::pin!(role.run(inbox, stopping, watch::channel(None).0));
+        let mut lane = std::pin::pin!(role.run(
+            inbox,
+            stopping,
+            watch::channel(None).0,
+            watch::channel((None, Vec::new())).0,
+        ));
         let case = async {
             let running = async {
                 world_a.started.notified().await;

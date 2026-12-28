@@ -1855,6 +1855,23 @@ Multi-instance use from one process is source-verified by the in-crate test fixt
 
 The binaries wire exactly this sequence, plus signal handling and error printing, in each binary's `src/cli/lib.rs` (`main.rs` delegates to it). **Verified**: the real binaries in CI. **Unverified**: use of the composed roles from a third-party crate. See the detached-consumer recipe above for the narrower Direct loopback facade path covered by the CI acceptance case; composed roles from a third-party crate remain unverified.
 
+### The state of a connection
+
+`watch_connection` gives a view of the connection to one contact, and `connection_snapshot` one sample of it: on a `RunningClient` for its Server, on a `RunningServer` and on a `Peer` for a key. A view follows the contact from path to path and over reconnects. On a `Peer` it shows the lane that this side opened and, while that has no open link, the session that the other side opened.
+
+| Field | Meaning |
+|---|---|
+| `state` | `Open`: a link is up. `Waiting`: none is up now, one may come. `Ended`: the connection or its role is gone for good. |
+| `path` | The path in use. On the side that opens streams it is the path of the next stream. A Server does not choose it: there it is the direct path while a direct session of the key is open, else the standby. |
+| `usable_paths` | The paths that have an open link. |
+| `rtt` | The round trip of the path in use. |
+| `tx_datagrams`, `rx_datagrams` | Datagrams sent and received on that link since it was opened. |
+| `silence` | How long ago a sample last saw the received counter move. It is as exact as the samples are frequent, and it grows when the other side is cut off. |
+
+A value that is not known is absent, and no address is shown. `changed().await` returns when anything but the growing silence changes, and at once when the view has ended.
+
+A view keeps no connection alive. Reading it costs no traffic and starts no task, because it only reads counters that the transport keeps anyway; `changed()` reads them four times a second while it is awaited, since the transport tells nobody when they move.
+
 ## Bounds
 
 The bounds an embedding program can meet, in this one table. "Setting" names what changes a bound; "—" means it is fixed.

@@ -104,3 +104,11 @@ pub(crate) use endpoint::RelayFixture;
 // Shared with the retained-composition and role layers for relay reserve and
 // release after the endpoint itself has been transferred.
 pub(crate) use endpoint::RelayOperations;
+
+#[cfg(test)]
+impl NativeDial {
+    /// The gate that drops every native IP datagram of the wrapped endpoint.
+    pub(crate) fn native_packet_gate(&self) -> std::sync::Arc<iroh::endpoint::NativePacketGate> {
+        self.inner.native_packet_gate()
+    }
+}

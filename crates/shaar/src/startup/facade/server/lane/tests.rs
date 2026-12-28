@@ -288,7 +288,7 @@ async fn an_open_after_the_drain_of_a_denied_lane_keeps_the_denial() {
     let lane = Lanes::new(1).register(server.key()).expect("a place");
     let (opens, commands) = mpsc::channel(4);
     let (stop, stopped) = watch::channel(false);
-    let handle = LaneHandle::new(opens, stop, None, None);
+    let handle = LaneHandle::new(opens, stop, None, crate::ConnectionObserver::ended(), None);
     let mut queued = Vec::new();
     for _ in 0..2 {
         let (reply, answer) = oneshot::channel();

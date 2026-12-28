@@ -137,6 +137,7 @@ pub(crate) struct AttachedClient {
     opener: mpsc::Sender<OpenReply>,
     /// The path a new stream would take now; closed once the role ends.
     paths: watch::Receiver<Option<StreamPath>>,
+    connection_observer: crate::network::ConnectionObserver,
     running: Running<()>,
 }
 
@@ -155,6 +156,14 @@ impl AttachedClient {
         let addresses = addresses.into();
         let (opener, requests) = mpsc::channel::<OpenReply>(OPEN_QUEUE);
         let (told, paths) = watch::channel(None);
+        let (connections, rx) = watch::channel((None, Vec::new()));
+        let connection_observer = crate::network::ConnectionObserver::dynamic(move || {
+            if rx.has_changed().is_err() {
+                None
+            } else {
+                Some(rx.borrow().clone())
+            }
+        });
         let sink = stack.sink.clone();
         let running = runtime::spawn_with_role(
             "shaar-attached-client",
@@ -164,7 +173,7 @@ impl AttachedClient {
                 let role = AttachedRole::new(stack, peer, addresses);
                 ready.announce(Ok(()));
                 async move {
-                    role.run(requests, stop.wait(), told).await;
+                    role.run(requests, stop.wait(), told, connections).await;
                     Ok(())
                 }
             },
@@ -173,6 +182,7 @@ impl AttachedClient {
         Ok(Self {
             opener,
             paths,
+            connection_observer,
             running,
         })
     }
@@ -180,6 +190,11 @@ impl AttachedClient {
     /// The watch of the path a new stream to this destination would take.
     pub(super) fn paths(&self) -> watch::Receiver<Option<StreamPath>> {
         self.paths.clone()
+    }
+
+    /// The live connections held by this attached lane.
+    pub(super) fn connection_observer(&self) -> crate::network::ConnectionObserver {
+        self.connection_observer.clone()
     }
 
     /// Opens one handler stream to the attached destination and reports the
@@ -226,9 +241,11 @@ impl AttachedClient {
             .await
             .expect("the scripted role starts");
         let paths = watch::channel(None).1;
+        let connection_observer = crate::network::ConnectionObserver::dynamic(|| None);
         Self {
             opener,
             paths,
+            connection_observer,
             running,
         }
     }

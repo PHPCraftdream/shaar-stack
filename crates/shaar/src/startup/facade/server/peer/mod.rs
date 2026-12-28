@@ -139,7 +139,7 @@ pub struct Peer {
     server: Option<RunningServer>,
     /// The composed Server's attach seam; `None` for a Direct Server.
     pub(in crate::startup::facade) stack: Option<AttachedStack>,
-    lanes: Mutex<Lanes>,
+    lanes: Arc<Mutex<Lanes>>,
     stopping: AtomicBool,
     /// `true` after a stop request of the Server, also one through its control.
     server_stop: watch::Receiver<bool>,
@@ -165,6 +165,8 @@ impl fmt::Debug for Peer {
             .finish_non_exhaustive()
     }
 }
+#[path = "watch.rs"]
+mod observation;
 #[cfg(test)]
 mod tests;
 
@@ -209,7 +211,7 @@ impl Peer {
             direct,
             server: Some(server),
             stack,
-            lanes: Mutex::new(Lanes::new(destinations)),
+            lanes: Arc::new(Mutex::new(Lanes::new(destinations))),
             stopping: AtomicBool::new(false),
             server_stop,
             cursor: None,
@@ -388,7 +390,8 @@ impl Peer {
         let (stop, stopped) = watch::channel(false);
         let server_stop = self.server_stop.clone();
         let weak = Arc::downgrade(lane);
-        let handle = LaneHandle::new(opens, stop, paths, client.direct_denial());
+        let observer = client.observer();
+        let handle = LaneHandle::new(opens, stop, paths, observer, client.direct_denial());
         let denial = handle.denial();
         #[cfg(feature = "peer-probe")]
         lane.note_probe_keys(self.key(), target.key());

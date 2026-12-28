@@ -15,7 +15,7 @@ use crate::identity::PeerKey;
 use crate::network::NetworkError;
 use crate::network::session::ACCESS_DENIED;
 use crate::network::session::control::Rotations;
-use crate::network::session::{ControlLease, Registry, SessionLease};
+use crate::network::session::{ControlLease, Registry, SessionLease, observe::ConnectionObserver};
 
 use super::{
     AccessError, Entry, KeyAccess, KeyLookup, MAX_KEYS, REMOVALS, Refusal, RefusalLog,
@@ -33,6 +33,36 @@ use super::{
 #[derive(Clone)]
 pub struct Allowlist {
     pub(in crate::network) table: Arc<RwLock<Table>>,
+}
+
+/// A weak way to the live sessions of the table, for the views of its contacts.
+#[derive(Clone, Debug)]
+pub(crate) struct AllowlistObserver {
+    table: std::sync::Weak<RwLock<Table>>,
+}
+
+impl AllowlistObserver {
+    /// The view of `key`: it waits while the key has no open session and ends with the table or
+    /// once `ended` says so.
+    pub(crate) fn watch_connection(
+        &self,
+        key: PeerKey,
+        ended: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> ConnectionObserver {
+        let table = self.table.clone();
+        ConnectionObserver::dynamic(move || {
+            let table = table.upgrade().filter(|_| !ended())?;
+            let table = table
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let observers = table.sessions.observers_of(&key);
+            let native = observers
+                .iter()
+                .find(|(path, _)| *path == crate::StreamPath::Native);
+            let selected = native.or(observers.first()).map(|(path, _)| *path);
+            Some((selected, observers))
+        })
+    }
 }
 
 impl fmt::Debug for Allowlist {
@@ -63,6 +93,12 @@ impl Default for Allowlist {
 }
 
 impl Allowlist {
+    pub(crate) fn observer_view(&self) -> AllowlistObserver {
+        AllowlistObserver {
+            table: Arc::downgrade(&self.table),
+        }
+    }
+
     /// Sorted distinct keys from at most 256 input entries, duplicates
     /// included. Construction costs O(n log n); each lookup costs O(log n).
     /// Clones share this one live table.
@@ -338,16 +374,29 @@ impl Allowlist {
         Ok(())
     }
 
+    /// Test-only registration helper for an accepted Native connection.
+    #[cfg(test)]
+    pub(crate) fn register(
+        &self,
+        key: PeerKey,
+        handle: Connection,
+    ) -> Result<SessionLease, Refusal> {
+        let observer = ConnectionObserver::attach(&handle);
+        self.register_observed(key, handle, observer, crate::StreamPath::Native)
+    }
+
     /// Registers one admitted live session of `key` under the SAME write lock
     /// that orders live-table mutations: succeeds only while `key` is
     /// [`KeyAccess::Active`] in the table at that moment, so a registration
     /// and a removal are decided by whoever takes the lock second. Ids are
     /// never reused and the registry is bounded by the admission permits
     /// (defensive cap 32); one key holds at most `MAX_SESSIONS_PER_KEY` of them.
-    pub(crate) fn register(
+    pub(crate) fn register_observed(
         &self,
         key: PeerKey,
         handle: Connection,
+        observer: ConnectionObserver,
+        path: crate::StreamPath,
     ) -> Result<SessionLease, Refusal> {
         let mut table = self
             .table
@@ -359,7 +408,7 @@ impl Allowlist {
         }
         let id = table
             .sessions
-            .insert_session(key, handle)
+            .insert_session_path(key, handle, observer, path)
             .ok_or(Refusal::Full)?;
         Ok(SessionLease::new(Arc::clone(&self.table), id))
     }

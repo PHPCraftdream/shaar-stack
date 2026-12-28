@@ -38,7 +38,7 @@ fn peer_with_lane(caller: [u8; 2], target: PeerKey, handle: LaneHandle) -> (Peer
             direct: true,
             server: None,
             stack: None,
-            lanes: std::sync::Mutex::new(lanes),
+            lanes: Arc::new(std::sync::Mutex::new(lanes)),
             stopping: AtomicBool::new(false),
             server_stop,
             cursor: None,
@@ -68,7 +68,13 @@ async fn connect_rechecks_delivered_reply_against_captured_generation() {
     let denied = Arc::new(AtomicBool::new(false));
     let (opens, mut commands) = mpsc::channel(LANE_QUEUE);
     let (stop, _stopped) = watch::channel(false);
-    let original = LaneHandle::new(opens, stop, None, Some(Arc::clone(&denied)));
+    let original = LaneHandle::new(
+        opens,
+        stop,
+        None,
+        crate::ConnectionObserver::ended(),
+        Some(Arc::clone(&denied)),
+    );
     let (peer, lane) = peer_with_lane([0xE1, 0x02], target_key, original);
 
     let target = PeerTarget::direct(target_key, SocketAddr::from(([127, 0, 0, 1], 1)));
@@ -88,6 +94,7 @@ async fn connect_rechecks_delivered_reply_against_captured_generation() {
         replacement_opens,
         replacement_stop,
         None,
+        crate::ConnectionObserver::ended(),
         Some(Arc::new(AtomicBool::new(false))),
     ));
     reply
@@ -103,7 +110,13 @@ async fn connect_preserves_ordinary_failure_without_denial() {
     let denied = Arc::new(AtomicBool::new(false));
     let (opens, mut commands) = mpsc::channel(LANE_QUEUE);
     let (stop, _stopped) = watch::channel(false);
-    let handle = LaneHandle::new(opens, stop, None, Some(denied));
+    let handle = LaneHandle::new(
+        opens,
+        stop,
+        None,
+        crate::ConnectionObserver::ended(),
+        Some(denied),
+    );
     let (peer, _lane) = peer_with_lane([0xE1, 0x04], target_key, handle);
     let mut connect = pin!(peer.connect(PeerTarget::direct(
         target_key,
@@ -131,7 +144,13 @@ async fn connect_keeps_a_typed_target_failure_despite_a_published_denial() {
     let denied = Arc::new(AtomicBool::new(true));
     let (opens, mut commands) = mpsc::channel(LANE_QUEUE);
     let (stop, _stopped) = watch::channel(false);
-    let handle = LaneHandle::new(opens, stop, None, Some(denied));
+    let handle = LaneHandle::new(
+        opens,
+        stop,
+        None,
+        crate::ConnectionObserver::ended(),
+        Some(denied),
+    );
     let (peer, _lane) = peer_with_lane([0xE1, 0x06], target_key, handle);
     let mut connect = pin!(peer.connect(PeerTarget::direct(
         target_key,

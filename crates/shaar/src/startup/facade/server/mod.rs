@@ -8,6 +8,7 @@ pub(in crate::startup) mod flex;
 mod lane;
 mod peer;
 
+use crate::network::{ConnectionObserver, ConnectionSnapshot};
 pub use builder::{Handler, ServerBuilder};
 pub use peer::{HARD_PEER_LIMIT, MAX_PEERS, Peer, PeerError, PeerTarget};
 
@@ -228,6 +229,7 @@ impl Server {
         };
         let withheld = self.publication_withheld || start_paused;
         let live = self.live_allowlist()?;
+        let observer = live.observer_view();
         let server = self
             .with_admission_gate(admission.clone())
             .with_publication_withheld(withheld);
@@ -303,6 +305,7 @@ impl Server {
             running,
             control: ServerControl::from_cell(cell),
             stop_requests,
+            observer,
         })
     }
     /// Start, serve and close; `ready` receives the bound native address once the Server is up.
@@ -599,6 +602,7 @@ pub struct RunningServer {
     running: Running<ServerReady>,
     control: ServerControl,
     stop_requests: tokio::sync::watch::Receiver<bool>,
+    observer: crate::network::AllowlistObserver,
 }
 
 /// What a started Server announces: its bound native address, for a
@@ -612,6 +616,23 @@ struct ServerReady {
 }
 
 impl RunningServer {
+    /// The view of the connection of `key`. It waits while the key has no session, follows the
+    /// key over reconnects, keeps nothing alive and ends when this Server stops.
+    pub fn watch_connection(&self, key: PeerKey) -> ConnectionObserver {
+        let status = self.control.status();
+        self.observer.watch_connection(key, move || {
+            matches!(
+                *status.borrow(),
+                flex::ServingState::Stopping | flex::ServingState::Stopped
+            )
+        })
+    }
+
+    /// One sample of the connection of `key`.
+    pub fn connection_snapshot(&self, key: PeerKey) -> ConnectionSnapshot {
+        self.watch_connection(key).snapshot()
+    }
+
     /// The public key clients use to find this Server.
     pub fn key(&self) -> PeerKey {
         self.address

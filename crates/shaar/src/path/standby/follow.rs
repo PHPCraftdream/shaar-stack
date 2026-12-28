@@ -362,6 +362,7 @@ where
             let dialing = self.native_cmd.is_some()
                 || (self.native.link.is_none() && !self.native.is_idle())
                 || (self.fallback.link.is_none() && !self.fallback.is_idle());
+            self.publish_connections();
             observe(self.route_id().map(|(kind, _)| kind), dialing);
             if let Some(attempt) = expired {
                 event = Event::AttemptFailed { attempt };

@@ -1,5 +1,11 @@
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
+use super::{
+    ALPN, AdmissionPermit, AdmissionSlots, CONTROL_ALPN, CONTROL_CONNECTIONS, ControlContext,
+    ControlPort, DialSlot, FailureKind, NetworkError, Offer, STREAM_LIMIT, STREAM_TRANSPORT_LIMIT,
+    Session, signaling::ProbeHandle,
+};
+use crate::identity::{Identity, PeerKey};
 use iroh::endpoint::{
     BindOpts, NetReportConfig, PortmapperConfig, QuicTransportConfig, QuicTransportConfigBuilder,
     VarInt, presets,
@@ -8,14 +14,6 @@ use iroh::{EndpointAddr, TransportAddr, endpoint::IncomingAddr};
 use iroh_base::PublicKey;
 use shaar_p2p::SignalingTransport;
 use tokio::sync::Semaphore;
-
-use crate::identity::{Identity, PeerKey};
-
-use super::{
-    ALPN, AdmissionPermit, AdmissionSlots, CONTROL_ALPN, CONTROL_CONNECTIONS, ControlContext,
-    ControlPort, DialSlot, FailureKind, NetworkError, Offer, STREAM_LIMIT, STREAM_TRANSPORT_LIMIT,
-    Session, signaling::ProbeHandle,
-};
 
 // The `AdmissionSlots`/`AdmissionPermit` newtypes are defined in the parent
 // `network` module (imported above) to keep this file under its line cap.
@@ -28,6 +26,7 @@ impl AdmissionSlots {
 }
 pub(in crate::network) mod policy;
 pub(crate) use policy::AccessError;
+pub(crate) use policy::AllowlistObserver;
 pub(crate) use policy::FALLBACK_PLACES;
 pub(crate) use policy::Refusal;
 pub(super) use policy::dial_address;
@@ -466,9 +465,11 @@ impl Endpoint {
             connection.close(VarInt::from_u32(2), b"");
             return Err(NetworkError::Protocol);
         }
+        let observer = super::session::observe::ConnectionObserver::attach(&connection);
         Ok(Session {
             lease: None,
             connection,
+            observer,
             streams: Semaphore::new(usize::from(STREAM_LIMIT)),
             _admission: admission,
             direct_custom: false,

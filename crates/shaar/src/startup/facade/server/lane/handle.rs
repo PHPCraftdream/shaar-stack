@@ -9,6 +9,15 @@ use super::{OpenReply, PeerError};
 use crate::network::{ForwardError, NetworkError};
 use crate::startup::facade::{OpenedStream, SdkError, StreamPath};
 
+impl super::LaneClient {
+    pub(in crate::startup::facade::server) fn observer(&self) -> crate::ConnectionObserver {
+        match self {
+            Self::Direct(client) => client.watch_connection(),
+            Self::Attached(client) => client.connection_observer(),
+        }
+    }
+}
+
 /// The two per-lane signals of one started destination: the bounded open queue
 /// and the stop signal that never travels through that queue.
 #[derive(Clone)]
@@ -17,6 +26,8 @@ pub(in crate::startup::facade::server) struct LaneHandle {
     pub(in crate::startup::facade::server) stop: watch::Sender<bool>,
     /// The path watch of a key-only lane.
     pub(in crate::startup::facade::server) paths: Option<watch::Receiver<Option<StreamPath>>>,
+    /// The view of the lane's connection; it keeps nothing alive.
+    pub(in crate::startup::facade::server) observer: crate::ConnectionObserver,
     /// The denial that ended the lane, set before its queue closes.
     denial: Arc<OnceLock<NetworkError>>,
     /// The authenticated denial publication of this Direct Client generation.
@@ -60,12 +71,14 @@ impl LaneHandle {
         opens: mpsc::Sender<OpenReply>,
         stop: watch::Sender<bool>,
         paths: Option<watch::Receiver<Option<StreamPath>>>,
+        observer: crate::ConnectionObserver,
         direct_denial: Option<Arc<AtomicBool>>,
     ) -> Self {
         Self {
             opens,
             stop,
             paths,
+            observer,
             denial: Arc::default(),
             direct_denial,
         }

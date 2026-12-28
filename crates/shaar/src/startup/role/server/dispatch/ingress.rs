@@ -138,7 +138,17 @@ impl Ingress {
             return Err((session, rejection));
         }
         let handle = session.close_handle();
-        match self.allowed.register(peer, handle) {
+        let observer = session.connection_observer();
+        let route_path = match session.accepted_by().map(|origin| origin.path) {
+            Some(crate::path::PathKind::Yggdrasil) => crate::StreamPath::YggdrasilStandby,
+            _ => crate::StreamPath::Native,
+        };
+        match self.allowed.register_observed(
+            peer,
+            handle,
+            observer.with_path(route_path),
+            route_path,
+        ) {
             Ok(lease) => {
                 session.attach_lease(lease);
                 Ok(AdmittedSession { session })

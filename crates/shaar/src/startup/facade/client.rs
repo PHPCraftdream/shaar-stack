@@ -321,6 +321,7 @@ struct Up {
     composed_opener: Option<mpsc::Sender<OpenReply>>,
     /// Set by the role before it drops its open queues when the Server refused this key.
     denied: Arc<AtomicBool>,
+    observer: crate::ConnectionObserver,
 }
 
 pub(super) struct Open {
@@ -367,6 +368,7 @@ async fn composed(
                 };
                 status.send_if_modified(|current| std::mem::replace(current, next) != next);
             });
+            let observer = role.connection_observer();
             let mut listening = std::pin::pin!(role.listening());
             let mut run =
                 std::pin::pin!(role.run_with_openings(Some(composed_rx), Some(&denied), shutdown));
@@ -378,6 +380,7 @@ async fn composed(
                 opener: None,
                 composed_opener: composed_tx.take(),
                 denied: Arc::clone(&denied),
+                observer: observer.clone(),
             };
             // Without a listener there is nothing to wait for: opens queue until a path is up.
             if !listener {
@@ -485,6 +488,7 @@ async fn direct(
         opener: Some(open_tx),
         composed_opener: None,
         denied: Arc::clone(&denied),
+        observer: session.connection_observer(),
     }));
     let mut workers: JoinSet<()> = JoinSet::new();
     let mut accepts = PacedAccept::default();
@@ -560,6 +564,10 @@ pub struct RunningClient {
 }
 
 impl RunningClient {
+    pub(crate) fn connection_observer(&self) -> crate::ConnectionObserver {
+        self.running.ready.observer.clone()
+    }
+
     /// Watches the current path and terminal state without consuming the outcome.
     /// Copy the status and drop the guard from `borrow`, `borrow_and_update` or
     /// `wait_for` before any `.await` or blocking work. A held guard can block
