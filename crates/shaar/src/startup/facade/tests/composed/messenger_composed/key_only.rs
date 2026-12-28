@@ -19,7 +19,7 @@ use crate::startup::facade::{
 };
 
 /// The loopback-reachable form of a bound native address.
-fn loopback_of(address: SocketAddr) -> SocketAddr {
+pub(super) fn loopback_of(address: SocketAddr) -> SocketAddr {
     if address.ip().is_unspecified() {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), address.port())
     } else {

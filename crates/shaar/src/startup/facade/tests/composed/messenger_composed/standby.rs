@@ -15,7 +15,7 @@ use super::super::messenger::{
     Probe, WAIT, assert_reply, composed_peer_server, composed_server_in, key, stop, target,
     transit_seed,
 };
-use super::key_only::{bootstrap_loopback, connect_by_key, exchange};
+use super::key_only::{bootstrap_loopback, connect_by_key, exchange, loopback_of};
 use super::{empty_server, start_recording};
 use crate::config::Fallback;
 use crate::native_discovery::runtime::owner::LoopbackPeer;
@@ -553,7 +553,7 @@ async fn the_view_of_a_client_follows_a_cut_from_direct_to_standby() {
         super::super::messenger::marked(CLIENT),
         key(SERVER),
     )
-    .server_address(server.local_addr().expect("the Server's direct address"))
+    .server_address(loopback_of(server.local_addr().expect("a bound address")))
     .network(crate::startup::facade::Network::Custom(network))
     .fallback(Fallback::Standby)
     .build()

@@ -627,6 +627,9 @@ async fn nothing_starts_before_admission_child() {
         .await
         .expect("the boot resolves")
         .expect("the role starts after the gate opens");
+    timeout(WAIT, probe::await_supervisor_start())
+        .await
+        .expect("the supervisor records its start");
     let (supervisors, roles, joiners, joins) = counters();
     assert_eq!(supervisors, 1, "one supervisor");
     assert_eq!(roles, 0, "roles never own OS threads");

@@ -442,8 +442,18 @@ async fn live_client_and_server_connection_snapshots_are_demand_driven() {
         assert_eq!(initial.path, Some(shaar::StreamPath::Native), "initial: {initial:#?}");
         assert!(initial.usable_paths.contains(&shaar::StreamPath::Native), "initial: {initial:#?}");
         assert!(initial.rtt.is_some(), "initial: {initial:#?}");
+        // A Client is up a moment before the Server has registered its session.
+        let admitted = async {
+            for contact in [client_key, second_key] {
+                while !server.connection_snapshot(contact).is_open() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        };
+        let registered = tokio::time::timeout(Duration::from_secs(5), admitted).await;
         let server_snapshot = server.connection_snapshot(client_key);
         let second_server_snapshot = server.connection_snapshot(second_key);
+        registered.unwrap_or_else(|_| panic!("first {server_snapshot:#?}, second {second_server_snapshot:#?}"));
         assert!(server_snapshot.is_open(), "first server snapshot: {server_snapshot:#?}");
         assert!(second_server_snapshot.is_open(), "second server snapshot: {second_server_snapshot:#?}");
 
