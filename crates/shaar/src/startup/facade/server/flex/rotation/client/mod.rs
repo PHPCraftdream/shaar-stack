@@ -270,7 +270,10 @@ impl Peer {
         };
         let answer = match route {
             Route::Direct(address) => {
-                from_own_socket(self.identity(), self.connection, peer, *address, request).await
+                // Boxed for the main thread of an embedding program, which may have 1 MiB.
+                let sent =
+                    from_own_socket(self.identity(), self.connection, peer, *address, request);
+                Box::pin(sent).await
             }
             Route::Native(dial, addresses) => {
                 walk(addresses, |address| {
@@ -355,7 +358,7 @@ async fn from_own_socket(
         .await
         .map_err(|_| NetworkError::Deadline)??;
     let dial = endpoint.dial_handle();
-    let sent = persist(|| dial.control_exchange(peer, address, request));
+    let sent = Box::pin(persist(|| dial.control_exchange(peer, address, request)));
     let answer = timeout(EXCHANGE_BOUND, sent).await;
     let _ = timeout(CLOSE_BOUND, endpoint.close()).await;
     answer.unwrap_or(Err(NetworkError::Deadline))

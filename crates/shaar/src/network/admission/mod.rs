@@ -258,12 +258,17 @@ impl Endpoint {
             Some(factory) => builder.add_custom_transport(factory.clone()),
             None => builder,
         };
-        builder.bind().await.map_err(|error| NetworkError::Bind {
-            kind: FailureKind::from_bind(&error),
-        })
+        // Boxed: the state of the backend's start would sit in every caller's frame, and a
+        // program that embeds the SDK may have a main thread of 1 MiB.
+        Box::pin(builder.bind())
+            .await
+            .map_err(|error| NetworkError::Bind {
+                kind: FailureKind::from_bind(&error),
+            })
     }
 
     /// Shared pool bounds live admission; other limits are per endpoint.
+    /// cancel-safe: NO — cancellation does not prove completed backend startup or drain.
     #[expect(
         clippy::too_many_arguments,
         reason = "every public binder is a thin shape over this one constructor"
@@ -290,16 +295,9 @@ impl Endpoint {
         let mut attempts = super::free_attempts(identity, address).peekable();
         let mut bound = None;
         while let Some(attempt) = attempts.next() {
-            match Self::bind_endpoint(
-                identity,
-                attempt,
-                limits,
-                custom.as_ref(),
-                dual_stack,
-                settings,
-            )
-            .await
-            {
+            let custom = custom.as_ref();
+            let bind = Self::bind_endpoint(identity, attempt, limits, custom, dual_stack, settings);
+            match Box::pin(bind).await {
                 Ok(inner) => {
                     bound = Some(inner);
                     break;
@@ -484,6 +482,7 @@ impl Endpoint {
     }
 
     /// Closes connections and waits for backend drain; sessions hold no endpoint clone.
+    /// cancel-safe: NO — cancellation drops the owner but does not finish async drain.
     pub async fn close(self) {
         self.slots.close();
         self.inner.close().await;
