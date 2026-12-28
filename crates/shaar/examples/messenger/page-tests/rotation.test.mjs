@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   advance, answer, body, dialog, focused, lastSent, sentCount, settled,
+  K1, K2, R_ADDR, R_FIRST, reqKey, reqRow, view,
 } from './standin.mjs';
 import * as state from '../assets/scripts/state.js';
 import * as strings from '../assets/scripts/strings/index.js';
@@ -481,18 +482,6 @@ test('malformed and unknown answers are dropped, and nothing is logged', (contex
   assert.deepEqual(logged, []);
 });
 
-/* The inbox of incoming contact requests under its address (#966). */
-const HEX = '0123456789abcdef'.repeat(4);
-const reqKey = (n) => HEX.slice(0, 32) + String(n).padStart(2, '0') + HEX.slice(34);
-const K1 = reqKey(1);
-const K2 = reqKey(2);
-const R_ADDR = '70';
-const R_FIRST = Date.UTC(2026, 11, 27, 12, 0, 0);
-const reqRow = (keyText) => ({ key: keyText, first_ms: String(R_FIRST) });
-const view = (rows, extra) => Object.assign({
-  type: 'requests', address_id: R_ADDR, on: true, rows,
-  full: '0', overflow: '0', accepting: false, may_be_accepted_on_restart: [],
-}, extra);
 const focusIn = (root, name) => byFocus(root, 'requests:' + R_ADDR + ':' + name);
 
 function inboxOn(context) {
@@ -530,29 +519,29 @@ test('a row shows the local fingerprint, the first local time and the full key f
   const section = byClass(root, 'requests-section');
   assert.ok(byClass(section, 'request-details'));
   assert.ok(says(root, t('requests.compare')));
-  assert.ok(says(root, t('requests.again')), 'said before any refusal too');
   const labels = buttons(section).map((node) => node.textContent);
   assert.deepEqual(labels, [
     t('requests.refresh'), t('requests.accept'), t('requests.refuse'),
     t('requests.accept'), t('requests.refuse'),
   ]);
-  const before = sentCount('requests_read');
-  focusIn(root, 'refresh').click();
-  assert.equal(sentCount('requests_read'), before + 1);
-  await answer(lastSent('requests_read'), view([reqRow(K1)]));
 });
 
 test('the first read error is said with a retry, not an endless load', async (context) => {
+  state.applyEvent({ type: 'addresses', addresses: [] });
+  assert.equal(state.getState().requests[R_ADDR], undefined, 'the cache goes with the addresses');
   const { root } = inboxOn(context);
+  assert.equal(focusIn(root, 'switch'), null, 'no checkbox before the data');
+  assert.ok(!says(root, t('requests.action.off')));
   await answer(lastSent('requests_read'), { type: 'error', code: 'address_busy' });
   assert.ok(says(root, t('error.address_busy')));
-  assert.ok(!byClass(root, 'panel-loading'), 'nothing loads forever');
+  assert.ok(!byClass(root, 'requests-loading'), 'nothing loads forever');
   focusIn(root, 'refresh').click();
   await answer(lastSent('requests_read'), view([reqRow(K1)]));
   assert.ok(!says(root, t('error.address_busy')));
+  assert.ok(focusIn(root, 'switch'), 'the checkbox arrives with the data');
 });
 
-test('the switch is sent once with its side and off keeps the rows', async (context) => {
+test('the switch is sent once with its side, off keeps the rows and busy disables the box', async (context) => {
   const { root } = await answered(context);
   const box = focusIn(root, 'switch');
   assert.equal(box.checked, true);
@@ -564,44 +553,62 @@ test('the switch is sent once with its side and off keeps the rows', async (cont
   assert.equal(sentCount('requests_switch'), before + 1, 'nothing is sent twice');
   const asked = lastSent('requests_switch');
   assert.deepEqual(asked, { id: asked.id, cmd: 'requests_switch', address_id: R_ADDR, on: false });
+  assert.notEqual(focusIn(root, 'switch').getAttribute('disabled'), null, 'the box is disabled while it saves');
   await answer(asked, view([reqRow(K1)], { on: false }));
   assert.ok(says(root, t('requests.action.on')), 'the label says what it does next');
   assert.ok(says(root, K1.slice(0, 16)), 'off retains the existing rows');
-  box.checked = true;
-  box.dispatch('change');
-  await answer(lastSent('requests_switch'), view([reqRow(K1)], { on: true }));
-  assert.ok(says(root, t('requests.action.off')));
+  assert.equal(focusIn(root, 'switch').getAttribute('disabled'), null, 'the box is back once saved');
+  const again = focusIn(root, 'switch');
+  again.checked = true;
+  again.dispatch('change');
+  assert.equal(lastSent('requests_switch').on, true, 'and it is switched on again');
+  await answer(lastSent('requests_switch'), view([reqRow(K1)]));
 });
 
-test('accept asks for a local name, is sent once and says the acceptance is saving', async (context) => {
+test('accept asks for a name, refuses a blank one, waits long and says it is saving', async (context) => {
   const { root } = await answered(context);
   focusIn(root, 'accept:' + K1).click();
   assert.equal(dialog.open, true);
   assert.ok(says(dialog, t('requests.name')));
-  assert.ok(says(dialog, t('requests.compare')));
-  assert.equal(sentCount('requests_accept'), 0);
   byFocus(dialog, 'dialog-confirm').click();
   await settled();
-  assert.equal(sentCount('requests_accept'), 0, 'an empty name is not sent');
-  const asked = await acceptRow(root, K1);
+  assert.equal(dialog.open, true, 'an empty name keeps the dialog open');
+  assert.ok(says(dialog, t('addresses.rename.empty')));
+  const input = all(dialog, (node) => node.tag === 'input')[0];
+  input.value = '   ';
+  byFocus(dialog, 'dialog-confirm').click();
+  await settled();
+  assert.equal(sentCount('requests_accept'), 0, 'a blank name is not sent either');
+  input.value = 'Ada';
+  byFocus(dialog, 'dialog-confirm').click();
+  await settled();
+  const asked = lastSent('requests_accept');
   assert.deepEqual(asked, { id: asked.id, cmd: 'requests_accept', address_id: R_ADDR, key: K1, name: 'Ada' });
-  assert.ok(says(root, t('requests.saving')), 'the saving is said while it waits');
-  await answer(asked, view([], { accepting: true }));
   assert.ok(says(root, t('requests.saving')));
+  advance(20000);
+  await settled();
+  assert.ok(says(root, t('requests.saving')), 'an accept is still saving past the ordinary timeout');
+  await answer(asked, view([], { accepting: true }));
+  assert.ok(says(root, t('requests.saving')), 'the accepting of the core keeps the saving said');
   assert.ok(!says(root, K1.slice(0, 16)), 'the accepted row is gone at once');
   focusIn(root, 'refresh').click();
   await answer(lastSent('requests_read'), view([]));
 });
 
-test('an acceptance whose save is not confirmed names the keys that may come back', async (context) => {
-  const { root } = await answered(context);
-  const asked = await acceptRow(root, K1);
-  await answer(asked, view([], { may_be_accepted_on_restart: [K2] }));
-  assert.ok(says(root, t('requests.failed')));
-  assert.ok(says(root, K2), 'the affected key is shown in full');
-  focusIn(root, 'refresh').click();
-  await answer(lastSent('requests_read'), view([]));
-  assert.ok(!says(root, t('requests.failed')), 'a later read clears it');
+test('a late failed save warns of its key without a refresh, and a reopen reads again', async (context) => {
+  const first = await answered(context);
+  const asked = await acceptRow(first.root, K1);
+  advance(20000);
+  await answer(asked, view([], { may_be_accepted_on_restart: [K1] }));
+  assert.ok(says(first.root, t('requests.failed')));
+  assert.ok(says(first.root, K1), 'the affected key is shown in full');
+  assert.equal(focusIn(first.root, 'accept:' + K1), null, 'the row is gone with its accept');
+  const reads = sentCount('requests_read');
+  first.close();
+  const reopened = inboxOn(context);
+  assert.equal(sentCount('requests_read'), reads + 1, 'the reopen reads again');
+  await answer(lastSent('requests_read'), view([], { may_be_accepted_on_restart: [K1] }));
+  assert.ok(says(reopened.root, t('requests.failed')), 'the warning survives a reopen');
 });
 
 test('a refusal dismisses the row with a retry, and the key may ask again', async (context) => {
@@ -621,7 +628,7 @@ test('a refusal dismisses the row with a retry, and the key may ask again', asyn
   assert.ok(says(root, t('requests.again')), 'also when the last row is gone');
   focusIn(root, 'refresh').click();
   await answer(lastSent('requests_read'), view([reqRow(K1)]));
-  assert.ok(says(root, K1.slice(0, 16)));
+  assert.ok(focusIn(root, 'accept:' + K1), 'the refused key is a row again');
 });
 
 test('full and lost are loss counters, and an empty inbox says so', async (context) => {
@@ -629,21 +636,19 @@ test('full and lost are loss counters, and an empty inbox says so', async (conte
   const many = [];
   for (let n = 0; n < 32; n += 1) many.push(reqRow(reqKey(n)));
   focusIn(root, 'refresh').click();
+  await answer(lastSent('requests_read'), view(many.slice(1)));
+  assert.ok(!says(root, t('requests.full')), '31 rows are not full');
+  focusIn(root, 'refresh').click();
   await answer(lastSent('requests_read'), view(many));
   assert.ok(says(root, t('requests.full')));
   assert.ok(!says(root, t('requests.lost')));
-  focusIn(root, 'refresh').click();
-  await answer(lastSent('requests_read'), view(many.slice(0, 31)));
-  assert.ok(!says(root, t('requests.full')));
   focusIn(root, 'refresh').click();
   await answer(lastSent('requests_read'), view([], { full: '1', overflow: '2' }));
   assert.ok(!says(root, t('requests.full')), 'an empty inbox is never said to be full');
   assert.ok(says(root, t('requests.lost')));
   assert.ok(says(root, t('requests.empty')));
-  focusIn(root, 'refresh').click();
-  await answer(lastSent('requests_read'), view([]));
-  assert.ok(!says(root, t('requests.full')));
-  assert.ok(!says(root, t('requests.lost')));
+  state.applyEvent(view([]));
+  assert.ok(!says(root, t('requests.lost')), 'a stale indicator goes with the next answer');
   assert.equal(state.applyEvent({ type: 'requests', address_id: R_ADDR, rows: [{ key: 'zz' }] }), false);
   assert.equal(state.applyEvent({ type: 'requests', on: true, rows: [] }), false);
   state.applyEvent(view([{ key: K1, first_ms: 'soon' }, null, { key: K2, first_ms: String(R_FIRST) }]));

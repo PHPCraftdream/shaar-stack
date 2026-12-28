@@ -256,34 +256,67 @@ fn the_inbox_snapshot_round_trips_byte_exact() {
 #[test]
 fn a_request_command_refuses_every_malformed_field() {
     let key = key_hex().as_str().to_owned();
-    let refusals = [
+    let refusals: &[(&str, ErrorCode)] = &[
         // Unknown and missing fields.
-        r#"{"id":"r1","cmd":"requests_read","address_id":"a1","x":1}"#,
-        r#"{"id":"r1","cmd":"requests_read"}"#,
-        r#"{"id":"r1","cmd":"requests_switch","address_id":"a1"}"#,
-        r#"{"id":"r1","cmd":"requests_accept","address_id":"a1","name":"Ada"}"#,
-        r#"{"id":"r1","cmd":"requests_refuse","address_id":"a1"}"#,
+        (
+            r#"{"id":"r1","cmd":"requests_read","address_id":"a1","x":1}"#,
+            ErrorCode::UnknownField,
+        ),
+        (
+            r#"{"id":"r1","cmd":"requests_read"}"#,
+            ErrorCode::MissingField,
+        ),
+        (
+            r#"{"id":"r1","cmd":"requests_switch","address_id":"a1"}"#,
+            ErrorCode::MissingField,
+        ),
+        (
+            r#"{"id":"r1","cmd":"requests_accept","address_id":"a1","name":"Ada"}"#,
+            ErrorCode::MissingField,
+        ),
+        (
+            r#"{"id":"r1","cmd":"requests_refuse","address_id":"a1"}"#,
+            ErrorCode::MissingField,
+        ),
         // Wrong types.
-        r#"{"id":"r1","cmd":"requests_switch","address_id":"a1","on":"yes"}"#,
-        r#"{"id":"r1","cmd":"requests_accept","address_id":"a1","key":5,"name":"Ada"}"#,
+        (
+            r#"{"id":"r1","cmd":"requests_switch","address_id":"a1","on":"yes"}"#,
+            ErrorCode::WrongType,
+        ),
+        (
+            r#"{"id":"r1","cmd":"requests_accept","address_id":"a1","key":5,"name":"Ada"}"#,
+            ErrorCode::WrongType,
+        ),
         // The key is 64 lowercase hexadecimal digits: 63 digits and 65 digits
         // are both refused, and so is any uppercase.
-        &format!(
-            r#"{{"id":"r1","cmd":"requests_refuse","address_id":"a1","key":"{}"}}"#,
-            &key[..63]
+        (
+            &format!(
+                r#"{{"id":"r1","cmd":"requests_refuse","address_id":"a1","key":"{}"}}"#,
+                &key[..63]
+            ),
+            ErrorCode::InvalidField,
         ),
-        &format!(r#"{{"id":"r1","cmd":"requests_refuse","address_id":"a1","key":"{key}0"}}"#),
-        &format!(
-            r#"{{"id":"r1","cmd":"requests_refuse","address_id":"a1","key":"{}"}}"#,
-            key.to_uppercase()
+        (
+            &format!(r#"{{"id":"r1","cmd":"requests_refuse","address_id":"a1","key":"{key}0"}}"#),
+            ErrorCode::InvalidField,
+        ),
+        (
+            &format!(
+                r#"{{"id":"r1","cmd":"requests_refuse","address_id":"a1","key":"{}"}}"#,
+                key.to_uppercase()
+            ),
+            ErrorCode::InvalidField,
         ),
         // The name follows the rules of every other name.
-        &format!(
-            r#"{{"id":"r1","cmd":"requests_accept","address_id":"a1","key":"{key}","name":"  "}}"#
+        (
+            &format!(
+                r#"{{"id":"r1","cmd":"requests_accept","address_id":"a1","key":"{key}","name":"  "}}"#
+            ),
+            ErrorCode::InvalidField,
         ),
     ];
-    for wire in refusals {
-        assert!(matches!(decode_command(wire), Err(_)), "{wire} was taken");
+    for &(wire, refusal) in refusals {
+        assert_eq!(decode_command(wire), Err(refusal), "{wire} was taken");
     }
 }
 

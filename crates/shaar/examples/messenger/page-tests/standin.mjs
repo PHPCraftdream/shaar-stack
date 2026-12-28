@@ -221,3 +221,16 @@ export function outcome(promise) {
     .catch((error) => Object.assign(result, { state: 'rejected', code: error.code }));
   return result;
 }
+
+/* The answers of an incoming-request inbox, for one address. */
+const HEX = '0123456789abcdef'.repeat(4);
+export const reqKey = (n) => HEX.slice(0, 32) + String(n).padStart(2, '0') + HEX.slice(34);
+export const K1 = reqKey(1);
+export const K2 = reqKey(2);
+export const R_ADDR = '70';
+export const R_FIRST = Date.UTC(2026, 11, 27, 12, 0, 0);
+export const reqRow = (keyText) => ({ key: keyText, first_ms: String(R_FIRST) });
+export const view = (rows, extra) => Object.assign({
+  type: 'requests', address_id: R_ADDR, on: true, rows,
+  full: '0', overflow: '0', accepting: false, may_be_accepted_on_restart: [],
+}, extra);

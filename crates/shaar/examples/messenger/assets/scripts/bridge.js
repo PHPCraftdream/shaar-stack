@@ -1,5 +1,8 @@
 const REQUEST_TIMEOUT_MS = 15000;
-// These answers wait for the user, not for the core: they have no time limit.
+// An accept is answered once it is saved: it waits longer, so that a late failed save still
+// reaches its warning, but not for ever: a command the window drops is never answered.
+const ACCEPT_TIMEOUT_MS = 120000;
+// These answers wait for a user dialog, not for the core: they have no time limit.
 const UNTIMED_COMMANDS = new Set(['share_pick_picture', 'share_save_picture']);
 const pending = new Map();
 const listeners = new Set();
@@ -38,7 +41,7 @@ export function request(intent, signal) {
       entry.timer = window.setTimeout(() => {
         if (!pending.delete(id)) return;
         reject(new BridgeError('timeout'));
-      }, REQUEST_TIMEOUT_MS);
+      }, intent.cmd === 'requests_accept' ? ACCEPT_TIMEOUT_MS : REQUEST_TIMEOUT_MS);
     }
     pending.set(id, entry);
     try {

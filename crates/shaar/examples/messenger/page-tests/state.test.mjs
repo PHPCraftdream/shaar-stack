@@ -150,6 +150,16 @@ test('any other request times out at 15 s', async () => {
   assert.deepEqual([listing.state, listing.code], ['rejected', 'timeout']);
 });
 
+test('an accept waits past the ordinary timeout and is given up in the end', async () => {
+  const accept = outcome(bridge.request({ cmd: 'requests_accept' }));
+  advance(119999);
+  await settled();
+  assert.equal(accept.state, 'pending');
+  advance(1);
+  await settled();
+  assert.deepEqual([accept.state, accept.code], ['rejected', 'timeout']);
+});
+
 test('a caller that drops its signal ends the wait', async () => {
   const wait = new AbortController();
   const picture = outcome(bridge.request({ cmd: 'share_pick_picture' }, wait.signal));

@@ -105,7 +105,12 @@ function createRequestsSection(addressId) {
       title: t('requests.accept'),
       body: t('requests.compare'),
       confirmLabel: t('requests.accept'),
-      input: { label: t('requests.name'), value: '', maxLength: 64 },
+      input: {
+        label: t('requests.name'),
+        value: '',
+        maxLength: 64,
+        validate: (value) => (value.trim() ? null : t('addresses.rename.empty')),
+      },
     }).then((result) => {
       // The answer must still fit: the section and the row have to be there.
       const current = rows() || [];
@@ -165,24 +170,27 @@ function createRequestsSection(addressId) {
       const data = getState().requests[addressId];
       root.appendChild(el('h3', { class: 'requests-title', text: t('screen.requests.title') }));
       const head = el('div', { class: 'card-actions requests-head' });
-      const switchId = 'requests-switch-' + addressId;
-      const box = el('input', {
-        id: switchId,
-        class: 'checkbox',
-        type: 'checkbox',
-        checked: data ? data.on === true : false,
-        'data-focus': 'requests:' + addressId + ':switch',
-        'aria-busy': busy === 'switch' ? 'true' : null,
-      });
-      box.addEventListener('change', () => runSwitch(Boolean(box.checked)));
-      head.appendChild(el('div', { class: 'check-row' }, [
-        box,
-        el('label', {
-          class: 'check-label',
-          for: switchId,
-          text: t(data && data.on ? 'requests.action.off' : 'requests.action.on'),
-        }),
-      ]));
+      if (data) {
+        const switchId = 'requests-switch-' + addressId;
+        const box = el('input', {
+          id: switchId,
+          class: 'checkbox',
+          type: 'checkbox',
+          checked: data.on === true,
+          disabled: Boolean(busy),
+          'aria-busy': busy === 'switch' ? 'true' : null,
+          'data-focus': 'requests:' + addressId + ':switch',
+        });
+        box.addEventListener('change', () => runSwitch(Boolean(box.checked)));
+        head.appendChild(el('div', { class: 'check-row' }, [
+          box,
+          el('label', {
+            class: 'check-label',
+            for: switchId,
+            text: t(data.on ? 'requests.action.off' : 'requests.action.on'),
+          }),
+        ]));
+      }
       head.appendChild(button(t('requests.refresh'), {
         variant: 'ghost',
         icon: 'retry',
