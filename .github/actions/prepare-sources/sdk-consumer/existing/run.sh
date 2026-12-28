@@ -6,7 +6,11 @@ set -euo pipefail
 integrate="$PWD/.github/actions/prepare-sources/sdk-consumer/integrate.py"
 fixture=.github/actions/prepare-sources/sdk-consumer/existing
 app="target/existing application"
-export CARGO_TARGET_DIR="$PWD/target/sdk consumer target"
+# A target folder of its own. The product and the detached consumer share the other one, and this
+# application reaches the same path crates from another workspace: once every version matched, cargo
+# took one half of the graph from there and rebuilt the other (run 52337724731).
+export CARGO_TARGET_DIR="$PWD/target/existing application target"
+rm -rf -- "$CARGO_TARGET_DIR"
 
 rm -rf -- "$app"
 mkdir -p -- "$app/src"
