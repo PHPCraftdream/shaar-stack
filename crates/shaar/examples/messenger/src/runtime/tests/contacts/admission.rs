@@ -616,6 +616,35 @@ mod requests {
     }
 
     #[tokio::test]
+    async fn the_journal_alone_blocks_a_new_knock_and_a_held_acceptance() {
+        let folder = Folder::new();
+        let store = folder.made();
+        let (sdk, _) = net_over(&store, &Directory::default());
+        let rotations = opened(&sdk).await;
+        // No source record can become Redirecting. Freeze writes before the owner
+        // opens the journal so reconciliation cannot cancel the unmatched plan.
+        let key = peer(2);
+        let change = plan(peer(3), key, peer(4));
+        within(rotations.begin(change, WINDOW)).await.unwrap();
+        rotations.stop();
+        let live = Live::start(Some(rotations.clone()), |model| observed(model, key)).await;
+        let snapshot = live.app.journal.saved().await.model.unwrap();
+        let model = Model::from_snapshot(snapshot).unwrap();
+        assert_eq!(model.request_gate(OTHER, key), Ok(()));
+        assert_eq!(model.request_admissible(INBOX, key), Ok(()));
+
+        let rows = live.drain(OTHER, vec![(key, 18), (peer(5), 19)]).await;
+        assert_eq!(rows, [row(OTHER, peer(5), 19)]);
+        live.denied(row(INBOX, key, 17)).await;
+        assert_eq!(
+            rotations.view()[0].groups[0].contacts,
+            [(key, Progress::Planned)]
+        );
+        within(live.app.handle.shutdown()).await;
+        within(rotations.close()).await;
+    }
+
+    #[tokio::test]
     async fn losing_an_expected_journal_excludes_known_keys_but_not_strangers() {
         let live = Live::start(None, |model| {
             observed(model, peer(1));

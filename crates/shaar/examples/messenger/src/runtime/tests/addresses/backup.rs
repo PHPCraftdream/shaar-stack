@@ -1,6 +1,8 @@
 //! Export and import of the keys through the runtime: from one installation to another, what
 //! refuses, and that a refusal or a failed save leaves the installation as it was.
 
+mod held;
+
 use std::collections::VecDeque;
 use std::io::{Cursor, Read};
 use std::sync::atomic::Ordering::SeqCst;

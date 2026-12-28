@@ -299,3 +299,91 @@ async fn a_shutdown_during_an_advance_ends_cleanly() {
     assert!(free(&lock_file), "the rotation journal is closed");
     gone(peer).await;
 }
+
+#[tokio::test]
+async fn held_acceptance_keeps_the_last_slot_when_an_offer_completes() {
+    use crate::core::contacts::{ContactId, ConversationId};
+    use crate::runtime::RequestAction::{Accept, Read};
+    let folder = Folder::new();
+    let directory = Directory::default();
+    let keys = Arc::<TestKeys>::default();
+    let journal = Arc::<TestJournal>::default();
+    let incoming = key(237, 11);
+    let applicant = key(237, 12);
+    let address = state::AddressId::new(2);
+    let own = saved(&keys, &journal, 2, |model| {
+        running(model, 1);
+        running(model, 2);
+        put(model, 1, incoming, TrustState::Accepted);
+        redirecting(model);
+        for index in 1..=255u8 {
+            let id = u64::from(index) + 1;
+            model
+                .apply(state::Command::AddContact {
+                    id: ContactId::new(id),
+                    address,
+                    conversation: ConversationId::new(id),
+                    name: named("Existing"),
+                    key: key(238, index),
+                })
+                .unwrap();
+        }
+        model
+            .apply(state::Command::ObserveRequest {
+                address,
+                key: applicant,
+                first: 23,
+            })
+            .unwrap();
+    })
+    .await;
+    journal.release();
+    let source = PeerKey::of(&own[0]);
+    let target = PeerKey::of(&own[1]);
+    let net = SdkNet::direct(directory.clone()).with_rotations(folder.0.join("rotations"), Plain);
+    let rotations = opened(&net).await;
+    within(rotations.begin(plan(source, incoming, target), WINDOW))
+        .await
+        .unwrap();
+    within(rotations.close()).await;
+    drop(net);
+    let mut app = run_over(&folder, &directory, &keys, &journal);
+    app.send(Action::PageReady);
+    super::offered(&mut app, 1).await;
+    let peer = raw_peer(237, 11, source).await;
+    journal.held.store(true, SeqCst);
+    let requests = app.handle.requests();
+    let sender = requests.clone();
+    let accept =
+        tokio::spawn(async move { sender.apply(address, Accept(applicant, named("New"))).await });
+    within(async {
+        while !requests.apply(address, Read).await.unwrap().accepting {
+            assert!(!accept.is_finished());
+        }
+    })
+    .await;
+    assert_eq!(accept_move(&peer, &directory, source).await, target);
+    until(&mut app, |body| {
+        assert!(!matches!(body, EventBody::ContactMoved(_)));
+        matches!(body, EventBody::Rotations(view) if view.items.iter().flat_map(|item| &item.groups)
+            .flat_map(|group| &group.contacts).any(|member| member.progress == RotationProgress::Moved))
+    }).await;
+    assert!(!accept.is_finished());
+    journal.release();
+    let reply = within(accept).await.unwrap().unwrap();
+    assert_eq!(reply.may_be_accepted_on_restart, None);
+    assert!(reply.rows.is_empty());
+    gone(peer).await;
+    within(app.handle.shutdown()).await;
+    let recovered = Model::from_snapshot(journal.saved().await.model.unwrap()).unwrap();
+    assert_eq!(recovered.contacts_of(address).count(), 256);
+    assert!(
+        recovered
+            .contacts_of(address)
+            .any(|c| c.keys().current() == applicant && c.trust() == TrustState::Accepted)
+    );
+    assert_eq!(
+        recovered.contact(ContactId::new(1)).unwrap().address(),
+        state::AddressId::new(1)
+    );
+}

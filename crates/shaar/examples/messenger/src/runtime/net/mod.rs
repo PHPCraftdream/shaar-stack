@@ -26,6 +26,9 @@ use tokio::sync::{mpsc, watch};
 use crate::core::proto::Dialer;
 use crate::core::state::AddressId;
 
+/// Refused unknown keys with the time of each, and how many found the log full.
+pub(crate) type Refusals = (Vec<(PeerKey, u64)>, u64);
+
 /// The byte stream of one session, dialed or admitted.
 pub trait Wire: AsyncRead + AsyncWrite + Unpin + Send + 'static {}
 
@@ -163,7 +166,7 @@ pub trait Net: Send + Sync + 'static {
 /// waits for nothing: see the implementation for what may still be running then.
 pub trait Host: Dialer + Send + Sync + 'static {
     /// Drains the bounded SDK log and overflow since the previous drain.
-    fn refusals(&self) -> (Vec<(PeerKey, u64)>, u64) {
+    fn refusals(&self) -> Refusals {
         (Vec::new(), 0)
     }
 
@@ -209,9 +212,7 @@ pub trait Host: Dialer + Send + Sync + 'static {
 
     /// Return the last batch with the join outcome. Hosts with live observers
     /// must override this to drain only after their producers have stopped.
-    fn join_observed(
-        self,
-    ) -> impl Future<Output = (Result<(), SdkError>, (Vec<(PeerKey, u64)>, u64))> + Send
+    fn join_observed(self) -> impl Future<Output = (Result<(), SdkError>, Refusals)> + Send
     where
         Self: Sized,
     {

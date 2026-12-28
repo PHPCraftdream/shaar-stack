@@ -1,5 +1,6 @@
 //! The changing side driven by hand: a raw SDK Server under each of its keys, which the
 //! runtime dials, and a conversation of the case on the stream it admits.
+mod reservation;
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::panic::Location;

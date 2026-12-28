@@ -14,7 +14,7 @@ use shaar::{
 use tokio::sync::watch;
 
 use super::rotation::{Listed, Rotations, Shelf};
-use super::{Host, Inbox, Net};
+use super::{Host, Inbox, Net, Refusals};
 use crate::core::proto::Dialer;
 
 /// Where Direct hosts find each other. A started host enters its own address, which is a
@@ -220,7 +220,7 @@ impl Dialer for SdkHost {
 }
 
 impl Host for SdkHost {
-    fn refusals(&self) -> (Vec<(PeerKey, u64)>, u64) {
+    fn refusals(&self) -> Refusals {
         let rows = self.refusals.take();
         let count = self.refusals.overflow_count();
         let last = self
@@ -277,7 +277,7 @@ impl Host for SdkHost {
         self.peer.accept_rotation(&offer, old, target).await
     }
 
-    async fn join_observed(mut self) -> (Result<(), SdkError>, (Vec<(PeerKey, u64)>, u64)) {
+    async fn join_observed(mut self) -> (Result<(), SdkError>, Refusals) {
         let joined = self.peer.wait().await;
         (joined, self.refusals())
     }

@@ -554,6 +554,7 @@ impl<E: Env> Owner<E> {
             move |owner: &mut Self, (joined, batch)| {
                 owner.final_requests(address, batch);
                 owner.host_joined(address, joined);
+                owner.resume_request(address);
             },
         );
     }

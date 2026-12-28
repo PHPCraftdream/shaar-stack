@@ -63,6 +63,7 @@ struct Link {
 
 #[derive(Default)]
 struct Script {
+    joins: HashMap<PeerKey, tokio::sync::oneshot::Receiver<()>>,
     refusals: HashMap<PeerKey, (Vec<(PeerKey, u64)>, u64)>,
     hosts: HashMap<PeerKey, Entry>,
     links: Vec<Link>,
@@ -215,6 +216,12 @@ impl ScriptNet {
     /// The keys the last start of `host` named for the places.
     pub(super) fn places(&self, host: PeerKey) -> Option<Vec<PeerKey>> {
         self.lock().places.get(&host).cloned()
+    }
+
+    pub(super) fn hold_join(&self, host: PeerKey) -> tokio::sync::oneshot::Sender<()> {
+        let (release, wait) = tokio::sync::oneshot::channel();
+        assert!(self.lock().joins.insert(host, wait).is_none());
+        release
     }
 
     /// One observer drain from a running host.
@@ -411,7 +418,14 @@ impl Host for ScriptHost {
     }
 
     async fn join(self) -> Result<(), SdkError> {
-        self.net.lock().calls.push(Call::Join(self.key));
+        let wait = {
+            let mut script = self.net.lock();
+            script.calls.push(Call::Join(self.key));
+            script.joins.remove(&self.key)
+        };
+        if let Some(wait) = wait {
+            let _ = wait.await;
+        }
         drop(self);
         Ok(())
     }

@@ -262,6 +262,101 @@ async fn a_dropped_handle_ends_the_owner_after_its_calls() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn refusal_waits_for_retiring_duplicates() {
+    held_join_edit(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn enabling_waits_for_retiring_off_knocks() {
+    held_join_edit(true).await;
+}
+
+async fn held_join_edit(enable: bool) {
+    use super::page_id;
+    use crate::runtime::data::{MemoryClock, MemoryPicker};
+    use crate::runtime::tests::scripted::{Call, ScriptNet};
+    use crate::runtime::{
+        RequestAction::{Read, Refuse, Switch},
+        Runtime,
+    };
+
+    let keys = Arc::<TestKeys>::default();
+    let journal = Arc::<TestJournal>::default();
+    let mut model = saved_addresses(&keys, &[(1, "Home", RunState::Running)]).await;
+    let address = state::AddressId::new(1);
+    let host = model.address(address).unwrap().key();
+    let key = crate::runtime::tests::key(199, 1);
+    if !enable {
+        model
+            .apply(state::Command::ObserveRequest {
+                address,
+                key,
+                first: 23,
+            })
+            .unwrap();
+    }
+    save(&journal, &model);
+    journal.release();
+    let net = ScriptNet::default();
+    let handle = Runtime::start(
+        net.clone(),
+        keys.clone(),
+        journal.clone(),
+        MemoryPicker::default(),
+        MemoryClock::default(),
+    );
+    let mut app = App {
+        handle,
+        keys,
+        journal: journal.clone(),
+        sent: 0,
+    };
+    app.ask(Action::PageReady).await;
+    let requests = app.handle.requests();
+    if enable {
+        assert!(!requests.apply(address, Switch(false)).await.unwrap().on);
+    }
+    let release = net.hold_join(host);
+    app.send(Action::AddressStop {
+        address_id: page_id("1"),
+    });
+    settle().await;
+    assert!(net.calls().contains(&Call::Join(host)));
+    net.knocks(host, vec![(key, 71)], 9);
+    let edit = requests.apply(address, if enable { Switch(true) } else { Refuse(key) });
+    tokio::pin!(edit);
+    // Submit before the read; the owner must still answer during join.
+    let before = tokio::select! {
+        biased;
+        _ = &mut edit => panic!("edit crossed the final drain"),
+        view = within(requests.apply(address, Read)) => view.unwrap(),
+    };
+    assert_eq!(before.on, !enable);
+    assert_eq!(before.rows.is_empty(), enable);
+    tokio::select! {
+        biased;
+        _ = &mut edit => panic!("parked edit completed before join"),
+        second = within(requests.apply(address, Switch(false))) => {
+            assert!(matches!(second, Err(ErrorCode::ContactBusy)));
+        }
+    }
+    release.send(()).unwrap();
+    let after = within(edit).await.unwrap();
+    assert!(after.on && after.rows.is_empty());
+    assert_eq!(after.overflow, if enable { 0 } else { 9 });
+    within(app.handle.shutdown()).await;
+    let saved = journal.saved().await.model.unwrap();
+    assert!(saved.requests.is_empty());
+    assert!(
+        saved
+            .addresses
+            .iter()
+            .any(|a| a.id == address && a.requests_on)
+    );
+    assert_eq!(journal.request_puts.load(SeqCst), 0);
+}
+
+#[tokio::test(start_paused = true)]
 async fn retirement_drains_rows_and_loss_without_waiting_for_the_observer_tick() {
     use super::page_id;
     use crate::runtime::data::{MemoryClock, MemoryPicker};

@@ -26,6 +26,8 @@ struct Loss {
 pub(in crate::runtime::owner) struct State {
     pub(in crate::runtime::owner) accepting: Option<AddressId>,
     pub(in crate::runtime::owner) closing: bool,
+    // One edit per retiring address; reads remain available.
+    after_drain: BTreeMap<AddressId, Recipient>,
     pending: Option<ContactSnapshot>,
     uncertain: Option<(AddressId, PeerKey)>,
     loss: BTreeMap<AddressId, Loss>,
@@ -183,13 +185,34 @@ impl<E: Env> Owner<E> {
         }
     }
 
+    pub(super) fn resume_request(&mut self, address: AddressId) {
+        if let Some(request) = self.requests.after_drain.remove(&address) {
+            self.recipient(request);
+        }
+    }
+
     pub(in crate::runtime::owner) fn recipient(&mut self, (address, action, reply): Recipient) {
         let result = if matches!(action, RequestAction::Read) {
             self.request_view(address)
         } else if !self.loaded || !self.can_save() {
             Err(ErrorCode::Internal)
-        } else if self.requests.accepting.is_some() || self.behind() {
+        } else if self.requests.accepting.is_some()
+            || self.behind()
+            || self.requests.after_drain.contains_key(&address)
+        {
             Err(ErrorCode::ContactBusy)
+        } else if matches!(
+            self.lifecycle.stage_mut(address),
+            Some(super::Stage::Stopping { .. })
+        ) && (matches!(action, RequestAction::Refuse(_))
+            || (matches!(action, RequestAction::Switch(true))
+                && self.model.requests_on(address) == Ok(false)))
+        {
+            // Retirement owns the observer. Recheck the edit after its final batch.
+            self.requests
+                .after_drain
+                .insert(address, (address, action, reply));
+            return;
         } else if let RequestAction::Accept(key, name) = action {
             match self.stage(address, key, name) {
                 Err(code) => Err(code),
@@ -205,14 +228,15 @@ impl<E: Env> Owner<E> {
                         owner.requests.pending = None;
                         if !saved || Self::publish(&mut owner.model, &pending).is_err() {
                             owner.requests.uncertain = Some((address, key));
-                            let _ = reply.send(owner.request_view(address));
-                            return;
+                        } else {
+                            owner.requests.index(&owner.model);
+                            owner.contacts.load(&owner.model);
+                            if !owner.requests.closing {
+                                owner.output.contacts.insert(address);
+                                owner.admit_contact(contact);
+                            }
                         }
-                        owner.requests.index(&owner.model);
-                        owner.contacts.load(&owner.model);
                         if !owner.requests.closing {
-                            owner.output.contacts.insert(address);
-                            owner.admit_contact(contact);
                             owner.rotations_changed();
                         }
                         let _ = reply.send(owner.request_view(address));

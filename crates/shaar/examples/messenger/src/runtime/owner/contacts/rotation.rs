@@ -336,6 +336,14 @@ impl<E: Env> Owner<E> {
         }
         let starting = self.changes.start.as_deref().unwrap_or_default();
         let mut steps = reconcile(&self.model, &self.changes.facts, starting);
+        // The pending snapshot owns a slot and key absent from the live model.
+        // Recipient settlement reconciles again on success or failure; keep cuts,
+        // unrelated moves and host updates live in the meantime.
+        if let Some(address) = self.requests.accepting {
+            steps.commands.retain(
+                |cmd| !matches!(cmd, Command::ConfirmRotation { target, .. } if *target == address),
+            );
+        }
         self.apply_steps(steps.commands);
         steps
             .calls
