@@ -85,7 +85,9 @@ impl<E: Env> Owner<E> {
         // confirmed: the keys file could name a contact the saved state does
         // not. The user may retry the export once it is settled.
         // Asked first: whatever else is busy, the person has to know about the acceptance.
-        let refusal = if self.requests.acceptance_pending() {
+        // An accept made by hand waits for its save in `contacts.unsaved`, one made from a
+        // request is also counted by the inbox: the file must name neither before it.
+        let refusal = if self.requests.acceptance_pending() || !self.contacts.unsaved.is_empty() {
             Some(KeysError::AcceptancePending)
         } else {
             self.keys_refusal(&password)

@@ -4,6 +4,7 @@
 use std::sync::atomic::Ordering::SeqCst;
 
 use super::*;
+use crate::bridge::ShareCodeText;
 use crate::runtime::RequestAction::{Accept, Read};
 
 /// One running address whose journal holds one request row and a held journal
@@ -217,4 +218,28 @@ async fn pending_acceptances_are_tracked_per_address_and_export_waits_for_all() 
     assert_eq!((report.addresses, report.contacts), (2, 2));
     within(source.app.handle.shutdown()).await;
     within(target.app.handle.shutdown()).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_contact_added_by_hand_holds_the_export_until_it_is_saved() {
+    let keys = Arc::<TestKeys>::default();
+    let journal = Arc::<TestJournal>::default();
+    let model = saved_addresses(&keys, &[(1, "Home", RunState::Running)]).await;
+    save(&journal, &model);
+    journal.release();
+    let mut source = Installation::over(keys, Arc::clone(&journal)).await;
+    journal.held.store(true, SeqCst);
+    let friend = crate::runtime::tests::key(193, 1);
+    source.app.send(Action::ContactAdd {
+        address_id: page_id("1"),
+        code: ShareCodeText::new(&friend.to_share_code()).expect("the code is valid"),
+        name: named("New"),
+    });
+    source.app.quiet().await;
+    assert_eq!(source.export("pw").await, Err(KeysError::AcceptancePending));
+    assert!(lock(&source.picker.saved).is_empty());
+    journal.release();
+    source.app.quiet().await;
+    assert_eq!(source.export("pw").await, Ok(()));
+    within(source.app.handle.shutdown()).await;
 }
