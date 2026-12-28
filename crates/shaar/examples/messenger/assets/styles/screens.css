@@ -163,6 +163,36 @@
   max-inline-size: 26rem;
   margin-inline: auto;
 }
+/* Under each address: the local inbox of incoming contact requests (#966).
+   Only logical properties, so the whole section follows the page direction. */
+.requests-section {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  margin-block-start: 0.6rem;
+  padding-block-start: 0.6rem;
+  border-block-start: 1px solid var(--border);
+  min-inline-size: 0;
+}
+.requests-title { font-size: 0.95rem; overflow-wrap: anywhere; }
+.requests-head { justify-content: space-between; }
+.request-list { display: flex; flex-direction: column; gap: 0.6rem; }
+.request-row {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  padding-block: 0.5rem;
+  padding-inline: 0.6rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-muted);
+  min-inline-size: 0;
+}
+.request-line { display: flex; flex-direction: column; gap: 0.15rem; }
+.request-fingerprint { font-size: 0.9rem; }
+.request-details summary { cursor: pointer; color: var(--text-muted); }
+.request-key { font-size: 0.85rem; }
+.requests-saving { color: var(--text-muted); }
 @media (max-width: 640px) {
   .message { max-inline-size: 92%; }
 }

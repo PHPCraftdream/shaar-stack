@@ -10,8 +10,8 @@ use serde::ser::{Serialize, SerializeMap, Serializer};
 
 use crate::bridge::ErrorCode;
 use crate::bridge::view::{
-    AddressId, ContactId, MAX_ROTATION_CONTACTS, MAX_ROTATION_GROUPS, MessageId, MessageText,
-    RequestId, RotationId, ShareCodeText,
+    AddressId, ContactId, KeyHex, MAX_ROTATION_CONTACTS, MAX_ROTATION_GROUPS, MessageId,
+    MessageText, RequestId, RotationId, ShareCodeText,
 };
 use crate::core::{DisplayName, Language, proto};
 
@@ -139,6 +139,21 @@ pub enum Action {
         address_id: AddressId,
         contact_id: ContactId,
     },
+    /// The request inbox of one address, as it is when the answer is written.
+    RequestsRead { address_id: AddressId },
+    /// Sets whether knocks on the address become request rows; off keeps the rows.
+    RequestsSwitch { address_id: AddressId, on: bool },
+    /// Accepts a request: the contact is added and the row is taken away in one
+    /// step. Any refusal leaves the request. The answer is the live inbox, not
+    /// proof of the acceptance; a failed save is not rolled back.
+    RequestsAccept {
+        address_id: AddressId,
+        key: KeyHex,
+        name: DisplayName,
+    },
+    /// Dismisses one row. The same key may ask again; it gets no admission by
+    /// asking.
+    RequestsRefuse { address_id: AddressId, key: KeyHex },
 }
 
 /// How a rotation preview groups the chosen contacts.
@@ -352,6 +367,30 @@ impl Serialize for Command {
                 map.serialize_entry("cmd", "rotation_let_back")?;
                 map.serialize_entry("address_id", address_id)?;
                 map.serialize_entry("contact_id", contact_id)?;
+            }
+            Action::RequestsRead { address_id } => {
+                map.serialize_entry("cmd", "requests_read")?;
+                map.serialize_entry("address_id", address_id)?;
+            }
+            Action::RequestsSwitch { address_id, on } => {
+                map.serialize_entry("cmd", "requests_switch")?;
+                map.serialize_entry("address_id", address_id)?;
+                map.serialize_entry("on", on)?;
+            }
+            Action::RequestsAccept {
+                address_id,
+                key,
+                name,
+            } => {
+                map.serialize_entry("cmd", "requests_accept")?;
+                map.serialize_entry("address_id", address_id)?;
+                map.serialize_entry("key", key)?;
+                map.serialize_entry("name", name.as_str())?;
+            }
+            Action::RequestsRefuse { address_id, key } => {
+                map.serialize_entry("cmd", "requests_refuse")?;
+                map.serialize_entry("address_id", address_id)?;
+                map.serialize_entry("key", key)?;
             }
         }
         map.end()

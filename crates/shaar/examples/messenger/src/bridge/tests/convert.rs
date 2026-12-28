@@ -2,10 +2,10 @@ use std::cell::Cell;
 
 use crate::bridge::convert::conversation_page;
 use crate::bridge::{
-    Action, AddressId, Command, ContactId, ErrorCode, Event, EventBody, Language,
-    MAX_MESSAGE_BYTES, MAX_PAGE_MESSAGES, MESSAGE_TEXT_MAX_BYTES, MessageDirection, MessageId,
-    MessageState, MessageText, MessageView, RequestId, decode_command, decode_event,
-    encode_command, encode_event,
+    Action, AddressId, Command, ContactId, DisplayName, ErrorCode, Event, EventBody, KeyHex,
+    Language, MAX_MESSAGE_BYTES, MAX_PAGE_MESSAGES, MAX_REQUEST_ROWS, MESSAGE_TEXT_MAX_BYTES,
+    MessageDirection, MessageId, MessageState, MessageText, MessageView, RequestId, RequestRowView,
+    RequestsView, decode_command, decode_event, encode_command, encode_event,
 };
 use crate::core::{contacts, proto, state};
 
@@ -165,4 +165,173 @@ fn the_three_languages_round_trip_and_every_other_value_is_refused() {
         let event = format!(r#"{{"type":"language"{rest}}}"#);
         assert_eq!(decode_event(&event), Err(refusal), "{rest}");
     }
+}
+
+// The request commands and the inbox snapshot: byte-exact round trips, the bounds and
+// the refusals of every field.
+
+/// The bridge carries bytes only: the key text is built from fixed bytes, not
+/// from an SDK key type.
+fn key_hex() -> KeyHex {
+    KeyHex::new(&[0xab; 32])
+}
+
+fn inbox_view() -> RequestsView {
+    RequestsView {
+        address_id: AddressId::new("a1").expect("valid id"),
+        on: true,
+        rows: vec![RequestRowView {
+            key: key_hex(),
+            first_ms: 71,
+        }],
+        full: 0,
+        overflow: 2,
+        accepting: false,
+        may_be_accepted_on_restart: Vec::new(),
+    }
+}
+
+#[test]
+fn the_request_commands_round_trip_byte_exact() {
+    let key = key_hex();
+    let cases: [(String, Action); 4] = [
+        (
+            r#"{"id":"r1","cmd":"requests_read","address_id":"a1"}"#.to_owned(),
+            Action::RequestsRead {
+                address_id: AddressId::new("a1").expect("valid id"),
+            },
+        ),
+        (
+            r#"{"id":"r1","cmd":"requests_switch","address_id":"a1","on":false}"#.to_owned(),
+            Action::RequestsSwitch {
+                address_id: AddressId::new("a1").expect("valid id"),
+                on: false,
+            },
+        ),
+        (
+            format!(
+                r#"{{"id":"r1","cmd":"requests_accept","address_id":"a1","key":"{}","name":"Ada"}}"#,
+                key.as_str()
+            ),
+            Action::RequestsAccept {
+                address_id: AddressId::new("a1").expect("valid id"),
+                key: key.clone(),
+                name: DisplayName::new("Ada").expect("valid name"),
+            },
+        ),
+        (
+            format!(
+                r#"{{"id":"r1","cmd":"requests_refuse","address_id":"a1","key":"{}"}}"#,
+                key.as_str()
+            ),
+            Action::RequestsRefuse {
+                address_id: AddressId::new("a1").expect("valid id"),
+                key,
+            },
+        ),
+    ];
+    for (wire, action) in cases {
+        let command = Command {
+            request_id: RequestId::new("r1").expect("valid id"),
+            action,
+        };
+        assert_eq!(encode_command(&command), Ok(wire.clone()), "{wire}");
+        assert_eq!(decode_command(&wire), Ok(command), "{wire}");
+    }
+}
+
+#[test]
+fn the_inbox_snapshot_round_trips_byte_exact() {
+    let event = Event {
+        request_id: Some(RequestId::new("r1").expect("valid id")),
+        body: EventBody::Requests(inbox_view()),
+    };
+    let wire = encode_event(&event).expect("the inbox fits one message");
+    assert!(wire.contains(r#""type":"requests""#), "{wire}");
+    // The numbers are decimal texts, and the keys are lowercase hexadecimal.
+    assert!(wire.contains(r#""first_ms":"71""#), "{wire}");
+    assert_eq!(decode_event(&wire), Ok(event));
+}
+
+#[test]
+fn a_request_command_refuses_every_malformed_field() {
+    let key = key_hex().as_str().to_owned();
+    let refusals = [
+        // Unknown and missing fields.
+        r#"{"id":"r1","cmd":"requests_read","address_id":"a1","x":1}"#,
+        r#"{"id":"r1","cmd":"requests_read"}"#,
+        r#"{"id":"r1","cmd":"requests_switch","address_id":"a1"}"#,
+        r#"{"id":"r1","cmd":"requests_accept","address_id":"a1","name":"Ada"}"#,
+        r#"{"id":"r1","cmd":"requests_refuse","address_id":"a1"}"#,
+        // Wrong types.
+        r#"{"id":"r1","cmd":"requests_switch","address_id":"a1","on":"yes"}"#,
+        r#"{"id":"r1","cmd":"requests_accept","address_id":"a1","key":5,"name":"Ada"}"#,
+        // The key is 64 lowercase hexadecimal digits: 63 digits and 65 digits
+        // are both refused, and so is any uppercase.
+        &format!(
+            r#"{{"id":"r1","cmd":"requests_refuse","address_id":"a1","key":"{}"}}"#,
+            &key[..63]
+        ),
+        &format!(r#"{{"id":"r1","cmd":"requests_refuse","address_id":"a1","key":"{key}0"}}"#),
+        &format!(
+            r#"{{"id":"r1","cmd":"requests_refuse","address_id":"a1","key":"{}"}}"#,
+            key.to_uppercase()
+        ),
+        // The name follows the rules of every other name.
+        &format!(
+            r#"{{"id":"r1","cmd":"requests_accept","address_id":"a1","key":"{key}","name":"  "}}"#
+        ),
+    ];
+    for wire in refusals {
+        assert!(matches!(decode_command(wire), Err(_)), "{wire} was taken");
+    }
+}
+
+fn inbox_wire(rows: &str, restart: &str) -> String {
+    format!(
+        r#"{{"type":"requests","address_id":"a1","on":true,"rows":[{rows}],"full":"0","overflow":"0","accepting":false,"may_be_accepted_on_restart":[{restart}]}}"#
+    )
+}
+
+fn the_too_many_text(key: &str, row: bool) -> String {
+    let items = (0..MAX_REQUEST_ROWS + 1)
+        .map(|_| {
+            if row {
+                format!(r#"{{"key":"{key}","first_ms":"1"}}"#)
+            } else {
+                format!(r#""{key}""#)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    if row {
+        inbox_wire(&items, "")
+    } else {
+        inbox_wire("", &items)
+    }
+}
+
+#[test]
+fn the_inbox_snapshot_is_bounded_and_canonical() {
+    let key = key_hex().as_str().to_owned();
+    for wire in [
+        the_too_many_text(&key, true),
+        the_too_many_text(&key, false),
+    ] {
+        assert_eq!(decode_event(&wire), Err(ErrorCode::LimitExceeded), "{wire}");
+    }
+    // The row names its key and its first time, nothing else.
+    let extra = inbox_wire(&format!(r#"{{"key":"{key}","first_ms":"1","x":2}}"#), "");
+    assert_eq!(decode_event(&extra), Err(ErrorCode::UnknownField));
+    // The first time is a decimal text, not a JSON number.
+    let numeric = inbox_wire(&format!(r#"{{"key":"{key}","first_ms":1}}"#), "");
+    assert_eq!(decode_event(&numeric), Err(ErrorCode::WrongType));
+    // Numbers are canonical, keys are lowercase hexadecimal.
+    let lead_zero = inbox_wire(&format!(r#"{{"key":"{key}","first_ms":"071"}}"#), "");
+    assert_eq!(decode_event(&lead_zero), Err(ErrorCode::InvalidField));
+    let uppercase = inbox_wire(
+        &format!(r#"{{"key":"{}","first_ms":"1"}}"#, key.to_uppercase()),
+        "",
+    );
+    assert_eq!(decode_event(&uppercase), Err(ErrorCode::InvalidField));
 }

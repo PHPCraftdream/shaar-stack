@@ -4,6 +4,7 @@
 mod backup;
 mod bounds;
 mod lifecycle;
+mod requests;
 
 use std::fmt::Write;
 use std::sync::Arc;

@@ -7,12 +7,13 @@ use crate::bridge::codec::{Fields, WireValue, string_item};
 use crate::bridge::view::{
     AddressId, AddressState, AddressView, AddressesView, ContactFollowedView, ContactId,
     ContactMovedView, ContactPath, ContactState, ContactView, ContactsView, ConversationPage,
-    Fingerprint, FollowResult, MAX_ADDRESSES, MAX_CONTACTS, MAX_PAGE_MESSAGES,
-    MAX_ROTATION_CONTACTS, MAX_ROTATION_GROUPS, MAX_ROTATION_WARNINGS, MAX_ROTATIONS,
-    MessageDirection, MessageId, MessageState, MessageStateView, MessageText, MessageView,
-    RequestId, RotationGroupStateView, RotationGroupView, RotationId, RotationMemberView,
-    RotationPreviewView, RotationProgress, RotationStateView, RotationTargetCode, RotationWarning,
-    RotationsView, ShareCodeText, ShareCodeView, ShareImportedView, parse_display_name,
+    Fingerprint, FollowResult, KeyHex, MAX_ADDRESSES, MAX_CONTACTS, MAX_PAGE_MESSAGES,
+    MAX_REQUEST_ROWS, MAX_ROTATION_CONTACTS, MAX_ROTATION_GROUPS, MAX_ROTATION_WARNINGS,
+    MAX_ROTATIONS, MessageDirection, MessageId, MessageState, MessageStateView, MessageText,
+    MessageView, RequestId, RequestRowView, RequestsView, RotationGroupStateView,
+    RotationGroupView, RotationId, RotationMemberView, RotationPreviewView, RotationProgress,
+    RotationStateView, RotationTargetCode, RotationWarning, RotationsView, ShareCodeText,
+    ShareCodeView, ShareImportedView, parse_display_name,
 };
 use crate::core::Language;
 
@@ -45,6 +46,8 @@ pub enum EventBody {
     RotationPreview(RotationPreviewView),
     /// The key changes and where their contacts stand.
     Rotations(RotationsView),
+    /// The request inbox of one address.
+    Requests(RequestsView),
     /// A contact moved to another address.
     ContactMoved(ContactMovedView),
     /// A contact changed its key, and it was followed or refused.
@@ -138,6 +141,19 @@ impl Serialize for Event {
             EventBody::Rotations(view) => {
                 map.serialize_entry("type", "rotations")?;
                 map.serialize_entry("items", &view.items)?;
+            }
+            EventBody::Requests(view) => {
+                map.serialize_entry("type", "requests")?;
+                map.serialize_entry("address_id", &view.address_id)?;
+                map.serialize_entry("on", &view.on)?;
+                map.serialize_entry("rows", &view.rows)?;
+                map.serialize_entry("full", &view.full.to_string())?;
+                map.serialize_entry("overflow", &view.overflow.to_string())?;
+                map.serialize_entry("accepting", &view.accepting)?;
+                map.serialize_entry(
+                    "may_be_accepted_on_restart",
+                    &view.may_be_accepted_on_restart,
+                )?;
             }
             EventBody::ContactMoved(view) => {
                 map.serialize_entry("type", "contact_moved")?;
@@ -262,6 +278,34 @@ pub(crate) fn event_from_wire(value: WireValue) -> Result<Event, ErrorCode> {
             let items = fields.take_array("items")?;
             EventBody::Rotations(RotationsView {
                 items: parse_rotations(items)?,
+            })
+        }
+        "requests" => {
+            fields.deny_unknown(&[
+                "address_id",
+                "on",
+                "rows",
+                "full",
+                "overflow",
+                "accepting",
+                "may_be_accepted_on_restart",
+            ])?;
+            let address_id = AddressId::from_string(fields.take_string("address_id")?)?;
+            let on = fields.take_bool("on")?;
+            let rows = parse_request_rows(fields.take_array("rows")?)?;
+            let full = number_of(fields.take_string("full")?)?;
+            let overflow = number_of(fields.take_string("overflow")?)?;
+            let accepting = fields.take_bool("accepting")?;
+            let may_be_accepted_on_restart =
+                parse_key_hex_list(fields.take_array("may_be_accepted_on_restart")?)?;
+            EventBody::Requests(RequestsView {
+                address_id,
+                on,
+                rows,
+                full,
+                overflow,
+                accepting,
+                may_be_accepted_on_restart,
             })
         }
         "contact_moved" => {
@@ -515,6 +559,39 @@ fn parse_rotation_warnings(items: Vec<WireValue>) -> Result<Vec<RotationWarning>
     Ok(warnings)
 }
 
+/// A decimal text of a number, canonical.
+fn number_of(text: String) -> Result<u64, ErrorCode> {
+    let number: u64 = text.parse().map_err(|_| ErrorCode::InvalidField)?;
+    (number.to_string() == text)
+        .then_some(number)
+        .ok_or(ErrorCode::InvalidField)
+}
+
+fn parse_request_rows(items: Vec<WireValue>) -> Result<Vec<RequestRowView>, ErrorCode> {
+    if items.len() > MAX_REQUEST_ROWS {
+        return Err(ErrorCode::LimitExceeded);
+    }
+    let mut rows = Vec::with_capacity(items.len());
+    for item in items {
+        let mut fields = Fields::new(item)?;
+        fields.deny_unknown(&["key", "first_ms"])?;
+        let key = KeyHex::from_string(fields.take_string("key")?)?;
+        let first_ms = number_of(fields.take_string("first_ms")?)?;
+        rows.push(RequestRowView { key, first_ms });
+    }
+    Ok(rows)
+}
+
+fn parse_key_hex_list(items: Vec<WireValue>) -> Result<Vec<KeyHex>, ErrorCode> {
+    if items.len() > MAX_REQUEST_ROWS {
+        return Err(ErrorCode::LimitExceeded);
+    }
+    items
+        .into_iter()
+        .map(|item| KeyHex::from_string(string_item(item)?))
+        .collect()
+}
+
 pub(crate) fn validate_event(event: &Event) -> Result<(), ErrorCode> {
     match &event.body {
         EventBody::Addresses(view) => {
@@ -560,6 +637,13 @@ pub(crate) fn validate_event(event: &Event) -> Result<(), ErrorCode> {
             let groups = || view.items.iter().flat_map(|item| &item.groups);
             let contacts: usize = groups().map(|group| group.contacts.len()).sum();
             if view.items.len() > MAX_ROTATIONS || contacts > MAX_CONTACTS {
+                return Err(ErrorCode::LimitExceeded);
+            }
+        }
+        EventBody::Requests(view) => {
+            if view.rows.len() > MAX_REQUEST_ROWS
+                || view.may_be_accepted_on_restart.len() > MAX_REQUEST_ROWS
+            {
                 return Err(ErrorCode::LimitExceeded);
             }
         }

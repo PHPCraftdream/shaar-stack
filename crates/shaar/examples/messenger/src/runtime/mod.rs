@@ -234,7 +234,9 @@ pub struct RuntimeHandle {
     owner: JoinHandle<()>,
 }
 
-/// Recipient-only operations. No request data goes through the page bridge.
+/// Recipient-only operations: the window's road into the request inbox. The
+/// page's `requests_*` bridge commands ride the same owner path, but no
+/// request data reaches the page bridge beyond the typed inbox snapshot.
 #[derive(Clone)]
 pub struct Requests(mpsc::Sender<Recipient>);
 

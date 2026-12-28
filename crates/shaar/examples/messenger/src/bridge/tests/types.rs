@@ -59,6 +59,14 @@ const ALLOWED_FIELDS: &[&str] = &[
     "from_address_id",
     "to_address_id",
     "contact_ids",
+    "on",
+    "key",
+    "first_ms",
+    "rows",
+    "full",
+    "overflow",
+    "accepting",
+    "may_be_accepted_on_restart",
     "result",
     "path",
     "router_mapping",
@@ -209,7 +217,11 @@ fn touch_action(action: &Action) -> &'static str {
         | Action::RotationStart { .. }
         | Action::RotationCancel { .. }
         | Action::RotationRetire { .. }
-        | Action::RotationLetBack { .. } => "action",
+        | Action::RotationLetBack { .. }
+        | Action::RequestsRead { .. }
+        | Action::RequestsSwitch { .. }
+        | Action::RequestsAccept { .. }
+        | Action::RequestsRefuse { .. } => "action",
     }
 }
 
@@ -221,6 +233,7 @@ fn touch_event_body(body: &EventBody) -> &'static str {
         | EventBody::MessageState(_)
         | EventBody::RotationPreview(_)
         | EventBody::Rotations(_)
+        | EventBody::Requests(_)
         | EventBody::ContactMoved(_)
         | EventBody::ContactFollowed(_)
         | EventBody::ShareCode(_)
@@ -241,7 +254,8 @@ fn bridge_sources_never_name_sdk_secret_types() {
         ("commands/frame.rs", include_str!("../commands/frame.rs")),
         ("commands/parse.rs", include_str!("../commands/parse.rs")),
         ("events.rs", include_str!("../events.rs")),
-        ("view.rs", include_str!("../view.rs")),
+        ("view/mod.rs", include_str!("../view/mod.rs")),
+        ("view/requests.rs", include_str!("../view/requests.rs")),
     ];
     for (name, source) in sources {
         for line in source.lines() {

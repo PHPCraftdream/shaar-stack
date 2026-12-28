@@ -2,14 +2,37 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use tokio::sync::oneshot;
+
 use shaar::PeerKey;
 
+use super::super::output::{Reply, Ticket};
 use super::super::{Command, Env, ErrorCode, MAX_UNSAVED, Model, OWN_UNSAVED, Owner, Record};
+use crate::bridge::{EventBody, KeyHex, RequestRowView, RequestsView};
 use crate::core::contacts::{ContactId, ConversationId};
 use crate::core::state::{AddressId, ModelError, RequestRow};
 use crate::runtime::data::Revision;
 use crate::runtime::net::{Host, Progress};
-use crate::runtime::{Recipient, RequestAction, RequestReply, RequestView};
+use crate::runtime::{RequestAction, RequestReply, RequestView};
+
+/// Where an inbox answer goes: the window's `Requests` channel, or the ticket of
+/// a page command, which the owner writes through its output queue.
+pub(in crate::runtime::owner) enum Answer {
+    Oneshot(oneshot::Sender<RequestReply>),
+    Page(Ticket),
+}
+
+impl From<oneshot::Sender<RequestReply>> for Answer {
+    fn from(reply: oneshot::Sender<RequestReply>) -> Self {
+        Self::Oneshot(reply)
+    }
+}
+
+impl From<Ticket> for Answer {
+    fn from(ticket: Ticket) -> Self {
+        Self::Page(ticket)
+    }
+}
 
 #[derive(Default)]
 struct Exclusions {
@@ -30,8 +53,8 @@ pub(in crate::runtime::owner) struct State {
     /// every acceptance of the address is durable or has failed for good.
     pub(in crate::runtime::owner) accepting: BTreeMap<AddressId, usize>,
     pub(in crate::runtime::owner) closing: bool,
-    // One edit per retiring address; reads remain available.
-    after_drain: BTreeMap<AddressId, Recipient>,
+    // One edit per retiring address, with where its answer goes; reads remain available.
+    after_drain: BTreeMap<AddressId, (AddressId, RequestAction, Answer)>,
     /// Acceptances whose save the writer could not confirm. The frame may or
     /// may not be in the saved state: nothing is rolled back, and the key may
     /// come back as an accepted contact after a restart.
@@ -189,7 +212,11 @@ impl<E: Env> Owner<E> {
         }
     }
 
-    pub(in crate::runtime::owner) fn recipient(&mut self, (address, action, reply): Recipient) {
+    pub(in crate::runtime::owner) fn recipient(
+        &mut self,
+        (address, action, answer): (AddressId, RequestAction, impl Into<Answer>),
+    ) {
+        let answer = answer.into();
         let result = if matches!(action, RequestAction::Read) {
             self.request_view(address)
         } else if !self.loaded || !self.can_save() {
@@ -206,7 +233,7 @@ impl<E: Env> Owner<E> {
             // Retirement owns the observer. Recheck the edit after its final batch.
             self.requests
                 .after_drain
-                .insert(address, (address, action, reply));
+                .insert(address, (address, action, answer));
             return;
         } else if let RequestAction::Accept(key, name) = action {
             match self.accept_request(address, key, name) {
@@ -230,7 +257,8 @@ impl<E: Env> Owner<E> {
                         } else if !owner.requests.closing {
                             owner.output.contacts.insert(address);
                         }
-                        let _ = reply.send(owner.request_view(address));
+                        let view = owner.request_view(address);
+                        owner.settle(address, answer, view);
                     });
                     // A move that waited for the contact to be accepted is made now.
                     self.rotations_changed();
@@ -240,7 +268,22 @@ impl<E: Env> Owner<E> {
         } else {
             self.edit_requests(address, action)
         };
-        let _ = reply.send(result);
+        self.settle(address, answer, result);
+    }
+
+    /// Hands an inbox answer to the window or to the page.
+    fn settle(&mut self, address: AddressId, answer: Answer, result: RequestReply) {
+        match answer {
+            Answer::Oneshot(reply) => {
+                let _ = reply.send(result);
+            }
+            Answer::Page(ticket) => match result {
+                Ok(view) => self
+                    .output
+                    .reply(ticket, Reply::Body(requests_body(address, view))),
+                Err(code) => self.output.fail(ticket, code),
+            },
+        }
     }
 
     /// Accepts the request at once, the way a manual contact is added: the
@@ -345,4 +388,29 @@ impl<E: Env> Owner<E> {
         }
         self.request_view(address)
     }
+}
+
+/// The inbox as the page sees it.
+fn requests_body(address: AddressId, view: RequestView) -> EventBody {
+    EventBody::Requests(RequestsView {
+        address_id: address.into(),
+        on: view.on,
+        rows: view
+            .rows
+            .iter()
+            .map(|row| RequestRowView {
+                key: KeyHex::new(row.key.as_bytes()),
+                first_ms: row.first,
+            })
+            .collect(),
+        full: view.full,
+        overflow: view.overflow,
+        accepting: view.accepting,
+        may_be_accepted_on_restart: view
+            .may_be_accepted_on_restart
+            .iter()
+            .copied()
+            .map(|key| KeyHex::new(key.as_bytes()))
+            .collect(),
+    })
 }

@@ -29,6 +29,8 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::{JoinError, JoinSet};
 use tokio::time::{Instant, sleep_until};
 
+use shaar::PeerKey;
+
 use self::addresses::{Lifecycle, requests};
 use self::contacts::{ContactsState, Follows, KeyChanges};
 use self::messages::MessagesState;
@@ -42,10 +44,11 @@ use super::link::Note;
 use super::net::{Inbound, Net, ViewChanges};
 use super::{
     INBOUND_QUEUE, KeysRequest, MAX_GATED_EFFECTS, MAX_UNSAVED, NOTES_QUEUE, OWN_UNSAVED, QrKeys,
+    RequestAction,
 };
 use crate::bridge::{Action, ErrorCode, EventBody, decode_command};
 use crate::core::Language;
-use crate::core::state::{Command, Model};
+use crate::core::state::{AddressId, Command, Model};
 
 /// The types of the seams under one owner.
 trait Env: 'static {
@@ -411,7 +414,56 @@ impl<E: Env> Owner<E> {
                 address_id,
                 contact_id,
             } => self.let_back(ticket, &address_id, &contact_id),
+            Action::RequestsRead { address_id } => {
+                self.requests_command(ticket, &address_id, RequestAction::Read);
+            }
+            Action::RequestsSwitch { address_id, on } => {
+                self.requests_command(ticket, &address_id, RequestAction::Switch(on));
+            }
+            Action::RequestsAccept {
+                address_id,
+                key,
+                name,
+            } => match key
+                .bytes()
+                .and_then(|bytes| PeerKey::from_bytes(bytes).ok())
+            {
+                Some(key) => {
+                    self.requests_command(ticket, &address_id, RequestAction::Accept(key, name));
+                }
+                None => self.output.fail(ticket, ErrorCode::InvalidField),
+            },
+            Action::RequestsRefuse { address_id, key } => {
+                match key
+                    .bytes()
+                    .and_then(|bytes| PeerKey::from_bytes(bytes).ok())
+                {
+                    Some(key) => {
+                        self.requests_command(ticket, &address_id, RequestAction::Refuse(key));
+                    }
+                    None => self.output.fail(ticket, ErrorCode::InvalidField),
+                }
+            }
         }
+    }
+
+    /// A page command about the inbox of one address: it rides the same
+    /// recipient path the window's `handle.requests().apply` uses, so the
+    /// retire drain, the atomic acceptance and the uncertain saves behave
+    /// alike on both roads. The answer may wait for a save or for a retiring
+    /// host; parking the ticket keeps the queue bound honest until it settles.
+    fn requests_command(
+        &mut self,
+        ticket: Ticket,
+        id: &crate::bridge::AddressId,
+        action: RequestAction,
+    ) {
+        let address = match AddressId::try_from(id) {
+            Ok(address) => address,
+            Err(code) => return self.output.fail(ticket, code),
+        };
+        let ticket = self.output.park(ticket);
+        self.recipient((address, action, ticket));
     }
 
     /// Saves the language the user chose on the page.

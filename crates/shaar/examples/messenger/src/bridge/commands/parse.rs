@@ -4,8 +4,8 @@ use crate::bridge::ErrorCode;
 use crate::bridge::codec::{Fields, WireValue, string_item};
 use crate::bridge::commands::{Action, Command, Grouping, ScanFrame};
 use crate::bridge::view::{
-    AddressId, ContactId, MAX_ROTATION_CONTACTS, MAX_ROTATION_GROUPS, MessageId, MessageText,
-    RequestId, RotationId, ShareCodeText, parse_display_name,
+    AddressId, ContactId, KeyHex, MAX_ROTATION_CONTACTS, MAX_ROTATION_GROUPS, MessageId,
+    MessageText, RequestId, RotationId, ShareCodeText, parse_display_name,
 };
 use crate::core::{DisplayName, Language, proto};
 
@@ -203,6 +203,34 @@ pub(crate) fn command_from_wire(value: WireValue) -> Result<Command, ErrorCode> 
                 contact_id: take_contact_id(&mut fields)?,
             }
         }
+        "requests_read" => {
+            fields.deny_unknown(&["address_id"])?;
+            Action::RequestsRead {
+                address_id: take_address_id(&mut fields)?,
+            }
+        }
+        "requests_switch" => {
+            fields.deny_unknown(&["address_id", "on"])?;
+            Action::RequestsSwitch {
+                address_id: take_address_id(&mut fields)?,
+                on: fields.take_bool("on")?,
+            }
+        }
+        "requests_accept" => {
+            fields.deny_unknown(&["address_id", "key", "name"])?;
+            Action::RequestsAccept {
+                address_id: take_address_id(&mut fields)?,
+                key: take_key(&mut fields)?,
+                name: take_name(&mut fields)?,
+            }
+        }
+        "requests_refuse" => {
+            fields.deny_unknown(&["address_id", "key"])?;
+            Action::RequestsRefuse {
+                address_id: take_address_id(&mut fields)?,
+                key: take_key(&mut fields)?,
+            }
+        }
         _ => return Err(ErrorCode::UnknownCommand),
     };
     Ok(Command { request_id, action })
@@ -246,6 +274,11 @@ fn take_share_code(fields: &mut Fields) -> Result<ShareCodeText, ErrorCode> {
 
 fn take_rotation_id(fields: &mut Fields) -> Result<RotationId, ErrorCode> {
     RotationId::from_string(fields.take_string("rotation_id")?)
+}
+
+/// The key of a request row, as lowercase hexadecimal.
+fn take_key(fields: &mut Fields) -> Result<KeyHex, ErrorCode> {
+    KeyHex::from_string(fields.take_string("key")?)
 }
 
 /// The contacts a command names: at least one, no more than one change takes.

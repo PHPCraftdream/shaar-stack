@@ -7,6 +7,10 @@ use serde::ser::{Serialize, Serializer};
 use crate::bridge::ErrorCode;
 use crate::core::{DisplayName, proto};
 
+mod requests;
+
+pub use requests::{KEY_HEX_DIGITS, KeyHex, MAX_REQUEST_ROWS, RequestRowView, RequestsView};
+
 /// Longest accepted identifier in bytes.
 pub const ID_MAX_BYTES: usize = 64;
 /// Longest accepted share code text in bytes.

@@ -217,7 +217,12 @@ fn sample(field: &str) -> Cow<'static, str> {
         "chosen" => r#"["1"]"#,
         "grouping" => r#"{"kind":"per_contact"}"#,
         "groups" => r#"[["1"]]"#,
-        "enabled" => "true",
+        "enabled" | "on" => "true",
+        // A request row names its key by 64 lowercase hexadecimal digits.
+        "key" => {
+            const KEY: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+            return Cow::Owned(format!(r#""{KEY}""#));
+        }
         "language" => r#""en""#,
         "pixels" => {
             let frame = ScanFrame::from_gray(&[0; FRAME_PIXELS]).expect("a whole frame");
@@ -263,7 +268,7 @@ fn the_page_sends_exactly_the_fields_of_the_bridge_commands() {
             added.extend(assigned.filter(|field| is_name(field)));
         }
     }
-    assert_eq!(sent.len(), 28, "{sent:?}");
+    assert_eq!(sent.len(), 32, "{sent:?}");
     assert_eq!(groupings.len(), 3, "{groupings:?}");
     // The one field a script adds after the literal.
     assert_eq!(added, ["before"]);
@@ -293,6 +298,7 @@ fn the_page_handles_exactly_the_events_of_the_bridge() {
         "error",
         "language",
         "message_state",
+        "requests",
         "rotation_preview",
         "rotations",
         "share_code",

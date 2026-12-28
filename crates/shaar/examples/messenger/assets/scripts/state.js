@@ -26,6 +26,7 @@ const WIRE_ID = /^[A-Za-z0-9._:-]{1,64}$/;
 const MAX_FOLLOWS = 8;
 
 const listeners = new Set();
+const REQUEST_KEY = /^[0-9a-f]{64}$/;
 /* The messages already reported as seen, oldest first. */
 const MAX_REPORTED = 4096;
 const reported = new Set();
@@ -58,6 +59,7 @@ const state = {
   rotationStart: { addressId: null, status: 'idle', code: null },
   rotations: [],
   follows: [],
+  requests: {},
   notice: null,
 };
 
@@ -252,6 +254,12 @@ export function applyEvent(event) {
         error: null,
         routerMapping: event.router_mapping === true,
       };
+      // The inbox of a gone address is stale: nothing of it is kept.
+      const kept = {};
+      for (const address of state.addresses.items) {
+        if (state.requests[address.id]) kept[address.id] = state.requests[address.id];
+      }
+      state.requests = kept;
       notify();
       return true;
     }
@@ -330,6 +338,34 @@ export function applyEvent(event) {
       state.rotations = rotationsOf(event.items);
       notify();
       return true;
+    case 'requests': {
+      // One answer per address replaces the whole inbox view of it. An answer
+      // for an address that is gone is stale: nothing of it is kept.
+      const id = event.address_id;
+      if (!isId(id) || typeof event.on !== 'boolean') return false;
+      const items = state.addresses.status === 'ready' && Array.isArray(state.addresses.items)
+        ? state.addresses.items : [];
+      if (!items.some((address) => address.id === id)) return true;
+      const rows = records(event.rows)
+        .filter((row) => typeof row.key === 'string' && REQUEST_KEY.test(row.key))
+        .map((row) => ({ key: row.key, first: Number(row.first_ms) }))
+        .filter((row) => Number.isFinite(row.first) && row.first >= 0);
+      const restart = (Array.isArray(event.may_be_accepted_on_restart)
+        ? event.may_be_accepted_on_restart : [])
+        .filter((key) => typeof key === 'string' && REQUEST_KEY.test(key));
+      state.requests = Object.assign({}, state.requests, {
+        [id]: {
+          on: event.on,
+          rows,
+          full: Number(event.full) || 0,
+          overflow: Number(event.overflow) || 0,
+          accepting: event.accepting === true,
+          restart,
+        },
+      });
+      notify();
+      return true;
+    }
     case 'contact_moved':
       moveContact(event.from_address_id, event.to_address_id, event.contact_id);
       return true;
