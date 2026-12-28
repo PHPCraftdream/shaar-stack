@@ -2,6 +2,62 @@
 
 **Status: proposal for the owner's approval.** No protocol, cryptographic or network code starts before the owner approves this note (the rule used for L3b). Written 2026-11-17 from the owner's decisions recorded in the [north-star decision log](north-star.md). Nothing here is implemented, compiled or run; items marked *verify* are assumptions about pinned dependencies that the first leaf must check against the prepared sources.
 
+## A node of our own (design, 2026-12-28)
+
+**Decision of the owner (2026-12-28):** a user can run a server of their own, and it may become a node of
+the networks the product uses, for the keys of its owner. Off by default; strangers are not served; the
+product works as today without a node and when a node is down. A real server on the internet needs a
+separate word of the owner. This section does not approve the closed network proposal below.
+
+**Finding: most of it exists.** The Yggdrasil standby carries payload today, and a Client can already name
+its own Yggdrasil peers (`NetworkSpec::ygg_peers`, `network.ygg.peers`). The adapter can listen and takes a
+list of allowed keys (`crates/shaar-ygg-core/src/transport.rs`, `YggConfig`), and the core applies that list
+to incoming links only (`links.rs`, `is_key_allowed`), so dialled public peers are not affected. The product
+passes an empty `listen` and an empty key list (`crates/shaar/src/startup/ygg_start.rs`). The node is
+therefore an option of the existing Server, with its one identity and its one Yggdrasil instance: a second
+instance with the same key is refused (`KeyClaim`) and is not needed.
+
+| Part of the node | What it gives | Exists | Missing | Order |
+|---|---|---|---|---|
+| Yggdrasil listener | A path for payload that depends on no public peer; the owner's devices also reach each other through it | adapter, core, Client side | the option in the product, a start that survives a busy port | first |
+| Finding the node | A device learns the node from an invitation, not by hand | share code, address record | the peer address in both, a router mapping for the port | second |
+| Limits | A node on a small server cannot be exhausted | limits of the data streams | limits of links and bytes of transit, inside the core | with real use |
+| Outer address help | One trustworthy answer to "which address do others see" | votes of the DHT, hints of Yggdrasil | a request on an authenticated connection | third |
+| libp2p relay | A second way for negotiation; payload only after new work | Client side with one pinned relay | the serving side, permission per key, byte limits | fourth |
+| Mainline node | Little: a DHT node cannot tell keys apart, and one node changes nothing in a public network | client only by contract | a new contract | not planned |
+
+**Who is served.** Only keys that the owner names; the default list is the allowlist of the Server, and an
+empty list with a listener is refused, because the core reads an empty list as "everyone". A node that also
+dials public peers is an ordinary member of the public mesh and forwards for it, as every Yggdrasil node
+does; a node that dials none serves the owner's devices alone. The operator of the node sees keys,
+addresses, times and volume, never the content. The allowed keys are read at the start: a key added later
+reaches the Server at once, but the listener only after a restart (stated limit of the first leaf).
+
+**A node that is down.** A listener that cannot bind and an own peer that does not answer are reported and
+retried; they never stop a Server or a Client. Public peers stay in the list beside the own node.
+
+**Where it runs.** Behind a home router the port must be forwarded, and behind a carrier NAT it cannot be
+reached; a small virtual server with a public address is the natural place.
+
+**Leaves.** Each has tests on loopback in the ordinary CI.
+
+1. **OWN-LISTEN-1.** `network.ygg.listen` and `network.ygg.listen_keys` of the Server and the same in
+   `NetworkSpec`. Accepted when a Client whose only Yggdrasil peer is the Server exchanges payload over the
+   standby, two devices reach each other through a third one that only listens, a stranger is refused, and
+   a busy port leaves the Server serving. Non-goals: a Client that listens, limits of transit, mapping.
+2. **OWN-INVITE-2.** The share code and the address record can carry the address of the node; a device that
+   opens them adds it as a peer. Non-goal: replacing the public peers.
+3. **OWN-MAP-3.** The port of the listener is offered to the router with the mapping that the Server already
+   uses for its own port.
+4. **OWN-LIMITS-4.** Links per key, links in all and bytes per second inside the core; needs a change of
+   the pinned core, so its hooks are read first.
+5. **OWN-ADDRESS-5.** A connected device asks the node which address it sees.
+6. **OWN-RELAY-6.** The serving side of a libp2p relay for named keys; first a reading of what the pinned
+   relay behaviour can refuse before it accepts.
+
+**Question for the owner, before a real run:** where should the first node stand? Recommendation: a small
+virtual server with a public address; a computer at home works only if its router forwards the port.
+
 ## 1. What the owner asked for
 
 Quotes are in the decision log. In short: one main Server is the authority of a closed network and has its own signature. Every other participant connects to it and registers as a relay; the authority registers the relay and gives its address to others. A registered participant may then (a) relay connections to the authority and (b) distribute files signed by the authority. The network is a real private Kademlia DHT, a new mode next to the public Mainline/Yggdrasil one; a relay sees ciphertext only; file distribution is the leaf right after relaying.
