@@ -94,3 +94,59 @@ shutdown case; then the deadline. Each with a run of its own and the eight contr
 **Why it waits:** it changes socket ownership in the bridge and about twenty tests for a report that reads wrong on the
 peer's side. It is below the work that changes whether or how fast a path opens.
 
+## Slower idle checks: the agreement of two ends (design, 2026-12-28, not implemented)
+
+**Verdict.** Changing timers cannot do it. It needs an engine patch: a transport parameter for consent
+and a probe with its own response deadline. Recommended: keep the leaf deferred until a phone
+measurement shows that the 1.5 s checks cost something that matters.
+
+**Why timers are not enough.** Today: keep-alive 1.5 s, path idle 4 s, connection idle 5 s
+(`network/admission/mod.rs`, `udp_transport` and the constants below it, with two compile-time rules:
+two intervals fit into the path idle, the path idle precedes the connection idle). The nominal time
+from a block to the first byte on the standby is 5 s idle + 1.5 s interval + 2 s grace = 8.5 s plus
+the first byte; the north-star limit is 10 s. At least 40% fewer checks needs an interval of 2.5 s or
+more. The rules then need a connection idle above 5 s: at 2.5 s the sum is already above 9.5 s before
+the standby carries a byte, and at 3 s (connection idle above 6 s) it is above 11 s. Keeping the 5 s
+idle with a 3 s interval leaves no room for a second regular check inside the idle time.
+
+**Carrier of the consent.**
+- A new QUIC transport parameter, sent only by an end that opted in. An unknown parameter is ignored
+  (noq-proto 1.7.0 `transport_parameters.rs`, the arm commented "unknown transport parameters are
+  ignored"), so an old or not opted-in peer behaves as today. It needs no new ALPN and no round trip,
+  and both ends know the answer when the handshake ends. Cost: a second engine hunk.
+- The control channel is rejected. It is a separate `shaar/control/1` connection, opened for a key
+  rotation and admitted only for an active contact (`network/session/control/mod.rs`, `wire.rs`); an
+  ordinary session has none, and an old peer answers an unknown kind as malformed.
+- A new message inside the session stream is rejected: it changes the forwarding protocol.
+- `PATH_RESPONSE` is not consent: any peer answers a valid challenge by itself.
+
+**The probe.** While both ends consented, the connection has exactly one validated direct path and
+nothing waits for an acknowledgement, a `PATH_CHALLENGE` goes out every 3 s and its response is due
+within 1 s. The challenge is repeated once inside that second, so one lost datagram is not a loss.
+Without a response the path is reported lost through the existing route-loss signal. Block to first
+byte: 3 s + 1 s + 0.5 s scheduling + 2 s grace = 6.5 s plus the first byte. These are budgets to prove,
+not measurements. The connection and path idle timeouts stay; whether they tolerate a 3 s interval on
+both ends at once must be proven on the engine, and the 4 s path idle leaves only 1 s of room.
+
+**Runtime setters.** noq-proto has `set_path_max_idle_timeout` and `set_path_keep_alive_interval`
+(`connection/mod.rs`); iroh 1.7.0 does not surface them to a caller. They would not add the response
+deadline anyway.
+
+**When it applies and stops.** Per connection, from the handshake on. A second validated path, a
+network change or a resume returns the connection to 1.5 s until one direct path is validated again;
+a reconnect negotiates anew. Withdrawal is a configuration change that the next connection carries;
+an end that must withdraw at once closes and dials again. A role handover changes nothing. Hit, mixed
+and spare paths, relay paths and the Yggdrasil carrier are out of scope.
+
+**A lying or silent peer.** It cannot slow an end that did not opt in. It cannot choose the interval:
+3 s is a constant of our side, not a value read from the peer. Silence is the loss case above and
+costs what it costs today.
+
+**Tests that must fail without each part.** (1) Idle datagrams of an opted-in pair are at least 40%
+fewer than at 1.5 s, both directions, all QUIC traffic. (2) With one end not opted in, the timing is
+that of `main`. (3) One lost probe keeps the path. (4) A silent block reaches the first byte on the
+standby within 10 s, p95 on both systems. (5) A second path, a network change and a resume return to
+1.5 s. (6) The peer's parameter is read only from the authenticated handshake.
+
+**Not proven.** The engine timer and acknowledgement hooks for the probe are not traced, the battery
+effect of halving the checks is not measured, and every future noq update has to carry the two hunks.
