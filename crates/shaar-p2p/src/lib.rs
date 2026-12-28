@@ -10,6 +10,8 @@ mod discovery;
 mod dns;
 mod executor;
 mod packet;
+#[path = "carrier/relay/server.rs"]
+pub mod relay_server;
 
 pub use bridge::{
     HIT_TRANSPORT_ID, HitCounts, HitHandle, HitSilence, HitTransport, PUNCH_MAGIC, PunchInbound,

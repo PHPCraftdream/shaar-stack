@@ -675,5 +675,5 @@ impl Gate {
 #[path = "gate_factory.rs"]
 mod factory;
 #[cfg(test)]
-#[path = "gate_test_support.rs"]
+#[path = "tests/support.rs"]
 mod test_support;

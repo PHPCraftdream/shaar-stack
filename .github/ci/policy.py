@@ -61,6 +61,7 @@ SUITES = {
     "relay-gate": ("shaar-p2p", ("carrier::driver::roles_gate_tests::", "carrier::driver::roles_tests::",
                                  "infrastructure::tests::identification::handoff::")),
     "relay-measure": ("shaar-p2p", ("carrier::driver::relay_measure_budget::",)),
+    "relay-server": ("shaar-p2p", ("relay_server::",)),
     "p2p-bridge": ("shaar-p2p", ("bridge::",)),
     "p2p-executor": ("shaar-p2p", ("executor::",)),
     # The codec has no unit cases: the bridge drives it in the library, `tests/packet.rs` states its contract.
@@ -140,10 +141,16 @@ RULES = (
     # The SDK example that a library test compiles and runs; the detached consumer runs it too.
     ("crates/shaar/examples/contacts.rs", ("sdk-startup",)),
     ("crates/shaar-p2p/src/bridge/", ("p2p-bridge",)),
-    ("crates/shaar-p2p/src/executor.rs", ("p2p-executor",)),
+    ("crates/shaar-p2p/src/executor.rs", ("p2p-executor", "relay-server")),
     ("crates/shaar-p2p/src/packet.rs", ("p2p-packet",)),
     # Mounted by `#[path]`: the relay uses the circuit budget, the retention tests include the codec.
     ("crates/shaar-p2p/src/carrier/circuit_io.rs", ("carrier-circuit", "carrier-relay")),
+    # Nested relay server integration modules are all filtered through relay_server::;
+    # the directory prefix covers lifecycle.rs and future sibling modules.
+    ("crates/shaar-p2p/tests/relay_server_integration/", ("relay-server",)),
+    ("crates/shaar-p2p/tests/relay_server_integration.rs", ("relay-server",)),
+    ("crates/shaar-p2p/src/carrier/relay/server.rs", ("relay-server",)),
+    ("crates/shaar-p2p/src/carrier/relay/tests/budget.rs", ("relay-server",)),
     ("crates/shaar-p2p/tests/relay_expiry/codec.rs", ("carrier-relay",)),
     ("crates/shaar/src/network/mod.rs", ("sdk-network",)),
     ("crates/shaar/src/network/session", ("sdk-network",)),
@@ -354,6 +361,11 @@ SUPPLEMENTAL_TESTS = (
     ("crates/shaar/src/identity/", (("shaar", "identity"),)),
     # The admission endpoint owner: the backend gate integration proof compiles it too.
     ("crates/shaar/src/network/admission/mod.rs", (("shaar", "backend_gate"),)),
+    ("crates/shaar-p2p/src/carrier/relay/server.rs", (("shaar-p2p", "relay_server_integration"),)),
+    ("crates/shaar-p2p/src/carrier/mod.rs", (("shaar-p2p", "relay_server_integration"),)),
+    ("crates/shaar-p2p/tests/relay_expiry/codec.rs", (("shaar-p2p", "relay_server_integration"),)),
+    ("crates/shaar-p2p/tests/relay_server_integration/", (("shaar-p2p", "relay_server_integration"),)),
+    ("crates/shaar-p2p/tests/relay_server_integration.rs", (("shaar-p2p", "relay_server_integration"),)),
     ("crates/shaar-p2p/src/carrier/", (("shaar-p2p", "relay_cancel"), ("shaar-p2p", "relay_expiry"),
                                        ("shaar-p2p", "relay_lifecycle"))),
     # The base58 address text lives in the discovery address source.

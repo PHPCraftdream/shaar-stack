@@ -9,7 +9,7 @@ use futures::task::AtomicWaker;
 use libp2p_swarm::Executor;
 use tokio::task::JoinSet;
 
-const TASK_LIMIT: usize = 64;
+pub(crate) const TASK_LIMIT: usize = 64;
 
 struct State {
     tasks: JoinSet<()>,
@@ -27,6 +27,19 @@ struct Shared {
 /// Cloneable submission capability, not ownership of the task group or its shutdown.
 #[derive(Clone)]
 pub struct ExecutorHandle(Arc<Shared>);
+
+impl ExecutorHandle {
+    /// Number of submitted tasks whose JoinSet results have not been joined.
+    pub(crate) fn unjoined_tasks(&self) -> io::Result<usize> {
+        Ok(self
+            .0
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("executor state poisoned"))?
+            .tasks
+            .len())
+    }
+}
 
 /// Sole owner of bounded Swarm background tasks and their terminal results.
 ///
