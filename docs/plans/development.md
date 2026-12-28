@@ -190,6 +190,11 @@ are met. External blockers are explicit; no unconfirmed assumption is promoted t
 
 #### Local pre-push checks (shared prepared sources)
 
+Before a clippy round or a build in any tree, run step 1 below from that tree. Only that step compares
+the prepared sources with the recipes of the checked-out commit; a tree with a real `target/` folder
+of its own keeps old sources otherwise (on 2026-12-28 a phone series measured a DHT source without the
+walk without rounds).
+
 The root `Cargo.toml` `[patch]` entries point at `target/...` sources, and offline resolution
 needs every locked crates.io package. Both are prepared once in the primary checkout's ignored
 `target/` from archives that are already on the machine, without any download:
