@@ -386,9 +386,16 @@ async fn export_during_failed_acceptance_sees_only_published_contacts() {
     assert!(!accept.is_finished());
     assert!(!source.net.allowed(host).contains(&key));
     journal.lose();
-    assert!(within(accept).await.unwrap().is_err());
+    let outcome = within(accept).await.unwrap().unwrap();
+    assert_eq!(outcome.may_be_accepted_on_restart, Some(key));
+    assert_eq!(outcome.rows, model.snapshot().requests);
     let view = requests.apply(address, Read).await.unwrap();
     assert!(!view.accepting);
+    assert_eq!(view.may_be_accepted_on_restart, Some(key));
+    let recovered = Model::from_snapshot(journal.saved().await.model.unwrap()).unwrap();
+    let contact = recovered.contacts_of(address).next().unwrap();
+    assert_eq!(contact.keys().current(), key);
+    assert_eq!(contact.trust(), TrustState::Accepted);
     assert_eq!(view.rows, model.snapshot().requests);
     assert!(!source.net.allowed(host).contains(&key));
     within(source.app.handle.shutdown()).await;
@@ -538,4 +545,120 @@ async fn live_request_admission_follows_durability_and_never_starts_on_shutdown(
             assert!(!source.net.calls().contains(&Call::Open { host, key }));
         }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn held_acceptance_does_not_delay_revocation_or_stop_or_replace_newer_edits() {
+    use crate::runtime::RequestAction::{Accept, Read};
+    use crate::runtime::tests::key;
+    use crate::runtime::tests::scripted::Call;
+
+    let keys = Arc::<TestKeys>::default();
+    let journal = Arc::<TestJournal>::default();
+    let mut model = saved_addresses(
+        &keys,
+        &[
+            (1, "Home", RunState::Running),
+            (2, "Other", RunState::Stopped),
+        ],
+    )
+    .await;
+    let address = state::AddressId::new(1);
+    let host = model.address(address).unwrap().key();
+    let new = key(198, 3);
+    for id in 1..=2 {
+        let contact = ContactId::new(id);
+        model
+            .apply(Command::AddContact {
+                id: contact,
+                address,
+                conversation: ConversationId::new(id),
+                name: named("Existing"),
+                key: key(198, id as u8),
+            })
+            .unwrap();
+        model
+            .apply(Command::SetTrust {
+                contact,
+                trust: TrustState::Accepted,
+            })
+            .unwrap();
+    }
+    model
+        .apply(Command::ObserveRequest {
+            address,
+            key: new,
+            first: 23,
+        })
+        .unwrap();
+    save(&journal, &model);
+    journal.release();
+    let mut source = Installation::over(keys, journal.clone()).await;
+    assert_eq!(source.net.allowed(host).len(), 2);
+    journal.held.store(true, SeqCst);
+    let requests = source.app.handle.requests();
+    let sender = requests.clone();
+    let accept =
+        tokio::spawn(async move { sender.apply(address, Accept(new, named("New"))).await });
+    within(async {
+        while !requests.apply(address, Read).await.unwrap().accepting {
+            assert!(!accept.is_finished());
+            settle().await;
+        }
+    })
+    .await;
+    let other = key(198, 4);
+    source
+        .app
+        .ask(Action::ContactAdd {
+            address_id: page_id("2"),
+            code: crate::bridge::ShareCodeText::new(&other.to_share_code()).unwrap(),
+            name: named("Other"),
+        })
+        .await;
+    source
+        .app
+        .ask(Action::ContactBlock {
+            address_id: page_id("1"),
+            contact_id: PageContact::new("1").unwrap(),
+        })
+        .await;
+    assert_eq!(source.net.allowed(host), [key(198, 2)]);
+    source
+        .app
+        .ask(Action::ContactRemove {
+            address_id: page_id("1"),
+            contact_id: PageContact::new("2").unwrap(),
+        })
+        .await;
+    assert!(source.net.allowed(host).is_empty());
+    source
+        .app
+        .ask(Action::AddressStop {
+            address_id: page_id("1"),
+        })
+        .await;
+    assert!(source.net.calls().contains(&Call::Join(host)));
+    assert!(!source.net.calls().contains(&Call::Allow { host, key: new }));
+    assert!(!accept.is_finished());
+    let saved = journal.saved().await.model.unwrap();
+    assert_eq!(saved.addresses[0].wanted, RunState::Stopped);
+    assert!(saved.requests.is_empty());
+    assert_eq!(saved.contacts.len(), 3);
+    assert_eq!(saved.contacts[2].current, other);
+    assert_ne!(saved.contacts[1].id, saved.contacts[2].id);
+    assert_ne!(
+        saved.contacts[1].conversation,
+        saved.contacts[2].conversation
+    );
+    assert_eq!(saved.contacts[0].trust, TrustState::Blocked);
+    assert_eq!(saved.contacts[1].current, new);
+    journal.release();
+    assert!(within(accept).await.unwrap().unwrap().rows.is_empty());
+    // Force a fresh snapshot from the published model, not the pending overlay.
+    source.app.ask(super::rename("1", "Renamed")).await;
+    let published = journal.saved().await.model.unwrap();
+    assert_eq!(published.contacts, saved.contacts);
+    assert_eq!(published.addresses[0].wanted, RunState::Stopped);
+    within(source.app.handle.shutdown()).await;
 }

@@ -207,6 +207,17 @@ pub trait Host: Dialer + Send + Sync + 'static {
         std::future::ready(Err(SdkError::Closed))
     }
 
+    /// Return the last batch with the join outcome. Hosts with live observers
+    /// must override this to drain only after their producers have stopped.
+    fn join_observed(
+        self,
+    ) -> impl Future<Output = (Result<(), SdkError>, (Vec<(PeerKey, u64)>, u64))> + Send
+    where
+        Self: Sized,
+    {
+        async move { (self.join().await, Default::default()) }
+    }
+
     /// Stops and waits for everything the host started; all of its streams end.
     ///
     /// cancel-safe: NO: a dropped call drops the host, see above.

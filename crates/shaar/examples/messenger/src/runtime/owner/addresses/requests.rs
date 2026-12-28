@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use shaar::PeerKey;
 
 use super::super::{Command, Env, ErrorCode, MAX_UNSAVED, Model, OWN_UNSAVED, Owner, Record};
-use crate::core::contacts::{ContactId, ConversationId, TrustState};
+use crate::core::contacts::{ContactId, ContactSnapshot, ConversationId, TrustState};
 use crate::core::state::{AddressId, ModelError, RequestRow};
 use crate::runtime::net::{Host, Progress};
 use crate::runtime::{Recipient, RequestAction, RequestReply, RequestView};
@@ -26,12 +26,31 @@ struct Loss {
 pub(in crate::runtime::owner) struct State {
     pub(in crate::runtime::owner) accepting: Option<AddressId>,
     pub(in crate::runtime::owner) closing: bool,
+    pending: Option<ContactSnapshot>,
+    uncertain: Option<(AddressId, PeerKey)>,
     loss: BTreeMap<AddressId, Loss>,
     known: BTreeSet<PeerKey>,
     spent: BTreeSet<PeerKey>,
 }
 
 impl State {
+    pub(in crate::runtime::owner) fn reserves(&self, key: PeerKey) -> bool {
+        self.pending.as_ref().is_some_and(|c| c.current == key)
+    }
+
+    // The journal already contains this contact, even though the live model
+    // does not. Carry just that delta through every later whole-model write.
+    pub(in crate::runtime::owner) fn overlay(&self, snapshot: &mut crate::core::state::Snapshot) {
+        let Some(contact) = &self.pending else {
+            return;
+        };
+        snapshot
+            .requests
+            .retain(|row| row.address != contact.address || row.key != contact.current);
+        let at = snapshot.contacts.partition_point(|c| c.id < contact.id);
+        snapshot.contacts.insert(at, contact.clone());
+    }
+
     // Rebuilt only alongside a whole-model write, never on the observer path.
     pub(in crate::runtime::owner) fn index(&mut self, model: &Model) {
         self.loss.retain(|id, _| model.address(*id).is_some());
@@ -63,6 +82,10 @@ impl<E: Env> Owner<E> {
             full: loss.map_or(0, |l| l.full),
             overflow: loss.map_or(0, |l| l.overflow),
             accepting: self.requests.accepting == Some(address),
+            may_be_accepted_on_restart: self
+                .requests
+                .uncertain
+                .and_then(|(id, key)| (id == address).then_some(key)),
         })
     }
 
@@ -109,40 +132,53 @@ impl<E: Env> Owner<E> {
     pub(in crate::runtime::owner) fn drain_requests(&mut self) {
         let mut rotations = None;
         for address in self.lifecycle.hosts.keys().copied().collect::<Vec<_>>() {
-            let (rows, overflow) = self.lifecycle.hosts[&address].refusals();
-            if self.model.requests_on(address) != Ok(true) {
+            let batch = self.lifecycle.hosts[&address].refusals();
+            self.observe_batch(address, batch, &mut rotations);
+        }
+    }
+
+    pub(super) fn final_requests(&mut self, address: AddressId, batch: (Vec<(PeerKey, u64)>, u64)) {
+        self.observe_batch(address, batch, &mut None);
+    }
+
+    fn observe_batch(
+        &mut self,
+        address: AddressId,
+        (rows, overflow): (Vec<(PeerKey, u64)>, u64),
+        rotations: &mut Option<Exclusions>,
+    ) {
+        if self.model.requests_on(address) != Ok(true) {
+            return;
+        }
+        let loss = self.requests.loss.entry(address).or_default();
+        loss.overflow = loss.overflow.saturating_add(overflow);
+        for (key, first) in rows {
+            if !self.can_save() || self.lags(MAX_UNSAVED - OWN_UNSAVED) {
+                let loss = self.requests.loss.entry(address).or_default();
+                loss.overflow = loss.overflow.saturating_add(1);
                 continue;
             }
-            let loss = self.requests.loss.entry(address).or_default();
-            loss.overflow = loss.overflow.saturating_add(overflow);
-            for (key, first) in rows {
-                if !self.can_save() || self.lags(MAX_UNSAVED - OWN_UNSAVED) {
+            let view = rotations.get_or_insert_with(|| self.request_rotations());
+            if self.excluded(address, key, view) {
+                continue;
+            }
+            match self.model.apply(Command::ObserveRequest {
+                address,
+                key,
+                first,
+            }) {
+                Ok(changes) if !changes.is_empty() => {
+                    self.append(vec![Record::RequestPut(RequestRow {
+                        address,
+                        key,
+                        first,
+                    })]);
+                }
+                Err(ModelError::TooManyRequests) => {
                     let loss = self.requests.loss.entry(address).or_default();
-                    loss.overflow = loss.overflow.saturating_add(1);
-                    continue;
+                    loss.full = loss.full.saturating_add(1);
                 }
-                let view = rotations.get_or_insert_with(|| self.request_rotations());
-                if self.excluded(address, key, view) {
-                    continue;
-                }
-                match self.model.apply(Command::ObserveRequest {
-                    address,
-                    key,
-                    first,
-                }) {
-                    Ok(changes) if !changes.is_empty() => {
-                        self.append(vec![Record::RequestPut(RequestRow {
-                            address,
-                            key,
-                            first,
-                        })]);
-                    }
-                    Err(ModelError::TooManyRequests) => {
-                        let loss = self.requests.loss.entry(address).or_default();
-                        loss.full = loss.full.saturating_add(1);
-                    }
-                    _ => {}
-                }
+                _ => {}
             }
         }
     }
@@ -157,16 +193,21 @@ impl<E: Env> Owner<E> {
         } else if let RequestAction::Accept(key, name) = action {
             match self.stage(address, key, name) {
                 Err(code) => Err(code),
-                Ok((staged, contact)) => {
+                Ok(pending) => {
+                    let contact = pending.id;
+                    self.contacts.next_contact = contact.get().saturating_add(1);
+                    self.contacts.next_conversation = pending.conversation.get().saturating_add(1);
                     self.requests.accepting = Some(address);
-                    let revision = self.append(vec![Record::Model(staged.snapshot())]);
+                    self.requests.pending = Some(pending.clone());
+                    let revision = self.commit();
                     self.after_durable(revision, move |owner, saved| {
                         owner.requests.accepting = None;
-                        if !saved {
-                            let _ = reply.send(Err(ErrorCode::Internal));
+                        owner.requests.pending = None;
+                        if !saved || Self::publish(&mut owner.model, &pending).is_err() {
+                            owner.requests.uncertain = Some((address, key));
+                            let _ = reply.send(owner.request_view(address));
                             return;
                         }
-                        owner.model = staged;
                         owner.requests.index(&owner.model);
                         owner.contacts.load(&owner.model);
                         if !owner.requests.closing {
@@ -190,7 +231,7 @@ impl<E: Env> Owner<E> {
         address: AddressId,
         key: PeerKey,
         name: crate::core::DisplayName,
-    ) -> Result<(Model, ContactId), ErrorCode> {
+    ) -> Result<ContactSnapshot, ErrorCode> {
         if !self.gate.is_empty() {
             return Err(ErrorCode::ContactBusy);
         }
@@ -210,7 +251,36 @@ impl<E: Env> Owner<E> {
         let mut staged = self.model.clone();
         let contact = ContactId::new(self.contacts.next_contact);
         let conversation = ConversationId::new(self.contacts.next_conversation);
-        staged
+        if contact.get() == u64::MAX || conversation.get() == u64::MAX {
+            return Err(ErrorCode::LimitExceeded);
+        }
+        Self::apply_accept(&mut staged, address, key, name, contact, conversation)?;
+        Ok(staged
+            .contact(contact)
+            .ok_or(ErrorCode::Internal)?
+            .snapshot())
+    }
+
+    fn publish(model: &mut Model, pending: &ContactSnapshot) -> Result<(), ErrorCode> {
+        Self::apply_accept(
+            model,
+            pending.address,
+            pending.current,
+            pending.name.clone(),
+            pending.id,
+            pending.conversation,
+        )
+    }
+
+    fn apply_accept(
+        model: &mut Model,
+        address: AddressId,
+        key: PeerKey,
+        name: crate::core::DisplayName,
+        contact: ContactId,
+        conversation: ConversationId,
+    ) -> Result<(), ErrorCode> {
+        model
             .apply(Command::AcceptRequest {
                 address,
                 key,
@@ -219,13 +289,13 @@ impl<E: Env> Owner<E> {
                 conversation,
             })
             .map_err(|e| ErrorCode::from(&e))?;
-        staged
+        model
             .apply(Command::SetTrust {
                 contact,
                 trust: TrustState::Accepted,
             })
             .map_err(|e| ErrorCode::from(&e))?;
-        Ok((staged, contact))
+        Ok(())
     }
 
     fn edit_requests(&mut self, address: AddressId, action: RequestAction) -> RequestReply {

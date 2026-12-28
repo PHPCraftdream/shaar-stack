@@ -402,6 +402,14 @@ impl Host for ScriptHost {
         script.toggle(self.key, ServingState::Serving)
     }
 
+    async fn join_observed(self) -> (Result<(), SdkError>, (Vec<(PeerKey, u64)>, u64)) {
+        let net = self.net.clone();
+        let key = self.key;
+        let joined = self.join().await;
+        let batch = net.lock().refusals.remove(&key).unwrap_or_default();
+        (joined, batch)
+    }
+
     async fn join(self) -> Result<(), SdkError> {
         self.net.lock().calls.push(Call::Join(self.key));
         drop(self);

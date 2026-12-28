@@ -417,3 +417,232 @@ async fn a_block_and_a_removal_reach_every_host_that_does_not_admit_the_contact(
         "admitted there by its own contact"
     );
 }
+
+mod requests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use shaar::identity::Identity;
+    use shaar::{AllowList, PeerKey, RotatorError, SdkError};
+    use tokio::io::DuplexStream;
+
+    use super::super::rotation::{Folder, WINDOW, net_over, opened, plan, upto};
+    use super::super::{ScriptHost, named, within};
+    use super::{App, ScriptNet, TestJournal, TestKeys, add_key, peer, put, saved};
+    use crate::bridge::{Action, AddressState, ErrorCode, EventBody};
+    use crate::core::contacts::{ContactId, TrustState};
+    use crate::core::state::{AddressId, Command, Model, RequestRow, RunState};
+    use crate::runtime::RequestAction::{Accept, Read};
+    use crate::runtime::Runtime;
+    use crate::runtime::data::{MemoryClock, MemoryPicker};
+    use crate::runtime::net::{Directory, Inbox, Net, Progress, Rotations};
+
+    // Script host I/O but let the owner watch the same SDK journal the test writes.
+    struct Network(ScriptNet, Option<Rotations>);
+
+    impl Net for Network {
+        type Stream = DuplexStream;
+        type Host = ScriptHost;
+
+        fn key_capacity(&self) -> usize {
+            self.0.key_capacity()
+        }
+
+        async fn open_rotations(&self) -> Option<Result<Rotations, RotatorError>> {
+            self.1.clone().map(Ok)
+        }
+
+        async fn start(
+            &self,
+            identity: Identity,
+            allow: AllowList,
+            places: Vec<PeerKey>,
+            start_paused: bool,
+            router_mapping: bool,
+            inbox: Inbox<DuplexStream>,
+        ) -> Result<ScriptHost, SdkError> {
+            self.0
+                .start(identity, allow, places, start_paused, router_mapping, inbox)
+                .await
+        }
+    }
+
+    const INBOX: AddressId = AddressId::new(3);
+    const OTHER: AddressId = AddressId::new(4);
+
+    fn row(address: AddressId, key: PeerKey, first: u64) -> RequestRow {
+        RequestRow {
+            address,
+            key,
+            first,
+        }
+    }
+
+    struct Live {
+        app: App,
+        net: ScriptNet,
+        source: PeerKey,
+        target: PeerKey,
+        inbox: PeerKey,
+        other: PeerKey,
+    }
+
+    impl Live {
+        async fn start(rotations: Option<Rotations>, shape: impl FnOnce(&mut Model)) -> Self {
+            let keys = Arc::<TestKeys>::default();
+            let journal = Arc::<TestJournal>::default();
+            let own = saved(&keys, &journal, 4, |model| {
+                put(model, 1, peer(1), TrustState::Accepted);
+                // Source and target stay down so the plan cannot advance automatically.
+                for address in [INBOX, OTHER] {
+                    model
+                        .apply(Command::SetWanted {
+                            address,
+                            wanted: RunState::Running,
+                        })
+                        .expect("wanted up");
+                }
+                shape(model);
+            })
+            .await;
+            journal.release();
+            let net = ScriptNet::default();
+            let handle = Runtime::start(
+                Network(net.clone(), rotations),
+                keys.clone(),
+                journal.clone(),
+                MemoryPicker::default(),
+                MemoryClock::default(),
+            );
+            let mut app = App {
+                handle,
+                keys,
+                journal,
+                sent: 0,
+            };
+            app.send(Action::PageReady);
+            upto(&mut app, |body| {
+                matches!(body, EventBody::Addresses(view) if view.addresses.iter()
+                    .filter(|row| row.state == AddressState::Serving).count() == 2)
+            })
+            .await;
+            Self {
+                app,
+                net,
+                source: PeerKey::of(&own[0]),
+                target: PeerKey::of(&own[1]),
+                inbox: PeerKey::of(&own[2]),
+                other: PeerKey::of(&own[3]),
+            }
+        }
+
+        // Overflow witnesses consumption of this batch even if every key is denied.
+        async fn drain(&self, address: AddressId, rows: Vec<(PeerKey, u64)>) -> Vec<RequestRow> {
+            let requests = self.app.handle.requests();
+            let before = requests.apply(address, Read).await.unwrap().overflow;
+            let host = if address == INBOX {
+                self.inbox
+            } else {
+                self.other
+            };
+            self.net.knocks(host, rows, 1);
+            within(async {
+                loop {
+                    let view = requests.apply(address, Read).await.unwrap();
+                    if view.overflow != before {
+                        assert_eq!((view.overflow, view.full), (before + 1, 0));
+                        return view.rows;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+        }
+
+        async fn denied(&self, held: RequestRow) {
+            let requests = self.app.handle.requests();
+            let answer = requests.apply(INBOX, Accept(held.key, named("New"))).await;
+            assert!(matches!(answer, Err(ErrorCode::ContactBusy)));
+            let view = requests.apply(INBOX, Read).await.unwrap();
+            assert!(!view.accepting);
+            assert_eq!(view.rows, [held]);
+            assert!(!self.net.allowed(self.inbox).contains(&held.key));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_plan_blocks_new_knocks_and_acceptance_until_cancelled() {
+        let folder = Folder::new();
+        let store = folder.made();
+        let (sdk, _) = net_over(&store, &Directory::default());
+        let rotations = opened(&sdk).await;
+        let live = Live::start(Some(rotations.clone()), |_| {}).await;
+        let key = peer(1);
+        let held = row(INBOX, key, 11);
+        assert_eq!(live.drain(INBOX, vec![(key, 11)]).await, [held]);
+
+        let change = plan(live.source, key, live.target);
+        let id = within(rotations.begin(change, WINDOW)).await.unwrap();
+        live.denied(held).await;
+        assert!(live.drain(OTHER, vec![(key, 12)]).await.is_empty());
+        assert_eq!(
+            rotations.view()[0].groups[0].contacts,
+            [(key, Progress::Planned)]
+        );
+
+        let kept = within(rotations.cancel(id, &[key])).await.unwrap();
+        assert!(kept.is_empty());
+        let again = live.drain(OTHER, vec![(key, 13)]).await;
+        assert_eq!(again, [row(OTHER, key, 13)]);
+        let requests = live.app.handle.requests();
+        let accepted = requests
+            .apply(INBOX, Accept(key, named("New")))
+            .await
+            .unwrap();
+        assert!(accepted.rows.is_empty());
+        assert!(live.net.allowed(live.inbox).contains(&key));
+        within(live.app.handle.shutdown()).await;
+        within(rotations.close()).await;
+    }
+
+    fn observed(model: &mut Model, key: PeerKey) {
+        model
+            .apply(Command::ObserveRequest {
+                address: INBOX,
+                key,
+                first: 17,
+            })
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn losing_an_expected_journal_excludes_known_keys_but_not_strangers() {
+        let live = Live::start(None, |model| {
+            observed(model, peer(1));
+            model.apply(Command::ExpectRotations).unwrap();
+        })
+        .await;
+        live.denied(row(INBOX, peer(1), 17)).await;
+        let rows = live.drain(OTHER, vec![(peer(1), 18), (peer(2), 19)]).await;
+        assert_eq!(rows, [row(OTHER, peer(2), 19)]);
+        within(live.app.handle.shutdown()).await;
+    }
+
+    #[tokio::test]
+    async fn spending_an_alias_excludes_it_elsewhere_but_not_the_current_key() {
+        let live = Live::start(None, |model| {
+            add_key(model, 1, peer(2));
+            observed(model, peer(2));
+            model
+                .apply(Command::SpendKeys {
+                    contact: ContactId::new(1),
+                })
+                .unwrap();
+        })
+        .await;
+        live.denied(row(INBOX, peer(2), 17)).await;
+        let rows = live.drain(OTHER, vec![(peer(2), 22), (peer(1), 23)]).await;
+        assert_eq!(rows, [row(OTHER, peer(1), 23)]);
+        within(live.app.handle.shutdown()).await;
+    }
+}

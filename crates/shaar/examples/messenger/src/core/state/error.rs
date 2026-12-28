@@ -136,7 +136,7 @@ impl fmt::Display for ModelError {
                 f.write_str("the key is an own, contact, spent, offered or cut key here")
             }
             Self::RequestAmbiguous => {
-                f.write_str("the key is ambiguous while no rotation journal is expected")
+                f.write_str("the key belongs to a redirecting contact at another address")
             }
             Self::RequestsOff => f.write_str("requests are off for the address"),
             Self::Invariant(reason) => write!(f, "model invariant violated: {reason}"),

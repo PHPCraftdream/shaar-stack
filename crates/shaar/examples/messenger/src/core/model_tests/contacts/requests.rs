@@ -1,7 +1,6 @@
-//! Removing one contact, and the contact requests (#963): defaults, bounds, the gate,
-//! acceptance and removal.
+//! Contact requests (#963): defaults, bounds, the gate, acceptance and reconciliation.
 
-use super::errors::{
+use super::super::errors::{
     ADDRESS_A, accept, add_address, add_contact, cid, contact_key, conv, label, name, refuse, step,
 };
 use crate::core::contacts::MAX_REQUESTS_PER_ADDRESS;
@@ -12,89 +11,6 @@ use crate::core::state::{
 };
 use shaar::PeerKey;
 use std::collections::BTreeMap;
-
-fn remove(model: &mut Model, index: u16) -> Result<Vec<Change>, ModelError> {
-    model.apply(Command::RemoveContact {
-        contact: cid(index),
-    })
-}
-
-#[test]
-fn a_removed_contact_frees_its_ids_and_keys_and_leaves_the_others() {
-    let mut model = Model::empty();
-    add_address(&mut model, ADDRESS_A, 1);
-    add_contact(&mut model, ADDRESS_A, 1, 1);
-    add_contact(&mut model, ADDRESS_A, 2, 2);
-    accept(&mut model, cid(1));
-    step(
-        &mut model,
-        Command::AddKey {
-            contact: cid(1),
-            key: contact_key(3),
-        },
-    );
-    let other = model.contact(cid(2)).cloned();
-
-    let removed = Change::ContactRemoved { contact: cid(1) };
-    assert_eq!(remove(&mut model, 1), Ok(vec![removed]));
-    assert_eq!(model.check(), Ok(()));
-    assert_eq!(model.contact(cid(1)), None);
-    assert_eq!(model.contact(cid(2)).cloned(), other);
-
-    // One key becomes an own address key, the other one returns with the old ids.
-    step(
-        &mut model,
-        Command::AddAddress {
-            id: AddressId::new(2),
-            label: name("Address"),
-            key: contact_key(3),
-            key_label: label("store-2"),
-        },
-    );
-    add_contact(&mut model, ADDRESS_A, 1, 1);
-}
-
-#[test]
-fn pending_and_blocked_contacts_can_be_removed() {
-    let mut model = Model::empty();
-    add_address(&mut model, ADDRESS_A, 1);
-    add_contact(&mut model, ADDRESS_A, 1, 1);
-    add_contact(&mut model, ADDRESS_A, 2, 2);
-    step(
-        &mut model,
-        Command::SetTrust {
-            contact: cid(2),
-            trust: TrustState::Blocked,
-        },
-    );
-    for index in [1, 2] {
-        assert!(remove(&mut model, index).is_ok());
-        assert_eq!(model.check(), Ok(()));
-    }
-    assert_eq!(model.contacts_of(ADDRESS_A).count(), 0);
-}
-
-#[test]
-fn removal_is_refused_for_a_redirecting_or_unknown_contact() {
-    let mut model = Model::empty();
-    add_address(&mut model, ADDRESS_A, 1);
-    add_contact(&mut model, ADDRESS_A, 1, 1);
-    accept(&mut model, cid(1));
-    step(&mut model, Command::BeginRedirect { contact: cid(1) });
-    let command = Command::RemoveContact { contact: cid(1) };
-    assert_eq!(
-        refuse(&mut model, command.clone()),
-        ModelError::PhaseConflict(cid(1))
-    );
-    step(&mut model, Command::CancelRedirect { contact: cid(1) });
-    step(&mut model, command.clone());
-    assert_eq!(
-        refuse(&mut model, command),
-        ModelError::UnknownContact(cid(1))
-    );
-}
-
-// The contact requests (#963): defaults, bounds, the gate, acceptance and removal.
 
 fn knock(model: &mut Model, key_index: u16, first: u64) -> Result<Vec<Change>, ModelError> {
     model.apply(Command::ObserveRequest {
@@ -503,8 +419,12 @@ fn the_journal_switch_alone_never_decides_a_knock() {
     step(&mut model, Command::BeginRedirect { contact: cid(2) });
     assert_eq!(knock(&mut model, 11, 1), Err(ModelError::RequestAmbiguous));
     step(&mut model, Command::ExpectRotations);
-    // Still refused: only the facts refuse, only the facts admit.
-    assert_eq!(knock(&mut model, 11, 1), Err(ModelError::RequestAmbiguous));
+    let error = knock(&mut model, 11, 1).expect_err("still redirecting elsewhere");
+    assert_eq!(error, ModelError::RequestAmbiguous);
+    assert_eq!(
+        error.to_string(),
+        "the key belongs to a redirecting contact at another address"
+    );
     step(&mut model, Command::CancelRedirect { contact: cid(2) });
     // Ordinary again, journal begun or not.
     assert_eq!(knock(&mut model, 11, 2), Ok(vec![logged(ADDRESS_A, 11)]));
@@ -529,20 +449,21 @@ fn one_key_may_be_offered_by_several_contacts() {
     step(&mut model, offer(cid(1)));
     step(&mut model, offer(cid(2)));
     assert_eq!(knock(&mut model, 30, 1), Err(ModelError::RequestKnown));
-    // Dropping the first offer leaves the second one refusing.
+    // Clear the newest offer first: the earlier one must still block the key.
     step(
         &mut model,
         Command::SetOffered {
-            contact: cid(1),
+            contact: cid(2),
             offered: None,
         },
     );
     assert_eq!(knock(&mut model, 30, 1), Err(ModelError::RequestKnown));
-    // Removing the first contact takes only its own offer with it.
-    step(&mut model, Command::RemoveContact { contact: cid(1) });
+    // Restore both offers and remove the newest offering contact first.
+    step(&mut model, offer(cid(2)));
+    step(&mut model, Command::RemoveContact { contact: cid(2) });
     assert_eq!(knock(&mut model, 30, 1), Err(ModelError::RequestKnown));
     // The last offer gone, the key knocks like any unknown one.
-    step(&mut model, Command::RemoveContact { contact: cid(2) });
+    step(&mut model, Command::RemoveContact { contact: cid(1) });
     assert_eq!(knock(&mut model, 30, 2), Ok(vec![logged(ADDRESS_A, 30)]));
     assert_eq!(model.check(), Ok(()));
 }

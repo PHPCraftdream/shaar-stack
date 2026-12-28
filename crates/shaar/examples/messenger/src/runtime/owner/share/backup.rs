@@ -185,7 +185,9 @@ impl<E: Env> Owner<E> {
             contact: self.contacts.next_contact,
             conversation: self.contacts.next_conversation,
         };
-        let merged = if !self.can_save() || self.behind() {
+        let merged = if self.requests.accepting.is_some() {
+            Err(KeysError::Busy)
+        } else if !self.can_save() || self.behind() {
             Err(KeysError::Failed)
         } else {
             let changes = &self.changes;

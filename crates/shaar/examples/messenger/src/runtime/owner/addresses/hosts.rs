@@ -549,9 +549,12 @@ impl<E: Env> Owner<E> {
             }
         };
         self.spawn_or(
-            async move { Host::join(alone).await },
-            || Err(SdkError::Closed),
-            move |owner: &mut Self, joined| owner.host_joined(address, joined),
+            Host::join_observed(alone),
+            || (Err(SdkError::Closed), Default::default()),
+            move |owner: &mut Self, (joined, batch)| {
+                owner.final_requests(address, batch);
+                owner.host_joined(address, joined);
+            },
         );
     }
 

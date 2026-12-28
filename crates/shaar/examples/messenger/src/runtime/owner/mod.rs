@@ -138,18 +138,6 @@ pub(super) async fn run<N: Net, K: KeyStore, J: Journal, P: PicturePicker, C: Cl
         }
         let saved = *durable.borrow();
         owner.release_gate(saved);
-        // A staged snapshot must not be overtaken by another writer. Reads and
-        // exports still see the published model. Leave callbacks queued until commit.
-        if owner.requests.accepting.is_some() {
-            tokio::select! {
-                Some(done) = owner.exports.join_next() => owner.finish(done),
-                changed = durable.changed() => if changed.is_err() { owner.lose_journal(); },
-                Some(request) = recipient.recv() => owner.recipient(request),
-                Some(request) = keys_requests.recv() => owner.on_keys(request),
-                () = sink.closed() => break,
-            }
-            continue;
-        }
         let sessions: Option<Instant> = owner.sessions.next_due();
         let due = [
             sessions,
@@ -322,6 +310,22 @@ impl<E: Env> Owner<E> {
         if !self.loaded {
             return self.output.fail(ticket, ErrorCode::Internal);
         }
+        // Reserve the pending contact slot and key. Never queue safety commands
+        // behind storage; only conflicting mutations need a retry.
+        if let Some(address) = self.requests.accepting {
+            let conflict = match &command.action {
+                Action::AddressRemove { address_id }
+                | Action::ContactAdd { address_id, .. }
+                | Action::ContactAccept { address_id, .. } => {
+                    crate::core::state::AddressId::try_from(address_id).ok() == Some(address)
+                }
+                Action::RotationStart { .. } => true,
+                _ => false,
+            };
+            if conflict {
+                return self.output.fail(ticket, ErrorCode::ContactBusy);
+            }
+        }
         if self.behind() && adds(&command.action) {
             return self.output.fail(ticket, ErrorCode::LimitExceeded);
         }
@@ -456,13 +460,12 @@ impl<E: Env> Owner<E> {
     }
 
     /// Hands records to the journal, in order.
-    fn append(&mut self, records: Vec<Record>) -> Revision {
-        if self.requests.accepting.is_none()
-            && records
-                .iter()
-                .any(|r| matches!(r, Record::Model(_) | Record::Import(_)))
-        {
-            self.requests.index(&self.model);
+    fn append(&mut self, mut records: Vec<Record>) -> Revision {
+        for record in &mut records {
+            if let Record::Model(snapshot) | Record::Import(snapshot) = record {
+                self.requests.index(&self.model);
+                self.requests.overlay(snapshot);
+            }
         }
         self.revision = self.journal.append(records);
         self.revision
@@ -557,16 +560,8 @@ impl<E: Env> Owner<E> {
         mut notes: Notes,
     ) -> E::Journal {
         self.share.stop();
-        // Publish the staged model before queued callbacks can change it, but never
-        // start a dial or admit a new key once the window has closed.
-        if self.requests.accepting.is_some() {
-            self.requests.closing = true;
-            let revision = self.revision;
-            if durable.wait_for(|saved| *saved >= revision).await.is_err() {
-                self.lose_journal();
-            }
-            self.release_gate(*durable.borrow());
-        }
+        // Quiesce hosts even while an acceptance is waiting for storage.
+        self.requests.closing = true;
         while let Some(done) = self.exports.join_next().await {
             self.finish(done);
         }

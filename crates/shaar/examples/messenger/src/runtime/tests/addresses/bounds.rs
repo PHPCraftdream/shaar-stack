@@ -260,3 +260,64 @@ async fn a_dropped_handle_ends_the_owner_after_its_calls() {
     let saved = journal.saved().await.model.expect("a model is saved");
     assert_eq!(saved.addresses.len(), 1);
 }
+
+#[tokio::test(start_paused = true)]
+async fn retirement_drains_rows_and_loss_without_waiting_for_the_observer_tick() {
+    use super::page_id;
+    use crate::runtime::data::{MemoryClock, MemoryPicker};
+    use crate::runtime::tests::scripted::{Call, ScriptNet};
+    use crate::runtime::{RequestAction::Read, Runtime};
+
+    for mode in ["stop", "ended", "shutdown"] {
+        let keys = Arc::<TestKeys>::default();
+        let journal = Arc::<TestJournal>::default();
+        let model = saved_addresses(&keys, &[(1, "Home", RunState::Running)]).await;
+        let address = state::AddressId::new(1);
+        let host = model.address(address).unwrap().key();
+        let key = crate::runtime::tests::key(199, 1);
+        save(&journal, &model);
+        journal.release();
+        let net = ScriptNet::default();
+        let handle = Runtime::start(
+            net.clone(),
+            keys.clone(),
+            journal.clone(),
+            MemoryPicker::default(),
+            MemoryClock::default(),
+        );
+        let mut app = App {
+            handle,
+            keys,
+            journal: journal.clone(),
+            sent: 0,
+        };
+        app.ask(Action::PageReady).await;
+        net.knocks(host, vec![(key, 71)], 9);
+        if mode != "shutdown" {
+            if mode == "stop" {
+                app.send(Action::AddressStop {
+                    address_id: page_id("1"),
+                });
+            } else {
+                net.drive(host, shaar::ServingState::Stopped);
+            }
+            settle().await;
+            assert!(net.calls().contains(&Call::Join(host)));
+            let view = app.handle.requests().apply(address, Read).await.unwrap();
+            assert_eq!(view.overflow, 9);
+            assert_eq!(view.rows.len(), 1);
+            assert_eq!(view.rows[0].key, key);
+        }
+        within(app.handle.shutdown()).await;
+        let saved = journal.saved().await.model.unwrap();
+        assert_eq!(
+            saved.requests,
+            [state::RequestRow {
+                address,
+                key,
+                first: 71
+            }]
+        );
+        assert_eq!(journal.request_puts.load(SeqCst), 1);
+    }
+}

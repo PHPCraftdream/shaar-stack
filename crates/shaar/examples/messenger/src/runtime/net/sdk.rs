@@ -277,6 +277,11 @@ impl Host for SdkHost {
         self.peer.accept_rotation(&offer, old, target).await
     }
 
+    async fn join_observed(mut self) -> (Result<(), SdkError>, (Vec<(PeerKey, u64)>, u64)) {
+        let joined = self.peer.wait().await;
+        (joined, self.refusals())
+    }
+
     async fn join(mut self) -> Result<(), SdkError> {
         self.peer.wait().await
     }

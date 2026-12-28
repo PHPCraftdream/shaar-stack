@@ -135,6 +135,10 @@ impl<E: Env> Owner<E> {
         };
         let id = AddressId::new(self.lifecycle.next_id);
         let key = PeerKey::of(&identity);
+        if self.requests.reserves(key) {
+            self.delete_key(key_label);
+            return self.output.fail(ticket, bridge::ErrorCode::ContactBusy);
+        }
         let added = self.model.apply(Command::AddAddress {
             id,
             label: name,

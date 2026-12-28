@@ -250,6 +250,41 @@ async fn two_runtimes_exchange_texts_when_both_add_together() {
     exchange(Order::Together).await;
 }
 
+#[tokio::test]
+async fn a_denied_data_key_reaches_the_request_inbox_without_gaining_access() {
+    use crate::runtime::RequestAction::Read;
+
+    let directory = Directory::default();
+    let (app, code) = serving(&directory).await;
+    let target = shaar::PeerKey::from_share_code(code.as_str()).expect("a share code");
+    let stranger = super::start(&SdkNet::direct(directory), 213, 1, &[target]).await;
+    let address = state::AddressId::new(1);
+    let requests = app.handle.requests();
+    let before = within(requests.apply(address, Read)).await.unwrap();
+    assert!(before.on && before.rows.is_empty());
+
+    stranger.refused(target).await;
+    // The owner drains the SDK observer on a timer, independently of reads.
+    let rows = within(async {
+        loop {
+            let view = requests.apply(address, Read).await.unwrap();
+            if !view.rows.is_empty() {
+                return view.rows;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].address, address);
+    assert_eq!(rows[0].key, stranger.key);
+
+    // The first refusal released the dial lane. A fresh open must still be denied.
+    stranger.refused(target).await;
+    stranger.join().await;
+    within(app.handle.shutdown()).await;
+}
+
 /// The builder refuses router mapping without a network, which shows that it was asked for
 /// and that no router is touched.
 #[tokio::test]

@@ -144,6 +144,114 @@ fn a_knock_is_one_bounded_delta_and_replays_without_a_full_model() {
 }
 
 #[test]
+fn repeated_serialized_puts_keep_the_first_observation_not_the_minimum() {
+    let mut mirror = Mirror::default();
+    let snapshot = model(&[&KeyLabel::new("key").unwrap()]);
+    mirror.append(vec![Record::Model(snapshot)]).unwrap();
+    let mut texts = snapshot_texts(&mut mirror);
+    let row = RequestRow {
+        address: AddressId::new(1),
+        key: request(3, 1),
+        first: 50,
+    };
+    // Each encoder starts without the row so live deduplication cannot mask replay.
+    let snapshot_len = texts.len();
+    for first in [50, 90, 10] {
+        let mut encoder = replayed(&texts[..snapshot_len]);
+        let put = Record::RequestPut(RequestRow { first, ..row });
+        texts.push(batched(encoder.append(vec![put]).unwrap()));
+        assert_eq!(rows(&replayed(&texts)), [row]);
+    }
+}
+
+#[tokio::test]
+async fn standalone_request_records_survive_file_journal_reopens() {
+    let disk = MemoryDisk::new();
+    let journal = create(&disk).journal().unwrap();
+    let mut durable = journal.durable();
+    let mut expected = model(&[&KeyLabel::new("key").unwrap()]);
+    let row = RequestRow {
+        address: AddressId::new(1),
+        key: request(4, 1),
+        first: 42,
+    };
+    let base = journal.append(vec![Record::Model(expected.clone())]);
+    assert!(saved(&mut durable, base).await);
+    let put = journal.append(vec![Record::RequestPut(row)]);
+    assert!(saved(&mut durable, put).await);
+    let switch = journal.append(vec![Record::RequestsSwitch(row.address, false)]);
+    assert!(saved(&mut durable, switch).await);
+    assert_eq!(journal.close(), Ok(()));
+
+    expected.requests.push(row);
+    expected.addresses[0].requests_on = false;
+    let journal = reopen(&disk).journal().unwrap();
+    assert!(journal.load().await.unwrap().model == Some(expected.clone()));
+    let mut durable = journal.durable();
+    let remove = journal.append(vec![Record::RequestRemove(row.address, row.key)]);
+    assert!(saved(&mut durable, remove).await);
+    assert_eq!(journal.close(), Ok(()));
+
+    expected.requests.clear();
+    let journal = reopen(&disk).journal().unwrap();
+    assert!(journal.load().await.unwrap().model == Some(expected));
+    assert_eq!(journal.close(), Ok(()));
+}
+
+#[tokio::test]
+async fn failed_acceptance_sync_can_recover_the_whole_accepted_model() {
+    use crate::core::contacts::{ContactId, TrustState};
+
+    let disk = MemoryDisk::new();
+    let journal = create(&disk).journal().unwrap();
+    let mut durable = journal.durable();
+    let mut before = model(&[&KeyLabel::new("key").unwrap()]);
+    let row = RequestRow {
+        address: AddressId::new(1),
+        key: request(5, 1),
+        first: 17,
+    };
+    before.requests.push(row);
+    let base = journal.append(vec![Record::Model(before.clone())]);
+    assert!(saved(&mut durable, base).await);
+
+    let mut model = Model::from_snapshot(before.clone()).unwrap();
+    let contact = ContactId::new(1);
+    model
+        .apply(Command::AcceptRequest {
+            contact,
+            conversation: ConversationId::new(1),
+            address: row.address,
+            name: name("Visitor"),
+            key: row.key,
+        })
+        .unwrap();
+    model
+        .apply(Command::SetTrust {
+            contact,
+            trust: TrustState::Accepted,
+        })
+        .unwrap();
+    let accepted = model.snapshot();
+    assert!(accepted.requests.is_empty());
+    assert_eq!(accepted.contacts.len(), 1);
+    assert_eq!(accepted.contacts[0].current, row.key);
+
+    // The frame write succeeds; its sync fails before publication or compaction.
+    disk.fail_nth(2, ErrorKind::StorageFull);
+    let revision = journal.append(vec![Record::Model(accepted.clone())]);
+    assert!(!saved(&mut durable, revision).await);
+    assert_eq!(*durable.borrow(), base);
+    assert_eq!(journal.close(), Err(StoreError::Failed));
+
+    // The same failed sync permits either outcome, not a guaranteed rollback.
+    assert!(found(&disk, Unsynced::Lost).await.model == Some(before));
+    let recovered = found(&disk, Unsynced::Applied).await.model.unwrap();
+    assert_eq!(recovered.contacts[0].trust, TrustState::Accepted);
+    assert!(recovered == accepted);
+}
+
+#[test]
 fn a_compaction_keeps_the_request_rows_and_the_switch() {
     let mut mirror = Mirror::default();
     let label = KeyLabel::new("key").unwrap();

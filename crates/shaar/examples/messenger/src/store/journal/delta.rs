@@ -1,7 +1,7 @@
 //! The writer's copy of what is saved: the difference of a model from it, the application of
 //! a change to it and its cutting into parts.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, btree_map::Entry};
 use std::mem;
 
 use shaar::PeerKey;
@@ -463,14 +463,15 @@ impl Mirror {
                     return Err(CodecError::Refused);
                 }
                 let place = (row.address, row.key);
-                if !model.requests.contains_key(&place) {
+                // Replay bypasses request_put: repeated puts must keep the first time.
+                if let Entry::Vacant(slot) = model.requests.entry(place) {
                     let count = model.request_counts.entry(row.address).or_default();
                     if *count >= MAX_REQUESTS_PER_ADDRESS {
                         return Err(CodecError::TooLarge);
                     }
                     *count += 1;
+                    slot.insert(row.first);
                 }
-                model.requests.insert(place, row.first);
             }
             Change::RequestRemove(address, key) => {
                 let model = self.model.as_mut().ok_or(CodecError::Refused)?;

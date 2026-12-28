@@ -240,6 +240,8 @@ pub struct RequestView {
     pub full: u64,
     pub overflow: u64,
     pub accepting: bool,
+    /// A failed sync does not prove the acceptance frame was lost.
+    pub may_be_accepted_on_restart: Option<PeerKey>,
 }
 
 pub enum RequestAction {
@@ -254,6 +256,9 @@ type Recipient = (AddressId, RequestAction, oneshot::Sender<RequestReply>);
 
 impl Requests {
     /// Dropping the waiter does not cancel a submitted change.
+    /// Ok returns the current inbox, not proof of acceptance. If the requested
+    /// key is in may_be_accepted_on_restart, it is NOT admitted here but may
+    /// be recovered as accepted after restart. Check again after reopening.
     pub async fn apply(&self, address: AddressId, action: RequestAction) -> RequestReply {
         let (reply, answer) = oneshot::channel();
         self.0
