@@ -459,16 +459,26 @@ async fn a_restart_between_the_acceptance_and_the_switch_ends_on_the_new_key() {
     assert_eq!(home_b.offered_to(1).await, None);
 }
 
-/// Waits until the contact of this side has moved and this side has followed the other.
-async fn changed(app: &mut App) {
-    let (mut moved, mut followed) = (false, false);
-    until(app, |body| {
-        moved |= is_moved(body);
-        followed |= matches!(body, EventBody::ContactFollowed(view)
-            if view.result == FollowResult::Followed);
-        moved && followed
+/// Waits until the contact of this side has moved and this side has followed the other. What
+/// it saw is given back either way: a late side is explained by the events of the other one.
+async fn changed(app: &mut App) -> (bool, bool, Vec<EventBody>) {
+    let (mut moved, mut followed, mut seen) = (false, false, Vec::new());
+    let _ = timeout(WAIT, async {
+        while !(moved && followed) {
+            let text = app.handle.recv().await.expect("the runtime is up");
+            let body = decode_event(&text).expect("a bridge event").body;
+            moved |= is_moved(&body);
+            followed |= matches!(&body, EventBody::ContactFollowed(view)
+                if view.result == FollowResult::Followed);
+            let failed = matches!(body, EventBody::Error(_));
+            seen.push(body);
+            if failed {
+                return;
+            }
+        }
     })
     .await;
+    (moved, followed, seen)
 }
 
 #[tokio::test]
@@ -476,7 +486,17 @@ async fn two_sides_that_change_at_once_end_with_both_changes_made() {
     let ((home_a, mut a), (home_b, mut b)) = connected().await;
     a.send(change());
     b.send(change());
-    tokio::join!(changed(&mut a), changed(&mut b));
+    let (seen_a, seen_b) = tokio::join!(changed(&mut a), changed(&mut b));
+    if !(seen_a.0 && seen_a.1 && seen_b.0 && seen_b.1) {
+        // Whether a side saved the offer of the other tells a lost question from a lost answer.
+        let saved = (home_a.offered_to(1).await, home_b.offered_to(1).await);
+        panic!(
+            "a change did not end: offers saved by a and b: {}, {}; a (moved, followed, events): \
+             {seen_a:#?}; b: {seen_b:#?}",
+            saved.0.is_some(),
+            saved.1.is_some()
+        );
+    }
 
     said(&mut a, 2, 3).await;
     said(&mut b, 2, 4).await;
