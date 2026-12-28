@@ -3,7 +3,7 @@
 """Exact lifecycle hunks for crates/yggdrasil/src/links.rs (leaf 53.2)."""
 
 ORIGINAL_SHA256 = "23d9d8f8418c853a9acb54d6ac71e5ac04fe21702beef11b27b8ca6fd1a55624"
-PATCHED_SHA256 = "e15dc101ed7a63b3dafe6c704c626066ed9bc5294cc1b7cb8ab875483b5936e8"
+PATCHED_SHA256 = "a88bc65a7b33163862446f89cd0b6d6c7fedc471be484c66ecb940efccc07743"
 
 HUNKS = (
     # Hunk 1: old = lines 12..12
@@ -213,4 +213,102 @@ HUNKS = (
             b"    }\n",
         ),
     },
+)
+
+HUNKS += (
+    (
+        b'const MAX_CONCURRENT_INCOMING: usize = 350;',
+        b'const MAX_CONCURRENT_INCOMING: usize = 32;',
+    ),
+    (
+        b'let wrapped_stream = match wrap_incoming(stream, acceptor, use_ws, remote).await {',
+        b'''let wrapping = wrap_incoming(stream, acceptor, use_ws, remote);
+                                    let Ok(wrapped) = tokio::time::timeout(HANDSHAKE_TIMEOUT, wrapping).await else {
+                                        return;
+                                    };
+                                    let wrapped_stream = match wrapped {''',
+    ),
+)
+
+HUNKS += (
+    (
+        b'const MAX_CONCURRENT_INCOMING: usize = 32;',
+        b'''const MAX_CONCURRENT_INCOMING: usize = 32;
+
+pub struct InboundReader<T> {
+    inner: T,
+    remaining: usize,
+    reset: Pin<Box<tokio::time::Sleep>>,
+}
+
+impl<T> InboundReader<T> {
+    pub fn new(inner: T) -> Self {
+        Self {
+            inner,
+            remaining: 16 * 1024 * 1024,
+            reset: Box::pin(tokio::time::sleep(Duration::from_secs(1))),
+        }
+    }
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for InboundReader<T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if buf.remaining() == 0 {
+            return std::task::Poll::Ready(Ok(()));
+        }
+        if self.remaining == 0 {
+            std::task::ready!(std::future::Future::poll(self.reset.as_mut(), cx));
+        }
+        if self.remaining == 0 || tokio::time::Instant::now() >= self.reset.deadline() {
+            self.reset.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(1));
+            self.remaining = 16 * 1024 * 1024;
+        }
+        let n = buf.remaining().min(self.remaining);
+        let mut limited = ReadBuf::new(buf.initialize_unfilled_to(n));
+        std::task::ready!(Pin::new(&mut self.inner).poll_read(cx, &mut limited))?;
+        let read = limited.filled().len();
+        buf.advance(read);
+        self.remaining -= read;
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for InboundReader<T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}''',
+    ),
+    (
+        b'''let result = core
+        .handle_conn(remote_meta.public_key, Box::new(counting_stream), priority)''',
+        b'''let conn: Box<dyn ironwood::types::AsyncConn> = if inbound {
+        Box::new(InboundReader::new(counting_stream))
+    } else {
+        Box::new(counting_stream)
+    };
+    let result = core.handle_conn(remote_meta.public_key, conn, priority)''',
+    ),
 )

@@ -54,6 +54,16 @@ reached; a small virtual server with a public address is the natural place.
 6. **OWN-RELAY-6.** The serving side of a libp2p relay for named keys; first a reading of what the pinned
    relay behaviour can refuse before it accepts.
 
+**Node limits (OWN-LIMITS-4).** Allow at most one incoming link per key; refuse a duplicate. Share a limit
+of 32 incoming links across all listeners, counting handshakes. Use separate 6-second transport and
+6-second metadata deadlines. After handshake, each incoming link (including local, transit and control
+traffic) has a 16 MiB fixed one-second window. Apply backpressure rather than disconnecting; bursts may
+cross a window boundary. Do not change outbound links or add route accounting; its cost is not justified.
+
+**Memory inventory.** Fixed: announcement data and refresh time. Variable: cached roots/paths by depth,
+per-peer sent-key sets and ancestry vectors. One allowed device can still consume CPU, routing memory and
+bandwidth up to its link budget.
+
 **Question for the owner, before a real run:** where should the first node stand? Recommendation: a small
 virtual server with a public address; a computer at home works only if its router forwards the port.
 
