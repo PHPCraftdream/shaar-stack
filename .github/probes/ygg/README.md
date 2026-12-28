@@ -32,9 +32,10 @@ preparation run fails closed.
 
 ## Lifecycle patch (leaf 53.2)
 
-`lifecycle_patch.py` and `patches/{core,links,proto,ironwood_encrypted}.py` apply
+`lifecycle_patch.py` and `patches/{core,links,proto,ironwood_encrypted,ironwood_session}.py` apply
 the reviewed lifecycle corrections to `crates/yggdrasil/src/{core,links,proto}.rs`
-and (leaf 53.2b) `crates/ironwood/src/encrypted/mod.rs` as exact
+and to `crates/ironwood/src/encrypted/mod.rs` (leaf 53.2b) and `session.rs`
+(OWN-LIMITS-4: a repeated session request carries the time of the repeat) as exact
 byte replacements ("old occurs exactly once") after the content manifest has
 verified the original bytes. Per-file `ORIGINAL_SHA256` pins come from
 `ygg-manifest.json`, which stays unchanged; `PATCHED_SHA256` pins the

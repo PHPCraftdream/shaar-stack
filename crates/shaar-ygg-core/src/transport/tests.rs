@@ -357,6 +357,8 @@ async fn duplicate_inbound_identity_is_rejected_then_allowed_after_release() {
     ))
     .await
     .expect("same identity starts after prior link release");
+    // Regression: it returns within a second of its last handshake, and its session request,
+    // repeated unchanged, was dropped as an old one for up to a minute.
     wait_for_path(&reconnected, &listener).await;
     wait_for_inbound(&listener, identity, HEALTHY_INBOUND).await;
     reconnected.close().await.expect("reconnected peer closes");
