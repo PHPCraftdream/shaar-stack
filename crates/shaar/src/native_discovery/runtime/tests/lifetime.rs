@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #![forbid(unsafe_code)]
 
-use super::fixture::LoopbackPeer;
+use super::fixture::{LoopbackPeer, failure};
 use crate::identity::Identity;
 use crate::native_discovery::runtime::publisher::warm_cache::policy::AddressPolicy;
 use crate::native_discovery::runtime::publisher::warm_cache::{self, LoadStatus};
@@ -537,7 +537,7 @@ async fn invalid_replacement_revokes_held_generation_before_validation() {
 
 /// Bounds one fixture wait: a message that never comes fails the test by name
 /// instead of hanging the whole batch.
-pub(super) async fn within<T>(what: &str, future: impl Future<Output = T>) -> T {
+pub(super) async fn within<T>(what: impl std::fmt::Display, future: impl Future<Output = T>) -> T {
     tokio::time::timeout(std::time::Duration::from_secs(20), future)
         .await
         .unwrap_or_else(|_| panic!("{what} did not complete within 20 s"))
@@ -545,15 +545,21 @@ pub(super) async fn within<T>(what: &str, future: impl Future<Output = T>) -> T 
 
 #[tokio::test]
 async fn warm_restart_reads_the_persisted_node_into_the_first_round() {
+    let error = std::cell::RefCell::new(String::new());
+    let cache_count = std::cell::Cell::new(0);
+    let mut flake = crate::startup::facade::tests::Flake959Guard::new("run1_start", || {
+        format!(
+            "warm restart last=[{}] cache_count={}",
+            error.borrow(),
+            cache_count.get()
+        )
+    });
     let dir = unique_warm_dir("restart");
     let mut first = LoopbackPeer::bind().await;
     let bootstrap_b = match first.address {
         std::net::SocketAddr::V4(address) => address,
         std::net::SocketAddr::V6(_) => panic!("peer must bind IPv4 loopback"),
     };
-    // Run 1: the proven single-responder pattern; the peer's PUT
-    // acknowledgement verifies it into the ledger, and the joined close
-    // flushes it into the document.
     let mut owner = super::super::RuntimeOwner::start_mirrored(
         Identity::from_seed([0x77; 32]),
         "127.0.0.1:0".parse().expect("loopback bind"),
@@ -564,43 +570,47 @@ async fn warm_restart_reads_the_persisted_node_into_the_first_round() {
     )
     .await
     .expect("warm-start owner");
-    // `replace` is a lazy future: it runs only while it is polled, so the peer and
-    // the publication are driven together (the pattern of the neighbouring tests).
     let mut replace = Box::pin(owner.replace(vec![TransportAddr::Ip(
         "127.0.0.1:9310".parse().expect("published address"),
     )]));
+    flake.mark("run1_requests");
     let held = tokio::select! {
         held = within("run 1 PUT", first.capture_put()) => held,
-        result = &mut replace => panic!("replace finished before its PUT: {result:?}"),
+        result = &mut replace => {
+            let token = result.as_ref().err().map(|error| error.trace_token());
+            *error.borrow_mut() = format!("run1 select: {token:?}");
+            panic!("replace finished before its PUT");
+        },
     };
+    flake.mark("run1_ack");
     first.acknowledge(held.0, &held.1).await;
+    flake.mark("run1_publication");
     within("run 1 publication", &mut replace)
         .await
+        .inspect_err(|cause| *error.borrow_mut() = failure("run1 publication", cause))
         .expect("publication acknowledged");
     drop(replace);
+    flake.mark("run1_close");
     within("run 1 close", owner.close())
         .await
+        .inspect_err(|cause| *error.borrow_mut() = failure("run1 close", cause))
         .expect("joined close with warm flush");
-    // The first run persisted exactly the verified responder.
     let path = warm_cache::default_path(&dir);
+    flake.mark("run1_cache");
     let loaded = warm_cache::read_cache(&path, unix_now_secs(), AddressPolicy::AllowLoopback);
+    cache_count.set(loaded.entries.len());
     assert_eq!(
         loaded.status,
         LoadStatus::Loaded,
         "run 1 wrote the document"
     );
     assert_eq!(loaded.entries.len(), 1, "exactly the verified responder");
-    assert_eq!(
-        loaded.entries[0].address, bootstrap_b,
-        "the responder's endpoint"
+    assert!(
+        loaded.entries[0].address == bootstrap_b,
+        "run 1 persisted responder endpoint matches"
     );
 
-    // Run 2: a cold table; the persisted node is the warm candidate next to a
-    // NEW bootstrap peer (a candidate equal to a bootstrap would be dropped by
-    // the admission filter). The warm node's request is observed with
-    // `capture_get` — the first-round walk request to a warm candidate is the
-    // contract under test — and it is NEVER answered: a `put` follows only a
-    // token-bearing GET reply, so awaiting a PUT here would wait forever.
+    flake.mark("run2_start");
     let mut second = LoopbackPeer::bind().await;
     let bootstrap_c = match second.address {
         std::net::SocketAddr::V4(address) => address,
@@ -619,81 +629,71 @@ async fn warm_restart_reads_the_persisted_node_into_the_first_round() {
     )
     .await
     .expect("restarted warm-start owner");
-    // The warm GET is observed first: the bootstrap peer has not read its
-    // socket yet, so no reply exists and the table is still cold when the walk
-    // is admitted. Replying to the bootstrap's own start-up lookup earlier
-    // would fill the table and the cold-walk composition would skip the warm
-    // candidate (a race of the actor start against this replace).
-    // Failure-only evidence: the marks and the elapsed time are printed only when the
-    // publication ends before the requests were observed.
-    let started = std::time::Instant::now();
-    let marks = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
-    let observed_marks = std::rc::Rc::clone(&marks);
     let mut replace = Box::pin(restarted.replace(vec![TransportAddr::Ip(
         "127.0.0.1:9311".parse().expect("published address"),
     )]));
+    flake.mark("run2_requests");
     let observed = async {
-        // Unanswered datagrams keep the warm peer out of the table, so the walk
-        // is admitted cold and also asks the bootstrap peer.
+        // Keep the warm candidate unanswered; the cold first-round walk also
+        // requests the bootstrap peer.
+        flake.mark("warm_get");
         let warm = within(
             "run 2 warm GET",
             first.capture_get_unanswered(record_target),
         )
         .await;
-        observed_marks.borrow_mut().push(format!(
-            "warm GET captured at {} ms",
-            started.elapsed().as_millis()
-        ));
+        flake.mark("bootstrap_put");
         let held_c = within("run 2 bootstrap PUT", second.capture_put()).await;
-        observed_marks.borrow_mut().push(format!(
-            "bootstrap PUT captured at {} ms",
-            started.elapsed().as_millis()
-        ));
+        flake.mark("ack");
         second.acknowledge(held_c.0, &held_c.1).await;
         warm
     };
     let (_warm_source, _warm_transaction) = tokio::select! {
         warm = observed => warm,
-        result = &mut replace => panic!(
-            "replace finished before its requests after {} ms: {result:?}; observed steps: {:?}",
-            started.elapsed().as_millis(),
-            marks.borrow()
-        ),
+        result = &mut replace => {
+            let token = result.as_ref().err().map(|error| error.trace_token());
+            *error.borrow_mut() = format!("run2 select: {token:?}");
+            panic!("replace finished before its requests");
+        },
     };
     // The silent warm candidate's own request expiry is the recipe's oracle,
     // not this test's; the drain is bounded and its outcome is not asserted.
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(60), &mut replace).await;
+    flake.mark("drain");
+    let drained = tokio::time::timeout(std::time::Duration::from_secs(60), &mut replace).await;
+    *error.borrow_mut() = match &drained {
+        Ok(Ok(_)) => "run2 drain: ok".to_owned(),
+        Ok(Err(cause)) => failure("run2 drain", cause),
+        Err(_) => "run2 drain: still running after 60 s".to_owned(),
+    };
     drop(replace);
-    // The fan-out stayed at one request per first-round node (2 <= 4): the
-    // warm node never receives a PUT (it never answered a GET) and the
-    // bootstrap receives no second one.
+    // First-round fan-out is one request per node; the warm node never receives a PUT.
+    flake.mark("first_no_put");
     first
         .assert_no_put_for(std::time::Duration::from_millis(300))
         .await;
+    flake.mark("second_no_put");
     second
         .assert_no_put_for(std::time::Duration::from_millis(300))
         .await;
+    flake.mark("run2_close");
     within("run 2 close", restarted.close())
         .await
+        .inspect_err(|cause| *error.borrow_mut() = failure("run2 close", cause))
         .expect("joined close with warm flush");
     // The restart lost no node: the re-verified bootstrap joins the persisted
     // candidate that this run never re-verified (the prime keeps it).
+    flake.mark("run2_cache");
     let loaded = warm_cache::read_cache(&path, unix_now_secs(), AddressPolicy::AllowLoopback);
+    cache_count.set(loaded.entries.len());
     assert_eq!(loaded.status, LoadStatus::Loaded);
     assert_eq!(
         loaded.entries.len(),
         2,
         "no node is lost across the restart"
     );
+    let kept: Vec<_> = loaded.entries.iter().map(|e| e.address).collect();
     assert!(
-        loaded
-            .entries
-            .iter()
-            .any(|stored| stored.address == bootstrap_b)
-            && loaded
-                .entries
-                .iter()
-                .any(|stored| stored.address == bootstrap_c),
+        kept.contains(&bootstrap_b) && kept.contains(&bootstrap_c),
         "the persisted candidate and the re-verified bootstrap both survive"
     );
 }

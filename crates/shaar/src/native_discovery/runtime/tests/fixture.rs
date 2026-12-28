@@ -63,3 +63,11 @@ impl CapturedPut {
         .expect("captured signed packet converts through production helper")
     }
 }
+
+/// A payload-free line for the failure report of the restart test.
+pub(super) fn failure(step: &str, error: &super::super::RuntimeError) -> String {
+    match error {
+        super::super::RuntimeError::CloseTimeout => format!("{step}: CloseTimeout"),
+        other => format!("{step}: {}", other.trace_token()),
+    }
+}

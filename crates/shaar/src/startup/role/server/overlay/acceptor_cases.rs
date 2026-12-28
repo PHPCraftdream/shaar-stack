@@ -33,10 +33,9 @@ use crate::network::{
 use crate::path::{
     AdapterError, AdapterRegistryBuilder, AdmissionSlots, BackupId, Bearer, OverlayAdapter,
 };
-use crate::startup::role::RoleEvent;
-use crate::startup::role::RoleEventLog;
 use crate::startup::role::RoleOptions;
 use crate::startup::role::server::ServerRole;
+use crate::startup::role::{MAX_ROLE_EVENTS, RoleEvent, RoleEventLog};
 
 use super::tests::{
     AlwaysReadyAdapter, RuntimeTicker, ScriptedAdapter, WAIT, client_endpoint, echo_target,
@@ -48,43 +47,45 @@ use super::{AcceptorMessage, returned_adapters, spawn_acceptors};
 /// Hard bound for one whole live-role case.
 const CASE: Duration = Duration::from_secs(120);
 
-/// Compact failure-only rendering (Task 959): consecutive identical event
-/// variants collapse into `Debug xN` runs, keeping the flood a bounded summary.
+/// Bounded failure-only event rendering; address-bearing events are redacted.
 fn compact_events(events: &[RoleEvent]) -> String {
-    let mut runs: Vec<(RoleEvent, usize)> = Vec::new();
+    let mut runs: Vec<(String, usize)> = Vec::new();
     for event in events {
+        let label = match event {
+            RoleEvent::NativeBound(_) => "NativeBound".to_owned(),
+            RoleEvent::ListenerReady(_) => "ListenerReady".to_owned(),
+            RoleEvent::NativeOwner { .. } => "NativeOwner".to_owned(),
+            other => format!("{other:?}"),
+        };
         match runs.last_mut() {
-            Some((last, count)) if *last == *event => *count += 1,
-            _ => runs.push((*event, 1)),
+            Some((last, count)) if *last == label => *count += 1,
+            _ => runs.push((label, 1)),
         }
     }
     runs.iter()
-        .map(|(name, count)| format!("{name:?} x{count}"))
+        .map(|(label, count)| format!("{label} x{count}"))
         .collect::<Vec<_>>()
         .join(", ")
 }
 
-/// The failure-only diagnostic bundle of the flood case (Task 959): dial
-/// elapsed, sweeps before/after, native accept progress (with pending before
-/// admission), compact role events, ticker gaps. Panic paths only.
+/// Failure-only flood evidence; observations do not imply a cause.
 fn flood_failure_report(
     events: &RoleEventLog,
     sweeps_before: usize,
     sweeps: &AtomicUsize,
-    dial_started: Instant,
+    started: Instant,
     ticker: &RuntimeTicker,
     native_address: SocketAddr,
 ) -> String {
-    let (dial_elapsed, initial, max_gap, ticks) = ticker.snapshot(dial_started);
+    let (elapsed, initial, max_gap, ticks) = ticker.snapshot(started);
     let sweeps_after = sweeps.load(Ordering::SeqCst);
+    let snapshot = events.snapshot();
+    let event_count = snapshot.len();
+    let sealed = event_count >= MAX_ROLE_EVENTS;
+    let rendered = compact_events(&snapshot);
     let native_progress = native_accept_probe_report_for_tests(native_address);
-    let events_compact = compact_events(&events.snapshot());
     format!(
-        "diagnostics: dial elapsed={dial_elapsed:?}; \
-         sweeps before/after={sweeps_before}/{sweeps_after}; \
-         native accept progress [{native_progress}]; \
-         events=[{events_compact}]; \
-         runtime ticker [ticks={ticks} initial={initial:?} max_gap={max_gap:?}]"
+        "elapsed={elapsed:?}; sweeps={sweeps_before}/{sweeps_after}; native_probe=[{native_progress}]; events={event_count} sealed={sealed} ordered=[{rendered}]; ticker_ticks={ticks} ticker_initial={initial:?} ticker_max_gap={max_gap:?}; zero incoming cannot distinguish undelivered from unpolled; sealed log is not the channel"
     )
 }
 
@@ -204,169 +205,161 @@ async fn acceptor_starts_at_start() {
     transit.close().await.expect("the transit listener closes");
 }
 
-/// Turns red if a continuously producing overlay acceptor starves the
-/// native intake arm of the DEFAULT (unbiased) `ServerRole` accept loop:
-/// adapter 3 answers every acceptance attempt at once with a fresh bearer,
-/// each one refused for missing provenance, so the acceptor floods the one
-/// bounded channel nonstop. Under that pressure the native dial must still
-/// connect, be admitted and be served through the configured target. The
-/// oracle is event state under bounded timeouts — never a fixed sleep; a
-/// starved native arm simply exhausts its bound and fails the case. The
-/// default select policy itself is unchanged: the case only proves it is
-/// honored.
+/// The real accept loop must admit a native session while adapter 3 floods a
+/// bounded channel with immediately refused bearers. Bounded event waits prove
+/// the native session is served; default unbiased select policy is unchanged.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_continuously_producing_acceptor_does_not_starve_native_intake() {
-    timeout(CASE, acceptor_flood_native_fairness())
-        .await
-        .expect("the fairness case finishes in time");
-}
-
-async fn acceptor_flood_native_fairness() {
-    let server = marked(0x63);
-    let client_identity = marked(0x64);
-    let server_key = PeerKey::of(&server);
-    let client_key = PeerKey::of(&client_identity);
-    let limits = Limits::new(4).expect("the limits build");
-    let (target, accepts, accept_loop) = echo_target().await;
-    let (transit, transit_port) = transit_listener(0x19).await;
     let events = RoleEventLog::new();
-    let (adapter3, sweeps) = AlwaysReadyAdapter::new(3);
-    let mut role = ServerRole::with_events(
-        standby_role_config(target, transit_port),
-        &server,
-        Allowlist::new(&[client_key]).expect("the allowlist builds"),
-        limits,
-        RoleOptions::default(),
-        events.clone(),
-    )
-    .expect("the standby role builds");
-    role.with_overlay_adapter(Box::new(adapter3))
-        .expect("adapter 3 registers");
-    role.start().await.expect("the real role starts");
-    let native_listen = role
-        .native_addr()
-        .expect("the live role holds the native endpoint");
-    let native_address = SocketAddr::from(([127, 0, 0, 1], native_listen.port()));
-    let _probe = arm_native_accept_probe_for_tests(native_listen);
-    let client = client_endpoint(&client_identity, &[server_key], limits).await;
-
-    let (stop_tx, stop_rx) = oneshot::channel::<()>();
-    {
-        let mut shutdown = std::pin::pin!(async move {
-            let _ = stop_rx.await;
-        });
-        let mut run = std::pin::pin!(role.run(&mut shutdown));
-        // Positively observe that the acceptor is producing while the loop
-        // is polled: its sweep counter grows under a bounded wait (no fixed
-        // sleep), and the loop must stay alive beside it.
-        timeout(WAIT, async {
-            loop {
-                if sweeps.load(Ordering::SeqCst) >= 1 {
-                    return;
+    let ticker = std::cell::OnceCell::<(RuntimeTicker, Instant)>::new();
+    let probe = std::cell::OnceCell::new();
+    let native_address = std::cell::OnceCell::new();
+    let sweeps = std::cell::OnceCell::<Arc<AtomicUsize>>::new();
+    let sweeps_before = std::cell::OnceCell::new();
+    let mut flake = crate::startup::facade::tests::Flake959Guard::new("setup", || {
+        let _probe_guard = probe.get();
+        match (native_address.get(), sweeps.get()) {
+            (Some(address), Some(sweeps)) => {
+                let before = sweeps_before.get().copied().unwrap_or_default();
+                match ticker.get() {
+                    Some((ticker, started)) => {
+                        flood_failure_report(&events, before, sweeps, *started, ticker, *address)
+                    }
+                    None => format!(
+                        "flood evidence before native dial; sweeps={before}/{}; native_probe=[{}]; events=[{}]",
+                        sweeps.load(Ordering::SeqCst),
+                        native_accept_probe_report_for_tests(*address),
+                        compact_events(&events.snapshot()),
+                    ),
                 }
-                tokio::select! {
-                    () = tokio::task::yield_now() => {}
-                    outcome = &mut run => {
-                        panic!("the loop ended before the flood: {outcome:?}")
+            }
+            _ => format!(
+                "flood evidence unavailable; events={:?}",
+                compact_events(&events.snapshot())
+            ),
+        }
+    });
+    timeout(CASE, async {
+        let server = marked(0x63);
+        let client_identity = marked(0x64);
+        let server_key = PeerKey::of(&server);
+        let client_key = PeerKey::of(&client_identity);
+        let limits = Limits::new(4).expect("the limits build");
+        flake.mark("target_setup");
+        let (target, accepts, accept_loop) = echo_target().await;
+        flake.mark("transit_setup");
+        let (transit, transit_port) = transit_listener(0x19).await;
+        let events = events.clone();
+        let (adapter3, producer_sweeps) = AlwaysReadyAdapter::new(3);
+        sweeps.set(Arc::clone(&producer_sweeps)).ok();
+        let mut role = ServerRole::with_events(
+            standby_role_config(target, transit_port),
+            &server,
+            Allowlist::new(&[client_key]).expect("the allowlist builds"),
+            limits,
+            RoleOptions::default(),
+            events.clone(),
+        )
+        .expect("the standby role builds");
+        role.with_overlay_adapter(Box::new(adapter3))
+            .expect("adapter 3 registers");
+        flake.mark("role_start");
+        role.start().await.expect("the real role starts");
+        let native_listen = role
+            .native_addr()
+            .expect("the live role holds the native endpoint");
+        native_address.set(native_listen).ok();
+        let address = SocketAddr::from(([127, 0, 0, 1], native_listen.port()));
+        probe.set(arm_native_accept_probe_for_tests(native_listen)).ok();
+        flake.mark("client_setup");
+        let client = client_endpoint(&client_identity, &[server_key], limits).await;
+
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        {
+            let mut shutdown = std::pin::pin!(async move {
+                let _ = stop_rx.await;
+            });
+            let mut run = std::pin::pin!(role.run(&mut shutdown));
+            flake.mark("initial_flood_wait");
+            timeout(WAIT, async {
+                loop {
+                    if producer_sweeps.load(Ordering::SeqCst) >= 1 {
+                        return;
+                    }
+                    tokio::select! {
+                        () = tokio::task::yield_now() => {}
+                        outcome = &mut run => {
+                            panic!("the loop ended before the flood: {outcome:?}")
+                        }
                     }
                 }
-            }
-        })
-        .await
-        .expect("the acceptor floods in time");
-        // Snapshot the acceptor's production counter right before the native
-        // dial: the flood must keep advancing past it while the native
-        // session completes, proving the acceptor really produced DURING the
-        // native completion rather than only before it.
-        let sweeps_before_native_dial = sweeps.load(Ordering::SeqCst);
-        // The dial must complete despite the flood; on failure the Task 959
-        // diagnostics bundle is reported in the panic (failure-only).
-        let dial_started = Instant::now();
-        let ticker = RuntimeTicker::start();
-        let report = || {
-            flood_failure_report(
-                &events,
-                sweeps_before_native_dial,
-                &sweeps,
-                dial_started,
-                &ticker,
-                native_listen,
-            )
-        };
-        let mut client_session = timeout(WAIT, async {
-            tokio::select! {
-                session = client.connect(server_key, native_address) => match session {
-                    Ok(session) => session,
-                    Err(error) => panic!("the native dial failed: {error:?}; {}", report()),
-                },
-                outcome = &mut run => {
-                    panic!("the loop ended under the flood: {outcome:?}; {}", report())
+            })
+            .await
+            .expect("the acceptor floods in time");
+            let sweeps_before_native_dial = producer_sweeps.load(Ordering::SeqCst);
+            sweeps_before.set(sweeps_before_native_dial).ok();
+            flake.mark("native_dial");
+            let dial_started = Instant::now();
+            ticker.set((RuntimeTicker::start(), dial_started)).ok();
+            let mut client_session = timeout(WAIT, async {
+                tokio::select! {
+                    session = client.connect(server_key, address) => match session {
+                        Ok(session) => session,
+                        Err(error) => panic!("the native dial failed: {error:?}"),
+                    },
+                    outcome = &mut run => {
+                        panic!("the loop ended under the flood (loop_ok={})", outcome.is_ok())
+                    }
                 }
-            }
-        })
-        .await
-        .unwrap_or_else(|_| {
-            panic!(
-                "the native dial did not complete in time despite the flood; {}",
-                report()
-            )
-        });
-        // The native session is ADMITTED while the acceptor keeps flooding:
-        // the unbiased select must still serve the native arm.
-        timeout(WAIT, async {
-            tokio::select! {
-                event = events.wait(|event| matches!(
-                    event,
-                    RoleEvent::SessionAdmitted(crate::path::PathKind::Native)
-                )) => event,
-                outcome = &mut run => {
-                    panic!("the loop ended before the native admission: {outcome:?}")
+            })
+            .await
+            .expect("the native dial completes in time despite the flood");
+            flake.mark("native_admission");
+            timeout(WAIT, async {
+                tokio::select! {
+                    event = events.wait(|event| matches!(
+                        event,
+                        RoleEvent::SessionAdmitted(crate::path::PathKind::Native)
+                    )) => event,
+                    outcome = &mut run => {
+                        panic!("the loop ended before native admission (loop_ok={})", outcome.is_ok())
+                    }
                 }
-            }
-        })
-        .await
-        .expect("the native session is admitted in time despite the flood");
-        assert!(
-            sweeps.load(Ordering::SeqCst) > sweeps_before_native_dial,
-            "the acceptor kept producing across the native completion"
-        );
-        assert_eq!(
-            exchange(&mut client_session, b"native").await,
-            b"native",
-            "the target answered the native session despite the flood"
-        );
-        let _ = stop_tx.send(());
-        let outcome = timeout(WAIT, &mut run).await.expect("the loop breaks");
-        assert!(outcome.is_ok(), "the loop ended with an error: {outcome:?}");
-    }
-    stop_echo_target(accept_loop).await;
-    assert_eq!(
-        accepts.load(Ordering::SeqCst),
-        1,
-        "the native session reached the configured target exactly once"
-    );
-    assert!(
-        sweeps.load(Ordering::SeqCst) >= 1,
-        "the acceptor really produced across the case"
-    );
-    role.shutdown().await.expect("the role closes");
-    transit.close().await.expect("the transit listener closes");
+            })
+            .await
+            .expect("native admission arrives in time");
+            assert!(
+                producer_sweeps.load(Ordering::SeqCst) > sweeps_before_native_dial,
+                "the acceptor kept producing across native completion"
+            );
+            flake.mark("native_exchange");
+            assert_eq!(
+                exchange(&mut client_session, b"native").await,
+                b"native",
+                "the target answered the native session despite the flood"
+            );
+            let _ = stop_tx.send(());
+            flake.mark("loop_shutdown");
+            let outcome = timeout(WAIT, &mut run).await.expect("the loop breaks");
+            assert!(outcome.is_ok(), "the loop ended with an error: {outcome:?}");
+        }
+        flake.mark("target_shutdown");
+        stop_echo_target(accept_loop).await;
+        assert_eq!(accepts.load(Ordering::SeqCst), 1, "the native session reached the configured target exactly once");
+        assert!(producer_sweeps.load(Ordering::SeqCst) >= 1, "the acceptor really produced across the case");
+        flake.mark("role.shutdown");
+        role.shutdown().await.expect("the role closes");
+        flake.mark("transit.close");
+        transit.close().await.expect("the transit listener closes");
+    })
+    .await
+    .expect("the fairness case finishes in time");
+    flake.mark("complete");
 }
 
-/// Turns red if one of TWO tracked acceptors is starved on the REAL live
-/// accept loop while the other produces continuously: adapter 3 is the
-/// positive continuous producer (a fresh always-ready bearer per attempt,
-/// each refused for missing provenance), adapter 4 is the independently
-/// gated second acceptor whose armed carrier handshake yields a REAL session
-/// of the role's own admission pool. The gate opens only after adapter 3 is
-/// positively observed producing; then adapter 4 must be admitted under its
-/// exact `Backup(4)` label, served by the shared handler with the exact
-/// `pong:four` dispatch receipt, while adapter 3 keeps sweeping during and
-/// after the gated service. The sweep counter is read only where `run` is
-/// actively polled (before the gate, through the admission event wait, and
-/// before/after the gated service), and a fresh `Backup(4)` admission event
-/// is required under that polled window. No fixed sleeps: bounded event
-/// waits only, always selecting on the live `run`.
+/// Adapter 3 continuously produces; independently gated adapter 4 must still
+/// reach the shared handler and return `pong:four`, while adapter 3 keeps
+/// sweeping. Bounded event waits observe both ranks through the real loop.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_continuously_producing_acceptor_does_not_starve_a_gated_second_acceptor() {
     timeout(CASE, multi_acceptor_fairness())
@@ -584,20 +577,9 @@ async fn multi_acceptor_fairness() {
     );
 }
 
-/// The deterministic fairness oracle of the per-adapter tracked acceptor
-/// tasks, strong enough to fail if EITHER acceptor is starved: adapter 3 is
-/// the positive continuous producer (immediately ready across every sweep),
-/// adapter 4 is the independently gated second acceptor. EVERY message
-/// buffered before the gate opens is drained first, then a receipt cursor
-/// (both ranks' receipt counts at gate-open) is taken, and the case requires
-/// a fresh bounded receipt from BOTH ranks strictly after that cursor: a
-/// fresh rank-3 receipt proves the producer was serviced again after the
-/// gate opened, and exactly one rank-4 receipt proves the gated service. No
-/// immediate sweep-count assertion is made anywhere, and nothing requires an
-/// unscheduled producer sweep: the receipts are the only progress proof.
-/// No fixed sleeps: only bounded
-/// timeouts and event state. The stop sender and a bounded join close every
-/// acceptor task at the end.
+/// The per-adapter tracked tasks must service both ranks: drain all buffered
+/// rank-3 receipts before opening rank 4's gate, then require fresh receipts
+/// from each. Bounded event waits only; stop and join every acceptor.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn acceptor_tasks_service_both_ranks_despite_an_always_ready_lower() {
     timeout(WAIT, acceptor_fairness_oracle())

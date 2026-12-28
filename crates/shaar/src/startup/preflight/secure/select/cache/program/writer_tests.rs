@@ -76,6 +76,19 @@ async fn bounded<F: Future>(future: F) -> F::Output {
         .expect("writer test timed out")
 }
 
+fn flake_detail(record: &std::cell::OnceCell<Arc<save_seam::SaveRecord>>) -> String {
+    record
+        .get()
+        .map(|record| {
+            format!(
+                "counts={:?} ordered_save_rows={:?}",
+                record.counts(),
+                record.captured().iter().map(Vec::len).collect::<Vec<_>>()
+            )
+        })
+        .unwrap_or_else(|| "save record unavailable".to_owned())
+}
+
 /// A persisted resolver with its writer attached, NOT launched, over its
 /// own temporary directory and an installed save record.
 async fn unlaunched_resolver(tag: &str) -> (VerifiedResolver, PathBuf, Arc<save_seam::SaveRecord>) {
@@ -161,25 +174,38 @@ async fn one_agreement_saves_exactly_once() {
 /// final file equals that one complete document with B's original time.
 #[tokio::test]
 async fn held_save_is_followed_by_one_complete_save_of_the_newer_state() {
+    let record_slot = std::cell::OnceCell::new();
+    let mut flake = crate::startup::facade::tests::Flake959Guard::new("held_setup", || {
+        flake_detail(&record_slot)
+    });
     bounded(async {
         let (resolver, dir, record) = writer_resolver("coalesce").await;
+        let _ = record_slot.set(Arc::clone(&record));
         let path = dir.join(persist::FILE_NAME);
         let (release, held) = std::sync::mpsc::channel::<()>();
         record.set_hold(held);
+        flake.mark("agree_first");
         agree(&resolver, "alpha.test").await;
         // Save A started (its rows are captured) and is parked in the hold.
+        flake.mark("wait_save_started");
         save_seam::until_started(&path, 1).await;
+        flake.mark("verify_held");
         assert_eq!(record.counts(), (1, 0));
         assert_eq!(record.captured().len(), 1);
         assert_eq!(record.captured()[0][0].0.as_str(), "alpha.test");
         // Agreement B while A is in flight: dirty, but no second save yet.
         let before_b = unix_now_ms();
+        flake.mark("agree_second");
         agree(&resolver, "beta.test").await;
         let after_b = unix_now_ms();
+        flake.mark("verify_still_held");
         assert_eq!(record.counts(), (1, 0));
         // Release A: exactly ONE follow-up save of the complete newer state.
+        flake.mark("release_held");
         release.send(()).expect("release the held save");
+        flake.mark("wait_followup_completion");
         save_seam::until_completed(&path, 2).await;
+        flake.mark("verify_followup_document");
         assert_eq!(record.counts(), (2, 2));
         // The final file is exactly ONE complete document of the newer
         // state: its rows equal the SECOND save's captured export verbatim
@@ -199,7 +225,7 @@ async fn held_save_is_followed_by_one_complete_save_of_the_newer_state() {
             .iter()
             .map(|e| (e.0.as_str(), e.1, e.2 / 1_000 * 1_000))
             .collect();
-        assert_eq!(loaded, sent);
+        assert!(loaded == sent);
         // Rows agreed within one millisecond tie in the export order, so
         // the rows are found by name, never by position.
         assert!(captured_b.iter().any(|row| row.0 == "alpha.test"));
@@ -212,32 +238,45 @@ async fn held_save_is_followed_by_one_complete_save_of_the_newer_state() {
         std::fs::remove_dir_all(dir).expect("cleanup");
     })
     .await;
+    flake.mark("held_complete");
 }
 
 /// (c) A failed save (removed directory) keeps the dirty revision, no
 /// retry loop fires, and the NEXT agreement writes BOTH entries.
 #[tokio::test]
 async fn a_failed_save_keeps_the_revision_for_the_next_agreement() {
+    let record_slot = std::cell::OnceCell::new();
+    let mut flake = crate::startup::facade::tests::Flake959Guard::new("failed_save_setup", || {
+        flake_detail(&record_slot)
+    });
     bounded(async {
         let (resolver, dir, record) = writer_resolver("retain").await;
+        let _ = record_slot.set(Arc::clone(&record));
         let path = dir.join(persist::FILE_NAME);
         // Make the physical save genuinely fail: a regular file takes the
         // directory path, so the save cannot create its parent (a merely
         // missing directory is recreated by the save and would succeed).
         std::fs::remove_dir_all(&dir).expect("removed directory");
         std::fs::write(&dir, b"blocker").expect("a file in place of the directory");
+        flake.mark("agree_first");
         agree(&resolver, "alpha.test").await;
+        flake.mark("wait_failed_save");
         save_seam::until_completed(&path, 1).await;
+        flake.mark("verify_no_retry");
         // Hand-derived oracle: exactly ONE attempted save, it failed, and
         // NO retry loop fired — the count stays at one.
         assert_eq!(record.counts(), (1, 1));
         assert!(!path.exists(), "the failed save left no document");
         // Recreate the directory; the NEXT agreement wakes the writer and
         // its single save covers BOTH entries (the retained revision).
+        flake.mark("restore_directory");
         std::fs::remove_file(&dir).expect("removed blocker file");
         std::fs::create_dir_all(&dir).expect("recreated directory");
+        flake.mark("agree_after_repair");
         agree(&resolver, "beta.test").await;
+        flake.mark("wait_recovery_save");
         save_seam::until_completed(&path, 2).await;
+        flake.mark("verify_recovered_document");
         assert_eq!(record.counts(), (2, 2));
         let entries = persist::load(
             &path,
@@ -251,6 +290,7 @@ async fn a_failed_save_keeps_the_revision_for_the_next_agreement() {
         std::fs::remove_dir_all(dir).expect("cleanup");
     })
     .await;
+    flake.mark("failed_complete");
 }
 
 /// (c2) The wake that follows a failed save was delivered before it (a permit stored ahead of the

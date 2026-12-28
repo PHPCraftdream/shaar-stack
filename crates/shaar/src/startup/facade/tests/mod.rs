@@ -9,8 +9,81 @@ mod sink;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use crate::identity::Identity;
+
+/// Emits one sanitized, failure-only Task 959 diagnostic on the owning test thread.
+pub(crate) struct Flake959Guard<'a> {
+    started: Instant,
+    step_started: Instant,
+    step: &'static str,
+    completed: [Option<(&'static str, Duration)>; 32],
+    completed_len: usize,
+    detail: Option<Box<dyn FnOnce() -> String + 'a>>,
+}
+
+impl<'a> Flake959Guard<'a> {
+    pub(crate) fn new(step: &'static str, detail: impl FnOnce() -> String + 'a) -> Self {
+        let now = Instant::now();
+        Self {
+            started: now,
+            step_started: now,
+            step,
+            completed: [None; 32],
+            completed_len: 0,
+            detail: Some(Box::new(detail)),
+        }
+    }
+
+    pub(crate) fn mark(&mut self, step: &'static str) {
+        let now = Instant::now();
+        if self.completed_len < self.completed.len() {
+            self.completed[self.completed_len] =
+                Some((self.step, now.duration_since(self.step_started)));
+            self.completed_len += 1;
+        }
+        self.step = step;
+        self.step_started = now;
+    }
+}
+
+impl Drop for Flake959Guard<'_> {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        let Some(detail) = self.detail.take() else {
+            return;
+        };
+        let elapsed = self.started.elapsed();
+        let active = self.step_started.elapsed();
+        let detail = std::panic::catch_unwind(std::panic::AssertUnwindSafe(detail));
+        let mut output = String::new();
+        use std::fmt::Write as _;
+        use std::io::Write as _;
+        let _ = write!(output, "FLAKE959 elapsed={elapsed:?} timeline=[");
+        for (index, entry) in self.completed[..self.completed_len].iter().enumerate() {
+            if index != 0 {
+                output.push_str(", ");
+            }
+            if let Some((step, duration)) = entry {
+                let _ = write!(output, "{step}:{duration:?}");
+            }
+        }
+        if self.completed_len != 0 {
+            output.push_str(", ");
+        }
+        let _ = write!(output, "{}:active={active:?}] ", self.step);
+        match detail {
+            Ok(detail) => output.push_str(&detail),
+            Err(_) => output.push_str("detail=unavailable"),
+        }
+        let stderr = std::io::stderr();
+        let mut stderr = stderr.lock();
+        let _ = writeln!(stderr, "{output}");
+    }
+}
 
 /// A per-test directory below `target/`, removed on drop.
 pub(super) struct FixtureDir(pub(super) PathBuf);
