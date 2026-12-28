@@ -154,12 +154,19 @@ impl OverlayAdapter for StartProbeAdapter {
 /// `adapter.close` must run and be observed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn acceptor_accepts_at_start_before_the_first_run_poll() {
-    timeout(CASE, acceptor_starts_at_start())
+    let receipt = std::cell::Cell::new("setup");
+    let mut flake = crate::startup::facade::tests::Flake959Guard::new("setup", || {
+        format!("receipt={}", receipt.get())
+    });
+    timeout(CASE, acceptor_starts_at_start(&mut flake, &receipt))
         .await
         .expect("the start-probe case finishes in time");
 }
 
-async fn acceptor_starts_at_start() {
+async fn acceptor_starts_at_start(
+    flake: &mut crate::startup::facade::tests::Flake959Guard<'_>,
+    receipt: &std::cell::Cell<&'static str>,
+) {
     let server = marked(0x61);
     let client_identity = marked(0x62);
     let client_key = PeerKey::of(&client_identity);
@@ -185,23 +192,32 @@ async fn acceptor_starts_at_start() {
         closed: Some(closed_tx),
     }))
     .expect("adapter 3 registers");
+    flake.mark("role_start");
     role.start().await.expect("the real role starts");
     // BEFORE any `role.run()` poll: the acceptor task spawned at START is
     // already inside the adapter's `accept`, observed positively through the
     // oneshot signal (bounded, no fixed sleep).
+    receipt.set("accept_entered_wait");
+    flake.mark("accept_entered_wait");
     timeout(WAIT, accepted_rx)
         .await
         .expect("accept entered in time")
         .expect("the accept start signal was not dropped");
+    receipt.set("accept_entered");
     // Release the explicit gate, then shut the role down through the joined
     // close: the tracked acceptor task's own `adapter.close` must run and be
     // observed through its oneshot signal.
     release_tx.send_replace(true);
+    flake.mark("shutdown_supervision_wait");
     role.shutdown().await.expect("the role closes");
+    receipt.set("closed_receipt_wait");
+    flake.mark("closed_receipt_wait");
     timeout(WAIT, closed_rx)
         .await
         .expect("the adapter close ran in time")
         .expect("the adapter close signal was not dropped");
+    receipt.set("adapter_closed");
+    flake.mark("transit_close");
     transit.close().await.expect("the transit listener closes");
 }
 

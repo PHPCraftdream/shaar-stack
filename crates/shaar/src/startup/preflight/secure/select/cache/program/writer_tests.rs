@@ -395,20 +395,32 @@ fn a_drain_without_a_writer_returns_at_once() {
 /// A drain that timed out unregisters itself, and the next one still joins the save.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_timed_out_drain_leaves_later_drains_working() {
+    let record = std::cell::OnceCell::new();
+    let mut flake =
+        crate::startup::facade::tests::Flake959Guard::new("setup", || flake_detail(&record));
     bounded(async {
-        let (resolver, dir, record) = writer_resolver("timeout").await;
+        let (resolver, dir, save_record) = writer_resolver("timeout").await;
+        let _ = record.set(save_record.clone());
         let path = dir.join(persist::FILE_NAME);
         let (release, held) = std::sync::mpsc::channel::<()>();
-        record.set_hold(held);
+        save_record.set_hold(held);
         agree(&resolver, "alpha.test").await;
+        flake.mark("held_save_wait");
         save_seam::until_started(&path, 1).await;
+        flake.mark("timed_drain");
         writer(&resolver).drain(Duration::from_millis(20));
-        assert_eq!(record.counts(), (1, 0), "the drain gave up on a held save");
+        assert_eq!(
+            save_record.counts(),
+            (1, 0),
+            "the drain gave up on a held save"
+        );
         assert!(!writer(&resolver).drain_registered());
+        flake.mark("release_held_save");
         release.send(()).expect("release the held save");
         agree(&resolver, "beta.test").await;
+        flake.mark("later_drain");
         writer(&resolver).drain(DRAIN_BOUND);
-        assert_eq!(record.counts(), (2, 2));
+        assert_eq!(save_record.counts(), (2, 2));
         assert_eq!(saved_names(&path), ["alpha.test", "beta.test"]);
         std::fs::remove_dir_all(dir).expect("cleanup");
     })

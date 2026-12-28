@@ -60,6 +60,17 @@ async fn expired_absolute_deadline_does_not_enqueue_or_change_cleanup_state() {
 
 #[tokio::test]
 async fn cancelled_real_put_cleanup_allows_later_real_publication() {
+    let cleanup_count = std::cell::Cell::new(None);
+    let cleanup_active = std::cell::Cell::new(None);
+    let publication_result = std::cell::RefCell::new(None);
+    let mut flake = crate::startup::facade::tests::Flake959Guard::new("setup", || {
+        format!(
+            "cleanup_count={:?}; cleanup_active={:?}; publication_result={:?}",
+            cleanup_count.get(),
+            cleanup_active.get(),
+            publication_result.borrow()
+        )
+    });
     let mut peer = LoopbackPeer::bind().await;
     let mut owner = RuntimeOwner::start(
         Identity::from_seed([0xa2; 32]),
@@ -68,22 +79,32 @@ async fn cancelled_real_put_cleanup_allows_later_real_publication() {
     )
     .await
     .expect("owned loopback DHT");
+    flake.mark("held_put_wait");
     let mut old = Box::pin(owner.replace(vec![address(9121)]));
     let (source, transaction, _) = tokio::select! {
         held = peer.capture_put() => held,
         result = &mut old => panic!("PUT terminated before held fixture reply: {result:?}"),
     };
     drop(old);
+    flake.mark("cleanup_barrier");
     let cleanup = owner
         .barrier()
         .await
         .expect("actual old PUT cleanup barrier");
+    cleanup_count.set(Some(cleanup.cleanup_count));
+    cleanup_active.set(Some(cleanup.active));
     assert!(
         !cleanup.active,
         "cancelled requester did not leave an active generation"
     );
+    flake.mark("later_publication");
     let (result, receipt) =
         tokio::join!(owner.replace(vec![address(9122)]), peer.serve_until_put());
+    let publication_observed = result
+        .as_ref()
+        .map(|_| ())
+        .map_err(|error| error.trace_token());
+    *publication_result.borrow_mut() = Some(publication_observed);
     assert!(
         result.is_ok(),
         "later production replacement receives actual PUT acknowledgement"
@@ -92,7 +113,9 @@ async fn cancelled_real_put_cleanup_allows_later_real_publication() {
         receipt.key,
         Identity::from_seed([0xa2; 32]).public_key_bytes()
     );
+    flake.mark("acknowledge");
     peer.acknowledge(source, &transaction).await;
+    flake.mark("owner_close");
     owner.close().await.expect("owner and actor joined");
 }
 
@@ -300,6 +323,19 @@ async fn stale_desire_snapshot_is_superseded_before_any_put_and_matching_snapsho
 
 #[tokio::test]
 async fn queued_replace_keeps_original_deadline_through_held_cleanup() {
+    let queued_result = std::cell::RefCell::new(None);
+    let cleanup_count = std::cell::Cell::new(None);
+    let cleanup_active = std::cell::Cell::new(None);
+    let publication_result = std::cell::RefCell::new(None);
+    let mut flake = crate::startup::facade::tests::Flake959Guard::new("setup", || {
+        format!(
+            "queued_result={:?}; cleanup_count={:?}; cleanup_active={:?}; publication_result={:?}",
+            queued_result.borrow(),
+            cleanup_count.get(),
+            cleanup_active.get(),
+            publication_result.borrow()
+        )
+    });
     let mut peer = LoopbackPeer::bind().await;
     let identity = Identity::from_seed([0xc1; 32]);
     let mut owner = RuntimeOwner::start(
@@ -309,6 +345,7 @@ async fn queued_replace_keeps_original_deadline_through_held_cleanup() {
     )
     .await
     .expect("owned loopback DHT");
+    flake.mark("old_put_wait");
     let mut old = Box::pin(owner.replace(vec![address(9401)]));
     let held = peer.capture_put();
     let (source, transaction, _) = tokio::select! {
@@ -318,6 +355,7 @@ async fn queued_replace_keeps_original_deadline_through_held_cleanup() {
     let handle = owner.dht_handle().expect("actual owned DHT handle");
     let observer = handle.publication_observer();
     let old_cleanup = observer.hold_cleanup().expect("hold actual PUT cleanup");
+    flake.mark("held_cleanup_wait");
     drop(old);
     let mut cleanup_wait = Box::pin(observer.wait_cleanup_held());
     cleanup_wait.as_mut().await;
@@ -325,32 +363,56 @@ async fn queued_replace_keeps_original_deadline_through_held_cleanup() {
     tokio::time::pause();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let mut queued = Box::pin(owner.replace_until(vec![address(9402)], deadline));
+    flake.mark("queued_initial_poll");
     std::future::poll_fn(|cx| {
+        let poll = queued.as_mut().poll(cx);
+        if let std::task::Poll::Ready(result) = &poll {
+            let observed = result
+                .as_ref()
+                .map(|_| ())
+                .map_err(|error| error.trace_token());
+            *queued_result.borrow_mut() = Some(observed);
+        }
         assert!(
-            queued.as_mut().poll(cx).is_pending(),
+            poll.is_pending(),
             "queued caller remains pending while cleanup is held"
         );
         std::task::Poll::Ready(())
     })
     .await;
+    flake.mark("queued_deadline_advance");
     tokio::time::advance(Duration::from_secs(10)).await;
-    assert!(matches!(
-        (&mut queued).await,
-        Err(RuntimeError::DeadlineExceeded)
-    ));
+    flake.mark("queued_deadline_wait");
+    let result = (&mut queued).await;
+    let queued_observed = result
+        .as_ref()
+        .map(|_| ())
+        .map_err(|error| error.trace_token());
+    *queued_result.borrow_mut() = Some(queued_observed);
+    assert!(matches!(result, Err(RuntimeError::DeadlineExceeded)));
+    flake.mark("release_old_cleanup");
     drop(queued);
     old_cleanup.release();
     drop(cleanup_wait);
     tokio::time::resume();
 
+    flake.mark("cleanup_barrier");
     let cleanup = owner
         .barrier()
         .await
         .expect("old generation cleanup receipt");
+    cleanup_count.set(Some(cleanup.cleanup_count));
+    cleanup_active.set(Some(cleanup.active));
     assert!(cleanup.cleanup_count > 0);
     assert!(!cleanup.active);
+    flake.mark("later_publication");
     let (result, replacement) =
         tokio::join!(owner.replace(vec![address(9403)]), peer.serve_until_put());
+    let publication_observed = result
+        .as_ref()
+        .map(|_| ())
+        .map_err(|error| error.trace_token());
+    *publication_result.borrow_mut() = Some(publication_observed);
     assert!(
         result.is_ok(),
         "owner remains usable after queued deadline expires"
@@ -361,7 +423,9 @@ async fn queued_replace_keeps_original_deadline_through_held_cleanup() {
         decoded_addresses(&replacement),
         vec!["127.0.0.1:9403".parse().expect("published endpoint")]
     );
+    flake.mark("acknowledge");
     peer.acknowledge(source, &transaction).await;
+    flake.mark("owner_close");
     owner.close().await.expect("publisher and actor joined");
 }
 

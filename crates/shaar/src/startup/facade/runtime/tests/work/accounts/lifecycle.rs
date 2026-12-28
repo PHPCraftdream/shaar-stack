@@ -51,6 +51,14 @@ fn keyed_route_lease_retires_only_after_wrapped_child_drain() {
 #[tokio::test]
 #[ignore = "runs only as a spawned child process"]
 async fn keyed_route_lease_retires_only_after_wrapped_child_drain_child() {
+    let mut flake = crate::startup::facade::tests::Flake959Guard::new("setup", || {
+        format!(
+            "roots={}; accounts={}; allocations={}",
+            work::active_roots(),
+            work::live_accounts(),
+            work::counters().allocations,
+        )
+    });
     marker("accounts-keyed-lease");
     pin_layout();
     ProgramBudget::install(totals(None, Some(4))).expect("the totals install succeeds");
@@ -156,6 +164,7 @@ async fn keyed_route_lease_retires_only_after_wrapped_child_drain_child() {
     // registered (its tick re-polls it after the boot commit) BEFORE the run
     // signal. Once the run branch wins, the role loop ends and the root can
     // never register — the race that made the bounded count below flaky.
+    flake.mark("target_root_registration_wait");
     wait_active_roots(
         roots_before + 1,
         "the target's Host root registers on its first tick after the boot commit",
@@ -164,15 +173,18 @@ async fn keyed_route_lease_retires_only_after_wrapped_child_drain_child() {
     run_tx
         .send(())
         .expect("the target waits for the run signal");
+    flake.mark("descendant_registration_wait");
     tokio::time::timeout(WAIT, registered_rx)
         .await
         .expect("the descendant registers in time")
         .expect("the receipt channel stays open");
+    flake.mark("registration_held_witness_wait");
     wait_active_roots(
         roots_before + 2,
         "the target's Host root and the wrapped descendant are the live registrations",
     )
     .await;
+    flake.mark("registration_held_phase");
     assert_eq!(
         work::counters().allocations,
         1,
@@ -221,11 +233,13 @@ async fn keyed_route_lease_retires_only_after_wrapped_child_drain_child() {
     // descendant settles its already-outstanding grant, retirement only
     // cancels, and the witness stays parked on its stop signal.
     let counters_before_retire = work::counters();
+    flake.mark("descendant_release");
     release_tx.send(()).expect("the descendant is released");
     tokio::time::timeout(WAIT, done_rx)
         .await
         .expect("the descendant finishes in time")
         .expect("the done channel stays open");
+    flake.mark("target_join");
     assert!(
         tokio::time::timeout(WAIT, target.wait())
             .await
@@ -235,6 +249,7 @@ async fn keyed_route_lease_retires_only_after_wrapped_child_drain_child() {
     );
     // No leaked registration on the SAME (witness-pinned) cell: only the
     // pre-target registrations survive the joined drain.
+    flake.mark("retirement_verification");
     assert_eq!(
         work::active_roots(),
         roots_before,
@@ -252,6 +267,7 @@ async fn keyed_route_lease_retires_only_after_wrapped_child_drain_child() {
     );
     // The key no longer resolves a Server account: a Client admitted with
     // the SAME key K routes to the shared Client class.
+    flake.mark("client_admission");
     let route = work::admit_role(Some(WorkRole::ClientKeyed {
         key: PeerKey::of(&Identity::from_seed(KEY_TARGET)),
     }))
@@ -266,6 +282,7 @@ async fn keyed_route_lease_retires_only_after_wrapped_child_drain_child() {
     // account and fails nothing open. The grant counter is not asserted: the
     // release of the outstanding grant may dispatch the next queued grant
     // (CI observed one such grant), which is not an account movement.
+    flake.mark("retire_window_counters");
     let window_end = work::counters();
     assert_eq!(
         window_end.registrations, counters_before_retire.registrations,
@@ -284,7 +301,9 @@ async fn keyed_route_lease_retires_only_after_wrapped_child_drain_child() {
     // measured tick. The retired key's account cannot be charged — the
     // live-account oracle above proved it unregistered — so the only
     // counter movement is this one driven registration and grant.
+    flake.mark("class_route_commit");
     work::commit(Some(&route));
+    flake.mark("class_task_registration");
     let class_task = route
         .cell
         .register(&route, WorkLane::Worker)
@@ -295,6 +314,7 @@ async fn keyed_route_lease_retires_only_after_wrapped_child_drain_child() {
     // the isolated-cell migration case. This case proves routing: the driven
     // poll lands on the live shared class account and on no other (the
     // retired key has none), with exact counters.
+    flake.mark("class_task_acquire");
     let guard = match route
         .cell
         .acquire(&class_task, WorkLane::Worker, Waker::noop())
@@ -302,11 +322,13 @@ async fn keyed_route_lease_retires_only_after_wrapped_child_drain_child() {
         Poll::Ready(guard) => guard,
         Poll::Pending => panic!("the freed Worker slot granted the class task"),
     };
+    flake.mark("grant_settlement");
     settle_exactly(guard, 1, false);
     assert!(
         work::service_of(Owner::Client).is_some(),
         "the driven poll landed on the live shared class account"
     );
+    flake.mark("post_settlement_counters");
     let after = work::counters();
     assert_eq!(
         after.registrations,
@@ -327,7 +349,9 @@ async fn keyed_route_lease_retires_only_after_wrapped_child_drain_child() {
         "no fail-open registration after retirement"
     );
     drop(class_task);
+    flake.mark("witness_shutdown");
     witness.request_stop();
+    flake.mark("witness_join");
     assert!(
         tokio::time::timeout(WAIT, witness.wait())
             .await

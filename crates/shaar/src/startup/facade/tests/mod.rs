@@ -50,39 +50,85 @@ impl<'a> Flake959Guard<'a> {
 
 impl Drop for Flake959Guard<'_> {
     fn drop(&mut self) {
-        if !std::thread::panicking() {
-            return;
-        }
-        let Some(detail) = self.detail.take() else {
+        let Some(output) = render_flake959(
+            std::thread::panicking(),
+            self.started.elapsed(),
+            self.step,
+            self.step_started.elapsed(),
+            &self.completed[..self.completed_len],
+            self.detail.take(),
+        ) else {
             return;
         };
-        let elapsed = self.started.elapsed();
-        let active = self.step_started.elapsed();
-        let detail = std::panic::catch_unwind(std::panic::AssertUnwindSafe(detail));
-        let mut output = String::new();
-        use std::fmt::Write as _;
         use std::io::Write as _;
-        let _ = write!(output, "FLAKE959 elapsed={elapsed:?} timeline=[");
-        for (index, entry) in self.completed[..self.completed_len].iter().enumerate() {
-            if index != 0 {
-                output.push_str(", ");
-            }
-            if let Some((step, duration)) = entry {
-                let _ = write!(output, "{step}:{duration:?}");
-            }
-        }
-        if self.completed_len != 0 {
-            output.push_str(", ");
-        }
-        let _ = write!(output, "{}:active={active:?}] ", self.step);
-        match detail {
-            Ok(detail) => output.push_str(&detail),
-            Err(_) => output.push_str("detail=unavailable"),
-        }
         let stderr = std::io::stderr();
         let mut stderr = stderr.lock();
         let _ = writeln!(stderr, "{output}");
     }
+}
+
+fn render_flake959<'a>(
+    panicking: bool,
+    elapsed: Duration,
+    step: &'static str,
+    active: Duration,
+    completed: &[Option<(&'static str, Duration)>],
+    detail: Option<Box<dyn FnOnce() -> String + 'a>>,
+) -> Option<String> {
+    if !panicking {
+        return None;
+    }
+    let detail = detail?;
+    let detail = std::panic::catch_unwind(std::panic::AssertUnwindSafe(detail));
+    let mut output = String::new();
+    use std::fmt::Write as _;
+    let _ = write!(output, "FLAKE959 elapsed={elapsed:?} timeline=[");
+    for (index, entry) in completed.iter().enumerate() {
+        if index != 0 {
+            output.push_str(", ");
+        }
+        if let Some((step, duration)) = entry {
+            let _ = write!(output, "{step}:{duration:?}");
+        }
+    }
+    if !completed.is_empty() {
+        output.push_str(", ");
+    }
+    let _ = write!(output, "{step}:active={active:?}] ");
+    match detail {
+        Ok(detail) => output.push_str(&detail),
+        Err(_) => output.push_str("detail=unavailable"),
+    }
+    Some(output)
+}
+
+#[test]
+fn flake959_rendering_is_failure_only_and_contains_safe_detail() {
+    let completed = [Some(("ready", Duration::from_millis(3)))];
+    let output = render_flake959(
+        true,
+        Duration::from_millis(7),
+        "probe",
+        Duration::from_millis(2),
+        &completed,
+        Some(Box::new(|| "marker=observed".into())),
+    )
+    .expect("panicking renders detail");
+    assert_eq!(
+        output,
+        "FLAKE959 elapsed=7ms timeline=[ready:3ms, probe:active=2ms] marker=observed"
+    );
+    assert!(
+        render_flake959(
+            false,
+            Duration::from_millis(7),
+            "probe",
+            Duration::from_millis(2),
+            &completed,
+            Some(Box::new(|| "marker=observed".into())),
+        )
+        .is_none()
+    );
 }
 
 /// A per-test directory below `target/`, removed on drop.

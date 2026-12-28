@@ -38,6 +38,39 @@ use super::tests::{
 /// Hard bound for one whole live-role case.
 const CASE: Duration = Duration::from_secs(120);
 
+#[derive(Default)]
+struct PoolObservations {
+    events: std::cell::OnceCell<RoleEventLog>,
+    calls: std::cell::OnceCell<Arc<AtomicUsize>>,
+    accepts: std::cell::OnceCell<Arc<AtomicUsize>>,
+    open: std::cell::Cell<&'static str>,
+}
+
+impl PoolObservations {
+    fn detail(&self) -> String {
+        let snapshot = self.events.get().map(RoleEventLog::snapshot);
+        let count = |predicate: &dyn Fn(&RoleEvent) -> bool| {
+            snapshot.as_ref().map_or(0, |events| {
+                events.iter().filter(|event| predicate(event)).count()
+            })
+        };
+        format!(
+            "admitted={}; capacity={}; denied={}; overlay_refused={}; target_accepts={}; handler_calls={}; open={}",
+            count(&|event| matches!(event, RoleEvent::SessionAdmitted(_))),
+            count(&|event| matches!(event, RoleEvent::AdmissionCapacity(_))),
+            count(&|event| matches!(event, RoleEvent::AdmissionDenied(_))),
+            count(&|event| matches!(event, RoleEvent::OverlayRefused(_))),
+            self.accepts
+                .get()
+                .map_or(0, |accepts| accepts.load(Ordering::SeqCst)),
+            self.calls
+                .get()
+                .map_or(0, |calls| calls.load(Ordering::SeqCst)),
+            self.open.get(),
+        )
+    }
+}
+
 /// Turns red if the shared final admission slot is not enforced on the REAL
 /// role path: with the native session holding the role's one slot, the gated
 /// adapter's carrier handshake — its probe endpoint bound over the pool the
@@ -47,12 +80,22 @@ const CASE: Duration = Duration::from_secs(120);
 /// ever be reached by the adapter.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_live_role_answers_capacity_to_the_gated_adapter_over_the_shared_slot() {
-    timeout(CASE, live_role_shared_slot_capacity())
-        .await
-        .expect("the live-role shared-slot case finishes in time");
+    let observations = PoolObservations::default();
+    observations.open.set("not_attempted");
+    let mut flake =
+        crate::startup::facade::tests::Flake959Guard::new("setup", || observations.detail());
+    timeout(
+        CASE,
+        live_role_shared_slot_capacity(&mut flake, &observations),
+    )
+    .await
+    .expect("the live-role shared-slot case finishes in time");
 }
 
-async fn live_role_shared_slot_capacity() {
+async fn live_role_shared_slot_capacity(
+    flake: &mut crate::startup::facade::tests::Flake959Guard<'_>,
+    observations: &PoolObservations,
+) {
     let server = marked(0x55);
     let client_identity = marked(0x56);
     let server_key = PeerKey::of(&server);
@@ -67,10 +110,15 @@ async fn live_role_shared_slot_capacity() {
         gate_rx,
     );
 
+    flake.mark("echo_target_start");
     let (target, accepts, accept_loop) = echo_target().await;
+    let _ = observations.accepts.set(Arc::clone(&accepts));
+    flake.mark("transit_listener_start");
     let (transit, transit_port) = transit_listener(0xE3).await;
     let events = RoleEventLog::new();
     let calls = Arc::new(AtomicUsize::new(0));
+    let _ = observations.events.set(events.clone());
+    let _ = observations.calls.set(Arc::clone(&calls));
     let mut role = ServerRole::with_events(
         standby_role_config(target, transit_port),
         &server,
@@ -83,6 +131,7 @@ async fn live_role_shared_slot_capacity() {
     .with_handler(pong_handler(Arc::clone(&calls)));
     role.with_overlay_adapter(Box::new(adapter8))
         .expect("the standby role registers adapter 8");
+    flake.mark("role_start");
     role.start().await.expect("the real role starts");
     let native_address = SocketAddr::from((
         [127, 0, 0, 1],
@@ -90,6 +139,7 @@ async fn live_role_shared_slot_capacity() {
             .expect("the live role holds the native endpoint")
             .port(),
     ));
+    flake.mark("client_endpoint_start");
     let client = client_endpoint(&client_identity, &[server_key], limits).await;
 
     let (stop_tx, stop_rx) = oneshot::channel::<()>();
@@ -102,6 +152,7 @@ async fn live_role_shared_slot_capacity() {
         // The dialing side Session is RETAINED in this block through every
         // capacity assertion: dropping it would let the role observe closure
         // and release the sole slot before the carrier attempt.
+        flake.mark("native_client_dial");
         let native_client_session = timeout(WAIT, async {
             tokio::select! {
                 session = client.connect(server_key, native_address) => {
@@ -114,6 +165,7 @@ async fn live_role_shared_slot_capacity() {
         })
         .await
         .expect("the native dial completes in time");
+        flake.mark("native_admission_wait");
         timeout(WAIT, async {
             tokio::select! {
                 event = events.wait(|event| matches!(
@@ -134,6 +186,7 @@ async fn live_role_shared_slot_capacity() {
         // holding the only slot, the real incoming QUIC accept must answer
         // `NetworkError::Capacity` and surface as the exact
         // `AdmissionCapacity(Backup(8))` role event.
+        flake.mark("shared_capacity_refusal");
         gate_tx.send_replace(true);
         let capacity = timeout(WAIT, async {
             tokio::select! {
@@ -167,6 +220,7 @@ async fn live_role_shared_slot_capacity() {
             0,
             "the adapter reached no handler"
         );
+        flake.mark("native_role_loop_end");
         let _ = stop_tx.send(());
         let outcome = timeout(WAIT, &mut run).await.expect("the loop breaks");
         assert!(outcome.is_ok(), "the loop ended with an error: {outcome:?}");
@@ -177,13 +231,16 @@ async fn live_role_shared_slot_capacity() {
     // Close the role (draining its session tasks) only after the retained
     // session was released, then join the echo target's accept loop and
     // handlers, so the acceptance counter below is final.
+    flake.mark("native_role_shutdown");
     role.shutdown().await.expect("the role closes");
+    flake.mark("echo_target_join");
     stop_echo_target(accept_loop).await;
     assert_eq!(
         accepts.load(Ordering::SeqCst),
         0,
         "the adapter forwarded no target connection"
     );
+    flake.mark("transit_close");
     transit.close().await.expect("the transit closes");
 }
 
@@ -195,12 +252,19 @@ async fn live_role_shared_slot_capacity() {
 /// calls, zero target accepts and zero admission events.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_foreign_pool_session_is_refused_in_full() {
-    timeout(CASE, foreign_pool_only_refusal())
+    let observations = PoolObservations::default();
+    observations.open.set("not_attempted");
+    let mut flake =
+        crate::startup::facade::tests::Flake959Guard::new("setup", || observations.detail());
+    timeout(CASE, foreign_pool_only_refusal(&mut flake, &observations))
         .await
         .expect("the foreign-pool case finishes in time");
 }
 
-async fn foreign_pool_only_refusal() {
+async fn foreign_pool_only_refusal(
+    flake: &mut crate::startup::facade::tests::Flake959Guard<'_>,
+    observations: &PoolObservations,
+) {
     let server = marked(0x5A);
     let client_identity = marked(0x5B);
     let server_key = PeerKey::of(&server);
@@ -208,10 +272,15 @@ async fn foreign_pool_only_refusal() {
     let limits = Limits::new(4).expect("the limits build");
 
     let (tx3, rx3) = mpsc::channel(1);
+    flake.mark("echo_target_start");
     let (target, accepts, accept_loop) = echo_target().await;
+    let _ = observations.accepts.set(Arc::clone(&accepts));
+    flake.mark("transit_listener_start");
     let (transit, transit_port) = transit_listener(0xE6).await;
     let events = RoleEventLog::new();
     let calls = Arc::new(AtomicUsize::new(0));
+    let _ = observations.events.set(events.clone());
+    let _ = observations.calls.set(Arc::clone(&calls));
     let mut role = ServerRole::with_events(
         standby_role_config(target, transit_port),
         &server,
@@ -226,12 +295,15 @@ async fn foreign_pool_only_refusal() {
         ScriptedAdapter::quic(3, yielding_handshake(rx3)).0,
     ))
     .expect("adapter 3 registers");
+    flake.mark("role_start");
     role.start().await.expect("the real role starts");
     // Same server key, same allowlisted peer — only the pool differs: the
     // endpoint carries a FRESH encapsulated pool instead of the role's.
+    flake.mark("foreign_pool_endpoint_start");
     let mut foreign_pool =
         shared_endpoint(&server, &[client_key], limits, AdmissionSlots::of(4)).await;
     let foreign_pool_address = foreign_pool.local_addr();
+    flake.mark("client_endpoint_start");
     let client = client_endpoint(&client_identity, &[server_key], limits).await;
 
     let (stop_tx, stop_rx) = oneshot::channel::<()>();
@@ -241,9 +313,11 @@ async fn foreign_pool_only_refusal() {
         });
         let run = role.run(&mut shutdown);
         tokio::pin!(run);
+        flake.mark("foreign_pool_dial");
         let dialed = timeout(WAIT, async {
             tokio::select! {
                 session = async {
+                    flake.mark("foreign_pool_join");
                     let (dialed, accepted) = tokio::join!(
                         client.connect(server_key, foreign_pool_address),
                         foreign_pool.accept(),
@@ -264,6 +338,8 @@ async fn foreign_pool_only_refusal() {
         // First drive a REAL service OPEN while the live loop is polled:
         // the pinned future races `run`, so the OPEN is actually attempted
         // against the foreign-pool session and must fail.
+        flake.mark("foreign_pool_open");
+        observations.open.set("in_progress");
         let mut attempt = std::pin::pin!(refusal_receipt(&dialed));
         let receipt = timeout(WAIT, async {
             tokio::select! {
@@ -283,6 +359,11 @@ async fn foreign_pool_only_refusal() {
         // dialed session. A successful `open_stream` means the server
         // answered READY, so the request reached the service and the
         // oracle fails — no application write is issued for it.
+        observations.open.set(match &receipt {
+            ExchangeAttempt::TypedLimitRefusal => "typed_limit_refusal",
+            ExchangeAttempt::AmbiguousOpenFailure => "ambiguous_open_failure",
+            ExchangeAttempt::OpenedReady => "opened_ready",
+        });
         match receipt {
             ExchangeAttempt::TypedLimitRefusal => {}
             ExchangeAttempt::AmbiguousOpenFailure => {}
@@ -291,6 +372,7 @@ async fn foreign_pool_only_refusal() {
             ),
         }
         // Separately confirm the terminal close of the refused session.
+        flake.mark("foreign_terminal_close");
         timeout(WAIT, async {
             tokio::select! {
                 closed = dialed.closed() => assert!(
@@ -304,13 +386,16 @@ async fn foreign_pool_only_refusal() {
         })
         .await
         .expect("the foreign-pool refusal is observed in time");
+        flake.mark("foreign_role_loop_end");
         let _ = stop_tx.send(());
         let outcome = timeout(WAIT, &mut run).await.expect("the loop breaks");
         assert!(outcome.is_ok(), "the loop ended with an error: {outcome:?}");
     }
     // Close the role (draining its session tasks), then join the echo
     // target's accept loop and handlers, so the counters below are final.
+    flake.mark("foreign_role_shutdown");
     role.shutdown().await.expect("the role closes");
+    flake.mark("echo_target_join");
     stop_echo_target(accept_loop).await;
     let admitted = events
         .snapshot()
@@ -323,5 +408,6 @@ async fn foreign_pool_only_refusal() {
         0,
         "the configured target never accepted a forwarded connection"
     );
+    flake.mark("transit_close");
     transit.close().await.expect("the transit closes");
 }

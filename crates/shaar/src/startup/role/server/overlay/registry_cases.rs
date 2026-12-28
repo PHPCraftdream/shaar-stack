@@ -30,12 +30,28 @@ const CASE: Duration = Duration::from_secs(120);
 /// registry after `shutdown`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_started_role_holds_the_registry_and_refuses_late_registration() {
-    timeout(CASE, the_started_role_holds_the_registry())
-        .await
-        .expect("the registry-transfer case finishes in time");
+    let registry_empty = std::cell::Cell::new(false);
+    let returned_adapter = std::cell::Cell::new(false);
+    let mut flake = crate::startup::facade::tests::Flake959Guard::new("setup", || {
+        format!(
+            "registry_empty={}; returned_adapter={}",
+            registry_empty.get(),
+            returned_adapter.get()
+        )
+    });
+    timeout(
+        CASE,
+        the_started_role_holds_the_registry(&mut flake, &registry_empty, &returned_adapter),
+    )
+    .await
+    .expect("the registry-transfer case finishes in time");
 }
 
-async fn the_started_role_holds_the_registry() {
+async fn the_started_role_holds_the_registry(
+    flake: &mut crate::startup::facade::tests::Flake959Guard<'_>,
+    registry_empty: &std::cell::Cell<bool>,
+    returned_adapter: &std::cell::Cell<bool>,
+) {
     let server = marked(0x41);
     let client = marked(0x42);
     let client_key = PeerKey::of(&client);
@@ -53,10 +69,12 @@ async fn the_started_role_holds_the_registry() {
     .expect("the standby role builds");
     role.with_overlay_adapter(Box::new(ScriptedAdapter::bytes(3, b"x").0))
         .expect("the standby role registers adapter 3");
+    flake.mark("role_start");
     role.start().await.expect("the real role starts");
     // After start the builder was consumed by the live transfer: the role's
     // own registry is EMPTY, and the adapter lives in the spawned acceptor.
     let ids = role.overlay_ids_for_tests();
+    registry_empty.set(ids.is_empty());
     assert!(
         ids.is_empty(),
         "the role registry is empty after start: {ids:?}"
@@ -74,12 +92,14 @@ async fn the_started_role_holds_the_registry() {
         role.native_addr().is_some(),
         "the refused registration did not consume the role"
     );
+    flake.mark("role_shutdown");
     role.shutdown()
         .await
         .expect("the started role closes cleanly");
     // The acceptor owned adapter 3, closed it on stop, and returned the
     // exact object to the role's returned registry: id 3 is back.
     let returned = role.overlay_returned_ids_for_tests();
+    returned_adapter.set(returned.iter().any(|id| id.raw() == 3));
     assert!(
         returned.iter().any(|id| id.raw() == 3),
         "the returned registry holds id 3 again: {returned:?}"
