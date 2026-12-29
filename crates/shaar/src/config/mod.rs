@@ -79,6 +79,19 @@ impl Default for ConnectionSettings {
 }
 
 impl ConnectionSettings {
+    /// Checks every 2.5 s instead of every 1.5 s, so a pair that is idle sends about 40% fewer
+    /// packets once both ends use it. A dead direct path is still left for a payload standby
+    /// inside the same budget of 8.5 s: the longer silence is paid with a shorter grace.
+    pub fn economical() -> Self {
+        Self {
+            check_interval_ms: 2_500,
+            path_idle_ms: 5_100,
+            idle_ms: 5_300,
+            loss_grace_ms: 700,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn policy(self) -> crate::path::PolicyConfig {
         crate::path::PolicyConfig {
             loss_grace: self.loss_grace_ms,
@@ -137,6 +150,18 @@ impl ConnectionSettings {
 #[cfg(test)]
 mod connection_settings_tests {
     use super::ConnectionSettings;
+
+    #[test]
+    fn the_economical_values_fit_the_failover_budget_without_a_slow_failover() {
+        let settings = ConnectionSettings::economical();
+        assert!(!settings.slow_failover);
+        assert_eq!(settings.validate(true), Ok(()));
+        let slower = ConnectionSettings {
+            loss_grace_ms: settings.loss_grace_ms + 1,
+            ..settings
+        };
+        assert_eq!(slower.validate(true), Err("connection.slow_failover"));
+    }
 
     #[test]
     fn defaults_match_transport_and_policy_defaults() {

@@ -212,6 +212,8 @@ RULES = (
     ("crates/shaar/src/startup/role/client/run_loop/direct.rs", ("sdk-startup",)),
     ("crates/shaar/src/startup/facade/tests/composed/messenger_composed/standby/actions.rs",
      ("sdk-startup", "sdk-path")),
+    ("crates/shaar/src/startup/facade/tests/composed/messenger_composed/standby/economy.rs",
+     ("sdk-startup", "sdk-path")),
     ("crates/shaar/src/startup/role/server/dispatch/attached_role/watch_cases/mod.rs",
      ("server-dispatch", "sdk-startup")),
     ("crates/shaar/src/startup/role/server/dispatch/attached_role/watch_cases/actions.rs",

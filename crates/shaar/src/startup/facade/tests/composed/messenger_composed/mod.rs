@@ -377,18 +377,17 @@ mod own_listener {
             .expect("the Peer answers over Yggdrasil");
     }
 
-    pub(super) fn server(
+    pub(super) fn builder(
         tag: u8,
         allowed: Vec<PeerKey>,
         bootstrap: SocketAddr,
         listen: SocketAddr,
         peers: Vec<String>,
         probe: Probe,
-        log_lines: Option<Arc<Mutex<Vec<String>>>>,
-    ) -> Server {
+    ) -> crate::startup::facade::ServerBuilder {
         use crate::config::PublishAddress;
         use crate::startup::facade::{AllowList, Network, NetworkSpec};
-        let builder = Server::builder(super::super::messenger::marked(tag))
+        Server::builder(super::super::messenger::marked(tag))
             .allow(AllowList::new(allowed).expect("listener allowlist is valid"))
             .handler(super::super::messenger::handler(probe))
             .network(Network::Custom(NetworkSpec {
@@ -400,7 +399,19 @@ mod own_listener {
                 relay: None,
             }))
             .fallback(Fallback::Standby)
-            .publish_address(PublishAddress::Off);
+            .publish_address(PublishAddress::Off)
+    }
+
+    pub(super) fn server(
+        tag: u8,
+        allowed: Vec<PeerKey>,
+        bootstrap: SocketAddr,
+        listen: SocketAddr,
+        peers: Vec<String>,
+        probe: Probe,
+        log_lines: Option<Arc<Mutex<Vec<String>>>>,
+    ) -> Server {
+        let builder = builder(tag, allowed, bootstrap, listen, peers, probe);
         let builder = if let Some(lines) = log_lines {
             builder
                 .log_sink(move |line: &str| lines.lock().expect("log lines").push(line.to_owned()))

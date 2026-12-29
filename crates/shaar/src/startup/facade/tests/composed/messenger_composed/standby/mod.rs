@@ -4,6 +4,7 @@
 //! a key-only lane tells of that return without an open.
 
 mod actions;
+mod economy;
 
 use std::net::SocketAddr;
 use std::time::Duration;

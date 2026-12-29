@@ -1868,6 +1868,8 @@ let settings = shaar::ConnectionSettings {
 };
 ```
 
+`ConnectionSettings::economical()` is a ready set for a pair that is idle for long: checks every 2.5 s instead of 1.5 s, about 40% fewer packets when both ends use it, and the same 8500 budget for the way to a payload standby, so it needs no `slow_failover`. Its values are `check_interval_ms: 2500`, `path_idle_ms: 5100`, `idle_ms: 5300` and `loss_grace_ms: 700`; a configuration file can hold the same.
+
 Pass this value to `Endpoint::bind_with_settings` after its existing bind arguments, or to a `ClientBuilder` or `ServerBuilder` with `.connection(settings)`. A `Peer` receives its settings through the Server builder before `Peer::start`. See the complete direct-server ktav example, [`server-direct.ktav`](examples/server-direct.ktav).
 
 One contact of a `Peer` can have retry values of its own: `Peer::set_contact_retry(key, Some(ContactRetry { .. }))`, and `None` gives it those of the Peer back. `ContactRetry` holds `loss_grace_ms`, `retry_base_ms`, `retry_cap_ms`, `maintenance_cap_ms` and `max_attempts`, with the limits below; a refused value is named by its field, and the 8500 limit holds for every contact of a Peer that has a payload standby. The values take effect with the next lane of the contact, not on a lane that stands. They last until they are cleared or the contact is forgotten, and at most 32 contacts have them. `check_interval_ms`, `path_idle_ms`, `idle_ms` and `slow_failover` stay values of the role: a Server learns which contact it speaks to only after the handshake. A Server dials nobody, so it has no retry values.

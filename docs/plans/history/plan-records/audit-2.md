@@ -174,5 +174,14 @@ that are open never move to another path.
    and on an eligible send, and they are never below three probe timeouts. It is the last leaf because every
    update of noq has to carry it.
 
+   **Decided on 2026-12-29: not built.** A reading of the pinned engine showed that the proposal does not hold: each
+   challenge and its answer are padded to 1200 bytes, so the checks would cost more bytes than they save; the pacer
+   can hold them; and the last open path cannot be given up that way. A version with small pings needs changes in about
+   ten places of the engine, carried by every update, and its reviewer found the deadline of the answering end, the
+   mix with the engine's own loss probes and the order of late timers unsolved. The existing settings reach most of the
+   goal without a patch: checks every 2.5 s, the idle times just above them and a grace of 0.7 s give about 40% fewer
+   checks inside the same 8.5 s. They are the ready set `ConnectionSettings::economical()`. More than that needs
+   `slow_failover`, or a measurement on a phone that shows the rest is worth the patch.
+
 **Non-goals:** payload through a libp2p relay, moving open streams, a claim about the battery before a
 measurement on a phone.

@@ -100,10 +100,12 @@ async fn live_idle_datagrams_fall_only_when_both_ends_opt_in() {
             slow_failover: true,
             ..default
         };
-        let (baseline_result, both_slow_result, mixed_result) = tokio::join!(
+        let economical = ConnectionSettings::economical();
+        let (baseline_result, both_slow_result, mixed_result, economical_result) = tokio::join!(
             measured_pair(67, 68, default, default),
             measured_pair(69, 70, slow, slow),
             measured_pair(71, 72, slow, default),
+            measured_pair(74, 75, economical, economical),
         );
         let (baseline, baseline_open) = baseline_result;
         let (both_slow, both_open) = both_slow_result;
@@ -115,8 +117,15 @@ async fn live_idle_datagrams_fall_only_when_both_ends_opt_in() {
             both_slow.saturating_mul(100) <= baseline.saturating_mul(60),
             "both-slow combined datagrams must fall by at least 40%: default={baseline}, slow={both_slow}"
         );
+        // 40% fewer checks by the interval; the ends of a short window cost some of it.
+        let (thrifty, thrifty_open) = economical_result;
+        assert!(thrifty_open, "the economical pair must stay open");
+        assert!(
+            thrifty.saturating_mul(100) <= baseline.saturating_mul(75),
+            "the economical pair must send at least 25% less: default={baseline}, economical={thrifty}"
+        );
         eprintln!(
-            "idle-datagrams result default={baseline} both_slow={both_slow} mixed={mixed}; all connections remained open"
+            "idle-datagrams result economical={thrifty} default={baseline} both_slow={both_slow} mixed={mixed}; all connections remained open"
         );
     })
     .await
