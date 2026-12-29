@@ -9,6 +9,7 @@ use super::{YggConfig, YggError, YggTransport};
 use crate::LinksUp;
 use crate::phases::Phase;
 
+mod first_flight;
 mod limits;
 
 const STEP: Duration = Duration::from_millis(20);

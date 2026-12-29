@@ -470,11 +470,15 @@ mod own_listener {
             .await
             .expect("Client starts in time")
             .expect("Client starts");
+        let asked = std::time::Instant::now();
         let opened = tokio::time::timeout(WAIT, listener.connect_with_path())
             .await
             .expect("standby connect resolves")
             .expect("client reaches listening Server");
         assert_eq!(opened.path(), StreamPath::YggdrasilStandby);
+        // One attempt of 3 s is enough; a lost first flight costs it and the pause of 4 s after it.
+        let took = asked.elapsed();
+        assert!(took < std::time::Duration::from_secs(4), "{took:?}");
         let payload = b"listener only";
         assert_reply(&exchange(opened, payload).await, key(CLIENT), payload);
         assert_eq!(
