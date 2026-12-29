@@ -614,15 +614,9 @@ def resource_run():
         raise ValueError("; ".join(errors))
     print("Resource budgets verified:", {case: entry["rows"] for case, entry in summary["cases"].items()})
 
-
 PLATFORM_TARGETS = frozenset((
-    "x86_64-unknown-linux-gnu",
-    "x86_64-pc-windows-msvc",
-    "aarch64-apple-darwin",
-    "x86_64-apple-darwin",
-    "aarch64-linux-android",
-))
-PLATFORM_PRODUCTS = ("shaar-server", "shaar-client")
+    "x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc",
+    "aarch64-apple-darwin", "x86_64-apple-darwin", "aarch64-linux-android"))
 
 
 def platform_build(target):
@@ -635,25 +629,31 @@ def platform_build(target):
     toolchain = subprocess.check_output(["rustc", "--version", "--verbose"], cwd=ROOT, text=True).strip()
     print("Platform build:", target, "linker:", linker or "<target default>")
     print(toolchain)
-    build, status = capture(
-        ["cargo", "build", "--release", "--locked", "--target", target,
-         "-p", "shaar-server", "-p", "shaar-client", "--message-format=json"],
-        directory / "products.build.jsonl", stderr=directory / "products.build.stderr")
-    if status:
-        raise ValueError("platform product build failed for " + target + ": " + str(status))
-    iroh = [item for item in map(json.loads, build.splitlines())
-            if item.get("reason") == "compiler-artifact" and item.get("target", {}).get("name") == "iroh"]
-    if not iroh or any("shaar-native-gate" in item.get("features", []) for item in iroh):
-        raise ValueError("platform products must be built with the native packet gate feature OFF")
     products = {}
-    for name in PLATFORM_PRODUCTS:
-        binary = product_executable(build, name)
-        staged = directory / binary.name
-        shutil.copy2(binary, staged)
-        with binary.open("rb") as stream:
-            digest = hashlib.file_digest(stream, "sha256").hexdigest()
-        products[name] = {"executable": staged.name, "sha256": digest,
-                          "bytes": staged.stat().st_size}
+    plans = (
+        (("shaar-server", "shaar-client"), ["-p", "shaar-server", "-p", "shaar-client"], "products"),
+        (("shaar",), ["-p", "shaar-server", "--features", "unified", "--bin", "shaar"], "shaar"),
+    )
+    for names, selection, label in plans:
+        build, status = capture(
+            ["cargo", "build", "--release", "--locked", "--target", target,
+             *selection, "--message-format=json"],
+            directory / (label + ".build.jsonl"), stderr=directory / (label + ".build.stderr"))
+        if status:
+            raise ValueError("platform " + label + " build failed for " + target + ": " + str(status))
+        iroh = [item for item in map(json.loads, build.splitlines())
+                if item.get("reason") == "compiler-artifact" and item.get("target", {}).get("name") == "iroh"]
+        if not iroh or any("shaar-native-gate" in item.get("features", []) for item in iroh):
+            raise ValueError("platform products must be built with the native packet gate feature OFF")
+        for name in names:
+            binary = product_executable(
+                build, name,
+                "crates/shaar-server/src/cli/shaar.rs" if name == "shaar" else None)
+            staged = directory / binary.name
+            shutil.copy2(binary, staged)
+            with staged.open("rb") as stream:
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            products[name] = {"executable": staged.name, "sha256": digest, "bytes": staged.stat().st_size}
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     if not re.fullmatch(r"[0-9a-f]{40}", revision):
         raise ValueError("platform source revision is not an exact SHA")

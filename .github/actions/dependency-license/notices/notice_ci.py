@@ -162,6 +162,8 @@ def run_check(args):
     scratch.mkdir(parents=True, exist_ok=True)
     argv = ["check", "--root", args.root, "--metadata", args.metadata, "--lock", args.lock,
             "--out", out]
+    if args.release:
+        argv.append("--release")
     for graph_name, commands in plan(records, args.host).items():
         tree = out / ("cargo-tree-%s-%s.txt" % (args.host, graph_name))
         metadata = scratch / ("cargo-metadata-%s-%s.json" % (args.host, graph_name))
@@ -184,6 +186,8 @@ def main(argv=None):
     run_parser.add_argument("--metadata", type=Path, required=True)
     run_parser.add_argument("--lock", type=Path, required=True)
     run_parser.add_argument("--out", type=Path, required=True)
+    run_parser.add_argument("--release", action="store_true",
+                            help="fail when a delivered third-party notice blocker remains")
     args = parser.parse_args(argv)
     try:
         if args.command == "plan":

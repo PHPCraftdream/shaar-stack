@@ -1,5 +1,5 @@
-# Manual platform build evidence for the two products. Build-only: nothing is
-# executed, packaged, or released. Reuses the repository's pinned prepare-sources machinery.
+# Manual build-only archive evidence for `shaar-server`, `shaar-client`, and unified
+# `shaar`; no executable is run or released. Reuses pinned prepare-sources machinery.
 name: Platform build evidence
 on:
   workflow_dispatch:
@@ -10,7 +10,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   build:
-    name: Release build (${{ matrix.target }})
+    name: Build-only archive (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     env:
@@ -87,8 +87,9 @@ jobs:
           from pathlib import Path
           target = "${{ matrix.target }}"
           manifest = Path("target/platform-build") / target / "manifest.json"
-          lines = ["## Platform build: " + target, "", "Build-only evidence: the executables were compiled for this target; they were not executed in CI, not packaged, and not verified on any device.", ""]
+          lines = ["## Platform build: " + target, ""]
           if manifest.is_file():
+              lines += ["Build-only evidence: the executables were compiled for this target; they were not executed in CI, not packaged as a release, and not verified on any device. The uploaded archive is evidence only, not a release.", ""]
               data = json.loads(manifest.read_text(encoding="utf-8"))
               lines.append("Toolchain: " + data["toolchain"].splitlines()[0])
               lines.append("Source revision: " + data["source_revision"])

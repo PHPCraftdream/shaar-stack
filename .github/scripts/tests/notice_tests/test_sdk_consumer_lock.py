@@ -347,5 +347,77 @@ class DetachedWalkthroughCompileTests(unittest.TestCase):
                 self.assertEqual(staged_file.read_bytes(), staged[name])
 
 
+class DetachedLockGateTests(unittest.TestCase):
+    RUN_SH = ROOT / ".github/actions/prepare-sources/sdk-consumer/run.sh"
+
+    def _gate(self, product_lock: Path) -> str:
+        text = self.RUN_SH.read_text(encoding="utf-8")
+        lines = text.splitlines()
+        strict_mode = next(line for line in lines if line == "set -euo pipefail")
+        consumer = next(line for line in lines if line.startswith('consumer="target/sdk consumer checkout"'))
+        start = text.index('cp Cargo.lock "$consumer/Cargo.lock"')
+        end = text.index('if ! (cd "$consumer" && cargo run', start)
+        gate = f"{strict_mode}\n{consumer}\n" + text[start:end]
+        gate = gate.replace('python -I .github/scripts/tests/notice_tests/sdk_consumer_lock.py',
+                            f'"{sys.executable}" -I "{CHECKER_PATH}"')
+        return gate.replace('--product-lock Cargo.lock', f'--product-lock "{product_lock}"')
+
+    def test_nothing_compiles_before_the_lock_check(self):
+        before, checker, _ = self.RUN_SH.read_text(encoding="utf-8").partition("sdk_consumer_lock.py")
+        self.assertTrue(checker)
+        commands = [line for line in before.splitlines() if "cargo " in line and not line.startswith("#")]
+        self.assertEqual(commands, ['(cd "$consumer" && cargo metadata --format-version 1 >/dev/null)'])
+
+    @unittest.skipIf(sys.platform == "win32", "bash on a Windows runner is the WSL stub")
+    def test_actual_checker_gates_live_locked_build_after_metadata(self):
+        for mismatch, expected_status, expected_calls in (
+            (False, 0, ["metadata --format-version 1", "build --locked"]),
+            (True, 1, ["metadata --format-version 1"]),
+        ):
+            with self.subTest(mismatch=mismatch), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                consumer = root / "target/sdk consumer checkout"
+                consumer.mkdir(parents=True)
+                product_lock = root / "Cargo.lock"
+                resolved_lock = root / "resolved.lock"
+                dependency_version = "1.1.0" if mismatch else "1.0.0"
+                resolved_lock.write_text(
+                    'version = 4\n\n[[package]]\nname = "example-dep"\n'
+                    f'version = "{dependency_version}"\n'
+                    'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
+                    f'checksum = "{"a" * 64}"\n\n'
+                    '[[package]]\nname = "shaar-sdk-consumer"\nversion = "0.1.0"\n'
+                    'dependencies = ["shaar"]\n',
+                    encoding="utf-8",
+                )
+                product_lock.write_text(
+                    'version = 4\n\n[[package]]\nname = "example-dep"\nversion = "1.0.0"\n'
+                    'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
+                    f'checksum = "{"a" * 64}"\n\n'
+                    '[[package]]\nname = "shaar-sdk-consumer"\nversion = "0.1.0"\n'
+                    'dependencies = ["shaar"]\n',
+                    encoding="utf-8",
+                )
+                script = root / "gate.sh"
+                script.write_text(
+                    'calls="$PWD/calls"\n'
+                    "cargo() {\n"
+                    '    printf \'%s\\n\' "$*" >>"$calls"\n'
+                    + "    if [[ $* == 'metadata --format-version 1' ]]; then\n"
+                    + f'        cp "{resolved_lock}" Cargo.lock\n'
+                    + "    fi\n"
+                    + "}\n"
+                    + self._gate(product_lock),
+                    encoding="utf-8",
+                )
+                result = subprocess.run(
+                    ["bash", script.name], cwd=root, check=False, capture_output=True, text=True
+                )
+                self.assertEqual(result.returncode, expected_status)
+                self.assertEqual((root / "calls").read_text(encoding="utf-8").splitlines(), expected_calls)
+                if mismatch:
+                    self.assertIn("absent from product lock", result.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

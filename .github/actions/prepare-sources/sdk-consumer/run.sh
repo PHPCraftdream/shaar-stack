@@ -16,7 +16,7 @@ mkdir -p -- "$consumer/src"
 cp "$fixture/src/main.rs" "$consumer/src/main.rs"
 python -I "$fixture/render_consumer_manifest.py" Cargo.toml "$consumer/Cargo.toml"
 cp Cargo.lock "$consumer/Cargo.lock"
-(cd "$consumer" && cargo build)
+(cd "$consumer" && cargo metadata --format-version 1 >/dev/null)
 python -I .github/scripts/tests/notice_tests/sdk_consumer_lock.py --product-lock Cargo.lock --consumer-lock "$consumer/Cargo.lock" --root-package shaar-sdk-consumer
 (cd "$consumer" && cargo build --locked)
 if ! (cd "$consumer" && cargo run --locked) 2>"$stderr_file"; then

@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from unittest.mock import patch
 
 REPO = Path(__file__).resolve().parents[4]
 NOTICES = REPO / ".github" / "actions" / "dependency-license" / "notices"
@@ -339,6 +340,60 @@ class ContractTests(unittest.TestCase):
         code, _, err = self.run_notices(*argv)
         self.assertEqual(code, 1)
         self.assertIn("feature-aware metadata", err)
+
+
+class LiveRunReleaseTests(unittest.TestCase):
+    """The run entry point propagates strict opt-in through its real check path."""
+
+    def run_live(self, host, release):
+        with tempfile.TemporaryDirectory() as tmp:
+            test_notices = sibling("test_notices")
+            env = test_notices.Env(tmp)
+            env.write()
+            tree_tests = test_notices.TreeTests()
+            tree_tests.env = env
+            tree_tests.meta = tree_tests.write("metadata.json", json.dumps(env.metadata()))
+            tree_tests.trees = {
+                (target, graph): tree_tests.write(
+                    "tree-%s-%s.txt" % (target, graph), tree_tests.text(target, graph))
+                for target in (test_notices.LINUX, test_notices.WINDOWS)
+                for graph in ("legacy-pair", "unified")
+            }
+            tree_tests.record()
+            out = io.StringIO()
+            err = io.StringIO()
+
+            def capture(command, path):
+                path = Path(path)
+                if command[1] == "tree":
+                    graph = "unified" if "--features" in command else "legacy-pair"
+                    path.write_text(tree_tests.text(host, graph), "utf-8")
+                else:
+                    path.write_text(json.dumps(env.metadata()), "utf-8")
+
+            argv = ["run", *(["--release"] if release else []), "--root", env.root, "--host", host,
+                    "--metadata", env.tmp / "metadata.json", "--lock", env.tmp / "Cargo.lock",
+                    "--out", env.tmp / "live-out"]
+            with patch.object(notice_ci, "capture", side_effect=capture):
+                with redirect_stdout(out), redirect_stderr(err):
+                    code = notice_ci.main([str(item) for item in argv])
+            return code, out.getvalue(), err.getvalue()
+
+    def test_run_release_passes_on_clean_linux(self):
+        code, out, err = self.run_live(LINUX, True)
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("0 release blockers", out)
+
+    def test_run_release_fails_when_windows_delivers_a_blocker(self):
+        code, out, err = self.run_live(sibling('test_notices').WINDOWS, True)
+        self.assertEqual(code, 1)
+        self.assertEqual(err, "")
+        self.assertIn("RELEASE BLOCKER gapw 1.0.0", out)
+
+    def test_run_without_release_allows_windows_blocker(self):
+        code, out, err = self.run_live(sibling("test_notices").WINDOWS, False)
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("gapw 1.0.0", out)
 
 
 class WiringTests(unittest.TestCase):
