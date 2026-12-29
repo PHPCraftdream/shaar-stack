@@ -42,13 +42,12 @@ class QuicNoticeTests(unittest.TestCase):
         self.assertTrue(linked <= lock.keys())
         found, excluded = notices.resolve_entries(linked, entries, lock, set())
         self.assertEqual(excluded, 0)
-        self.assertEqual({e.name for e in found if e.complete}, {"noq", "noq-proto", "simple-dns"})
+        self.assertEqual({e.name for e in found if e.complete}, paths | registry | {"simple-dns"})
         gaps = set(notices.load_policy(REPO)["gap_table"])
         self.assertEqual(gaps & {(n, v) for n, v, _ in linked}, {(e.name, e.version) for e in found if not e.complete})
-        self.assertEqual({e.name for e in found if not e.texts}, registry | {"iroh-dns"})
         for entry in found:
             if entry.name == "iroh":
-                self.assertEqual([(t.label, t.role) for t in entry.texts], [("LICENSE-BSD3", "component_terms")])
+                self.assertEqual({text.role for text in entry.texts}, {"component_terms", "package_terms"})
             for text in entry.texts:
                 notices.corpus.read_text(REPO, text)
         for name in registry:
@@ -70,12 +69,41 @@ class QuicNoticeTests(unittest.TestCase):
         for name, row in rows.items():
             with self.subTest(name), self.assertRaises(corpus.CorpusError):
                 corpus.build([row], True)
+
+    def test_root_texts_of_another_commit_or_package_are_rejected(self):
+        corpus = notices.corpus
+        raw = corpus.read_bounded(REPO, corpus.PREPARED_INVENTORY, corpus.MAX_JSON)
+        rows = {r["cargo_identity"]["name"]: r for r in json.loads(raw)["identities"]
+                if r["cargo_identity"]["version"] == "1.7.0"}
+        changes = (lambda r: r["raw_materials"].pop(),
+                   lambda r: r["raw_materials"][0].update(material_sha256="0" * 64),
+                   lambda r: r["raw_materials"][0].update(url=r["raw_materials"][0]["url"] + "x"),
+                   lambda r: r["raw_materials"][0].update(role="component_terms"),
+                   lambda r: r["preparation_evidence"].update(revision="0" * 40),
+                   lambda r: r["preparation_evidence"].update(package_path_in_vcs="other"))
+        for name in ("iroh", "iroh-dns"):
+            corpus.build([rows[name]], True)
+            for number, change in enumerate(changes):
+                row = json.loads(json.dumps(rows[name]))
+                change(row)
+                with self.subTest(name, change=number), self.assertRaises(corpus.CorpusError):
+                    corpus.build([row], True)
+        extra = dict(rows["noq"], raw_materials=corpus.IROH_ROOT_TEXTS)
+        with self.assertRaises(corpus.CorpusError):
+            corpus.build([extra], True)
+
+    def test_a_package_without_its_archive_cannot_be_called_complete(self):
+        corpus = notices.corpus
         raw = corpus.read_bounded(REPO, corpus.REGISTRY_INVENTORY, corpus.MAX_JSON)
-        for row in json.loads(raw)["identities"]:
-            if row["classification"] == "missing-crate-source":
-                row["classification"] = "package-complete"
-                with self.subTest(row["name"]), self.assertRaises(corpus.CorpusError):
-                    corpus.build([row], False)
+        lru = next(r for r in json.loads(raw)["identities"] if (r["name"], r["version"]) == ("lru", "0.19.2"))
+        self.assertTrue(all(e.complete for e in corpus.build([lru], False).values()))
+        missing = {key: lru[key] for key in ("name", "version", "source", "checksum")}
+        missing.update(classification="missing-crate-source", declared_license="", archive_data=[], materials=[])
+        self.assertFalse(any(e.complete for e in corpus.build([missing], False).values()))
+        for change in ({"classification": "package-complete"}, {"archive_data": lru["archive_data"]},
+                       {"materials": lru["materials"]}, {"checksum": None}):
+            with self.subTest(sorted(change)), self.assertRaises(corpus.CorpusError):
+                corpus.build([{**missing, **change}], False)
 
 
 def sibling(name):
@@ -404,6 +432,9 @@ class WiringTests(unittest.TestCase):
         for needle in (".github/scripts/tests/notice_tests", "notices/notice_ci.py run",
                        "target/third-party-notices"):
             self.assertIn(needle, text)
+        check = text.split("notices/notice_ci.py run", 1)[1].split(
+            "- name: Upload third-party notices", 1)[0]
+        self.assertIn("--release", check)
         self.assertLess(text.index("notices/notice_ci.py run"), text.index("Enforce dependency license gate result"))
 
     def test_ci_selection_owns_the_notice_paths(self):

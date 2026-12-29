@@ -640,9 +640,9 @@ class RepositoryContractTests(unittest.TestCase):
 
     def test_corpus_counts_and_reviewed_gaps(self):
         self.assertEqual(len(self.entries), 584)
-        self.assertEqual(sum(1 for e in self.entries.values() if e.complete), 559)
+        self.assertEqual(sum(1 for e in self.entries.values() if e.complete), 571)
         notices.check_gap_policy(self.policy, self.entries)
-        self.assertEqual(len(self.policy["gap_table"]), 25)
+        self.assertEqual(len(self.policy["gap_table"]), 13)
         self.assertEqual(sorted(self.policy["targets"]), [WINDOWS, LINUX])
         self.assertEqual(self.policy["schema"], 2)
         self.assertEqual(self.policy["products"], RECORDS)
@@ -656,10 +656,10 @@ class RepositoryContractTests(unittest.TestCase):
                 manifest = self.manifest(target)
                 self.assertEqual(manifest["inventories"], self.digests)
                 counts = manifest["counts"]
-                self.assertEqual(counts["third_party"], len(manifest["identities"]))
-                self.assertEqual(counts["complete"], counts["third_party"] - counts["blockers"])
-                self.assertEqual(counts["blockers"], len(manifest["blockers"]))
-                self.assertEqual(manifest["release_ready"], not manifest["blockers"])
+                self.assertEqual((counts["third_party"], counts["complete"], counts["blockers"]),
+                                 (len(manifest["identities"]), len(manifest["identities"]), 0))
+                self.assertEqual(manifest["blockers"], [])
+                self.assertTrue(manifest["release_ready"])
                 for item in manifest["identities"]:
                     entry = by_name[(item["name"], item["version"], item["kind"])]
                     self.assertEqual(item["complete"], entry.complete)

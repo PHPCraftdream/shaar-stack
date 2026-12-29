@@ -706,3 +706,23 @@ re-verification by each CI job against its own host tree remains the authoritati
 |---|---|---|---|
 | `THIRD-PARTY-NOTICES-x86_64-unknown-linux-gnu.txt` | 928,435 | 279 | `ddc42d32bd47a5769ab56618e257586b1a480e020f22292fb8ca1cb66053b24b` |
 | `THIRD-PARTY-NOTICES-x86_64-pc-windows-msvc.txt` | 973,225 | 282 | `26a0228b86cdebe727a5adaba8082a0dba576913ee845fa919e7b27fcdeedeaa` |
+
+## Own texts of the twelve packages of the QUIC 1.7 move — 2026-12-29
+
+The move to iroh 1.7 left delivered packages without a license text of their own: 11 on Windows, 12
+on Linux. Their texts are in the corpus now, copied byte for byte:
+
+1. From the registry archive whose SHA-256 is the checksum in `Cargo.lock`: `lru@0.19.2`,
+   `n0-dns-resolver@0.1.2`, `n0-watcher@1.0.1`, `netdev@0.48.1`, `netlink-proto@0.13.0`,
+   `noq-udp@1.7.0`, `slotmap@1.1.1`.
+2. From the root of the repository at the commit that `.cargo_vcs_info.json` of the archive names,
+   because the archive carries no package text: `iroh`, `iroh-base`, `iroh-dns` and
+   `iroh-relay@1.7.0` (`n0-computer/iroh` at `21eba9a79aacee3542db5ca2e820c8414e36f26f`) and
+   `netwatch@0.20.3` (`n0-computer/net-tools` at `900a2e64d244f21bbf0dfd610506d511fae5a45a`). One
+   copy per commit is kept under `registry/raw-sources/canonical/`; no HTTP receipt was kept for
+   these four files, their URLs, sizes and SHA-256 are in the inventories.
+
+The BSD-3 texts of `iroh` and `iroh-relay` cover only the portions derived from Tailscale and stay
+beside the package texts. The committed release manifests are the ones that CI rendered from this
+corpus. Thirteen reviewed gaps remain, none of them in a delivered graph. This is text availability,
+not legal clearance.

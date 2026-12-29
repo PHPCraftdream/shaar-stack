@@ -313,3 +313,10 @@ the new `elected-canonical-text` provenance class; `base45@3.2.0` is retired fro
 the reviewed multibase recipe (pending the operator's adoption of the CI-resolved lock).
 Details, digests and non-claims live in `notice-evidence.md` under "Three remaining distributed
 notice blockers closed — 2026-11-14".
+
+## Current corpus — 2026-12-29
+
+562 registry identities, 549 with an available text, no missing archive; 22 path identities, all
+complete; 13 reviewed gaps, none delivered. The twelve packages that the QUIC 1.7 move had left
+without a text are listed in `notice-evidence.md`, section "Own texts of the twelve packages of the
+QUIC 1.7 move". The counts above this section describe earlier graphs.

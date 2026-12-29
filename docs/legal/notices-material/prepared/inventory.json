@@ -44,16 +44,36 @@
         "name": "iroh", "version": "1.7.0", "source_kind": "root-lock path patch",
         "prepared_path": "target/backend/iroh/iroh-1.7.0"
       },
-      "classification": "component-only",
+      "classification": "package-complete",
       "material_group": "backend-and-discovery",
       "materials": [
         {
           "bytes": 1669,
           "preserved_path": "docs/legal/notices-material/prepared/backend-and-discovery/iroh/LICENSE-BSD3",
           "scope": "component_notice",
-          "scope_note": "Tailscale-derived portions only. Package-level terms are missing for this revision.",
+          "scope_note": "Tailscale-derived portions only; separate from package-level MIT OR Apache-2.0 terms.",
           "sha256": "7c6c032bf8c84fb4cd99784965a39be9e836fb7f244b3cf40c42faf4b211c10a",
           "source_member": "iroh-1.7.0/LICENSE-BSD3"
+        }
+      ],
+      "raw_materials": [
+        {
+          "identifiers": ["Apache-2.0"],
+          "material_bytes": 10831,
+          "material_path": "docs/legal/notices-material/registry/raw-sources/canonical/iroh-21eba9a79aac/LICENSE-APACHE",
+          "material_sha256": "903131e2786f073a942fbf8fae122d9e576e4dad758c6da7f9f2ba58fd8611ab",
+          "role": "package_terms",
+          "source_file": "LICENSE-APACHE",
+          "url": "https://raw.githubusercontent.com/n0-computer/iroh/21eba9a79aacee3542db5ca2e820c8414e36f26f/LICENSE-APACHE"
+        },
+        {
+          "identifiers": ["MIT"],
+          "material_bytes": 1048,
+          "material_path": "docs/legal/notices-material/registry/raw-sources/canonical/iroh-21eba9a79aac/LICENSE-MIT",
+          "material_sha256": "f169adb8124d3b005416d8485d00777c9a7bdd9099982c52a4493f9732e6d050",
+          "role": "package_terms",
+          "source_file": "LICENSE-MIT",
+          "url": "https://raw.githubusercontent.com/n0-computer/iroh/21eba9a79aacee3542db5ca2e820c8414e36f26f/LICENSE-MIT"
         }
       ],
       "package_manifest": {
@@ -62,8 +82,14 @@
         "sha256": "760857b0c69a2156978a2d8388ff9a228bb7f40e3c813ac728d3df8dc7bde300"
       },
       "preparation_evidence": {
-        "status": "prepared_files_only",
+        "status": "prepared_files_bound_to_pinned_repository_root",
+        "repository": "https://github.com/n0-computer/iroh",
         "revision": "21eba9a79aacee3542db5ca2e820c8414e36f26f",
+        "package_path_in_vcs": "iroh",
+        "repository_root_files": {
+          "LICENSE-APACHE": {"bytes": 10831, "sha256": "903131e2786f073a942fbf8fae122d9e576e4dad758c6da7f9f2ba58fd8611ab"},
+          "LICENSE-MIT": {"bytes": 1048, "sha256": "f169adb8124d3b005416d8485d00777c9a7bdd9099982c52a4493f9732e6d050"}
+        },
         "archive_sha256_from_receipt": "1a77268a1eee8cc08d4379f5ec1fb141ed801e8d3b002cd2eaa339505dcb0359"
       }
     },
@@ -72,17 +98,43 @@
         "name": "iroh-dns", "version": "1.7.0", "source_kind": "root-lock path patch",
         "prepared_path": "target/native-graph/iroh-dns-1.7.0"
       },
-      "classification": "missing-package-text",
+      "classification": "package-complete",
       "material_group": "backend-and-discovery",
       "materials": [],
+      "raw_materials": [
+        {
+          "identifiers": ["Apache-2.0"],
+          "material_bytes": 10831,
+          "material_path": "docs/legal/notices-material/registry/raw-sources/canonical/iroh-21eba9a79aac/LICENSE-APACHE",
+          "material_sha256": "903131e2786f073a942fbf8fae122d9e576e4dad758c6da7f9f2ba58fd8611ab",
+          "role": "package_terms",
+          "source_file": "LICENSE-APACHE",
+          "url": "https://raw.githubusercontent.com/n0-computer/iroh/21eba9a79aacee3542db5ca2e820c8414e36f26f/LICENSE-APACHE"
+        },
+        {
+          "identifiers": ["MIT"],
+          "material_bytes": 1048,
+          "material_path": "docs/legal/notices-material/registry/raw-sources/canonical/iroh-21eba9a79aac/LICENSE-MIT",
+          "material_sha256": "f169adb8124d3b005416d8485d00777c9a7bdd9099982c52a4493f9732e6d050",
+          "role": "package_terms",
+          "source_file": "LICENSE-MIT",
+          "url": "https://raw.githubusercontent.com/n0-computer/iroh/21eba9a79aacee3542db5ca2e820c8414e36f26f/LICENSE-MIT"
+        }
+      ],
       "package_manifest": {
         "package_name": "iroh-dns", "version": "1.7.0", "declared_license": "MIT OR Apache-2.0",
         "member": "iroh-dns-1.7.0/Cargo.toml", "bytes": 2854,
         "sha256": "83e25fbef7d5f0d3af5dae5a4904cffcf1b9cde89696728fd8873ede14e7db36"
       },
       "preparation_evidence": {
-        "status": "prepared_files_only",
+        "status": "prepared_files_bound_to_pinned_repository_root",
+        "repository": "https://github.com/n0-computer/iroh",
         "revision": "21eba9a79aacee3542db5ca2e820c8414e36f26f",
+        "package_path_in_vcs": "iroh-dns",
+        "repository_root_files": {
+          "LICENSE-APACHE": {"bytes": 10831, "sha256": "903131e2786f073a942fbf8fae122d9e576e4dad758c6da7f9f2ba58fd8611ab"},
+          "LICENSE-MIT": {"bytes": 1048, "sha256": "f169adb8124d3b005416d8485d00777c9a7bdd9099982c52a4493f9732e6d050"}
+        },
         "archive_sha256_from_receipt": "1659d8230cca099eab268c83c681249f7c7d982574c4c8dbc8745ef02c9f858a"
       }
     },
@@ -1445,17 +1497,17 @@
         "path": "docs/legal/notices-material/ygg-pinned-revision-c9a54f1-LICENSE",
         "sha256": "3f3d9e0024b1921b067d6f7f88deb4a60cbe7a78e76c64e3f1d7fc3b779b9d04"
       },
-      "identity_rows": 17,
-      "identity_rows_with_material": 17,
-      "identity_rows_with_complete_package_license_text": 17,
+      "identity_rows": 22,
+      "identity_rows_with_material": 22,
+      "identity_rows_with_complete_package_license_text": 22,
       "identity_rows_with_component_text_only": 0,
       "identity_rows_without_complete_package_license_terms": 0,
       "identity_rows_without_verbatim_license_text": 0,
       "identity_rows_without_verbatim_license_text_semantics": "Counts path identity rows with no retained verbatim license text at all; none remains after the pinned root bindings (iroh-dns@1.3.0 was the only such row).",
       "new_preserved_bytes": 82613,
       "new_preserved_files": 20,
-      "raw_source_files": 4,
-      "raw_source_bytes": 23758
+      "raw_source_files": 6,
+      "raw_source_bytes": 35637
     },
     "nested_lock": {
       "entries": 218,
@@ -1471,7 +1523,7 @@
       "network-protocols": "Libp2p swarm/relay, DNS packet library and multibase protocol encoding.",
       "pinned-shared-material": "Pinned Yggdrasil-ng path packages share existing root LICENSE; no duplicate file."
     },
-    "prepared_patch_identity_count": 14,
+    "prepared_patch_identity_count": 19,
     "root_lock": {
       "entries": 537,
       "path": "Cargo.lock",
@@ -1479,6 +1531,6 @@
       "registry_entries": 513,
       "sha256": "ae186edff0a2fad29ffc4d6f4590a79a975a5ef6112c34606c6d5361be9c0597"
     },
-    "third_party_path_identity_count": 17
+    "third_party_path_identity_count": 22
   }
 }

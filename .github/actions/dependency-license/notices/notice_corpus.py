@@ -15,6 +15,20 @@ MAX_TEXT = 4 * 1024 * 1024
 REFERENCE_KINDS = frozenset({"reference_context", "partial-license-reference-only-not-license-terms"})
 COMPLETE = frozenset({"package-complete", "preserved_complete_text"})
 
+# The archives of iroh and iroh-dns 1.7.0 carry no package text; these are the root files of the
+# repository at the commit that the archives name.
+IROH_REPOSITORY = "n0-computer/iroh"
+IROH_REVISION = "21eba9a79aacee3542db5ca2e820c8414e36f26f"
+IROH_ROOT_TEXTS = [{
+    "identifiers": [identifier], "material_bytes": size,
+    "material_path": f"{BASE}/registry/raw-sources/canonical/iroh-{IROH_REVISION[:12]}/{label}",
+    "material_sha256": digest, "role": "package_terms", "source_file": label,
+    "url": f"https://raw.githubusercontent.com/{IROH_REPOSITORY}/{IROH_REVISION}/{label}",
+} for identifier, label, size, digest in (
+    ("Apache-2.0", "LICENSE-APACHE", 10831, "903131e2786f073a942fbf8fae122d9e576e4dad758c6da7f9f2ba58fd8611ab"),
+    ("MIT", "LICENSE-MIT", 1048, "f169adb8124d3b005416d8485d00777c9a7bdd9099982c52a4493f9732e6d050"),
+)]
+
 
 class CorpusError(ValueError):
     pass
@@ -136,18 +150,28 @@ def check_quic_prepared(row, texts):
             or ident["prepared_path"] != f"target/{directory}/{prefix[:-1]}"):
         raise CorpusError("prepared manifest identity mismatch for " + name)
     expected = {
-        "iroh": {("LICENSE-BSD3", "component_terms")},
+        "iroh": {
+            ("LICENSE-APACHE", "package_terms"),
+            ("LICENSE-BSD3", "component_terms"),
+            ("LICENSE-MIT", "package_terms"),
+        },
         "simple-dns": {("LICENSE", "package_terms")},
-        "iroh-dns": set(),
+        "iroh-dns": {("LICENSE-APACHE", "package_terms"), ("LICENSE-MIT", "package_terms")},
         "noq": {("LICENSE-APACHE", "package_terms"), ("LICENSE-MIT", "package_terms")},
         "noq-proto": {("LICENSE-APACHE", "package_terms"), ("LICENSE-MIT", "package_terms")},
     }[name]
-    if (len(texts) != len(expected) or len(row["materials"]) != len(expected)
+    materials, raw = row["materials"], row.get("raw_materials", [])
+    if (len(texts) != len(expected) or len(materials) + len(raw) != len(expected)
             or {(text.label, text.role) for text in texts} != expected
             or any(material["source_member"] != prefix + text.label
                    or text.path != f"{BASE}/prepared/{row['material_group']}/{name}/{text.label}"
-                   or "slice" in material for material, text in zip(row["materials"], texts))):
+                   or "slice" in material for material, text in zip(materials, texts))):
         raise CorpusError("prepared license evidence mismatch for " + name)
+    evidence = row.get("preparation_evidence", {})
+    if raw != (IROH_ROOT_TEXTS if name in ("iroh", "iroh-dns") else []) or raw and (
+            evidence.get("repository") != "https://github.com/" + IROH_REPOSITORY
+            or evidence.get("revision") != IROH_REVISION or evidence.get("package_path_in_vcs") != name):
+        raise CorpusError("prepared repository-root license binding mismatch for " + name)
 
 
 def build(rows, prepared):

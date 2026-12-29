@@ -497,13 +497,13 @@
     "exact_root_nested_intersection": 193,
     "root_only": 347,
     "nested_only": 22,
-    "exact_archive_matched_identities": 552,
+    "exact_archive_matched_identities": 562,
     "retired_identity_count": 11,
-    "missing_archive_identities": 10,
+    "missing_archive_identities": 0,
     "current_registry_classification_counts": {
-      "missing-crate-source": 10,
+      "missing-crate-source": 0,
       "missing": 2,
-      "package-complete": 524,
+      "package-complete": 534,
       "preserved_complete_text": 15,
       "reference-only": 11
     },
@@ -517,7 +517,7 @@
     "current_pass_material_bytes": 4421514,
     "current_pass_complete_text_rows": 501,
     "current_pass_missing_evidence_rows": 2,
-    "registry_text_available_identities": 539
+    "registry_text_available_identities": 549
   },
   "extra_local_data_candidates": [
     {
@@ -625,10 +625,76 @@
       "checksum": "d4e2a1b977b42ee8b53a2a4adbd1183431c493f1d1960b7ccd893e2f0b9407ba",
       "root_lock": true,
       "nested_lock": false,
-      "classification": "missing-crate-source",
-      "declared_license": "",
-      "archive_data": [],
-      "materials": []
+      "classification": "package-complete",
+      "declared_license": "MIT",
+      "archive_data": [
+        {
+          "url": "https://static.crates.io/crates/lru/lru-0.19.2.crate",
+          "path": "target/license-data/crates/lru-0.19.2.crate",
+          "bytes": 22156,
+          "sha256": "d4e2a1b977b42ee8b53a2a4adbd1183431c493f1d1960b7ccd893e2f0b9407ba"
+        }
+      ],
+      "materials": [
+        {
+          "archive_member": "lru-0.19.2/LICENSE",
+          "member_bytes": 1071,
+          "member_sha256": "061dc50af2cd9340703daf61978af3200cf681b12ea67a323c33ba109a23a45e",
+          "byte_range": [
+            0,
+            1071
+          ],
+          "material_path": "packages/j-l/registry-supplement/l/r/u/package/0.19.2/terms/LICENSE",
+          "material_bytes": 1071,
+          "material_sha256": "061dc50af2cd9340703daf61978af3200cf681b12ea67a323c33ba109a23a45e",
+          "slice_sha256": "061dc50af2cd9340703daf61978af3200cf681b12ea67a323c33ba109a23a45e",
+          "role": "package_terms",
+          "kind": "package_terms",
+          "source_relative_path": "LICENSE"
+        }
+      ],
+      "proposed_url": "https://static.crates.io/crates/lru/lru-0.19.2.crate",
+      "manifest_evidence": [
+        {
+          "archive_member": "lru-0.19.2/Cargo.toml",
+          "bytes": 1404,
+          "sha256": "a94a57ff9efa3bdf17bd32dd3d1f278cc85228419a8302d854bc43968fc3baed",
+          "license": "MIT",
+          "license_file": null
+        }
+      ],
+      "archive_member_count": 10,
+      "decoded_tar_bytes": 167424,
+      "review_note": "Authentic package-scope text is bound to the exact lock-checksum crate archive and, where noted, pinned upstream source. Component-only text remains separately scoped; text availability only, not legal clearance or license election.",
+      "terms_evidence": {
+        "scope_note": "Authentic text availability only; not a legal choice/election, clearance, or sufficiency determination.",
+        "declared_expression": "MIT",
+        "groups": [
+          {
+            "expression_group": "MIT",
+            "alternatives": [
+              {
+                "expression": "MIT",
+                "identifiers": [
+                  "MIT"
+                ],
+                "availability": "available",
+                "evidence": [
+                  {
+                    "archive_member": "lru-0.19.2/LICENSE",
+                    "material_path": "packages/j-l/registry-supplement/l/r/u/package/0.19.2/terms/LICENSE",
+                    "role": "package_terms",
+                    "sha256": "061dc50af2cd9340703daf61978af3200cf681b12ea67a323c33ba109a23a45e"
+                  }
+                ],
+                "unestablished_reason": null
+              }
+            ],
+            "satisfied_by_available_text": true
+          }
+        ],
+        "component_scoped_text": []
+      }
     },
     {
       "name": "n0-dns-resolver",
@@ -637,10 +703,108 @@
       "checksum": "bab01a5201f728edcdbd7cd33120f0e71367d34025074396b836f8a76080c33a",
       "root_lock": true,
       "nested_lock": false,
-      "classification": "missing-crate-source",
-      "declared_license": "",
-      "archive_data": [],
-      "materials": []
+      "classification": "package-complete",
+      "declared_license": "MIT OR Apache-2.0",
+      "archive_data": [
+        {
+          "url": "https://static.crates.io/crates/n0-dns-resolver/n0-dns-resolver-0.1.2.crate",
+          "path": "target/license-data/crates/n0-dns-resolver-0.1.2.crate",
+          "bytes": 140618,
+          "sha256": "bab01a5201f728edcdbd7cd33120f0e71367d34025074396b836f8a76080c33a"
+        }
+      ],
+      "materials": [
+        {
+          "archive_member": "n0-dns-resolver-0.1.2/LICENSE-APACHE",
+          "member_bytes": 10831,
+          "member_sha256": "903131e2786f073a942fbf8fae122d9e576e4dad758c6da7f9f2ba58fd8611ab",
+          "byte_range": [
+            0,
+            10831
+          ],
+          "material_path": "packages/m-r/registry-supplement/n/0/hyphen/d/n/s/hyphen/r/e/s/o/l/v/e/r/package/0.1.2/terms/LICENSE-APACHE",
+          "material_bytes": 10831,
+          "material_sha256": "903131e2786f073a942fbf8fae122d9e576e4dad758c6da7f9f2ba58fd8611ab",
+          "slice_sha256": "903131e2786f073a942fbf8fae122d9e576e4dad758c6da7f9f2ba58fd8611ab",
+          "role": "package_terms",
+          "kind": "package_terms",
+          "source_relative_path": "LICENSE-APACHE"
+        },
+        {
+          "archive_member": "n0-dns-resolver-0.1.2/LICENSE-MIT",
+          "member_bytes": 1048,
+          "member_sha256": "f169adb8124d3b005416d8485d00777c9a7bdd9099982c52a4493f9732e6d050",
+          "byte_range": [
+            0,
+            1048
+          ],
+          "material_path": "packages/m-r/registry-supplement/n/0/hyphen/d/n/s/hyphen/r/e/s/o/l/v/e/r/package/0.1.2/terms/LICENSE-MIT",
+          "material_bytes": 1048,
+          "material_sha256": "f169adb8124d3b005416d8485d00777c9a7bdd9099982c52a4493f9732e6d050",
+          "slice_sha256": "f169adb8124d3b005416d8485d00777c9a7bdd9099982c52a4493f9732e6d050",
+          "role": "package_terms",
+          "kind": "package_terms",
+          "source_relative_path": "LICENSE-MIT"
+        }
+      ],
+      "proposed_url": "https://static.crates.io/crates/n0-dns-resolver/n0-dns-resolver-0.1.2.crate",
+      "manifest_evidence": [
+        {
+          "archive_member": "n0-dns-resolver-0.1.2/Cargo.toml",
+          "bytes": 4601,
+          "sha256": "a33e4c956ba09db7d8cc9847e91dd659f46891e220bb8486a2dfd1b2eae00547",
+          "license": "MIT OR Apache-2.0",
+          "license_file": null
+        }
+      ],
+      "archive_member_count": 44,
+      "decoded_tar_bytes": 567296,
+      "review_note": "Authentic package-scope text is bound to the exact lock-checksum crate archive and, where noted, pinned upstream source. Component-only text remains separately scoped; text availability only, not legal clearance or license election.",
+      "terms_evidence": {
+        "scope_note": "Authentic text availability only; not a legal choice/election, clearance, or sufficiency determination.",
+        "declared_expression": "MIT OR Apache-2.0",
+        "groups": [
+          {
+            "expression_group": "MIT OR Apache-2.0",
+            "alternatives": [
+              {
+                "expression": "MIT",
+                "identifiers": [
+                  "MIT"
+                ],
+                "availability": "available",
+                "evidence": [
+                  {
+                    "archive_member": "n0-dns-resolver-0.1.2/LICENSE-MIT",
+                    "material_path": "packages/m-r/registry-supplement/n/0/hyphen/d/n/s/hyphen/r/e/s/o/l/v/e/r/package/0.1.2/terms/LICENSE-MIT",
+                    "role": "package_terms",
+                    "sha256": "f169adb8124d3b005416d8485d00777c9a7bdd9099982c52a4493f9732e6d050"
+                  }
+                ],
+                "unestablished_reason": null
+              },
+              {
+                "expression": "Apache-2.0",
+                "identifiers": [
+                  "Apache-2.0"
+                ],
+                "availability": "available",
+                "evidence": [
+                  {
+                    "archive_member": "n0-dns-resolver-0.1.2/LICENSE-APACHE",
+                    "material_path": "packages/m-r/registry-supplement/n/0/hyphen/d/n/s/hyphen/r/e/s/o/l/v/e/r/package/0.1.2/terms/LICENSE-APACHE",
+                    "role": "package_terms",
+                    "sha256": "903131e2786f073a942fbf8fae122d9e576e4dad758c6da7f9f2ba58fd8611ab"
+                  }
+                ],
+                "unestablished_reason": null
+              }
+            ],
+            "satisfied_by_available_text": true
+          }
+        ],
+        "component_scoped_text": []
+      }
     },
     {
       "name": "n0-watcher",
@@ -649,10 +813,108 @@
       "checksum": "64bf1ecb076a87e0e3f5edcf726e7d29e788c273bb0161ba30666b53f085906c",
       "root_lock": true,
       "nested_lock": false,
-      "classification": "missing-crate-source",
-      "declared_license": "",
-      "archive_data": [],
-      "materials": []
+      "classification": "package-complete",
+      "declared_license": "MIT OR Apache-2.0",
+      "archive_data": [
+        {
+          "url": "https://static.crates.io/crates/n0-watcher/n0-watcher-1.0.1.crate",
+          "path": "target/license-data/crates/n0-watcher-1.0.1.crate",
+          "bytes": 39598,
+          "sha256": "64bf1ecb076a87e0e3f5edcf726e7d29e788c273bb0161ba30666b53f085906c"
+        }
+      ],
+      "materials": [
+        {
+          "archive_member": "n0-watcher-1.0.1/LICENSE-APACHE",
+          "member_bytes": 10831,
+          "member_sha256": "7953ad8cebf4e01199521a5faa221ef59bec5cee0a9856b179590613a8560cbc",
+          "byte_range": [
+            0,
+            10831
+          ],
+          "material_path": "packages/m-r/registry-supplement/n/0/hyphen/w/a/t/c/h/e/r/package/1.0.1/terms/LICENSE-APACHE",
+          "material_bytes": 10831,
+          "material_sha256": "7953ad8cebf4e01199521a5faa221ef59bec5cee0a9856b179590613a8560cbc",
+          "slice_sha256": "7953ad8cebf4e01199521a5faa221ef59bec5cee0a9856b179590613a8560cbc",
+          "role": "package_terms",
+          "kind": "package_terms",
+          "source_relative_path": "LICENSE-APACHE"
+        },
+        {
+          "archive_member": "n0-watcher-1.0.1/LICENSE-MIT",
+          "member_bytes": 1048,
+          "member_sha256": "339060c99d5c80c2742cae417f765980afe6b0149a78f959bbf2a79f19ab3af5",
+          "byte_range": [
+            0,
+            1048
+          ],
+          "material_path": "packages/m-r/registry-supplement/n/0/hyphen/w/a/t/c/h/e/r/package/1.0.1/terms/LICENSE-MIT",
+          "material_bytes": 1048,
+          "material_sha256": "339060c99d5c80c2742cae417f765980afe6b0149a78f959bbf2a79f19ab3af5",
+          "slice_sha256": "339060c99d5c80c2742cae417f765980afe6b0149a78f959bbf2a79f19ab3af5",
+          "role": "package_terms",
+          "kind": "package_terms",
+          "source_relative_path": "LICENSE-MIT"
+        }
+      ],
+      "proposed_url": "https://static.crates.io/crates/n0-watcher/n0-watcher-1.0.1.crate",
+      "manifest_evidence": [
+        {
+          "archive_member": "n0-watcher-1.0.1/Cargo.toml",
+          "bytes": 1902,
+          "sha256": "458e5175e78f57b2c5cc7d076e1b4296a5ccf457327e0f732222c8704d443c87",
+          "license": "MIT OR Apache-2.0",
+          "license_file": null
+        }
+      ],
+      "archive_member_count": 27,
+      "decoded_tar_bytes": 169984,
+      "review_note": "Authentic package-scope text is bound to the exact lock-checksum crate archive and, where noted, pinned upstream source. Component-only text remains separately scoped; text availability only, not legal clearance or license election.",
+      "terms_evidence": {
+        "scope_note": "Authentic text availability only; not a legal choice/election, clearance, or sufficiency determination.",
+        "declared_expression": "MIT OR Apache-2.0",
+        "groups": [
+          {
+            "expression_group": "MIT OR Apache-2.0",
+            "alternatives": [
+              {
+                "expression": "MIT",
+                "identifiers": [
+                  "MIT"
+                ],
+                "availability": "available",
+                "evidence": [
+                  {
+                    "archive_member": "n0-watcher-1.0.1/LICENSE-MIT",
+                    "material_path": "packages/m-r/registry-supplement/n/0/hyphen/w/a/t/c/h/e/r/package/1.0.1/terms/LICENSE-MIT",
+                    "role": "package_terms",
+                    "sha256": "339060c99d5c80c2742cae417f765980afe6b0149a78f959bbf2a79f19ab3af5"
+                  }
+                ],
+                "unestablished_reason": null
+              },
+              {
+                "expression": "Apache-2.0",
+                "identifiers": [
+                  "Apache-2.0"
+                ],
+                "availability": "available",
+                "evidence": [
+                  {
+                    "archive_member": "n0-watcher-1.0.1/LICENSE-APACHE",
+                    "material_path": "packages/m-r/registry-supplement/n/0/hyphen/w/a/t/c/h/e/r/package/1.0.1/terms/LICENSE-APACHE",
+                    "role": "package_terms",
+                    "sha256": "7953ad8cebf4e01199521a5faa221ef59bec5cee0a9856b179590613a8560cbc"
+                  }
+                ],
+                "unestablished_reason": null
+              }
+            ],
+            "satisfied_by_available_text": true
+          }
+        ],
+        "component_scoped_text": []
+      }
     },
     {
       "name": "netdev",
@@ -661,10 +923,76 @@
       "checksum": "f5d2d03a8549713c9017d647eeb25c7e472c3fdb5ee35da3c2060c1b604b8ae8",
       "root_lock": true,
       "nested_lock": false,
-      "classification": "missing-crate-source",
-      "declared_license": "",
-      "archive_data": [],
-      "materials": []
+      "classification": "package-complete",
+      "declared_license": "MIT",
+      "archive_data": [
+        {
+          "url": "https://static.crates.io/crates/netdev/netdev-0.48.1.crate",
+          "path": "target/license-data/crates/netdev-0.48.1.crate",
+          "bytes": 102261,
+          "sha256": "f5d2d03a8549713c9017d647eeb25c7e472c3fdb5ee35da3c2060c1b604b8ae8"
+        }
+      ],
+      "materials": [
+        {
+          "archive_member": "netdev-0.48.1/LICENSE",
+          "member_bytes": 1070,
+          "member_sha256": "766312a83b497b8b83b68df0dc3a99e87480ad9019f54d5a53a5deeb9150d635",
+          "byte_range": [
+            0,
+            1070
+          ],
+          "material_path": "packages/m-r/registry-supplement/n/e/t/d/e/v/package/0.48.1/terms/LICENSE",
+          "material_bytes": 1070,
+          "material_sha256": "766312a83b497b8b83b68df0dc3a99e87480ad9019f54d5a53a5deeb9150d635",
+          "slice_sha256": "766312a83b497b8b83b68df0dc3a99e87480ad9019f54d5a53a5deeb9150d635",
+          "role": "package_terms",
+          "kind": "package_terms",
+          "source_relative_path": "LICENSE"
+        }
+      ],
+      "proposed_url": "https://static.crates.io/crates/netdev/netdev-0.48.1.crate",
+      "manifest_evidence": [
+        {
+          "archive_member": "netdev-0.48.1/Cargo.toml",
+          "bytes": 4142,
+          "sha256": "24fc2bc599a7f68fd918168cd4df4bf04e034d7b591a7f29e454c2ed546b189d",
+          "license": "MIT",
+          "license_file": null
+        }
+      ],
+      "archive_member_count": 107,
+      "decoded_tar_bytes": 523264,
+      "review_note": "Authentic package-scope text is bound to the exact lock-checksum crate archive and, where noted, pinned upstream source. Component-only text remains separately scoped; text availability only, not legal clearance or license election.",
+      "terms_evidence": {
+        "scope_note": "Authentic text availability only; not a legal choice/election, clearance, or sufficiency determination.",
+        "declared_expression": "MIT",
+        "groups": [
+          {
+            "expression_group": "MIT",
+            "alternatives": [
+              {
+                "expression": "MIT",
+                "identifiers": [
+                  "MIT"
+                ],
+                "availability": "available",
+                "evidence": [
+                  {
+                    "archive_member": "netdev-0.48.1/LICENSE",
+                    "material_path": "packages/m-r/registry-supplement/n/e/t/d/e/v/package/0.48.1/terms/LICENSE",
+                    "role": "package_terms",
+                    "sha256": "766312a83b497b8b83b68df0dc3a99e87480ad9019f54d5a53a5deeb9150d635"
+                  }
+                ],
+                "unestablished_reason": null
+              }
+            ],
+            "satisfied_by_available_text": true
+          }
+        ],
+        "component_scoped_text": []
+      }
     },
     {
       "name": "netlink-proto",
@@ -673,10 +1001,76 @@
       "checksum": "97e03ae6247c6cdb499e8f14e98c72b83954d85822b687056e3a21150b438f2b",
       "root_lock": true,
       "nested_lock": false,
-      "classification": "missing-crate-source",
-      "declared_license": "",
-      "archive_data": [],
-      "materials": []
+      "classification": "package-complete",
+      "declared_license": "MIT",
+      "archive_data": [
+        {
+          "url": "https://static.crates.io/crates/netlink-proto/netlink-proto-0.13.0.crate",
+          "path": "target/license-data/crates/netlink-proto-0.13.0.crate",
+          "bytes": 22065,
+          "sha256": "97e03ae6247c6cdb499e8f14e98c72b83954d85822b687056e3a21150b438f2b"
+        }
+      ],
+      "materials": [
+        {
+          "archive_member": "netlink-proto-0.13.0/LICENSE-MIT",
+          "member_bytes": 1531,
+          "member_sha256": "964a53330f9cd970c1790311024281a994644f9b554ff6d37e233672287bf767",
+          "byte_range": [
+            0,
+            1531
+          ],
+          "material_path": "packages/m-r/registry-supplement/n/e/t/l/i/n/k/hyphen/p/r/o/t/o/package/0.13.0/terms/LICENSE-MIT",
+          "material_bytes": 1531,
+          "material_sha256": "964a53330f9cd970c1790311024281a994644f9b554ff6d37e233672287bf767",
+          "slice_sha256": "964a53330f9cd970c1790311024281a994644f9b554ff6d37e233672287bf767",
+          "role": "package_terms",
+          "kind": "package_terms",
+          "source_relative_path": "LICENSE-MIT"
+        }
+      ],
+      "proposed_url": "https://static.crates.io/crates/netlink-proto/netlink-proto-0.13.0.crate",
+      "manifest_evidence": [
+        {
+          "archive_member": "netlink-proto-0.13.0/Cargo.toml",
+          "bytes": 2090,
+          "sha256": "7bd43572d1d32710ab0fb79c019a85cdd015bc177aeba4ef87ff61ae5d2613e0",
+          "license": "MIT",
+          "license_file": null
+        }
+      ],
+      "archive_member_count": 26,
+      "decoded_tar_bytes": 102912,
+      "review_note": "Authentic package-scope text is bound to the exact lock-checksum crate archive and, where noted, pinned upstream source. Component-only text remains separately scoped; text availability only, not legal clearance or license election.",
+      "terms_evidence": {
+        "scope_note": "Authentic text availability only; not a legal choice/election, clearance, or sufficiency determination.",
+        "declared_expression": "MIT",
+        "groups": [
+          {
+            "expression_group": "MIT",
+            "alternatives": [
+              {
+                "expression": "MIT",
+                "identifiers": [
+                  "MIT"
+                ],
+                "availability": "available",
+                "evidence": [
+                  {
+                    "archive_member": "netlink-proto-0.13.0/LICENSE-MIT",
+                    "material_path": "packages/m-r/registry-supplement/n/e/t/l/i/n/k/hyphen/p/r/o/t/o/package/0.13.0/terms/LICENSE-MIT",
+                    "role": "package_terms",
+                    "sha256": "964a53330f9cd970c1790311024281a994644f9b554ff6d37e233672287bf767"
+                  }
+                ],
+                "unestablished_reason": null
+              }
+            ],
+            "satisfied_by_available_text": true
+          }
+        ],
+        "component_scoped_text": []
+      }
     },
     {
       "name": "netwatch",
@@ -685,10 +1079,131 @@
       "checksum": "e3e277344dc7e07c1e91ed254bf5cbc944feb2ab523caa9a7067de21ac6a0c18",
       "root_lock": true,
       "nested_lock": false,
-      "classification": "missing-crate-source",
-      "declared_license": "",
-      "archive_data": [],
-      "materials": []
+      "classification": "package-complete",
+      "declared_license": "MIT OR Apache-2.0",
+      "archive_data": [
+        {
+          "url": "https://static.crates.io/crates/netwatch/netwatch-0.20.3.crate",
+          "path": "target/license-data/crates/netwatch-0.20.3.crate",
+          "bytes": 62157,
+          "sha256": "e3e277344dc7e07c1e91ed254bf5cbc944feb2ab523caa9a7067de21ac6a0c18"
+        }
+      ],
+      "materials": [],
+      "proposed_url": "https://static.crates.io/crates/netwatch/netwatch-0.20.3.crate",
+      "manifest_evidence": [
+        {
+          "archive_member": "netwatch-0.20.3/Cargo.toml",
+          "bytes": 5521,
+          "sha256": "28dc7db8aeee89a1315b95750c95d5f7841e235a741a59e67563837eac29c76a",
+          "license": "MIT OR Apache-2.0",
+          "license_file": null
+        }
+      ],
+      "archive_member_count": 32,
+      "decoded_tar_bytes": 289280,
+      "review_note": "Authentic package-scope text is bound to the exact lock-checksum crate archive and, where noted, pinned upstream source. Component-only text remains separately scoped; text availability only, not legal clearance or license election.",
+      "terms_evidence": {
+        "scope_note": "Authentic text availability only; not a legal choice/election, clearance, or sufficiency determination.",
+        "declared_expression": "MIT OR Apache-2.0",
+        "groups": [
+          {
+            "expression_group": "MIT OR Apache-2.0",
+            "alternatives": [
+              {
+                "expression": "MIT",
+                "identifiers": [
+                  "MIT"
+                ],
+                "availability": "available",
+                "evidence": [
+                  {
+                    "raw_material_path": "raw-sources/canonical/net-tools-900a2e64d244/LICENSE-MIT",
+                    "sha256": "33616ec4c88b6e00de66e6c06f1a55d80bb32a9d7939f3aa83d28e673a1adcae",
+                    "url": "https://raw.githubusercontent.com/n0-computer/net-tools/900a2e64d244f21bbf0dfd610506d511fae5a45a/LICENSE-MIT"
+                  }
+                ],
+                "unestablished_reason": null
+              },
+              {
+                "expression": "Apache-2.0",
+                "identifiers": [
+                  "Apache-2.0"
+                ],
+                "availability": "available",
+                "evidence": [
+                  {
+                    "raw_material_path": "raw-sources/canonical/net-tools-900a2e64d244/LICENSE-APACHE",
+                    "sha256": "7986218ec4ea89de3511a843ae27fea2584a525036c220ff7b26589179f07888",
+                    "url": "https://raw.githubusercontent.com/n0-computer/net-tools/900a2e64d244f21bbf0dfd610506d511fae5a45a/LICENSE-APACHE"
+                  }
+                ],
+                "unestablished_reason": null
+              }
+            ],
+            "satisfied_by_available_text": true
+          }
+        ],
+        "component_scoped_text": []
+      },
+      "raw_materials": [
+        {
+          "identifiers": [
+            "Apache-2.0"
+          ],
+          "material_bytes": 10831,
+          "material_path": "raw-sources/canonical/net-tools-900a2e64d244/LICENSE-APACHE",
+          "material_sha256": "7986218ec4ea89de3511a843ae27fea2584a525036c220ff7b26589179f07888",
+          "role": "package_terms",
+          "source_file": "LICENSE-APACHE",
+          "url": "https://raw.githubusercontent.com/n0-computer/net-tools/900a2e64d244f21bbf0dfd610506d511fae5a45a/LICENSE-APACHE"
+        },
+        {
+          "identifiers": [
+            "MIT"
+          ],
+          "material_bytes": 1048,
+          "material_path": "raw-sources/canonical/net-tools-900a2e64d244/LICENSE-MIT",
+          "material_sha256": "33616ec4c88b6e00de66e6c06f1a55d80bb32a9d7939f3aa83d28e673a1adcae",
+          "role": "package_terms",
+          "source_file": "LICENSE-MIT",
+          "url": "https://raw.githubusercontent.com/n0-computer/net-tools/900a2e64d244f21bbf0dfd610506d511fae5a45a/LICENSE-MIT"
+        }
+      ],
+      "raw_source_binding": {
+        "archive_metadata": {
+          ".cargo_vcs_info.json": {
+            "archive_member": "netwatch-0.20.3/.cargo_vcs_info.json",
+            "bytes": 102,
+            "bytes_hex": "7b0a202022676974223a207b0a202020202273686131223a202239303061326536346432343466323162626630646664363130353036643531316661653561343561220a20207d2c0a202022706174685f696e5f766373223a20226e65747761746368220a7d",
+            "sha256": "659eac304c1f8be249dbd1625264cbae5e56780668759f65afbc761c732253f3"
+          },
+          "Cargo.toml": {
+            "archive_member": "netwatch-0.20.3/Cargo.toml",
+            "bytes": 5521,
+            "bytes_hex": "2320544849532046494c45204953204155544f4d41544943414c4c592047454e45524154454420425920434152474f0a230a23205768656e2075706c6f6164696e672063726174657320746f2074686520726567697374727920436172676f2077696c6c206175746f6d61746963616c6c790a2320226e6f726d616c697a652220436172676f2e746f6d6c2066696c657320666f72206d6178696d616c20636f6d7061746962696c6974790a23207769746820616c6c2076657273696f6e73206f6620436172676f20616e6420616c736f20726577726974652060706174686020646570656e64656e636965730a2320746f2072656769737472792028652e672e2c206372617465732e696f2920646570656e64656e636965732e0a230a2320496620796f75206172652072656164696e6720746869732066696c65206265206177617265207468617420746865206f726967696e616c20436172676f2e746f6d6c0a232077696c6c206c696b656c79206c6f6f6b207665727920646966666572656e742028616e64206d756368206d6f726520726561736f6e61626c65292e0a232053656520436172676f2e746f6d6c2e6f72696720666f7220746865206f726967696e616c20636f6e74656e74732e0a0a5b7061636b6167655d0a65646974696f6e203d202232303234220a727573742d76657273696f6e203d2022312e3931220a6e616d65203d20226e65747761746368220a76657273696f6e203d2022302e32302e33220a617574686f7273203d205b226e30207465616d225d0a6275696c64203d20226275696c642e7273220a6175746f6c6962203d2066616c73650a6175746f62696e73203d2066616c73650a6175746f6578616d706c6573203d2066616c73650a6175746f7465737473203d2066616c73650a6175746f62656e63686573203d2066616c73650a6465736372697074696f6e203d202243726f73732d706c6174666f726d206d6f6e69746f72696e6720666f72206e6574776f726b20696e74657266616365206368616e676573220a726561646d65203d2022524541444d452e6d64220a6b6579776f726473203d205b0a20202020226e6574776f726b696e67222c0a2020202022696e7465726661636573222c0a5d0a6c6963656e7365203d20224d4954204f52204170616368652d322e30220a7265706f7369746f7279203d202268747470733a2f2f6769746875622e636f6d2f6e302d636f6d70757465722f6e65742d746f6f6c73220a7265736f6c766572203d202232220a0a5b7061636b6167652e6d657461646174612e646f63732e72735d0a616c6c2d6665617475726573203d20747275650a72757374646f632d61726773203d205b0a20202020222d2d636667222c0a202020202269726f685f646f63737273222c0a5d0a0a5b7061636b6167652e6d657461646174612e636172676f5f636865636b5f65787465726e616c5f74797065735d0a616c6c6f7765645f65787465726e616c5f7479706573203d205b0a202020202269706e65743a3a69706e65743a3a497076344e6574222c0a202020202269706e65743a3a69706e65743a3a497076364e6574222c0a20202020226e305f6572726f723a3a6572726f723a3a537461636b4572726f72222c0a20202020226e305f6572726f723a3a6d6574613a3a4d657461222c0a20202020226e305f776174636865723a3a446972656374222c0a20202020226e6f715f7564703a3a526563764d657461222c0a20202020226e6f715f7564703a3a5472616e736d6974222c0a2020202022746f6b696f3a3a73796e633a3a6d7073633a3a6572726f723a3a53656e644572726f72222c0a2020202022746f6b696f3a3a73796e633a3a6f6e6573686f743a3a6572726f723a3a526563764572726f72222c0a2020202022746f6b696f3a3a74696d653a3a696e7374616e743a3a496e7374616e74222c0a5d0a0a5b6c69625d0a6e616d65203d20226e65747761746368220a70617468203d20227372632f6c69622e7273220a0a5b5b746573745d5d0a6e616d65203d20227061746368626179220a70617468203d202274657374732f70617463686261792e7273220a0a5b5b746573745d5d0a6e616d65203d2022736d6f6b65220a70617468203d202274657374732f736d6f6b652e7273220a0a5b646570656e64656e636965732e61746f6d69632d77616b65725d0a76657273696f6e203d2022312e312e32220a0a5b646570656e64656e636965732e62797465735d0a76657273696f6e203d2022312e37220a0a5b646570656e64656e636965732e6465726976655f6d6f72655d0a76657273696f6e203d2022322e31220a6665617475726573203d205b0a20202020226465627567222c0a2020202022646973706c6179222c0a5d0a0a5b646570656e64656e636965732e69706e65745d0a76657273696f6e203d202232220a0a5b646570656e64656e636965732e6e302d6572726f725d0a76657273696f6e203d2022312e302e30220a0a5b646570656e64656e636965732e6e302d6675747572655d0a76657273696f6e203d2022302e332e32220a0a5b646570656e64656e636965732e6e302d776174636865725d0a76657273696f6e203d2022312e302e30220a0a5b646570656e64656e636965732e70696e2d70726f6a6563742d6c6974655d0a76657273696f6e203d2022302e322e3136220a0a5b646570656e64656e636965732e746f6b696f5d0a76657273696f6e203d202231220a6665617475726573203d205b0a2020202022696f2d7574696c222c0a20202020226d6163726f73222c0a202020202273796e63222c0a202020202274696d65222c0a5d0a0a5b646570656e64656e636965732e746f6b696f2d7574696c5d0a76657273696f6e203d2022302e37220a6665617475726573203d205b227274225d0a0a5b646570656e64656e636965732e74726163696e675d0a76657273696f6e203d2022302e31220a0a5b6465762d646570656e64656e636965732e74657374726573756c745d0a76657273696f6e203d2022302e342e31220a0a5b6465762d646570656e64656e636965732e74726163696e672d737562736372696265725d0a76657273696f6e203d2022302e33220a6665617475726573203d205b22656e762d66696c746572225d0a0a5b6275696c642d646570656e64656e636965732e6366675f616c69617365735d0a76657273696f6e203d2022302e322e32220a0a5b7461726765742e2763666728616c6c287461726765745f66616d696c79203d20227761736d222c207461726765745f6f73203d2022756e6b6e6f776e222929272e646570656e64656e636965732e6a732d7379735d0a76657273696f6e203d2022302e332e3833220a0a5b7461726765742e2763666728616c6c287461726765745f66616d696c79203d20227761736d222c207461726765745f6f73203d2022756e6b6e6f776e222929272e646570656e64656e636965732e7765622d7379735d0a76657273696f6e203d2022302e332e3833220a6665617475726573203d205b0a20202020224576656e744c697374656e6572222c0a20202020224576656e74546172676574222c0a5d0a0a5b7461726765742e2763666728616c6c287461726765745f66616d696c79203d20227761736d222c207461726765745f6f73203d2022756e6b6e6f776e222929272e6465762d646570656e64656e636965732e7761736d2d62696e6467656e2d746573745d0a76657273696f6e203d2022302e33220a0a5b7461726765742e2763666728616c6c287461726765745f66616d696c79203d20227761736d222c207461726765745f6f73203d2022756e6b6e6f776e222929272e6465762d646570656e64656e636965732e7761736d2d74726163696e675d0a76657273696f6e203d2022322e312e30220a0a5b7461726765742e2763666728616e79287461726765745f6f73203d20226c696e7578222c207461726765745f6f73203d2022616e64726f6964222929272e646570656e64656e636965732e6e65746c696e6b2d7061636b65742d636f72655d0a76657273696f6e203d2022302e392e30220a0a5b7461726765742e2763666728616e79287461726765745f6f73203d20226c696e7578222c207461726765745f6f73203d2022616e64726f6964222929272e646570656e64656e636965732e6e65746c696e6b2d7061636b65742d726f7574655d0a76657273696f6e203d2022302e33332e30220a0a5b7461726765742e2763666728616e79287461726765745f6f73203d20226c696e7578222c207461726765745f6f73203d2022616e64726f6964222929272e646570656e64656e636965732e6e65746c696e6b2d70726f746f5d0a76657273696f6e203d2022302e31332e30220a0a5b7461726765742e2763666728616e79287461726765745f6f73203d20226c696e7578222c207461726765745f6f73203d2022616e64726f6964222929272e646570656e64656e636965732e6e65746c696e6b2d7379735d0a76657273696f6e203d2022302e392e30220a0a5b7461726765742e226366672866616c736529222e646570656e64656e636965732e6f626a63322d636f72652d666f756e646174696f6e5d0a76657273696f6e203d2022302e332e32220a0a5b7461726765742e226366672866616c736529222e646570656e64656e636965732e6f626a63322d73797374656d2d636f6e66696775726174696f6e5d0a76657273696f6e203d2022302e332e32220a0a5b7461726765742e27636667286e6f7428616c6c287461726765745f66616d696c79203d20227761736d222c207461726765745f6f73203d2022756e6b6e6f776e22292929272e646570656e64656e636965732e6c6962635d0a76657273696f6e203d2022302e322e313339220a0a5b7461726765742e27636667286e6f7428616c6c287461726765745f66616d696c79203d20227761736d222c207461726765745f6f73203d2022756e6b6e6f776e22292929272e646570656e64656e636965732e6e6f712d7564705d0a76657273696f6e203d2022312e302e30220a0a5b7461726765742e27636667286e6f7428616c6c287461726765745f66616d696c79203d20227761736d222c207461726765745f6f73203d2022756e6b6e6f776e22292929272e646570656e64656e636965732e736f636b6574325d0a76657273696f6e203d2022302e36220a6665617475726573203d205b22616c6c225d0a0a5b7461726765742e27636667286e6f7428616c6c287461726765745f66616d696c79203d20227761736d222c207461726765745f6f73203d2022756e6b6e6f776e22292929272e646570656e64656e636965732e746f6b696f5d0a76657273696f6e203d202231220a6665617475726573203d205b0a20202020227274222c0a20202020226e6574222c0a5d0a0a5b7461726765742e27636667286e6f7428616c6c287461726765745f66616d696c79203d20227761736d222c207461726765745f6f73203d2022756e6b6e6f776e22292929272e6465762d646570656e64656e636965732e746f6b696f5d0a76657273696f6e203d202231220a6665617475726573203d205b0a2020202022696f2d7574696c222c0a202020202273796e63222c0a20202020227274222c0a20202020226e6574222c0a20202020226673222c0a20202020226d6163726f73222c0a202020202274696d65222c0a2020202022746573742d7574696c222c0a5d0a0a5b7461726765742e27636667286e6f7428616e79287461726765745f6f73203d2022657370696466222c20616c6c287461726765745f66616d696c79203d20227761736d222c207461726765745f6f73203d2022756e6b6e6f776e2229292929272e646570656e64656e636965732e6e65746465765d0a76657273696f6e203d2022302e34382e31220a0a5b7461726765742e27636667286e6f7428616e79287461726765745f6f73203d2022657370696466222c20616c6c287461726765745f66616d696c79203d20227761736d222c207461726765745f6f73203d2022756e6b6e6f776e2229292929272e646570656e64656e636965732e746f6b696f5d0a76657273696f6e203d202231220a6665617475726573203d205b0a20202020226673222c0a2020202022696f2d737464222c0a5d0a0a5b7461726765742e27636667287461726765745f6f73203d2022616e64726f69642229272e646570656e64656e636965732e746f6b696f5d0a76657273696f6e203d202231220a6665617475726573203d205b2270726f63657373225d0a0a5b7461726765742e27636667287461726765745f6f73203d20226c696e75782229272e6465762d646570656e64656e636965732e63746f725d0a76657273696f6e203d2022312e30220a0a5b7461726765742e27636667287461726765745f6f73203d20226c696e75782229272e6465762d646570656e64656e636965732e70617463686261795d0a76657273696f6e203d2022302e38220a0a5b7461726765742e27636667287461726765745f6f73203d202277696e646f77732229272e646570656e64656e636965732e6368726f6e6f5d0a76657273696f6e203d2022302e342e3233220a0a5b7461726765742e27636667287461726765745f6f73203d202277696e646f77732229272e646570656e64656e636965732e73657264655d0a76657273696f6e203d202231220a6665617475726573203d205b22646572697665225d0a0a5b7461726765742e27636667287461726765745f6f73203d202277696e646f77732229272e646570656e64656e636965732e77696e646f77735d0a76657273696f6e203d2022302e36322e32220a6665617475726573203d205b0a202020202257696e33325f4e6574776f726b4d616e6167656d656e745f497048656c706572222c0a202020202257696e33325f466f756e646174696f6e222c0a202020202257696e33325f4e6574776f726b4d616e6167656d656e745f4e646973222c0a202020202257696e33325f4e6574776f726b696e675f57696e536f636b222c0a5d0a0a5b7461726765742e27636667287461726765745f6f73203d202277696e646f77732229272e646570656e64656e636965732e77696e646f77732d726573756c745d0a76657273696f6e203d2022302e34220a0a5b7461726765742e27636667287461726765745f6f73203d202277696e646f77732229272e646570656e64656e636965732e776d695d0a76657273696f6e203d2022302e3138220a0a5b6c696e74732e636c697070795d0a756e757365645f6173796e63203d20227761726e220a0a5b6c696e74732e727573745d0a6d697373696e675f64656275675f696d706c656d656e746174696f6e73203d20227761726e220a0a5b6c696e74732e727573742e756e65787065637465645f636667735d0a6c6576656c203d20227761726e220a7072696f72697479203d20300a636865636b2d636667203d205b0a20202020226366672869726f685f646f6373727329222c0a202020202263666728736b69705f706174636862617929222c0a5d0a",
+            "sha256": "28dc7db8aeee89a1315b95750c95d5f7841e235a741a59e67563837eac29c76a"
+          }
+        },
+        "package_path_in_vcs": "netwatch",
+        "repository": "https://github.com/n0-computer/net-tools",
+        "revision": "900a2e64d244f21bbf0dfd610506d511fae5a45a",
+        "upstream_files": [
+          {
+            "path": "LICENSE-APACHE",
+            "bytes": 10831,
+            "sha256": "7986218ec4ea89de3511a843ae27fea2584a525036c220ff7b26589179f07888",
+            "url": "https://raw.githubusercontent.com/n0-computer/net-tools/900a2e64d244f21bbf0dfd610506d511fae5a45a/LICENSE-APACHE"
+          },
+          {
+            "path": "LICENSE-MIT",
+            "bytes": 1048,
+            "sha256": "33616ec4c88b6e00de66e6c06f1a55d80bb32a9d7939f3aa83d28e673a1adcae",
+            "url": "https://raw.githubusercontent.com/n0-computer/net-tools/900a2e64d244f21bbf0dfd610506d511fae5a45a/LICENSE-MIT"
+          }
+        ],
+        "review_scope": "Exact lock-checksum crate manifest/VCS metadata and pinned upstream license files; text availability only, not legal clearance or license election."
+      }
     },
     {
       "name": "slotmap",
@@ -697,10 +1212,76 @@
       "checksum": "bdd58c3c93c3d278ca835519292445cb4b0d4dc59ccfdf7ceadaab3f8aeb4038",
       "root_lock": true,
       "nested_lock": false,
-      "classification": "missing-crate-source",
-      "declared_license": "",
-      "archive_data": [],
-      "materials": []
+      "classification": "package-complete",
+      "declared_license": "Zlib",
+      "archive_data": [
+        {
+          "url": "https://static.crates.io/crates/slotmap/slotmap-1.1.1.crate",
+          "path": "target/license-data/crates/slotmap-1.1.1.crate",
+          "bytes": 61862,
+          "sha256": "bdd58c3c93c3d278ca835519292445cb4b0d4dc59ccfdf7ceadaab3f8aeb4038"
+        }
+      ],
+      "materials": [
+        {
+          "archive_member": "slotmap-1.1.1/LICENSE",
+          "member_bytes": 884,
+          "member_sha256": "6cec81441b2ab2b5090954c1fb5d0bcca81b86487b5849061fa8952d20ef67d4",
+          "byte_range": [
+            0,
+            884
+          ],
+          "material_path": "packages/s-z/registry-supplement/s/l/o/t/m/a/p/package/1.1.1/terms/LICENSE",
+          "material_bytes": 884,
+          "material_sha256": "6cec81441b2ab2b5090954c1fb5d0bcca81b86487b5849061fa8952d20ef67d4",
+          "slice_sha256": "6cec81441b2ab2b5090954c1fb5d0bcca81b86487b5849061fa8952d20ef67d4",
+          "role": "package_terms",
+          "kind": "package_terms",
+          "source_relative_path": "LICENSE"
+        }
+      ],
+      "proposed_url": "https://static.crates.io/crates/slotmap/slotmap-1.1.1.crate",
+      "manifest_evidence": [
+        {
+          "archive_member": "slotmap-1.1.1/Cargo.toml",
+          "bytes": 1665,
+          "sha256": "051ed0c65137ce29c8b37ff66d16a9d9190eb1708849e4cc1babcd94b699d764",
+          "license": "Zlib",
+          "license_file": null
+        }
+      ],
+      "archive_member_count": 19,
+      "decoded_tar_bytes": 318464,
+      "review_note": "Authentic package-scope text is bound to the exact lock-checksum crate archive and, where noted, pinned upstream source. Component-only text remains separately scoped; text availability only, not legal clearance or license election.",
+      "terms_evidence": {
+        "scope_note": "Authentic text availability only; not a legal choice/election, clearance, or sufficiency determination.",
+        "declared_expression": "Zlib",
+        "groups": [
+          {
+            "expression_group": "Zlib",
+            "alternatives": [
+              {
+                "expression": "Zlib",
+                "identifiers": [
+                  "Zlib"
+                ],
+                "availability": "available",
+                "evidence": [
+                  {
+                    "archive_member": "slotmap-1.1.1/LICENSE",
+                    "material_path": "packages/s-z/registry-supplement/s/l/o/t/m/a/p/package/1.1.1/terms/LICENSE",
+                    "role": "package_terms",
+                    "sha256": "6cec81441b2ab2b5090954c1fb5d0bcca81b86487b5849061fa8952d20ef67d4"
+                  }
+                ],
+                "unestablished_reason": null
+              }
+            ],
+            "satisfied_by_available_text": true
+          }
+        ],
+        "component_scoped_text": []
+      }
     },
     {
       "name": "iroh-base",
@@ -709,11 +1290,131 @@
       "checksum": "ab0fb09314c5b9f360363d7442fd8c0369e77f47bd47e8db9351e2cfd81a079e",
       "root_lock": true,
       "nested_lock": false,
-      "classification": "missing-crate-source",
-      "declared_license": "",
-      "archive_data": [],
+      "classification": "package-complete",
+      "declared_license": "MIT OR Apache-2.0",
+      "archive_data": [
+        {
+          "url": "https://static.crates.io/crates/iroh-base/iroh-base-1.7.0.crate",
+          "path": "target/license-data/crates/iroh-base-1.7.0.crate",
+          "bytes": 24402,
+          "sha256": "ab0fb09314c5b9f360363d7442fd8c0369e77f47bd47e8db9351e2cfd81a079e"
+        }
+      ],
       "materials": [],
-      "review_note": "Root lock identity only. No verified crate manifest or license material."
+      "review_note": "Authentic package-scope text is bound to the exact lock-checksum crate archive and, where noted, pinned upstream source. Component-only text remains separately scoped; text availability only, not legal clearance or license election.",
+      "proposed_url": "https://static.crates.io/crates/iroh-base/iroh-base-1.7.0.crate",
+      "manifest_evidence": [
+        {
+          "archive_member": "iroh-base-1.7.0/Cargo.toml",
+          "bytes": 2985,
+          "sha256": "fc823d13bc547f67cb104e07d2b50c74dc2a70fe95752d27a73e21cc73b81bee",
+          "license": "MIT OR Apache-2.0",
+          "license_file": null
+        }
+      ],
+      "archive_member_count": 11,
+      "decoded_tar_bytes": 97792,
+      "terms_evidence": {
+        "scope_note": "Authentic text availability only; not a legal choice/election, clearance, or sufficiency determination.",
+        "declared_expression": "MIT OR Apache-2.0",
+        "groups": [
+          {
+            "expression_group": "MIT OR Apache-2.0",
+            "alternatives": [
+              {
+                "expression": "MIT",
+                "identifiers": [
+                  "MIT"
+                ],
+                "availability": "available",
+                "evidence": [
+                  {
+                    "raw_material_path": "raw-sources/canonical/iroh-21eba9a79aac/LICENSE-MIT",
+                    "sha256": "f169adb8124d3b005416d8485d00777c9a7bdd9099982c52a4493f9732e6d050",
+                    "url": "https://raw.githubusercontent.com/n0-computer/iroh/21eba9a79aacee3542db5ca2e820c8414e36f26f/LICENSE-MIT"
+                  }
+                ],
+                "unestablished_reason": null
+              },
+              {
+                "expression": "Apache-2.0",
+                "identifiers": [
+                  "Apache-2.0"
+                ],
+                "availability": "available",
+                "evidence": [
+                  {
+                    "raw_material_path": "raw-sources/canonical/iroh-21eba9a79aac/LICENSE-APACHE",
+                    "sha256": "903131e2786f073a942fbf8fae122d9e576e4dad758c6da7f9f2ba58fd8611ab",
+                    "url": "https://raw.githubusercontent.com/n0-computer/iroh/21eba9a79aacee3542db5ca2e820c8414e36f26f/LICENSE-APACHE"
+                  }
+                ],
+                "unestablished_reason": null
+              }
+            ],
+            "satisfied_by_available_text": true
+          }
+        ],
+        "component_scoped_text": []
+      },
+      "raw_materials": [
+        {
+          "identifiers": [
+            "Apache-2.0"
+          ],
+          "material_bytes": 10831,
+          "material_path": "raw-sources/canonical/iroh-21eba9a79aac/LICENSE-APACHE",
+          "material_sha256": "903131e2786f073a942fbf8fae122d9e576e4dad758c6da7f9f2ba58fd8611ab",
+          "role": "package_terms",
+          "source_file": "LICENSE-APACHE",
+          "url": "https://raw.githubusercontent.com/n0-computer/iroh/21eba9a79aacee3542db5ca2e820c8414e36f26f/LICENSE-APACHE"
+        },
+        {
+          "identifiers": [
+            "MIT"
+          ],
+          "material_bytes": 1048,
+          "material_path": "raw-sources/canonical/iroh-21eba9a79aac/LICENSE-MIT",
+          "material_sha256": "f169adb8124d3b005416d8485d00777c9a7bdd9099982c52a4493f9732e6d050",
+          "role": "package_terms",
+          "source_file": "LICENSE-MIT",
+          "url": "https://raw.githubusercontent.com/n0-computer/iroh/21eba9a79aacee3542db5ca2e820c8414e36f26f/LICENSE-MIT"
+        }
+      ],
+      "raw_source_binding": {
+        "archive_metadata": {
+          ".cargo_vcs_info.json": {
+            "archive_member": "iroh-base-1.7.0/.cargo_vcs_info.json",
+            "bytes": 103,
+            "bytes_hex": "7b0a202022676974223a207b0a202020202273686131223a202232316562613961373961616365653335343264623563613265383230633834313465333666323666220a20207d2c0a202022706174685f696e5f766373223a202269726f682d62617365220a7d",
+            "sha256": "d8e4d2a4aa149aa49e1e79a6b71399c4fcc161fe8d1c026bbe8953abfea6ef05"
+          },
+          "Cargo.toml": {
+            "archive_member": "iroh-base-1.7.0/Cargo.toml",
+            "bytes": 2985,
+            "bytes_hex": "2320544849532046494c45204953204155544f4d41544943414c4c592047454e45524154454420425920434152474f0a230a23205768656e2075706c6f6164696e672063726174657320746f2074686520726567697374727920436172676f2077696c6c206175746f6d61746963616c6c790a2320226e6f726d616c697a652220436172676f2e746f6d6c2066696c657320666f72206d6178696d616c20636f6d7061746962696c6974790a23207769746820616c6c2076657273696f6e73206f6620436172676f20616e6420616c736f20726577726974652060706174686020646570656e64656e636965730a2320746f2072656769737472792028652e672e2c206372617465732e696f2920646570656e64656e636965732e0a230a2320496620796f75206172652072656164696e6720746869732066696c65206265206177617265207468617420746865206f726967696e616c20436172676f2e746f6d6c0a232077696c6c206c696b656c79206c6f6f6b207665727920646966666572656e742028616e64206d756368206d6f726520726561736f6e61626c65292e0a232053656520436172676f2e746f6d6c2e6f72696720666f7220746865206f726967696e616c20636f6e74656e74732e0a0a5b7061636b6167655d0a65646974696f6e203d202232303234220a727573742d76657273696f6e203d2022312e3931220a6e616d65203d202269726f682d62617365220a76657273696f6e203d2022312e372e30220a617574686f7273203d205b226e30207465616d225d0a6275696c64203d2066616c73650a6175746f6c6962203d2066616c73650a6175746f62696e73203d2066616c73650a6175746f6578616d706c6573203d2066616c73650a6175746f7465737473203d2066616c73650a6175746f62656e63686573203d2066616c73650a6465736372697074696f6e203d202262617365207479706520616e64207574696c697469657320666f722049726f68220a726561646d65203d2022524541444d452e6d64220a6c6963656e7365203d20224d4954204f52204170616368652d322e30220a7265706f7369746f7279203d202268747470733a2f2f6769746875622e636f6d2f6e302d636f6d70757465722f69726f68220a7265736f6c766572203d202232220a0a5b7061636b6167652e6d657461646174612e646f63732e72735d0a616c6c2d6665617475726573203d20747275650a72757374646f632d61726773203d205b0a20202020222d2d636667222c0a202020202269726f685f646f63737273222c0a5d0a0a5b7061636b6167652e6d657461646174612e636172676f5f636865636b5f65787465726e616c5f74797065735d0a616c6c6f7765645f65787465726e616c5f7479706573203d205b0a20202020226e305f6572726f723a3a2a222c0a202020202273657264655f636f72653a3a2a222c0a202020202275726c3a3a2a222c0a5d0a0a5b66656174757265735d0a64656661756c74203d205b2272656c6179225d0a6b6579203d205b0a20202020226465703a637572766532353531392d64616c656b222c0a20202020226465703a656432353531392d64616c656b222c0a20202020226465703a75726c222c0a20202020226465703a6465726976655f6d6f7265222c0a20202020226465703a646174612d656e636f64696e67222c0a20202020226465703a646174612d656e636f64696e672d6d6163726f222c0a20202020226465703a72616e64222c0a20202020226465703a67657472616e646f6d222c0a20202020226465703a7a65726f697a65222c0a202020202272656c6179222c0a5d0a72656c6179203d205b0a20202020226465703a75726c222c0a20202020226465703a6465726976655f6d6f7265222c0a20202020226465703a74726163696e67222c0a5d0a0a5b6c69625d0a6e616d65203d202269726f685f62617365220a70617468203d20227372632f6c69622e7273220a0a5b646570656e64656e636965732e637572766532353531392d64616c656b5d0a76657273696f6e203d20223e3d352e302e302d72632e302c3c362e302e30220a6665617475726573203d205b0a20202020227365726465222c0a202020202272616e645f636f7265222c0a20202020227a65726f697a65222c0a5d0a6f7074696f6e616c203d20747275650a0a5b646570656e64656e636965732e646174612d656e636f64696e675d0a76657273696f6e203d2022322e362e30220a6f7074696f6e616c203d20747275650a0a5b646570656e64656e636965732e646174612d656e636f64696e672d6d6163726f5d0a76657273696f6e203d2022302e312e3139220a6f7074696f6e616c203d20747275650a0a5b646570656e64656e636965732e6465726976655f6d6f72655d0a76657273696f6e203d2022322e302e31220a6665617475726573203d205b0a20202020226465627567222c0a2020202022646973706c6179222c0a5d0a6f7074696f6e616c203d20747275650a0a5b646570656e64656e636965732e656432353531392d64616c656b5d0a76657273696f6e203d20223e3d332e302e302d72632e302c3c342e302e30220a6665617475726573203d205b0a20202020227365726465222c0a202020202272616e645f636f7265222c0a20202020227a65726f697a65222c0a5d0a6f7074696f6e616c203d20747275650a0a5b646570656e64656e636965732e6e302d6572726f725d0a76657273696f6e203d2022312e302e30220a0a5b646570656e64656e636965732e72616e645d0a76657273696f6e203d2022302e3130220a6f7074696f6e616c203d20747275650a0a5b646570656e64656e636965732e73657264655d0a76657273696f6e203d202231220a6665617475726573203d205b0a2020202022646572697665222c0a20202020227263222c0a5d0a0a5b646570656e64656e636965732e74726163696e675d0a76657273696f6e203d2022302e31220a6f7074696f6e616c203d20747275650a0a5b646570656e64656e636965732e75726c5d0a76657273696f6e203d2022322e352e33220a6665617475726573203d205b227365726465225d0a6f7074696f6e616c203d20747275650a0a5b646570656e64656e636965732e7a65726f697a655d0a76657273696f6e203d2022312e39220a6665617475726573203d205b22646572697665225d0a6f7074696f6e616c203d20747275650a0a5b6465762d646570656e64656e636965732e706f7374636172645d0a76657273696f6e203d202231220a6665617475726573203d205b227573652d737464225d0a0a5b6465762d646570656e64656e636965732e70726f70746573745d0a76657273696f6e203d2022312e31312e30220a0a5b6465762d646570656e64656e636965732e72616e645f6368616368615d0a76657273696f6e203d2022302e3130220a0a5b6465762d646570656e64656e636965732e73657264655f6a736f6e5d0a76657273696f6e203d202231220a0a5b6465762d646570656e64656e636965732e73657264655f746573745d0a76657273696f6e203d202231220a0a5b7461726765742e2763666728616c6c287461726765745f66616d696c79203d20227761736d222c207461726765745f6f73203d2022756e6b6e6f776e222929272e646570656e64656e636965732e67657472616e646f6d5d0a76657273696f6e203d2022302e34220a6665617475726573203d205b227761736d5f6a73225d0a6f7074696f6e616c203d20747275650a0a5b6c696e74732e636c697070795d0a756e757365645f6173796e63203d20227761726e220a0a5b6c696e74732e727573745d0a6d697373696e675f64656275675f696d706c656d656e746174696f6e73203d20227761726e220a0a5b6c696e74732e727573742e756e65787065637465645f636667735d0a6c6576656c203d20227761726e220a7072696f72697479203d20300a636865636b2d636667203d205b0a20202020226366672869726f685f646f6373727329222c0a20202020226366672869726f685f6c6f6f6d29222c0a202020202263666728736b69705f706174636862617929222c0a5d0a",
+            "sha256": "fc823d13bc547f67cb104e07d2b50c74dc2a70fe95752d27a73e21cc73b81bee"
+          }
+        },
+        "package_path_in_vcs": "iroh-base",
+        "repository": "https://github.com/n0-computer/iroh",
+        "revision": "21eba9a79aacee3542db5ca2e820c8414e36f26f",
+        "upstream_files": [
+          {
+            "path": "LICENSE-APACHE",
+            "bytes": 10831,
+            "sha256": "903131e2786f073a942fbf8fae122d9e576e4dad758c6da7f9f2ba58fd8611ab",
+            "url": "https://raw.githubusercontent.com/n0-computer/iroh/21eba9a79aacee3542db5ca2e820c8414e36f26f/LICENSE-APACHE"
+          },
+          {
+            "path": "LICENSE-MIT",
+            "bytes": 1048,
+            "sha256": "f169adb8124d3b005416d8485d00777c9a7bdd9099982c52a4493f9732e6d050",
+            "url": "https://raw.githubusercontent.com/n0-computer/iroh/21eba9a79aacee3542db5ca2e820c8414e36f26f/LICENSE-MIT"
+          }
+        ],
+        "review_scope": "Exact lock-checksum crate manifest/VCS metadata and pinned upstream license files; text availability only, not legal clearance or license election."
+      }
     },
     {
       "name": "iroh-relay",
@@ -722,11 +1423,155 @@
       "checksum": "36c6094088fb626a7019c419a4fff6ee53d99aeab06146d3df173ec2c5e962aa",
       "root_lock": true,
       "nested_lock": false,
-      "classification": "missing-crate-source",
-      "declared_license": "",
-      "archive_data": [],
-      "materials": [],
-      "review_note": "Root lock identity only. No verified crate manifest or license material."
+      "classification": "package-complete",
+      "declared_license": "MIT OR Apache-2.0",
+      "archive_data": [
+        {
+          "url": "https://static.crates.io/crates/iroh-relay/iroh-relay-1.7.0.crate",
+          "path": "target/license-data/crates/iroh-relay-1.7.0.crate",
+          "bytes": 174348,
+          "sha256": "36c6094088fb626a7019c419a4fff6ee53d99aeab06146d3df173ec2c5e962aa"
+        }
+      ],
+      "materials": [
+        {
+          "archive_member": "iroh-relay-1.7.0/LICENSE-BSD3",
+          "member_bytes": 1600,
+          "member_sha256": "bcaa9acadee6c20991d4b5eb56e226191411a3f6ceb92587b272f2ef0221ed71",
+          "byte_range": [
+            0,
+            1600
+          ],
+          "material_path": "packages/g-i/iroh-relay/LICENSE-BSD3",
+          "material_bytes": 1600,
+          "material_sha256": "bcaa9acadee6c20991d4b5eb56e226191411a3f6ceb92587b272f2ef0221ed71",
+          "slice_sha256": "bcaa9acadee6c20991d4b5eb56e226191411a3f6ceb92587b272f2ef0221ed71",
+          "role": "component_terms",
+          "kind": "component_terms",
+          "source_relative_path": "LICENSE-BSD3"
+        }
+      ],
+      "review_note": "Authentic package-scope text is bound to the exact lock-checksum crate archive and, where noted, pinned upstream source. Component-only text remains separately scoped; text availability only, not legal clearance or license election.",
+      "proposed_url": "https://static.crates.io/crates/iroh-relay/iroh-relay-1.7.0.crate",
+      "manifest_evidence": [
+        {
+          "archive_member": "iroh-relay-1.7.0/Cargo.toml",
+          "bytes": 7925,
+          "sha256": "ace2577e53db0b80fc50b805607a363d7ed43fe12855a1cc40c04a65a96749de",
+          "license": "MIT OR Apache-2.0",
+          "license_file": null
+        }
+      ],
+      "archive_member_count": 45,
+      "decoded_tar_bytes": 755712,
+      "terms_evidence": {
+        "scope_note": "Authentic text availability only; not a legal choice/election, clearance, or sufficiency determination.",
+        "declared_expression": "MIT OR Apache-2.0",
+        "groups": [
+          {
+            "expression_group": "MIT OR Apache-2.0",
+            "alternatives": [
+              {
+                "expression": "MIT",
+                "identifiers": [
+                  "MIT"
+                ],
+                "availability": "available",
+                "evidence": [
+                  {
+                    "raw_material_path": "raw-sources/canonical/iroh-21eba9a79aac/LICENSE-MIT",
+                    "sha256": "f169adb8124d3b005416d8485d00777c9a7bdd9099982c52a4493f9732e6d050",
+                    "url": "https://raw.githubusercontent.com/n0-computer/iroh/21eba9a79aacee3542db5ca2e820c8414e36f26f/LICENSE-MIT"
+                  }
+                ],
+                "unestablished_reason": null
+              },
+              {
+                "expression": "Apache-2.0",
+                "identifiers": [
+                  "Apache-2.0"
+                ],
+                "availability": "available",
+                "evidence": [
+                  {
+                    "raw_material_path": "raw-sources/canonical/iroh-21eba9a79aac/LICENSE-APACHE",
+                    "sha256": "903131e2786f073a942fbf8fae122d9e576e4dad758c6da7f9f2ba58fd8611ab",
+                    "url": "https://raw.githubusercontent.com/n0-computer/iroh/21eba9a79aacee3542db5ca2e820c8414e36f26f/LICENSE-APACHE"
+                  }
+                ],
+                "unestablished_reason": null
+              }
+            ],
+            "satisfied_by_available_text": true
+          }
+        ],
+        "component_scoped_text": [
+          {
+            "archive_member": "iroh-relay-1.7.0/LICENSE-BSD3",
+            "material_path": "packages/g-i/iroh-relay/LICENSE-BSD3",
+            "sha256": "bcaa9acadee6c20991d4b5eb56e226191411a3f6ceb92587b272f2ef0221ed71",
+            "scope": "component-only"
+          }
+        ]
+      },
+      "raw_materials": [
+        {
+          "identifiers": [
+            "Apache-2.0"
+          ],
+          "material_bytes": 10831,
+          "material_path": "raw-sources/canonical/iroh-21eba9a79aac/LICENSE-APACHE",
+          "material_sha256": "903131e2786f073a942fbf8fae122d9e576e4dad758c6da7f9f2ba58fd8611ab",
+          "role": "package_terms",
+          "source_file": "LICENSE-APACHE",
+          "url": "https://raw.githubusercontent.com/n0-computer/iroh/21eba9a79aacee3542db5ca2e820c8414e36f26f/LICENSE-APACHE"
+        },
+        {
+          "identifiers": [
+            "MIT"
+          ],
+          "material_bytes": 1048,
+          "material_path": "raw-sources/canonical/iroh-21eba9a79aac/LICENSE-MIT",
+          "material_sha256": "f169adb8124d3b005416d8485d00777c9a7bdd9099982c52a4493f9732e6d050",
+          "role": "package_terms",
+          "source_file": "LICENSE-MIT",
+          "url": "https://raw.githubusercontent.com/n0-computer/iroh/21eba9a79aacee3542db5ca2e820c8414e36f26f/LICENSE-MIT"
+        }
+      ],
+      "raw_source_binding": {
+        "archive_metadata": {
+          ".cargo_vcs_info.json": {
+            "archive_member": "iroh-relay-1.7.0/.cargo_vcs_info.json",
+            "bytes": 104,
+            "bytes_hex": "7b0a202022676974223a207b0a202020202273686131223a202232316562613961373961616365653335343264623563613265383230633834313465333666323666220a20207d2c0a202022706174685f696e5f766373223a202269726f682d72656c6179220a7d",
+            "sha256": "96481ea3753944fe059b47bc3c9ada411fd7db463874b86848ee7dd5522f24a3"
+          },
+          "Cargo.toml": {
+            "archive_member": "iroh-relay-1.7.0/Cargo.toml",
+            "bytes": 7925,
+            "bytes_hex": "2320544849532046494c45204953204155544f4d41544943414c4c592047454e45524154454420425920434152474f0a230a23205768656e2075706c6f6164696e672063726174657320746f2074686520726567697374727920436172676f2077696c6c206175746f6d61746963616c6c790a2320226e6f726d616c697a652220436172676f2e746f6d6c2066696c657320666f72206d6178696d616c20636f6d7061746962696c6974790a23207769746820616c6c2076657273696f6e73206f6620436172676f20616e6420616c736f20726577726974652060706174686020646570656e64656e636965730a2320746f2072656769737472792028652e672e2c206372617465732e696f2920646570656e64656e636965732e0a230a2320496620796f75206172652072656164696e6720746869732066696c65206265206177617265207468617420746865206f726967696e616c20436172676f2e746f6d6c0a232077696c6c206c696b656c79206c6f6f6b207665727920646966666572656e742028616e64206d756368206d6f726520726561736f6e61626c65292e0a232053656520436172676f2e746f6d6c2e6f72696720666f7220746865206f726967696e616c20636f6e74656e74732e0a0a5b7061636b6167655d0a65646974696f6e203d202232303234220a727573742d76657273696f6e203d2022312e3931220a6e616d65203d202269726f682d72656c6179220a76657273696f6e203d2022312e372e30220a617574686f7273203d205b226e30207465616d225d0a6275696c64203d20226275696c642e7273220a6175746f6c6962203d2066616c73650a6175746f62696e73203d2066616c73650a6175746f6578616d706c6573203d2066616c73650a6175746f7465737473203d2066616c73650a6175746f62656e63686573203d2066616c73650a6465736372697074696f6e203d202249726f6827732072656c61792073657276657220616e6420636c69656e74220a726561646d65203d2022524541444d452e6d64220a6b6579776f726473203d205b0a20202020226e6574776f726b696e67222c0a2020202022686f6c6570756e6368696e67222c0a2020202022703270222c0a5d0a6c6963656e7365203d20224d4954204f52204170616368652d322e30220a7265706f7369746f7279203d202268747470733a2f2f6769746875622e636f6d2f6e302d636f6d70757465722f69726f68220a7265736f6c766572203d202232220a0a5b7061636b6167652e6d657461646174612e646f63732e72735d0a616c6c2d6665617475726573203d20747275650a72757374646f632d61726773203d205b0a20202020222d2d636667222c0a202020202269726f685f646f63737273222c0a5d0a0a5b7061636b6167652e6d657461646174612e636172676f5f636865636b5f65787465726e616c5f74797065735d0a616c6c6f7765645f65787465726e616c5f7479706573203d205b0a202020202269726f685f626173653a3a2a222c0a202020202269726f685f646e733a3a2a222c0a202020202269726f685f6d6574726963733a3a2a222c0a20202020226e305f6572726f723a3a2a222c0a20202020226e6f713a3a2a222c0a20202020226e6f715f70726f746f3a3a2a222c0a202020202262797465733a3a2a222c0a2020202022687474703a3a2a222c0a2020202022687474705f626f64793a3a2a222c0a202020202268797065723a3a2a222c0a2020202022727573746c735f706b695f74797065733a3a2a222c0a202020202273657264655f636f72653a3a2a222c0a2020202022746f6b696f3a3a2a222c0a202020202275726c3a3a2a222c0a2020202022727573746c733a3a2a222c0a2020202022746f6b696f5f727573746c733a3a2a222c0a2020202022667574757265735f636f72653a3a73747265616d3a3a53747265616d222c0a2020202022667574757265735f73696e6b3a3a53696e6b222c0a5d0a0a5b66656174757265735d0a64656661756c74203d205b0a20202020226d657472696373222c0a2020202022746c732d72696e672d6d6c2d6b656d222c0a5d0a6d657472696373203d205b2269726f682d6d6574726963733f2f6d657472696373225d0a706c6174666f726d2d7665726966696572203d205b226465703a727573746c732d706c6174666f726d2d7665726966696572225d0a736572766572203d205b0a20202020226d657472696373222c0a2020202022746f6b696f2f7369676e616c222c0a2020202022746f6b696f2f72742d6d756c74692d746872656164222c0a20202020226465703a636c6170222c0a20202020226465703a646173686d6170222c0a20202020226465703a726367656e222c0a20202020226465703a72656c6f616461626c652d7374617465222c0a20202020226465703a727573746c732d636572742d66696c652d726561646572222c0a20202020226465703a727573746c732d636572742d72656c6f616461626c652d7265736f6c766572222c0a20202020226465703a74696d65222c0a20202020226465703a746f6b696f2d727573746c732d61636d65222c0a20202020226465703a746f6b696f2d776562736f636b657473222c0a20202020226465703a73696d6475746638222c0a20202020226465703a73686131222c0a20202020226465703a746f6d6c222c0a20202020226465703a73657264655f6a736f6e222c0a20202020226465703a74726163696e672d73756273637269626572222c0a20202020226e6f712f706c6174666f726d2d7665726966696572222c0a20202020226e6f712f72756e74696d652d746f6b696f222c0a20202020226465703a69726f682d6d657472696373222c0a202020202269726f682d6d6574726963732f73657276696365222c0a2020202022706c6174666f726d2d7665726966696572222c0a2020202022746c732d72696e672d6d6c2d6b656d222c0a5d0a746573742d7574696c73203d205b5d0a746c732d6177732d6c632d7273203d205b0a20202020226e6f712f6177732d6c632d7273222c0a2020202022727573746c732f6177732d6c632d7273222c0a2020202022727573746c732f7072656665722d706f73742d7175616e74756d222c0a2020202022746f6b696f2d727573746c732f6177732d6c632d7273222c0a2020202022746f6b696f2d776562736f636b6574732f6177735f6c635f7273222c0a202020202269726f682d646e732f746c732d6177732d6c632d7273222c0a5d0a746c732d72696e67203d205b0a20202020226e6f712f72696e67222c0a2020202022727573746c732f72696e67222c0a2020202022746f6b696f2d727573746c732f72696e67222c0a2020202022746f6b696f2d776562736f636b6574732f72696e67222c0a202020202269726f682d646e732f746c732d72696e67222c0a5d0a746c732d72696e672d6d6c2d6b656d203d205b0a2020202022746c732d72696e67222c0a20202020226e6f712f72696e672d6d6c2d6b656d222c0a5d0a0a5b6c69625d0a6e616d65203d202269726f685f72656c6179220a63726174652d74797065203d205b0a20202020226c6962222c0a20202020226364796c6962222c0a5d0a70617468203d20227372632f6c69622e7273220a0a5b5b62696e5d5d0a6e616d65203d202269726f682d72656c6179220a70617468203d20227372632f6d61696e2e7273220a72657175697265642d6665617475726573203d205b22736572766572225d0a0a5b5b746573745d5d0a6e616d65203d20226163636570745f656d66696c65220a70617468203d202274657374732f6163636570745f656d66696c652e7273220a0a5b5b746573745d5d0a6e616d65203d202272656c61795f6178756d220a70617468203d202274657374732f72656c61795f6178756d2e7273220a0a5b5b746573745d5d0a6e616d65203d202272656c61795f6879706572220a70617468203d202274657374732f72656c61795f68797065722e7273220a0a5b5b746573745d5d0a6e616d65203d202272756e74696d655f61757468220a70617468203d202274657374732f72756e74696d655f617574682e7273220a0a5b5b746573745d5d0a6e616d65203d202274696d656f757473220a70617468203d202274657374732f74696d656f7574732e7273220a0a5b646570656e64656e636965732e626c616b65335d0a76657273696f6e203d2022312e382e32220a0a5b646570656e64656e636965732e62797465735d0a76657273696f6e203d2022312e3131220a0a5b646570656e64656e636965732e636c61705d0a76657273696f6e203d202234220a6665617475726573203d205b22646572697665225d0a6f7074696f6e616c203d20747275650a0a5b646570656e64656e636965732e646173686d61705d0a76657273696f6e203d2022362e312e30220a6f7074696f6e616c203d20747275650a0a5b646570656e64656e636965732e646174612d656e636f64696e675d0a76657273696f6e203d2022322e362e30220a0a5b646570656e64656e636965732e6465726976655f6d6f72655d0a76657273696f6e203d2022322e302e31220a6665617475726573203d205b0a20202020226465627567222c0a2020202022646973706c6179222c0a202020202266726f6d222c0a20202020227472795f696e746f222c0a20202020226465726566222c0a5d0a0a5b646570656e64656e636965732e687474705d0a76657273696f6e203d202231220a0a5b646570656e64656e636965732e687474702d626f64792d7574696c5d0a76657273696f6e203d2022302e312e30220a0a5b646570656e64656e636965732e68797065725d0a76657273696f6e203d202231220a6665617475726573203d205b0a2020202022736572766572222c0a2020202022636c69656e74222c0a20202020226874747031222c0a5d0a0a5b646570656e64656e636965732e68797065722d7574696c5d0a76657273696f6e203d2022302e312e31220a0a5b646570656e64656e636965732e69726f682d626173655d0a76657273696f6e203d2022312e372e30220a6665617475726573203d205b0a20202020226b6579222c0a202020202272656c6179222c0a5d0a64656661756c742d6665617475726573203d2066616c73650a0a5b646570656e64656e636965732e69726f682d646e735d0a76657273696f6e203d2022312e372e30220a0a5b646570656e64656e636965732e69726f682d6d6574726963735d0a76657273696f6e203d2022312e302e32220a6f7074696f6e616c203d20747275650a64656661756c742d6665617475726573203d2066616c73650a0a5b646570656e64656e636965732e6c72755d0a76657273696f6e203d2022302e31392e30220a0a5b646570656e64656e636965732e6e302d6572726f725d0a76657273696f6e203d2022312e302e30220a0a5b646570656e64656e636965732e6e302d6675747572655d0a76657273696f6e203d2022302e33220a0a5b646570656e64656e636965732e6e6f715d0a76657273696f6e203d2022312e372e30220a6665617475726573203d205b22727573746c73225d0a64656661756c742d6665617475726573203d2066616c73650a0a5b646570656e64656e636965732e6e6f712d70726f746f5d0a76657273696f6e203d2022312e372e30220a64656661756c742d6665617475726573203d2066616c73650a0a5b646570656e64656e636965732e6e756d5f656e756d5d0a76657273696f6e203d2022302e37220a0a5b646570656e64656e636965732e70657263656e742d656e636f64696e675d0a76657273696f6e203d2022322e33220a0a5b646570656e64656e636965732e70696e2d70726f6a6563745d0a76657273696f6e203d202231220a0a5b646570656e64656e636965732e706f7374636172645d0a76657273696f6e203d2022312e31220a6665617475726573203d205b0a2020202022616c6c6f63222c0a20202020227573652d737464222c0a20202020226578706572696d656e74616c2d646572697665222c0a5d0a64656661756c742d6665617475726573203d2066616c73650a0a5b646570656e64656e636965732e72616e645d0a76657273696f6e203d2022302e3130220a0a5b646570656e64656e636965732e726367656e5d0a76657273696f6e203d2022302e3134220a6f7074696f6e616c203d20747275650a0a5b646570656e64656e636965732e72656c6f616461626c652d73746174655d0a76657273696f6e203d2022302e31220a6f7074696f6e616c203d20747275650a0a5b646570656e64656e636965732e726571776573745d0a76657273696f6e203d2022302e3133220a6665617475726573203d205b22727573746c732d6e6f2d70726f7669646572225d0a64656661756c742d6665617475726573203d2066616c73650a0a5b646570656e64656e636965732e727573746c735d0a76657273696f6e203d2022302e32332e3436220a64656661756c742d6665617475726573203d2066616c73650a0a5b646570656e64656e636965732e727573746c732d636572742d66696c652d7265616465725d0a76657273696f6e203d2022302e342e32220a6f7074696f6e616c203d20747275650a0a5b646570656e64656e636965732e727573746c732d636572742d72656c6f616461626c652d7265736f6c7665725d0a76657273696f6e203d2022302e372e31220a6f7074696f6e616c203d20747275650a0a5b646570656e64656e636965732e727573746c732d706c6174666f726d2d76657269666965725d0a76657273696f6e203d2022302e372e30220a6f7074696f6e616c203d20747275650a0a5b646570656e64656e636965732e73657264655d0a76657273696f6e203d202231220a6665617475726573203d205b0a2020202022646572697665222c0a20202020227263222c0a5d0a0a5b646570656e64656e636965732e73657264655f62797465735d0a76657273696f6e203d2022302e31312e3137220a0a5b646570656e64656e636965732e73657264655f6a736f6e5d0a76657273696f6e203d202231220a6f7074696f6e616c203d20747275650a0a5b646570656e64656e636965732e736861315d0a76657273696f6e203d2022302e31312e30220a6f7074696f6e616c203d20747275650a0a5b646570656e64656e636965732e73696d64757466385d0a76657273696f6e203d2022302e312e35220a6f7074696f6e616c203d20747275650a0a5b646570656e64656e636965732e737472756d5d0a76657273696f6e203d2022302e3238220a6665617475726573203d205b22646572697665225d0a0a5b646570656e64656e636965732e74696d655d0a76657273696f6e203d2022302e332e3337220a6f7074696f6e616c203d20747275650a0a5b646570656e64656e636965732e746f6b696f5d0a76657273696f6e203d202231220a6665617475726573203d205b0a2020202022696f2d7574696c222c0a20202020226d6163726f73222c0a202020202273796e63222c0a20202020227274222c0a5d0a0a5b646570656e64656e636965732e746f6b696f2d727573746c735d0a76657273696f6e203d2022302e3236220a6665617475726573203d205b226c6f6767696e67225d0a64656661756c742d6665617475726573203d2066616c73650a0a5b646570656e64656e636965732e746f6b696f2d727573746c732d61636d655d0a76657273696f6e203d2022302e3131220a6f7074696f6e616c203d20747275650a0a5b646570656e64656e636965732e746f6b696f2d7574696c5d0a76657273696f6e203d2022302e37220a6665617475726573203d205b0a2020202022696f2d7574696c222c0a2020202022696f222c0a2020202022636f646563222c0a20202020227274222c0a5d0a0a5b646570656e64656e636965732e746f6b696f2d776562736f636b6574735d0a76657273696f6e203d2022302e3133220a6665617475726573203d205b0a2020202022727573746c732d6272696e672d796f75722d6f776e2d636f6e6e6563746f72222c0a202020202267657472616e646f6d222c0a202020202272616e64222c0a2020202022736572766572222c0a2020202022736861315f736d6f6c222c0a5d0a6f7074696f6e616c203d20747275650a0a5b646570656e64656e636965732e746f6d6c5d0a76657273696f6e203d2022312e30220a6f7074696f6e616c203d20747275650a0a5b646570656e64656e636965732e74726163696e675d0a76657273696f6e203d2022302e31220a0a5b646570656e64656e636965732e74726163696e672d737562736372696265725d0a76657273696f6e203d2022302e33220a6665617475726573203d205b22656e762d66696c746572225d0a6f7074696f6e616c203d20747275650a0a5b646570656e64656e636965732e75726c5d0a76657273696f6e203d2022322e352e33220a6665617475726573203d205b227365726465225d0a0a5b646570656e64656e636965732e776562706b692d726f6f74735d0a76657273696f6e203d2022312e302e33220a0a5b646570656e64656e636965732e776562706b695f74797065735d0a76657273696f6e203d2022312e3132220a7061636b616765203d2022727573746c732d706b692d7479706573220a0a5b6465762d646570656e64656e636965732e6178756d5d0a76657273696f6e203d2022302e38220a6665617475726573203d205b227773225d0a0a5b6465762d646570656e64656e636965732e636c61705d0a76657273696f6e203d202234220a6665617475726573203d205b22646572697665225d0a0a5b6465762d646570656e64656e636965732e6e302d74726163696e672d746573745d0a76657273696f6e203d2022302e33220a0a5b6465762d646570656e64656e636965732e70726f70746573745d0a76657273696f6e203d2022312e31312e30220a0a5b6465762d646570656e64656e636965732e72616e645f6368616368615d0a76657273696f6e203d2022302e3130220a0a5b6465762d646570656e64656e636965732e73657264655f6a736f6e5d0a76657273696f6e203d202231220a0a5b6465762d646570656e64656e636965732e746573742d73747261746567795d0a76657273696f6e203d2022302e342e35220a0a5b6465762d646570656e64656e636965732e746f6b696f5d0a76657273696f6e203d202231220a6665617475726573203d205b0a2020202022696f2d7574696c222c0a202020202273796e63222c0a20202020227274222c0a20202020226e6574222c0a20202020226673222c0a20202020226d6163726f73222c0a202020202274696d65222c0a2020202022746573742d7574696c222c0a5d0a0a5b6465762d646570656e64656e636965732e74726163696e672d737562736372696265725d0a76657273696f6e203d2022302e33220a6665617475726573203d205b22656e762d66696c746572225d0a0a5b6275696c642d646570656e64656e636965732e6366675f616c69617365735d0a76657273696f6e203d2022302e322e32220a0a5b7461726765742e2763666728616c6c287461726765745f66616d696c79203d20227761736d222c207461726765745f6f73203d2022756e6b6e6f776e222929272e646570656e64656e636965732e67657472616e646f6d5d0a76657273696f6e203d2022302e34220a6665617475726573203d205b227761736d5f6a73225d0a0a5b7461726765742e2763666728616c6c287461726765745f66616d696c79203d20227761736d222c207461726765745f6f73203d2022756e6b6e6f776e222929272e646570656e64656e636965732e77735f73747265616d5f7761736d5d0a76657273696f6e203d2022302e372e34220a64656661756c742d6665617475726573203d2066616c73650a0a5b7461726765742e27636667286e6f7428616c6c287461726765745f66616d696c79203d20227761736d222c207461726765745f6f73203d2022756e6b6e6f776e22292929272e646570656e64656e636965732e746f6b696f5d0a76657273696f6e203d202231220a6665617475726573203d205b0a2020202022696f2d7574696c222c0a20202020226d6163726f73222c0a202020202273796e63222c0a20202020227274222c0a20202020226e6574222c0a20202020226673222c0a2020202022696f2d737464222c0a5d0a0a5b7461726765742e27636667286e6f7428616c6c287461726765745f66616d696c79203d20227761736d222c207461726765745f6f73203d2022756e6b6e6f776e22292929272e646570656e64656e636965732e746f6b696f2d776562736f636b6574735d0a76657273696f6e203d2022302e3133220a6665617475726573203d205b0a2020202022727573746c732d6272696e672d796f75722d6f776e2d636f6e6e6563746f72222c0a202020202267657472616e646f6d222c0a202020202272616e64222c0a2020202022636c69656e74222c0a2020202022736861315f736d6f6c222c0a5d0a0a5b6c696e74732e636c697070795d0a756e757365645f6173796e63203d20227761726e220a0a5b6c696e74732e727573745d0a6d697373696e675f64656275675f696d706c656d656e746174696f6e73203d20227761726e220a0a5b6c696e74732e727573742e756e65787065637465645f636667735d0a6c6576656c203d20227761726e220a7072696f72697479203d20300a636865636b2d636667203d205b0a20202020226366672869726f685f646f6373727329222c0a20202020226366672869726f685f6c6f6f6d29222c0a202020202263666728736b69705f706174636862617929222c0a5d0a",
+            "sha256": "ace2577e53db0b80fc50b805607a363d7ed43fe12855a1cc40c04a65a96749de"
+          }
+        },
+        "package_path_in_vcs": "iroh-relay",
+        "repository": "https://github.com/n0-computer/iroh",
+        "revision": "21eba9a79aacee3542db5ca2e820c8414e36f26f",
+        "upstream_files": [
+          {
+            "path": "LICENSE-APACHE",
+            "bytes": 10831,
+            "sha256": "903131e2786f073a942fbf8fae122d9e576e4dad758c6da7f9f2ba58fd8611ab",
+            "url": "https://raw.githubusercontent.com/n0-computer/iroh/21eba9a79aacee3542db5ca2e820c8414e36f26f/LICENSE-APACHE"
+          },
+          {
+            "path": "LICENSE-MIT",
+            "bytes": 1048,
+            "sha256": "f169adb8124d3b005416d8485d00777c9a7bdd9099982c52a4493f9732e6d050",
+            "url": "https://raw.githubusercontent.com/n0-computer/iroh/21eba9a79aacee3542db5ca2e820c8414e36f26f/LICENSE-MIT"
+          }
+        ],
+        "review_scope": "Exact lock-checksum crate manifest/VCS metadata and pinned upstream license files; text availability only, not legal clearance or license election."
+      }
     },
     {
       "name": "noq-udp",
@@ -735,11 +1580,108 @@
       "checksum": "644078bb3d5ba45fcc5319a86bef2edcfbfd513affa0ac0a4d81a0d7a9079684",
       "root_lock": true,
       "nested_lock": false,
-      "classification": "missing-crate-source",
-      "declared_license": "",
-      "archive_data": [],
-      "materials": [],
-      "review_note": "Root lock identity only. No verified crate manifest or license material."
+      "classification": "package-complete",
+      "declared_license": "MIT OR Apache-2.0",
+      "archive_data": [
+        {
+          "url": "https://static.crates.io/crates/noq-udp/noq-udp-1.7.0.crate",
+          "path": "target/license-data/crates/noq-udp-1.7.0.crate",
+          "bytes": 43688,
+          "sha256": "644078bb3d5ba45fcc5319a86bef2edcfbfd513affa0ac0a4d81a0d7a9079684"
+        }
+      ],
+      "materials": [
+        {
+          "archive_member": "noq-udp-1.7.0/LICENSE-APACHE",
+          "member_bytes": 11384,
+          "member_sha256": "a237a9d796dd30eebc8def7ee282c691be4c884454444510d702644f20669c15",
+          "byte_range": [
+            0,
+            11384
+          ],
+          "material_path": "packages/m-r/registry-supplement/n/o/q/hyphen/u/d/p/package/1.7.0/terms/LICENSE-APACHE",
+          "material_bytes": 11384,
+          "material_sha256": "a237a9d796dd30eebc8def7ee282c691be4c884454444510d702644f20669c15",
+          "slice_sha256": "a237a9d796dd30eebc8def7ee282c691be4c884454444510d702644f20669c15",
+          "role": "package_terms",
+          "kind": "package_terms",
+          "source_relative_path": "LICENSE-APACHE"
+        },
+        {
+          "archive_member": "noq-udp-1.7.0/LICENSE-MIT",
+          "member_bytes": 1097,
+          "member_sha256": "9e654cd17a17880f43a84c9c024f9ca7a320ed906d521072c15aa2e8daff8df0",
+          "byte_range": [
+            0,
+            1097
+          ],
+          "material_path": "packages/m-r/registry-supplement/n/o/q/hyphen/u/d/p/package/1.7.0/terms/LICENSE-MIT",
+          "material_bytes": 1097,
+          "material_sha256": "9e654cd17a17880f43a84c9c024f9ca7a320ed906d521072c15aa2e8daff8df0",
+          "slice_sha256": "9e654cd17a17880f43a84c9c024f9ca7a320ed906d521072c15aa2e8daff8df0",
+          "role": "package_terms",
+          "kind": "package_terms",
+          "source_relative_path": "LICENSE-MIT"
+        }
+      ],
+      "review_note": "Authentic package-scope text is bound to the exact lock-checksum crate archive and, where noted, pinned upstream source. Component-only text remains separately scoped; text availability only, not legal clearance or license election.",
+      "proposed_url": "https://static.crates.io/crates/noq-udp/noq-udp-1.7.0.crate",
+      "manifest_evidence": [
+        {
+          "archive_member": "noq-udp-1.7.0/Cargo.toml",
+          "bytes": 2798,
+          "sha256": "0db52a77553112cfb17fc4ebb8ba0a98e0b5a26489c1c63e61d32b5b0369cb84",
+          "license": "MIT OR Apache-2.0",
+          "license_file": null
+        }
+      ],
+      "archive_member_count": 19,
+      "decoded_tar_bytes": 184832,
+      "terms_evidence": {
+        "scope_note": "Authentic text availability only; not a legal choice/election, clearance, or sufficiency determination.",
+        "declared_expression": "MIT OR Apache-2.0",
+        "groups": [
+          {
+            "expression_group": "MIT OR Apache-2.0",
+            "alternatives": [
+              {
+                "expression": "MIT",
+                "identifiers": [
+                  "MIT"
+                ],
+                "availability": "available",
+                "evidence": [
+                  {
+                    "archive_member": "noq-udp-1.7.0/LICENSE-MIT",
+                    "material_path": "packages/m-r/registry-supplement/n/o/q/hyphen/u/d/p/package/1.7.0/terms/LICENSE-MIT",
+                    "role": "package_terms",
+                    "sha256": "9e654cd17a17880f43a84c9c024f9ca7a320ed906d521072c15aa2e8daff8df0"
+                  }
+                ],
+                "unestablished_reason": null
+              },
+              {
+                "expression": "Apache-2.0",
+                "identifiers": [
+                  "Apache-2.0"
+                ],
+                "availability": "available",
+                "evidence": [
+                  {
+                    "archive_member": "noq-udp-1.7.0/LICENSE-APACHE",
+                    "material_path": "packages/m-r/registry-supplement/n/o/q/hyphen/u/d/p/package/1.7.0/terms/LICENSE-APACHE",
+                    "role": "package_terms",
+                    "sha256": "a237a9d796dd30eebc8def7ee282c691be4c884454444510d702644f20669c15"
+                  }
+                ],
+                "unestablished_reason": null
+              }
+            ],
+            "satisfied_by_available_text": true
+          }
+        ],
+        "component_scoped_text": []
+      }
     },
     {
       "archive_data": [

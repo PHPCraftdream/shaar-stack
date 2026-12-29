@@ -37,7 +37,7 @@ runs:
         if [[ "$RUNNER_OS" == Windows ]]; then host=x86_64-pc-windows-msvc; else host=x86_64-unknown-linux-gnu; fi
         mkdir -p target/third-party-notices
         python -I -X utf8 .github/actions/dependency-license/notices/notice_ci.py run --root . --host "$host" \
-          --metadata target/p2p/metadata.json --lock Cargo.lock --out target/third-party-notices
+          --metadata target/p2p/metadata.json --lock Cargo.lock --out target/third-party-notices --release
     - name: Upload third-party notices
       if: always()
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
