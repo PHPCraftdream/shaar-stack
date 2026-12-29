@@ -29,6 +29,9 @@ const listeners = new Set();
 const REQUEST_KEY = /^[0-9a-f]{64}$/;
 /* The messages already reported as seen, oldest first. */
 const MAX_REPORTED = 4096;
+/* What the core keeps of one conversation (`runtime/data/history.rs`). */
+const MAX_PAGE_MESSAGES = 1000;
+const MAX_PAGE_BYTES = 2 * 1024 * 1024;
 const reported = new Set();
 
 /* The language the user picked in this page: the saved one no longer replaces it. */
@@ -208,6 +211,13 @@ export function loadConversation(addressId, contactId, before) {
     if (event.type !== 'conversation') throw new Error('unexpected answer');
     // The contact moved away meanwhile: the old conversation must not come back.
     if (cached && !state.conversations[key]) return;
+    // More was there, yet nothing lies before this message: the core has dropped it. The cache
+    // starts again from the newest page, or older messages that still exist stay out of reach.
+    const entry = state.conversations[key];
+    if (before && entry && entry.hasMore && event.messages.length === 0) {
+      setConversation(key, { messages: [], hasMore: false });
+      return loadConversation(addressId, contactId);
+    }
     if (before) addOlderPage(key, before, event);
     else applyEvent(event);
     setConversation(key, { loadingOlder: false });
@@ -217,13 +227,35 @@ export function loadConversation(addressId, contactId, before) {
   });
 }
 
+/* Drops what the core drops: the oldest messages that do not wait to be sent, over either bound. */
+function boundedMessages(messages) {
+  const encoder = new TextEncoder();
+  const sizes = messages.map((message) => encoder.encode(message.text || '').length);
+  const keep = new Array(messages.length).fill(true);
+  let count = messages.length;
+  let bytes = sizes.reduce((total, size) => total + size, 0);
+  const evict = (at) => {
+    keep[at] = false;
+    count -= 1;
+    bytes -= sizes[at];
+  };
+  for (let at = 0; at < messages.length && (count > MAX_PAGE_MESSAGES || bytes > MAX_PAGE_BYTES); at += 1) {
+    if (messages[at].state !== 'queued') evict(at);
+  }
+  // More waiting messages than the core takes: the cache stays bounded all the same.
+  for (let at = 0; at < messages.length && (count > MAX_PAGE_MESSAGES || bytes > MAX_PAGE_BYTES); at += 1) {
+    if (keep[at]) evict(at);
+  }
+  return messages.filter((_, at) => keep[at]);
+}
+
 function addOlderPage(key, before, event) {
   const entry = state.conversations[key];
   // The cache may have been replaced meanwhile: this page would not reach it.
   if (!entry || entry.messages.length === 0 || entry.messages[0].id !== before) return;
   const known = new Set(entry.messages.map((message) => message.id));
   const older = event.messages.filter((message) => !known.has(message.id));
-  setConversation(key, { messages: older.concat(entry.messages), hasMore: Boolean(event.has_more) });
+  setConversation(key, { messages: boundedMessages(older.concat(entry.messages)), hasMore: Boolean(event.has_more) });
 }
 
 /* Tells the core, once a message, that the user has seen the conversation up to it. */
@@ -296,7 +328,7 @@ export function applyEvent(event) {
       const joined = incoming.some((message) => known.has(message.id));
       const entry = Object.assign({}, previous, {
         status: 'ready',
-        messages: joined ? mergeMessages(cached, incoming) : incoming,
+        messages: boundedMessages(joined ? mergeMessages(cached, incoming) : incoming),
         // A newest page says nothing about what lies before older pages loaded already.
         hasMore: !joined || cached[0].id === incoming[0].id
           ? Boolean(event.has_more)
@@ -490,7 +522,7 @@ function moveConversation(fromKey, toKey, to) {
   if (there && there.messages.length > 0) {
     const known = new Set(old.messages.map((message) => message.id));
     if (there.messages.some((message) => known.has(message.id))) {
-      entry.messages = mergeMessages(old.messages, there.messages);
+      entry.messages = boundedMessages(mergeMessages(old.messages, there.messages));
       entry.status = 'ready';
     } else {
       entry = there;

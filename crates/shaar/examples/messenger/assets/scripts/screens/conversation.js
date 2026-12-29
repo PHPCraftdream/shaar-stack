@@ -237,11 +237,11 @@ export function createConversationScreen() {
         el('p', { class: 'panel-text error-text', text: sendError.text }),
       ]));
     } else {
-      statusNode.appendChild(errorPanel(sendError.code, () => sendMessage()));
+      statusNode.appendChild(errorPanel(sendError.code, () => sendMessage(true)));
     }
   }
 
-  function sendMessage() {
+  function sendMessage(retrying = false) {
     if (sending) return;
     const state = getState();
     const params = state.routeParams || {};
@@ -249,7 +249,8 @@ export function createConversationScreen() {
     const contactId = params.contactId;
     if (!addressId || !contactId) return;
     const talkAtSend = talk;
-    const text = draft;
+    const text = retrying ? (attempt ? attempt.text : null) : draft;
+    if (text === null) return;
     const used = utf8Bytes(text);
     if (used === 0) {
       sendError = { text: t('conversation.empty_draft') };
@@ -338,6 +339,23 @@ export function createConversationScreen() {
     const nearBottom = fromBottom - scroller.clientHeight <= 32;
     const previousTop = scroller.scrollTop;
     const first = list.firstChild;
+    // Keep the first visible message that survives this update fixed in the viewport.
+    let anchor = null;
+    if (!nearBottom) {
+      // `offsetTop` counts from the same ancestor for both, unless the scroller is that ancestor.
+      const inside = first && first.offsetParent === scroller;
+      const viewTop = previousTop + (inside ? 0 : scroller.offsetTop || 0);
+      for (const message of messages) {
+        const known = shown.get(message.id);
+        if (!known) continue;
+        const top = known.node.offsetTop;
+        const height = known.node.offsetHeight;
+        if (height > 0 && top < viewTop + scroller.clientHeight && top + height > viewTop) {
+          anchor = { node: known.node, top };
+          break;
+        }
+      }
+    }
     // A shown message keeps its node, so a screen reader announces only new ones.
     const whole = !first && messages.length > 1;
     if (whole) holdBusy(true);
@@ -362,7 +380,7 @@ export function createConversationScreen() {
     shown = next;
     if (whole) holdBusy(false);
     if (nearBottom) scroller.scrollTop = scroller.scrollHeight;
-    // Older messages were put above: the text the reader sees stays where it is.
+    else if (anchor) scroller.scrollTop = previousTop + anchor.node.offsetTop - anchor.top;
     else if (first && list.firstChild !== first) scroller.scrollTop = scroller.scrollHeight - fromBottom;
     else scroller.scrollTop = previousTop;
   }
