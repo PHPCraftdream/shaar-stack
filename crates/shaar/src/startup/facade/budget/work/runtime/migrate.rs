@@ -14,14 +14,28 @@ use super::super::super::{Owner, State};
 use super::{WorkGate, lane_worker};
 
 impl WorkGate {
+    pub(in crate::startup::facade::budget) fn account_slot_by_owner(
+        &self,
+        owner: Owner,
+    ) -> Option<usize> {
+        #[cfg(test)]
+        self.index_reads.set(self.index_reads.get() + 1);
+        let slot = *self.owner_index.get(&owner)?;
+        let account = self.accounts.get(slot)?;
+        (account.owner == owner && self.live(account)).then_some(slot)
+    }
+
     /// The owner of the committed, live, not-retired Server account named
     /// by `key`, if any. A RETIRED same-key Server never resolves here: its
     /// Clients must fall back to the Client class even before the tombstone.
     pub(super) fn committed_server_owner_of_key(&self, key: [u8; 32]) -> Option<Owner> {
+        #[cfg(test)]
+        self.key_reads.set(self.key_reads.get() + 1);
+        let slot = *self.committed_key_index.get(&key)?;
         self.accounts
-            .iter()
-            .position(|a| a.key == Some(key) && self.live(a) && a.committed && !a.retired)
-            .map(|slot| self.accounts[slot].owner)
+            .get(slot)
+            .filter(|a| a.key == Some(key) && self.live(a) && a.committed && !a.retired)?;
+        Some(self.accounts[slot].owner)
     }
 
     /// The owner a route resolves to RIGHT NOW, under the gate lock. A

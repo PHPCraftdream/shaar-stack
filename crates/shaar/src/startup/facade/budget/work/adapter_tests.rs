@@ -9,6 +9,7 @@
 //! the `spawn_with_role`-level receipts live in
 //! `runtime::tests::work::poll_gate_production`.
 
+use std::future::Future;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::task::{Poll, Waker};
@@ -17,7 +18,132 @@ use std::time::{Duration, Instant};
 use super::super::{OwnedPollGuard, TaskHandle, WorkRoute, now, set_test_clock};
 use super::UNIT;
 use super::runtime::ActivationCell;
-use crate::startup::facade::budget::WorkLane;
+use crate::network::observe::SinkContext;
+use crate::startup::facade::budget::{Owner, WorkLane};
+
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::Context;
+
+// Keep the real wrapper alive across calls and observe both ends of its Arc.
+fn probe(route: WorkRoute) -> impl FnMut(&Waker, Owner) -> (Arc<Waker>, Waker) {
+    let cell = Arc::clone(&route.cell);
+    let inner = std::rc::Rc::new(RefCell::new(None));
+    let captured = inner.clone();
+    let pending = std::future::poll_fn(move |cx| {
+        captured.replace(Some(cx.waker().clone()));
+        Poll::<()>::Pending
+    });
+    let mut future = Box::pin(
+        SinkContext::from_sink_option(None)
+            .for_work(Some(route))
+            .wrap_gated(pending, WorkLane::Worker),
+    );
+    move |outer, expected| {
+        assert!(
+            future
+                .as_mut()
+                .poll(&mut Context::from_waker(outer))
+                .is_pending()
+        );
+        let gate = inner.take().expect("inner was polled this turn");
+        assert!(!gate.will_wake(outer));
+        let (task, cached) = future.gated_task();
+        let (owner, stored) = cell.task_snapshot(task);
+        assert_eq!(owner, expected);
+        assert!(Arc::ptr_eq(cached, &stored));
+        (stored, gate)
+    }
+}
+
+#[test]
+fn repeated_live_polls_use_indexed_first_last_and_unmatched_routes() {
+    let cell = Arc::new(ActivationCell::new(1));
+    let servers: Vec<_> = (1..=64u8)
+        .map(|n| {
+            let server = cell
+                .stage_server_keyed(Some([n; 32]), u64::from(n), one())
+                .unwrap();
+            cell.commit(server.owner);
+            server
+        })
+        .collect();
+    for server in [&servers[0], &servers[63]] {
+        let mut poll = probe(server.clone());
+        let (cached, _) = poll(Waker::noop(), server.owner);
+        let (owners, keys) = cell.reads();
+        for _ in 0..4 {
+            assert!(Arc::ptr_eq(&cached, &poll(Waker::noop(), server.owner).0));
+        }
+        assert_eq!(cell.reads(), (owners + 4, keys));
+    }
+    for (key, owner) in [
+        (1, servers[0].owner),
+        (64, servers[63].owner),
+        (0, Owner::Client),
+    ] {
+        let client = cell.stage_client(Some([key; 32]));
+        cell.commit(Owner::Client);
+        let mut poll = probe(client);
+        let (cached, _) = poll(Waker::noop(), owner);
+        let before = cell.counters();
+        let (owners, keys) = cell.reads();
+        for _ in 0..4 {
+            assert!(Arc::ptr_eq(&cached, &poll(Waker::noop(), owner).0));
+        }
+        // Routability and post-Pending refresh each resolve both indexes.
+        assert_eq!(cell.reads(), (owners + 8, keys + 8));
+        assert_eq!(cell.counters().registrations, before.registrations);
+        assert_eq!(cell.counters().grants, before.grants + 4);
+    }
+}
+
+#[test]
+fn captured_gate_waker_notifies_only_the_replacement_executor() {
+    #[derive(Default)]
+    struct Flag(AtomicUsize);
+    impl std::task::Wake for Flag {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let cell = Arc::new(ActivationCell::new(1));
+    let mut poll = probe(route(&cell, 103, one()));
+    let old = Arc::new(Flag::default());
+    let new = Arc::new(Flag::default());
+    let (first, gate) = poll(&Waker::from(old.clone()), Owner::Server(103));
+    let (second, _) = poll(&Waker::from(new.clone()), Owner::Server(103));
+    assert!(!Arc::ptr_eq(&first, &second));
+    gate.wake();
+    assert_eq!(old.0.load(Ordering::SeqCst), 0);
+    assert_eq!(new.0.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn live_client_migrates_home_before_server_slot_reuse() {
+    let cell = Arc::new(ActivationCell::new(1));
+    let key = Some([9; 32]);
+    let client = cell.stage_client(key);
+    cell.commit(Owner::Client);
+    let server = cell.stage_server_keyed(key, 102, one()).unwrap();
+    let slot = cell.indexed_slot(server.owner).unwrap();
+    assert_eq!(cell.key_slot([9; 32]), None);
+    let mut poll = probe(client);
+    let (cached, _) = poll(Waker::noop(), Owner::Client);
+    cell.commit(server.owner);
+    poll(Waker::noop(), server.owner);
+    assert_eq!(cell.key_slot([9; 32]), Some(slot));
+    drop(server);
+    assert_eq!(cell.key_slot([9; 32]), None);
+    assert_eq!(cell.indexed_slot(Owner::Server(102)), None);
+    poll(Waker::noop(), Owner::Client);
+    let replacement = cell.stage_server_keyed(Some([8; 32]), 104, one()).unwrap();
+    cell.commit(replacement.owner);
+    assert_eq!(cell.indexed_slot(replacement.owner), Some(slot));
+    assert_eq!(cell.indexed_slot(Owner::Server(102)), None);
+    assert!(Arc::ptr_eq(&cached, &poll(Waker::noop(), Owner::Client).0));
+    assert_eq!(cell.counters().registrations, 1);
+}
 
 fn one() -> NonZeroU32 {
     NonZeroU32::new(1).expect("one")

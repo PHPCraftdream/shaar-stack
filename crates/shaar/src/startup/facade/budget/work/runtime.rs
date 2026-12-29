@@ -17,6 +17,7 @@ mod gate;
 mod migrate;
 mod polling_drop;
 
+use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 use std::task::{Poll, Waker};
@@ -85,6 +86,12 @@ pub(in crate::startup::facade::budget) struct WorkGate {
     tasks: Vec<TaskRec>,
     free_tasks: Vec<u32>,
     core_index: Vec<Option<u32>>,
+    #[cfg(test)]
+    index_reads: std::cell::Cell<usize>,
+    #[cfg(test)]
+    key_reads: std::cell::Cell<usize>,
+    owner_index: HashMap<Owner, usize>,
+    committed_key_index: HashMap<[u8; 32], usize>,
     /// The ONE shared Worker slot counter `W` (the generation's worker slots).
     worker_free: usize,
     pub(in crate::startup::facade::budget) staged_servers: Vec<(Owner, u32, Option<[u8; 32]>)>,
@@ -148,6 +155,33 @@ fn lane_worker(lane: WorkLane) -> bool {
 }
 
 impl ActivationCell {
+    #[cfg(test)]
+    pub(super) fn reads(&self) -> (usize, usize) {
+        let gate = self.lock();
+        (gate.index_reads.get(), gate.key_reads.get())
+    }
+
+    #[cfg(test)]
+    pub(super) fn key_slot(&self, key: [u8; 32]) -> Option<usize> {
+        self.lock().committed_key_index.get(&key).copied()
+    }
+
+    #[cfg(test)]
+    pub(super) fn indexed_slot(&self, owner: Owner) -> Option<usize> {
+        self.lock().owner_index.get(&owner).copied()
+    }
+
+    #[cfg(test)]
+    pub(super) fn task_snapshot(&self, handle: &TaskHandle) -> (Owner, Arc<Waker>) {
+        let gate = self.lock();
+        let task = &gate.tasks[handle.id.slot as usize];
+        assert_eq!(task.generation, handle.id.generation);
+        (
+            gate.accounts[task.account as usize].owner,
+            task.outer.clone().expect("stored outer"),
+        )
+    }
+
     /// Creates the cell for one layout; unallocated until activation.
     /// Test-only: production builds the cell with the installed Client-class
     /// weight through [`Self::with_client_weight`].
@@ -173,6 +207,12 @@ impl ActivationCell {
                 tasks: Vec::new(),
                 free_tasks: Vec::new(),
                 core_index: Vec::new(),
+                #[cfg(test)]
+                index_reads: Default::default(),
+                #[cfg(test)]
+                key_reads: Default::default(),
+                owner_index: HashMap::new(),
+                committed_key_index: HashMap::new(),
                 worker_free: worker_slots.max(1),
                 staged_servers: Vec::new(),
                 client_committed: false,
@@ -291,17 +331,30 @@ impl ActivationCell {
     /// Acquires one poll turn; the polled task is never notified for its
     /// own synchronous selection. The executor waker is cloned BEFORE the
     /// gate lock; only the `Arc` moves under it.
+    #[cfg(test)]
     pub(crate) fn acquire(
         self: &Arc<Self>,
         task: &TaskHandle,
         lane: WorkLane,
         outer: &Waker,
     ) -> Poll<OwnedPollGuard> {
-        let outer = Arc::new(outer.clone());
-        let turn = self.with_dispatch(|gate| {
-            let (turn, notify, stale) = gate.acquire_locked(task.id, lane, outer);
-            (turn, notify, stale)
-        });
+        self.acquire_cached(task, lane, Arc::new(outer.clone()))
+    }
+
+    pub(crate) fn acquire_cached(
+        self: &Arc<Self>,
+        task: &TaskHandle,
+        lane: WorkLane,
+        outer: Arc<Waker>,
+    ) -> Poll<OwnedPollGuard> {
+        let (turn, notify, stale) = {
+            let mut gate = self.lock();
+            gate.acquire_locked(task.id, lane, outer)
+        };
+        for waker in notify {
+            Waker::wake(Arc::unwrap_or_clone(waker));
+        }
+        drop(stale);
         match turn {
             Some((token, armed)) => Poll::Ready(OwnedPollGuard {
                 cell: Arc::clone(self),

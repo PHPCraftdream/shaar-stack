@@ -58,8 +58,8 @@ demand timestamps and that age bound determine freshness only, never rank. Progr
 requires releases and retries within the horizon: a key whose demand went quiet stops
 contending one second after its last refused open, and a freed slot is taken by the
 lowest-pass successful OPEN among candidates and fresh demanders. There is no refused-stream queue,
-no timers, and an OPEN costs one keyed lookup plus one iteration over the recorded demand
-entries — never a scan of all active identities. Membership and weight changes never revoke
+no timers, and an OPEN costs one keyed lookup; only one above its floor that finds a free
+pool slot also iterates over the recorded demand entries — never a scan of all active identities. Membership and weight changes never revoke
 already-running streams: existing above-floor charges stay counted and the pool counter is
 recomputed on the rebalance, so nonrevocable survivors can temporarily push the counter above
 the recomputed pool until those streams end, while new admissions always require a free pool

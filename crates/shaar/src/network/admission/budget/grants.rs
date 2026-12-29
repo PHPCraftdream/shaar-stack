@@ -8,11 +8,81 @@
 //! generation, removes the identity's demand record and recomputes floors and pool counters.
 
 use std::sync::{Mutex, MutexGuard};
+use std::time::Instant;
 
 use super::{
-    Activation, Budget, BudgetError, ChargeGuard, Inner, MAX_WEIGHT_SUM, Registration,
-    above_floor_refusal_qualifies,
+    Activation, Budget, BudgetError, ChargeGuard, DEMAND_HORIZON, Inner, MAX_WEIGHT_SUM,
+    Registration,
 };
+
+impl Inner {
+    /// Whether `at` is still fresh: younger than [`DEMAND_HORIZON`]. A clock pinned before the
+    /// record's own stamp yields a zero age instead of panicking.
+    pub(super) fn is_fresh(at: Instant, now: Instant) -> bool {
+        now.checked_duration_since(at).unwrap_or_default() < DEMAND_HORIZON
+    }
+
+    /// The minimum `(pass, key)` among the demanders other than `skip`; `now` still decides, for a
+    /// record that an admission with a later clock has stamped.
+    pub(super) fn front(&mut self, now: Instant, skip: &[u8; 32]) -> Option<(u128, [u8; 32])> {
+        let mut front: Option<(u128, [u8; 32])> = None;
+        #[cfg(test)]
+        {
+            self.front_searches += 1;
+        }
+        for (key, at) in &self.demand {
+            if key == skip || !Self::is_fresh(*at, now) {
+                continue;
+            }
+            let Some(account) = self.accounts.get(key) else {
+                continue;
+            };
+            let candidate = (account.pass, *key);
+            front = Some(match front {
+                Some(current) if current <= candidate => current,
+                _ => candidate,
+            });
+        }
+        front
+    }
+
+    pub(super) fn record_demand(&mut self, key: [u8; 32], at: Instant) {
+        if let Some(previous) = self.demand.insert(key, at) {
+            self.demand_expiry.remove(&(previous, key));
+        }
+        self.demand_expiry.insert((at, key));
+    }
+
+    pub(super) fn remove_demand(&mut self, key: &[u8; 32]) {
+        if let Some(at) = self.demand.remove(key) {
+            self.demand_expiry.remove(&(at, *key));
+        }
+    }
+
+    /// Removes every expired record, oldest first: a record is removed once, so the cost belongs
+    /// to the refusal that made it. None may stay: the clock of an admission is read before the
+    /// lock, and a later one with an earlier time would take a leftover for a fresh demand.
+    pub(super) fn prune_expired(&mut self, now: Instant) {
+        while let Some(&(at, key)) = self.demand_expiry.first()
+            && !Self::is_fresh(at, now)
+        {
+            self.demand_expiry.pop_first();
+            self.demand.remove(&key);
+        }
+    }
+
+    pub(super) fn above_floor_refusal_qualifies(
+        &mut self,
+        pass: u128,
+        key: [u8; 32],
+        now: Instant,
+    ) -> bool {
+        self.pool_in_use >= u64::from(self.pool)
+            || self
+                .front(now, &key)
+                .is_some_and(|front| (pass, key) > front)
+    }
+}
 
 /// Locks `state`, recovering from poisoning by taking the guarded data: a prior panic in a
 /// critical section must not turn later use or drops into a panic.
@@ -33,7 +103,7 @@ impl Drop for Registration {
                 account.reserved = false;
             }
             if account.is_dead() {
-                inner.demand.remove(&self.key);
+                inner.remove_demand(&self.key);
                 inner.accounts.remove(&self.key);
             }
         }
@@ -67,7 +137,7 @@ impl Drop for Activation {
         }
         if deactivated {
             // Deactivation removes the identity's demand record together with the rebalance.
-            inner.demand.remove(&self.key);
+            inner.remove_demand(&self.key);
             inner.refresh();
             if prune {
                 inner.accounts.remove(&self.key);
@@ -91,7 +161,7 @@ impl Drop for ChargeGuard {
                 account.charges = account.charges.saturating_sub(1);
             }
             if account.is_dead() {
-                inner.demand.remove(&self.key);
+                inner.remove_demand(&self.key);
                 inner.accounts.remove(&self.key);
             }
         }
@@ -103,8 +173,8 @@ impl Budget {
     /// Whether `try_charge(key)` would succeed right now, without taking a charge. The answer
     /// can change before a later charge; it lets a caller refuse early without a provisional
     /// charge that another session of the same key could see. The probe runs the same capped
-    /// admission arithmetic as [`Budget::charge_at`] — one prune-and-front demand scan (not a
-    /// second front-only walk) and the same shared refusal classification — and it records or
+    /// admission arithmetic: bounded expiry cleanup always runs, but a fresh-demand front search
+    /// is performed only for an above-floor candidate while the shared pool has room. It
     /// refreshes the key's demand entry on a qualifying above-floor refusal (full pool or lost
     /// minimum-pass comparison) even when the program total is full. It never takes a charge,
     /// never advances a pass, and never clears a demand record.
@@ -198,17 +268,16 @@ fn has_room(inner: &mut Inner, key: [u8; 32]) -> bool {
         return true;
     };
     let now = inner.now();
-    // One prune-and-front demand scan, exactly as in the charging path; stale records are
-    // dropped here too, so a probe keeps the demand map clean.
-    let front = inner.prune_and_front(now, &key);
+    // Expiry cleanup is independent of arbitration, and never scans active accounts.
+    inner.prune_expired(now);
     let total_full = inner.total_charges >= u64::from(total.get());
     if u64::from(charges) < u64::from(floor) {
         // A floor candidate needs only program-total room; it never records demand.
         return !total_full;
     }
-    if above_floor_refusal_qualifies(inner.pool_in_use, inner.pool, pass, key, front) {
+    if inner.above_floor_refusal_qualifies(pass, key, now) {
         // Qualifying cause: record or refresh the demand even when the total is also full.
-        inner.demand.insert(key, now);
+        inner.record_demand(key, now);
         return false;
     }
     // Pool space free and the comparison won: only the full program total can refuse, and

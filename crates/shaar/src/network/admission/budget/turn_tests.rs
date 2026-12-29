@@ -131,6 +131,86 @@ fn run_skew(
 }
 
 #[test]
+fn open_paths_use_expiry_index_and_keep_front_order_refresh_and_boundary() {
+    let budget = capped(4);
+    let (a, b, c) = (key(201), key(202), key(203));
+    let _members = join(&budget, &[(a, 1), (b, 1), (c, 1)]);
+    let now = Instant::now();
+    budget.set_test_now(now);
+    let searches = budget.front_searches();
+    let mut floors = Vec::new();
+    for k in [a, b, c] {
+        assert!(budget.has_room(k));
+        assert_eq!(budget.front_searches(), searches, "floor probe");
+        let (guard, admission) = budget.try_charge_at(k, now).expect("floor");
+        assert_eq!((admission.before, admission.quota), (0, 1));
+        assert_eq!(budget.front_searches(), searches, "floor charge");
+        floors.push(guard);
+    }
+    let a_pool = budget.try_charge_at(a, now).expect("free pool").0;
+    assert_eq!(budget.front_searches(), searches + 1);
+    let searches = budget.front_searches();
+    assert!(matches!(
+        budget.try_charge_at(b, now),
+        Err(BudgetError::LimitReached)
+    ));
+    assert!(!budget.has_room(c));
+    assert_eq!(budget.front_searches(), searches, "full pool");
+    assert_eq!(budget.test_demand_at(b), Some(now));
+    assert_eq!(budget.test_demand_at(c), Some(now));
+    drop(a_pool);
+
+    // A advanced its pass. B and C are tied at zero, so B precedes C.
+    assert!(matches!(
+        budget.try_charge_at(a, now),
+        Err(BudgetError::LimitReached)
+    ));
+    let boundary = now + Duration::from_secs(1);
+    let before = boundary - Duration::from_nanos(1);
+    budget.set_test_now(before);
+    assert!(!budget.has_room(c));
+    assert_eq!(budget.test_demand_at(b), Some(now));
+    assert_eq!(budget.test_demand_at(c), Some(before));
+    budget.set_test_now(boundary);
+    let searches = budget.front_searches();
+    assert!(budget.has_room(c));
+    assert_eq!(budget.front_searches(), searches + 1);
+    assert_eq!(budget.test_demand_at(b), None);
+    assert_eq!(budget.test_demand_at(c), Some(before));
+    let _pool = budget.try_charge_at(c, boundary).expect("C wins").0;
+    assert_eq!(budget.test_demand_at(c), None);
+    assert!(budget.lock().demand_expiry.is_empty());
+}
+
+#[test]
+fn an_expired_backlog_is_removed_by_one_admission_and_never_competes_again() {
+    let budget = capped(1);
+    let winner = key(255);
+    let mut members = vec![(winner, 1)];
+    for seed in 0..20_u8 {
+        members.push((key(seed), 1));
+    }
+    let _joined = join(&budget, &members);
+    let now = Instant::now();
+    let held = budget.try_charge_at(winner, now).expect("initial grant").0;
+    for &(k, _) in &members[1..] {
+        assert!(matches!(
+            budget.try_charge_at(k, now),
+            Err(BudgetError::LimitReached)
+        ));
+    }
+    drop(held);
+    let boundary = now + Duration::from_secs(1);
+    budget.set_test_now(boundary);
+    assert!(budget.has_room(winner), "every lower pass has expired");
+    // An admission that read its clock before the probe and gets the lock after it.
+    let delayed = boundary - Duration::from_nanos(1);
+    let _grant = budget.try_charge_at(winner, delayed).expect("no leftover");
+    let inner = budget.lock();
+    assert!(inner.demand.is_empty() && inner.demand_expiry.is_empty());
+}
+
+#[test]
 fn strong_skew_rotates_the_pool_at_the_1000_1_1_stride_ratio() {
     let budget = capped(2);
     let heavy = key(1);
