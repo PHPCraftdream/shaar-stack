@@ -75,6 +75,39 @@ test('an older copy of a page never moves a message state backwards', () => {
   assert.deepEqual(states('back'), ['read', 'delivered', 'delivered']);
 });
 
+test('conversation snapshots cap ordinary history by entries and UTF-8 bytes while keeping protected rows', () => {
+  const many = Array.from({ length: 1100 }, (_, at) => message('cap-' + at, 'delivered'));
+  many[0] = { id: 'pending', state: 'queued', direction: 'outgoing', text: 'pending' };
+  many[1] = { id: 'old-unread', state: 'delivered', direction: 'incoming', text: 'old-unread' };
+  many[2] = { id: 'queued-oldest', state: 'queued', direction: 'outgoing', text: 'queued-oldest' };
+  many[1099] = { id: 'recent-unread', state: 'delivered', direction: 'incoming', text: 'recent-unread' };
+  open('bounded', many, true);
+  assert.equal(cache('bounded').messages.length, 1000);
+  assert.ok(ids('bounded').includes('pending'));
+  assert.ok(ids('bounded').includes('queued-oldest'), 'oldest queued messages are protected');
+  assert.ok(ids('bounded').includes('recent-unread'), 'recent unread messages survive eviction');
+  assert.ok(!ids('bounded').includes('old-unread'), 'the oldest nonqueued message is evicted first');
+  assert.equal(ids('bounded')[0], 'pending');
+  const bytes = cache('bounded').messages.reduce((sum, item) => sum + new TextEncoder().encode(item.text).length, 0);
+  assert.ok(bytes <= 2 * 1024 * 1024);
+});
+
+test('an older page over the bound leaves with its oldest messages', async () => {
+  const many = Array.from({ length: 980 }, (_, at) => message('page-' + at, 'delivered'));
+  open('bounded-page', many, true);
+  const oldest = ids('bounded-page')[0];
+  assert.equal(oldest, 'page-0', 'the retained oldest id is the paging cursor');
+  state.loadConversation('bounded-page', 'c', oldest);
+  const asked = lastSent('conversation_page');
+  assert.equal(asked.before, oldest);
+  const older = Array.from({ length: 50 }, (_, at) => message('prior-' + at, 'delivered'));
+  await answer(asked, page('bounded-page', older.concat(message(oldest, 'delivered')), true));
+  assert.equal(cache('bounded-page').messages.length, 1000);
+  assert.equal(cache('bounded-page').messages[0].id, 'prior-30');
+  assert.equal(cache('bounded-page').messages.at(-1).id, 'page-979');
+  assert.equal(cache('bounded-page').hasMore, true);
+});
+
 test('message_state moves a message forwards only, and failed replaces no arrival', () => {
   open('event', [message('m1'), message('m2'), message('m3')]);
   const set = (id, status) => state.applyEvent({
