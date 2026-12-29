@@ -536,30 +536,27 @@ class PlatformBuildTests(unittest.TestCase):
     def test_platform_build_stages_products_and_records_a_build_only_manifest(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
+            names = ("shaar-server", "shaar-client", "shaar")
             binaries = {}
-            for name in ("shaar-server", "shaar-client"):
+            artifacts = []
+            for name in names:
                 binary = root / "target/x86_64-unknown-linux-gnu/release" / name
                 binary.parent.mkdir(parents=True, exist_ok=True)
-                binary.write_bytes(name.encode())
+                binary.write_bytes(("LIVE-PLATFORM-" + name).encode())
                 binaries[name] = binary
-            payload = [
-                {"reason": "compiler-artifact", "features": ["default"],
-                 "profile": {"test": False}, "target": {"kind": ["lib"], "name": "iroh"}},
-                {"reason": "build-script-executed"},
-                {"reason": "compiler-artifact", "profile": {"test": False},
-                 "target": {"kind": ["bin"], "name": "shaar-server",
-                            "src_path": str(root / "crates/shaar-server/src/main.rs")},
-                 "executable": str(binaries["shaar-server"])},
-                {"reason": "compiler-artifact", "profile": {"test": False},
-                 "target": {"kind": ["bin"], "name": "shaar-client",
-                            "src_path": str(root / "crates/shaar-client/src/main.rs")},
-                 "executable": str(binaries["shaar-client"])},
-            ]
-            text = "\n".join(json.dumps(item) for item in payload) + "\n"
+                source = "crates/shaar-server/src/cli/shaar.rs" if name == "shaar" else "crates/" + name + "/src/main.rs"
+                artifacts.append({"reason": "compiler-artifact", "profile": {"test": False},
+                                  "target": {"kind": ["bin"], "name": name, "src_path": str(root / source)},
+                                  "executable": str(binary)})
+            iroh = {"reason": "compiler-artifact", "features": ["default"],
+                    "profile": {"test": False}, "target": {"kind": ["lib"], "name": "iroh"}}
+            outputs = ["\n".join(json.dumps(item) for item in [iroh, *artifacts[:2]]) + "\n",
+                       "\n".join(json.dumps(item) for item in [iroh, artifacts[2]]) + "\n"]
             seen, calls = [], []
 
             def record(arguments, log, *, stderr=None, extra_env=None):
                 seen.append(list(arguments))
+                text = outputs[len(seen) - 1]
                 log.write_text(text, encoding="utf-8")
                 if stderr:
                     stderr.write_text("cargo stderr diagnostics\n", encoding="utf-8")
@@ -569,7 +566,7 @@ class PlatformBuildTests(unittest.TestCase):
                 calls.append(list(arguments))
                 self.assertEqual(kwargs, {"cwd": root, "text": True})
                 if arguments[0] == "rustc":
-                    return "rustc 1.99.1 (fixture 2026-01-01)\nbinary: rustc\n"
+                    return "rustc 1.99.1 (fixture)\n"
                 return "c" * 40 + "\n"
 
             with patch.object(RUN, "ROOT", root), \
@@ -577,30 +574,30 @@ class PlatformBuildTests(unittest.TestCase):
                  patch.object(RUN.subprocess, "check_output", side_effect=command), \
                  patch.dict(RUN.os.environ, {"CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER": "clang-wrapper"}):
                 RUN.platform_build("x86_64-unknown-linux-gnu")
-            self.assertEqual(seen, [["cargo", "build", "--release", "--locked", "--target",
-                                     "x86_64-unknown-linux-gnu", "-p", "shaar-server",
-                                     "-p", "shaar-client", "--message-format=json"]])
+            self.assertEqual(seen, [
+                ["cargo", "build", "--release", "--locked", "--target", "x86_64-unknown-linux-gnu",
+                 "-p", "shaar-server", "-p", "shaar-client", "--message-format=json"],
+                ["cargo", "build", "--release", "--locked", "--target", "x86_64-unknown-linux-gnu",
+                 "-p", "shaar-server", "--features", "unified", "--bin", "shaar", "--message-format=json"],
+            ])
             self.assertEqual(calls, [["rustc", "--version", "--verbose"], ["git", "rev-parse", "HEAD"]])
             staged = root / "target/platform-build/x86_64-unknown-linux-gnu"
-            for name in ("shaar-server", "shaar-client"):
-                self.assertEqual((staged / name).read_bytes(), name.encode())
             manifest = json.loads((staged / "manifest.json").read_text(encoding="utf-8"))
-            self.assertEqual(sorted(manifest), ["cargo_linker", "evidence", "products", "profile",
-                                                "source_revision", "target", "toolchain"])
-            self.assertEqual(manifest["source_revision"], "c" * 40)
-            self.assertEqual(manifest["target"], "x86_64-unknown-linux-gnu")
-            self.assertEqual(manifest["profile"], "release")
-            self.assertTrue(manifest["toolchain"].startswith("rustc 1.99.1"))
-            self.assertEqual(manifest["cargo_linker"], "clang-wrapper")
-            self.assertEqual(manifest["evidence"], "build-only")
-            self.assertEqual(sorted(manifest["products"]), ["shaar-client", "shaar-server"])
-            for name in ("shaar-server", "shaar-client"):
-                entry = manifest["products"][name]
-                self.assertEqual(entry["executable"], name)
-                self.assertEqual(entry["sha256"], hashlib.sha256(name.encode()).hexdigest())
-                self.assertEqual(entry["bytes"], len(name))
+            self.assertEqual({k: v for k, v in manifest.items() if k != "products"},
+                             {"source_revision": "c" * 40, "target": "x86_64-unknown-linux-gnu",
+                              "profile": "release", "toolchain": "rustc 1.99.1 (fixture)",
+                              "cargo_linker": "clang-wrapper", "evidence": "build-only"})
+            self.assertEqual(sorted(manifest["products"]), sorted(names))
+            for name in names:
+                data = binaries[name].read_bytes()
+                self.assertEqual((staged / name).read_bytes(), data)
+                self.assertEqual(manifest["products"][name]["sha256"], hashlib.sha256(data).hexdigest())
+                self.assertEqual(manifest["products"][name]["executable"], name)
+                self.assertEqual(manifest["products"][name]["bytes"], len(data))
             self.assertTrue((staged / "products.build.jsonl").is_file())
             self.assertTrue((staged / "products.build.stderr").is_file())
+            self.assertTrue((staged / "shaar.build.jsonl").is_file())
+            self.assertTrue((staged / "shaar.build.stderr").is_file())
 
     def test_failed_cargo_native_gate_or_missing_iroh_artifact_fails_the_platform_build(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -665,7 +662,10 @@ class WorkflowStructureTests(unittest.TestCase):
         self.assertIn("retention-days: 7", workflow)
         self.assertIn("if-no-files-found: error", workflow)
         self.assertIn("Build-only evidence: the executables were compiled for this target; "
-                      "they were not executed in CI, not packaged, and not verified on any device.", workflow)
+                      "they were not executed in CI, not packaged as a release, and not verified on any device. The uploaded archive is evidence only, not a release.", workflow)
+        self.assertIn("No preinstalled Android NDK found", workflow)
+        self.assertNotIn("sdkmanager", workflow)
+        self.assertNotIn("ndk-version:", workflow)
         self.assertIn("CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=", workflow)
         selected = RUN.POLICY.select([".github/workflows/platform-build.yml"])
         self.assertEqual(selected["suites"], ["ci_policy"])
