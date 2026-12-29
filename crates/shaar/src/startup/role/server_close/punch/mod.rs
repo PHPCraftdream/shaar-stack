@@ -500,7 +500,7 @@ pub(super) async fn drive_workers<L, P, G, F, Fut>(
 /// Serves one peer channel: decodes offers, answers with the provider's
 /// candidates, and forwards at most one batch per peer per
 /// [`punch::BURST_MIN_INTERVAL`] (Finding 1a). Offer candidates are
-/// probe-gated (`peer_claimed_probe_allowed`, Finding 2) before the batch
+/// probe-gated (`probed_candidates`, Finding 2) before the batch
 /// decision; the Answer still carries the provider's own candidates
 /// regardless of what the peer offered. Offers INSIDE the interval are
 /// STILL ANSWERED — only the burst handover is suppressed. Malformed or
@@ -568,12 +568,7 @@ pub(super) async fn serve_peer_with<L, P, G>(
         };
         // Probe-gate the peer-claimed candidates (Finding 2); the Answer
         // always carries the provider's own candidates unfiltered.
-        let batch_candidates: Vec<SocketAddr> = offer
-            .candidates
-            .iter()
-            .copied()
-            .filter(|candidate| punch::peer_claimed_probe_allowed(*candidate))
-            .collect();
+        let batch_candidates = punch::probed_candidates(&offer.candidates);
         let mut sending = std::pin::pin!(channel.send(&answer, punch::EXCHANGE_BUDGET));
         // The first poll gives the Answer to the carrier. The send ends only
         // when the peer's carrier has it, so a flight started then comes after

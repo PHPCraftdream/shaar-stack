@@ -180,6 +180,26 @@ pub(crate) fn valid_ygg_advertisement(value: &str) -> bool {
     is_public_ip(ip) || cfg!(test) && ip.to_canonical().is_loopback()
 }
 
+/// Takes the private addresses of a peer that sits behind another router out of its `offered`
+/// list. A private or carrier-shared IPv4 address stays when it is in the /24 of `home`, the
+/// address of this host toward its router, or when the peer offered no other kind. A dial to one
+/// that nobody answers lasts to the end of its window and repeats its flights meanwhile.
+pub(crate) fn drop_foreign_private(offered: &mut Vec<SocketAddr>, home: Option<Ipv4Addr>) {
+    let private = |address: &SocketAddr| match address.ip().to_canonical() {
+        IpAddr::V4(ip) if matches!(ipv4_scope(ip), Ipv4Scope::Private | Ipv4Scope::Shared) => {
+            Some(ip)
+        }
+        _ => None,
+    };
+    if offered.iter().all(|address| private(address).is_some()) {
+        return;
+    }
+    let network = |ip: Ipv4Addr| u32::from(ip) >> 8;
+    offered.retain(|address| {
+        private(address).is_none_or(|ip| home.is_some_and(|home| network(home) == network(ip)))
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::Ipv4Scope::*;
@@ -187,6 +207,32 @@ mod tests {
 
     fn ip(text: &str) -> IpAddr {
         text.parse().unwrap()
+    }
+
+    /// Regression (2026-12-29, the traffic quota of the controlled network): the home address of
+    /// a peer behind another router was dialed to the end of the window in every round.
+    #[test]
+    fn the_private_address_of_a_peer_is_kept_only_in_the_own_network() {
+        let kept = |offered: &[&str], home: Option<&str>| {
+            let parse = |text: &&str| text.parse().unwrap();
+            let mut offered: Vec<SocketAddr> = offered.iter().map(parse).collect();
+            drop_foreign_private(&mut offered, home.map(|home| home.parse().unwrap()));
+            let texts = offered.iter().map(ToString::to_string);
+            texts.collect::<Vec<_>>()
+        };
+        let (public, near, far) = ("8.8.8.8:1", "192.168.1.9:1", "192.168.2.9:1");
+        let home = Some("192.168.1.5");
+        assert_eq!(kept(&[public, near, far], home), [public, near]);
+        assert_eq!(kept(&[public, near, far], None), [public]);
+        let mapped = "[::ffff:192.168.2.9]:1";
+        assert_eq!(kept(&[public, mapped, "100.64.3.4:1"], home), [public]);
+        // The only kind that the peer named is tried as before: a routed network may hold both.
+        assert_eq!(kept(&[near, far], home), [near, far]);
+        assert_eq!(kept(&[far], None), [far]);
+        // Other kinds are not judged.
+        let others = ["203.0.113.2:1", "[2606:4700::1]:1", "[fd00::1]:1"];
+        assert_eq!(kept(&others, home), others);
+        assert!(kept(&[], home).is_empty());
     }
 
     /// Both edges of every range and the first addresses outside it.

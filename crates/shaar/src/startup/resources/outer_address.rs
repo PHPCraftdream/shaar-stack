@@ -1,7 +1,7 @@
 //! The outer address that a connected device of the owner sees for our QUIC socket: when it is
 //! asked for, how long it is kept, and what the punch candidates take from it.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -10,7 +10,7 @@ use tokio::time::Instant;
 use super::SharedResources;
 use crate::config::address_scope::is_public_ip;
 use crate::identity::PeerKey;
-use crate::network::NetworkError;
+use crate::network::{NetworkError, home_address};
 use crate::network::signaling::punch;
 
 /// The shortest time between two questions to one key.
@@ -161,19 +161,6 @@ impl SharedResources {
             }
         }
         candidates
-    }
-}
-
-/// The IPv4 address of this host toward its router: the source that the system picks for a
-/// foreign address. The socket is only connected, so nothing is sent. Asked anew each time, it
-/// follows a change of the network; `None` without a route.
-pub(crate) fn home_address() -> Option<Ipv4Addr> {
-    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
-    // TEST-NET-1: routed as any foreign address, owned by nobody.
-    socket.connect((Ipv4Addr::new(192, 0, 2, 1), 9)).ok()?;
-    match socket.local_addr().ok()?.ip() {
-        IpAddr::V4(ip) if !ip.is_unspecified() && !ip.is_loopback() => Some(ip),
-        _ => None,
     }
 }
 

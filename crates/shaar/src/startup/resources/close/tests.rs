@@ -447,7 +447,7 @@ async fn punch_address_prefers_the_confirmed_vote_and_falls_back_to_the_hint() {
     // A socket on all addresses offers the one toward the router, after the public ones.
     let mut expected: Vec<std::net::SocketAddr> =
         vec!["8.9.10.12:4000".parse().expect("a socket address")];
-    let home = super::super::outer_address::home_address();
+    let home = crate::network::home_address();
     expected.extend(home.map(|home| std::net::SocketAddr::new(home.into(), 4000)));
     assert_eq!(resources.punch_candidates(wildcard), expected);
     let hinted: std::net::IpAddr = "203.0.113.2".parse().expect("documentation address");

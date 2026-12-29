@@ -21,7 +21,7 @@ use std::{
     time::Duration,
 };
 
-use crate::config::address_scope::{is_link_local, is_native_ip};
+use crate::config::address_scope::{drop_foreign_private, is_link_local, is_native_ip};
 use crate::network::observe::{self, SignalLog, Via};
 use iroh_base::PublicKey;
 use tokio::time::{Instant, timeout_at};
@@ -234,6 +234,14 @@ pub(crate) fn peer_claimed_probe_allowed(address: SocketAddr) -> bool {
         return false;
     }
     !peer_claimed_probe_denied(canonical)
+}
+
+/// The addresses of a peer's Offer or Answer that are probed.
+pub(crate) fn probed_candidates(offered: &[SocketAddr]) -> Vec<SocketAddr> {
+    let allowed = |address: &SocketAddr| peer_claimed_probe_allowed(*address);
+    let mut probed = offered.iter().copied().filter(allowed).collect();
+    drop_foreign_private(&mut probed, crate::network::home_address());
+    probed
 }
 
 /// Builds the local candidate list: the reflexive guess leads (when present
@@ -540,10 +548,7 @@ where
     // the client probes candidates an authenticated server ANSWERED. The
     // codec still accepts special ranges for dial parity; the probe decision
     // is where the gate lives.
-    let gated: Vec<SocketAddr> = answer
-        .into_iter()
-        .filter(|candidate| peer_claimed_probe_allowed(*candidate))
-        .collect();
+    let gated = probed_candidates(&answer);
     // The window bounds the whole burst: select_all is wrapped in one
     // timeout_at, so probes that never complete still exit by `burst_end`.
     let mut probes = gated

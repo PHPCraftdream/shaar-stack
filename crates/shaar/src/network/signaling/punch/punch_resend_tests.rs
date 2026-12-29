@@ -124,6 +124,45 @@ async fn lost_first_offer_is_retransmitted_and_answered() {
     );
 }
 
+/// The address that an answering peer has behind another router is not dialed beside its public
+/// one; the address in the network of this host is.
+#[tokio::test(start_paused = true)]
+async fn the_answered_address_of_another_private_network_is_not_dialed() {
+    // A private network that this host is not in, and an address beside it when it has one.
+    let home = crate::network::home_address();
+    let inside_ten = home.is_some_and(|home| home.octets()[0] == 10);
+    let foreign = if inside_ten { "172.31.254.9:1" } else { "10.254.254.9:1" };
+    let public: SocketAddr = "198.51.100.9:1".parse().unwrap();
+    let mut expected = vec![public];
+    if let Some(home) = home.filter(std::net::Ipv4Addr::is_private) {
+        let [a, b, c, _] = home.octets();
+        expected.push(SocketAddr::from(([a, b, c, 77], 1)));
+    }
+    let mut offered = expected.clone();
+    offered.insert(1, foreign.parse().unwrap());
+    let (mut client_link, mut peer_link) = link_pair();
+    let server = tokio::spawn(async move {
+        let raw = peer_link.recv_raw().await.expect("the offer");
+        let answer = PunchMessage {
+            kind: Kind::Answer,
+            epoch: decode(&raw).expect("valid offer").epoch,
+            candidates: offered,
+        };
+        let sent = peer_link.send(&answer, EXCHANGE_BUDGET).await;
+        assert_eq!(sent, Ok(()));
+    });
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let dial = recording(Arc::clone(&calls));
+    let deadline = Instant::now() + BOUND;
+    let result = client_attempt(&mut client_link, dial, vec![], 8, deadline, "client").await;
+    server.await.expect("server task");
+    assert!(result.is_none());
+    let mut dialed = calls.lock().expect("calls lock").clone();
+    dialed.sort();
+    expected.sort();
+    assert_eq!(dialed, expected);
+}
+
 /// Without any answer the peer sees one copy per resend interval and the
 /// attempt ends exactly at the end of the exchange window.
 #[tokio::test(start_paused = true)]
