@@ -144,11 +144,11 @@ type ConnectFuture =
 
 /// The client gate mirrors the server gate on ANSWERED candidates: the
 /// link-local candidate is never probed, while loopback (allowed only in
-/// test builds) and private LAN are both probed. Probe futures are created
+/// test builds) and an address that stays silent are both probed. Probe futures are created
 /// eagerly for every gated-in candidate, so both allowed addresses are
 /// recorded even though only the loopback connect ever completes.
 #[tokio::test]
-async fn client_probes_skip_link_local_but_keep_loopback_and_private_lan_under_test_gate() {
+async fn client_probes_skip_link_local_but_keep_loopback_and_a_silent_address_under_test_gate() {
     // iroh takes its clock from tokio: handshake on the running clock, pause after it.
     let session = Arc::new(Mutex::new(Some(direct_session().await)));
     tokio::time::pause();
@@ -159,7 +159,7 @@ async fn client_probes_skip_link_local_but_keep_loopback_and_private_lan_under_t
     let answer_candidates = vec![
         v4([169, 254, 9, 9], 4433),
         v4([127, 0, 0, 1], 4433),
-        v4([10, 0, 0, 1], 4433),
+        v4([198, 51, 100, 1], 4433),
     ];
     // Peer half: answer the offer with the mixed candidate set.
     let answer = PunchMessage {
@@ -185,8 +185,8 @@ async fn client_probes_skip_link_local_but_keep_loopback_and_private_lan_under_t
 
     let calls = Arc::new(Mutex::new(Vec::<SocketAddr>::new()));
     let loopback = v4([127, 0, 0, 1], 4433);
-    let private = v4([10, 0, 0, 1], 4433);
-    let silent = [private];
+    let quiet = v4([198, 51, 100, 1], 4433);
+    let silent = [quiet];
     let calls_for_seam = Arc::clone(&calls);
     let connect = move |address: SocketAddr| {
         calls_for_seam.lock().expect("calls lock").push(address);
@@ -215,7 +215,7 @@ async fn client_probes_skip_link_local_but_keep_loopback_and_private_lan_under_t
     sorted.sort();
     assert_eq!(
         sorted,
-        vec![private, loopback],
+        vec![loopback, quiet],
         "exactly the gated-in candidates were probed (eagerly), link-local never"
     );
     assert!(result.is_some(), "loopback connect completed the burst");
