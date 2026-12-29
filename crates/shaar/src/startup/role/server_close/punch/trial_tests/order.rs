@@ -18,7 +18,7 @@ use crate::network::signaling::punch::{
 
 const PEER: [u8; 32] = [9u8; 32];
 
-fn provider() -> Vec<SocketAddr> {
+fn provider(_: &[SocketAddr]) -> Vec<SocketAddr> {
     vec!["198.51.100.9:4433".parse().unwrap()]
 }
 
@@ -78,9 +78,9 @@ async fn a_refused_first_send_costs_nothing_and_the_retry_starts_one_batch() {
     let (batch_tx, mut batch_rx) = mpsc::channel(4);
     let link = Scripted {
         offers: VecDeque::from([
-            offer(1, &["10.0.0.1:4433"]),
-            offer(1, &["10.0.0.2:4433"]),
-            offer(2, &["10.0.0.3:4433"]),
+            offer(1, &["203.0.113.1:4433"]),
+            offer(1, &["203.0.113.2:4433"]),
+            offer(2, &["203.0.113.3:4433"]),
         ]),
         refused: AtomicBool::new(true),
         epochs: Arc::clone(&epochs),
@@ -93,7 +93,7 @@ async fn a_refused_first_send_costs_nothing_and_the_retry_starts_one_batch() {
     let retry = batch_rx.try_recv().expect("the batch of the retry");
     assert_eq!(retry.peer, PEER);
     assert_eq!(retry.burst, 1);
-    let second: SocketAddr = "10.0.0.2:4433".parse().unwrap();
+    let second: SocketAddr = "203.0.113.2:4433".parse().unwrap();
     assert_eq!(retry.candidates, vec![second]);
     assert!(
         batch_rx.try_recv().is_err(),
@@ -138,19 +138,19 @@ async fn the_batch_leaves_before_the_answer_is_acknowledged_and_only_once() {
     };
     let worker = tokio::spawn(serve_peer(PEER, provider, batch_tx, link));
 
-    offers.send(offer(1, &["10.0.0.1:4433"])).await.unwrap();
+    offers.send(offer(1, &["203.0.113.1:4433"])).await.unwrap();
     assert_eq!(started.recv().await, Some(1));
     let batch = tokio::time::timeout(Duration::from_secs(1), batches.recv())
         .await
         .expect("no acknowledgement is needed")
         .expect("the worker lives");
-    let offered: SocketAddr = "10.0.0.1:4433".parse().unwrap();
+    let offered: SocketAddr = "203.0.113.1:4433".parse().unwrap();
     assert_eq!(batch.candidates, vec![offered]);
 
     outcomes.send(Err(SendError::Refused)).await.unwrap();
     // Past the pacing interval, so only the epoch holds a second batch back.
     tokio::time::sleep(BURST_MIN_INTERVAL).await;
-    offers.send(offer(1, &["10.0.0.1:4433"])).await.unwrap();
+    offers.send(offer(1, &["203.0.113.1:4433"])).await.unwrap();
     assert_eq!(started.recv().await, Some(1), "the copy is answered again");
     outcomes.send(Ok(())).await.unwrap();
     drop(offers);
@@ -172,7 +172,10 @@ async fn a_full_batch_channel_skips_the_batch_and_ends_with_an_empty_queue() {
         })
         .expect("the queue takes the filler");
     let link = Scripted {
-        offers: VecDeque::from([offer(1, &["10.0.0.1:4433"]), offer(2, &["10.0.0.2:4433"])]),
+        offers: VecDeque::from([
+            offer(1, &["203.0.113.1:4433"]),
+            offer(2, &["203.0.113.2:4433"]),
+        ]),
         refused: AtomicBool::new(false),
         epochs: Arc::clone(&epochs),
         calls: 0,

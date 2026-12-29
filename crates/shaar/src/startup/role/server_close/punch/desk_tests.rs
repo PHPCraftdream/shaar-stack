@@ -93,7 +93,7 @@ async fn listener(tag: u16) -> (YggTransport, String) {
     panic!("no listener port available");
 }
 
-fn provider() -> Vec<SocketAddr> {
+fn provider(_: &[SocketAddr]) -> Vec<SocketAddr> {
     vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 9))]
 }
 

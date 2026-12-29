@@ -1,14 +1,14 @@
 //! The outer address that a connected device of the owner sees for our QUIC socket: when it is
 //! asked for, how long it is kept, and what the punch candidates take from it.
 
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use tokio::time::Instant;
 
 use super::SharedResources;
-use crate::config::address_scope::is_public_ip;
+use crate::config::address_scope::{beside, is_public_ip, is_public_ipv4};
 use crate::identity::PeerKey;
 use crate::network::signaling::punch;
 use crate::network::{NetworkError, home_address};
@@ -134,10 +134,38 @@ impl SharedResources {
         Some(maintenance.outer.clone())
     }
 
-    /// The candidates of one punch over the socket bound to `local`. The answer of a device adds
-    /// its port only when the vote of the DHT or the hint names the same address, so a false
-    /// answer can name another port of our own address and nothing else.
+    /// The candidates that an Offer over the socket bound to `local` names. Before the outer
+    /// address is known the one toward the router goes alone: a peer in the same network then
+    /// sends to it and opens its own firewall, and a later round names the rest.
     pub(crate) fn punch_candidates(&self, local: SocketAddr) -> Vec<SocketAddr> {
+        let mut candidates = self.known_candidates(local);
+        push_home(&mut candidates, local, home_address());
+        candidates
+    }
+
+    /// The candidates of the Answer to an Offer that named `offered`. An exchange takes one
+    /// Answer, so the address toward the router goes alone only where it can be reached: to a
+    /// peer in the same network, or when it is public. Any other peer hears nothing and asks
+    /// again until the outer address is known.
+    pub(crate) fn answer_candidates(
+        &self,
+        local: SocketAddr,
+        offered: &[SocketAddr],
+    ) -> Vec<SocketAddr> {
+        let mut candidates = self.known_candidates(local);
+        let home = home_address().filter(|home| {
+            !candidates.is_empty()
+                || is_public_ipv4(*home)
+                || offered.iter().any(|address| beside(address, *home))
+        });
+        push_home(&mut candidates, local, home);
+        candidates
+    }
+
+    /// The outer and the bound address. The answer of a device adds its port only when the vote
+    /// of the DHT or the hint names the same address, so a false answer can name another port of
+    /// our own address and nothing else.
+    fn known_candidates(&self, local: SocketAddr) -> Vec<SocketAddr> {
         let reflexive = self.punch_address();
         let mut candidates = punch::local_candidates(local, reflexive);
         if let Some(seen) = self.outer_address().and_then(|outer| outer.seen())
@@ -147,20 +175,22 @@ impl SharedResources {
         {
             candidates.push(seen);
         }
-        // Two devices behind one router reach each other only by these, and a firewall that
-        // closes unsolicited packets opens to one that this side has just sent to. Alone it is
-        // not offered: an exchange takes one answer, which would then miss the public address.
-        if local.ip().is_unspecified()
-            && !candidates.is_empty()
-            && candidates.len() < punch::MAX_CANDIDATES
-            && let Some(home) = home_address()
-        {
-            let home = SocketAddr::new(home.into(), local.port());
-            if punch::candidate_allowed(home) && !candidates.contains(&home) {
-                candidates.push(home);
-            }
-        }
         candidates
+    }
+}
+
+/// Adds the address of this host toward its router for a socket on all addresses. Two devices
+/// behind one router reach each other only by these, and a firewall that closes unsolicited
+/// packets opens to one that this side has just sent to.
+fn push_home(candidates: &mut Vec<SocketAddr>, local: SocketAddr, home: Option<Ipv4Addr>) {
+    if let Some(home) = home
+        && local.ip().is_unspecified()
+        && candidates.len() < punch::MAX_CANDIDATES
+    {
+        let home = SocketAddr::new(home.into(), local.port());
+        if punch::candidate_allowed(home) && !candidates.contains(&home) {
+            candidates.push(home);
+        }
     }
 }
 

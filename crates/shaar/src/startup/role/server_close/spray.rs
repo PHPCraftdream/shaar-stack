@@ -200,6 +200,8 @@ pub(super) struct Pace {
     /// The epoch of the last Offer that was considered for a burst.
     pub(super) last_epoch: Option<u32>,
     pub(super) last_batch: Option<Instant>,
+    /// The last burst to private addresses alone.
+    pub(super) last_private: Option<Instant>,
     pub(super) walks: u32,
     pub(super) last_walk: Option<Instant>,
 }

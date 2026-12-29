@@ -28,11 +28,11 @@ impl PunchLink for FakeLink {
 
 const PEER: [u8; 32] = [7u8; 32];
 
-/// The candidates every `offer` claims: private LAN, because the probe
-/// gate admits it. A batch carries THESE (the peer's
+/// The candidates every `offer` claims: a documentation address, which the
+/// probe gate admits. A batch carries THESE (the peer's
 /// claimed addresses), never the provider's own candidates.
 fn offered() -> Vec<SocketAddr> {
-    vec!["10.0.0.1:4433".parse().unwrap()]
+    vec!["203.0.113.1:4433".parse().unwrap()]
 }
 
 fn offer(epoch: u32) -> Vec<u8> {
@@ -82,7 +82,12 @@ async fn serve_with(
         tx: out_tx,
         rx: in_rx,
     };
-    tokio::spawn(serve_peer(PEER, move || candidates.clone(), batch_tx, link));
+    tokio::spawn(serve_peer(
+        PEER,
+        move |_| candidates.clone(),
+        batch_tx,
+        link,
+    ));
     (in_tx, out_rx, batch_rx)
 }
 
@@ -104,7 +109,7 @@ async fn valid_offer_yields_answer_and_batch() {
         .expect("batch");
     assert_eq!(batch.peer, PEER);
     assert_eq!(batch.candidates, offered());
-    // Exactly one batch for one offer (the same-LAN path stays open).
+    // Exactly one batch for one offer.
     no_batch(&mut batches).await;
 }
 
@@ -297,6 +302,32 @@ async fn fresh_epoch_flood_yields_at_most_one_batch_per_interval() {
     // Immediately after: suppressed again.
     in_tx.send(offer(6)).await.unwrap();
     no_batch(&mut batches).await;
+}
+
+/// #1002: a peer that knows no outer address yet offers its home address alone. That burst takes
+/// neither the interval nor a walk from the public address of the next Offer.
+#[tokio::test(start_paused = true)]
+async fn a_burst_to_private_addresses_alone_does_not_hold_back_the_public_one() {
+    let (in_tx, _out_rx, mut batches) = serve_with(offered(), 4).await;
+    let private: Vec<SocketAddr> = vec!["10.254.254.9:1".parse().unwrap()];
+    for (epoch, candidates, burst) in [
+        (1, private.clone(), Some(0)),
+        (2, offered(), Some(1)),
+        (3, private, None),
+        (4, offered(), None),
+    ] {
+        in_tx
+            .send(offer_with(epoch, candidates.clone()))
+            .await
+            .unwrap();
+        let Some(burst) = burst else {
+            no_batch(&mut batches).await;
+            continue;
+        };
+        let batch = timeout(Duration::from_secs(1), batches.recv()).await;
+        let batch = batch.unwrap().expect("batch");
+        assert_eq!((batch.candidates, batch.burst), (candidates, burst));
+    }
 }
 
 /// Finding 1a: offers inside the suppressed interval are STILL ANSWERED —
@@ -492,7 +523,7 @@ async fn refused_answer_is_retried_by_the_next_offer_copy() {
         sent: AtomicUsize::new(0),
     };
     let provider: Vec<SocketAddr> = vec!["198.51.100.9:4433".parse().unwrap()];
-    tokio::spawn(serve_peer(PEER, move || provider.clone(), batch_tx, link));
+    tokio::spawn(serve_peer(PEER, move |_| provider.clone(), batch_tx, link));
     in_tx.send(offer(1)).await.unwrap();
     no_answer(&mut out_rx).await;
     no_batch(&mut batches).await;
@@ -524,7 +555,7 @@ async fn closed_answer_link_ends_the_worker() {
         rx: in_rx,
     };
     let provider: Vec<SocketAddr> = vec!["198.51.100.9:4433".parse().unwrap()];
-    let worker = tokio::spawn(serve_peer(PEER, move || provider.clone(), batch_tx, link));
+    let worker = tokio::spawn(serve_peer(PEER, move |_| provider.clone(), batch_tx, link));
     in_tx.send(offer(1)).await.unwrap();
     timeout(Duration::from_secs(1), worker)
         .await
@@ -561,7 +592,7 @@ async fn the_gate_drops_the_offers_of_a_key_that_is_not_active() {
         tx: out_tx,
         rx: in_rx,
     };
-    let provider = || vec!["198.51.100.9:4433".parse().unwrap()];
+    let provider = |_: &[SocketAddr]| vec!["198.51.100.9:4433".parse().unwrap()];
     let gated = Gated::new(link, allowlist.clone(), peer);
     tokio::spawn(serve_peer(peer, provider, batch_tx, gated));
 
@@ -598,7 +629,7 @@ async fn a_key_removed_while_its_offer_is_handled_gets_no_answer_and_no_batch() 
     };
     let gated = Gated::new(link, allowlist.clone(), peer);
     // The provider runs after the Offer passed the gate and before the Answer.
-    let provider = move || {
+    let provider = move |_: &[SocketAddr]| {
         allowlist.remove(key, false).unwrap();
         vec!["198.51.100.9:4433".parse().unwrap()]
     };

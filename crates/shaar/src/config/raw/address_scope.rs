@@ -180,23 +180,39 @@ pub(crate) fn valid_ygg_advertisement(value: &str) -> bool {
     is_public_ip(ip) || cfg!(test) && ip.to_canonical().is_loopback()
 }
 
+/// The IPv4 form of a private or carrier-shared address.
+fn private_ipv4(address: &SocketAddr) -> Option<Ipv4Addr> {
+    match address.ip().to_canonical() {
+        IpAddr::V4(ip) if matches!(ipv4_scope(ip), Ipv4Scope::Private | Ipv4Scope::Shared) => {
+            Some(ip)
+        }
+        _ => None,
+    }
+}
+
+/// Whether every address is private or carrier-shared; true for none.
+pub(crate) fn only_private(addresses: &[SocketAddr]) -> bool {
+    addresses
+        .iter()
+        .all(|address| private_ipv4(address).is_some())
+}
+
+/// Whether a private `address` is in the /24 of `home`.
+pub(crate) fn beside(address: &SocketAddr, home: Ipv4Addr) -> bool {
+    let network = |ip: Ipv4Addr| u32::from(ip) >> 8;
+    private_ipv4(address).is_some_and(|ip| network(ip) == network(home))
+}
+
 /// Takes the private addresses of a peer that sits behind another router out of its `offered`
 /// list. A private or carrier-shared IPv4 address stays when it is in the /24 of `home`, the
 /// address of this host toward its router, or when the peer offered no other kind. A dial to one
 /// that nobody answers lasts to the end of its window and repeats its flights meanwhile.
 pub(crate) fn drop_foreign_private(offered: &mut Vec<SocketAddr>, home: Option<Ipv4Addr>) {
-    let private = |address: &SocketAddr| match address.ip().to_canonical() {
-        IpAddr::V4(ip) if matches!(ipv4_scope(ip), Ipv4Scope::Private | Ipv4Scope::Shared) => {
-            Some(ip)
-        }
-        _ => None,
-    };
-    if offered.iter().all(|address| private(address).is_some()) {
+    if only_private(offered) {
         return;
     }
-    let network = |ip: Ipv4Addr| u32::from(ip) >> 8;
     offered.retain(|address| {
-        private(address).is_none_or(|ip| home.is_some_and(|home| network(home) == network(ip)))
+        private_ipv4(address).is_none() || home.is_some_and(|home| beside(address, home))
     });
 }
 

@@ -2,7 +2,7 @@
 //! it takes, when it answers, what it starts, and that it never starts a second trial at once.
 
 use std::future::Future;
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -557,7 +557,7 @@ async fn an_offer_of_a_removed_key_reaches_neither_the_trial_nor_the_link() {
         offers.try_send(hard_offer(7)).unwrap();
         drop(offers);
         let (batches, _queued) = mpsc::channel(1);
-        let worker = serve_peer_with(peer, Vec::new, batches, link, Some(spray));
+        let worker = serve_peer_with(peer, |_| Vec::new(), batches, link, Some(spray));
         timeout(Duration::from_secs(1), worker)
             .await
             .expect("the worker ends with its link");
@@ -593,7 +593,7 @@ async fn the_workers_gate_the_queued_burst_and_the_trial() {
             let log = Arc::clone(&probed);
             let workers = tokio::spawn(drive_workers(
                 vec![(peer, link)],
-                || vec!["198.51.100.9:4433".parse().unwrap()],
+                |_| vec!["198.51.100.9:4433".parse().unwrap()],
                 allowlist,
                 move |_| easy(tx.clone(), Arc::default()),
                 move |_| {
@@ -665,7 +665,7 @@ async fn a_responder_built_again_keeps_the_burst_pace_of_its_peer() {
         let spray = Spray::recalling(easy(tx, Arc::default()), memory.clone());
         offers.try_send(offer).unwrap();
         drop(offers);
-        let provider = || vec!["198.51.100.9:4433".parse().unwrap()];
+        let provider = |_: &[SocketAddr]| vec!["198.51.100.9:4433".parse().unwrap()];
         let worker = serve_peer_with(PEER, provider, batches.clone(), link, Some(spray));
         timeout(Duration::from_secs(1), worker)
             .await

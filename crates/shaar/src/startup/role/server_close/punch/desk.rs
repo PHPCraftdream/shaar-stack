@@ -134,7 +134,7 @@ impl DeskHandle {
         burst: F,
     ) -> impl Future<Output = ()>
     where
-        P: Fn() -> Vec<SocketAddr> + Clone + Send + 'static,
+        P: Fn(&[SocketAddr]) -> Vec<SocketAddr> + Clone + Send + 'static,
         G: Ground,
         F: Fn(OfferBatch) -> Fut + Send + 'static,
         Fut: Future<Output = ()> + Send + 'static,
@@ -155,7 +155,7 @@ impl DeskHandle {
         ground: impl Fn(PublicKey) -> G,
         burst: F,
     ) where
-        P: Fn() -> Vec<SocketAddr> + Clone + Send + 'static,
+        P: Fn(&[SocketAddr]) -> Vec<SocketAddr> + Clone + Send + 'static,
         G: Ground,
         F: Fn(OfferBatch) -> Fut + Send + 'static,
         Fut: Future<Output = ()> + Send + 'static,

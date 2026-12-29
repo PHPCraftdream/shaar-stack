@@ -24,6 +24,7 @@ use iroh_base::PublicKey;
 use tokio::sync::mpsc;
 
 use super::spray::{Ground, Memory, Pace, Real, Spray};
+use crate::config::address_scope::only_private;
 use crate::identity::{Identity, PeerKey};
 use crate::network::observe::SinkContext;
 use crate::network::signaling::punch::{
@@ -117,17 +118,17 @@ pub(crate) fn take_production_hit_sink_for_tests(port: u16) -> Option<HitSink> {
     captured
 }
 
-/// Builds the per-call candidate provider for the spawned responder.
+/// Builds the candidate provider of the spawned responder: what the Answer to an Offer names.
 pub(super) fn candidate_provider(
     local: SocketAddr,
     resources: crate::startup::resources::SharedResources,
-) -> impl Fn() -> Vec<SocketAddr> + Clone + Send + 'static {
-    move || {
+) -> impl Fn(&[SocketAddr]) -> Vec<SocketAddr> + Clone + Send + 'static {
+    move |offered| {
         #[cfg(test)]
         if let Some(candidates) = punch_candidates_for_tests(local.port()) {
             return candidates;
         }
-        resources.punch_candidates(local)
+        resources.answer_candidates(local, offered)
     }
 }
 
@@ -406,7 +407,7 @@ pub(super) async fn drive_links<L, P>(
     members: Allowlist,
 ) where
     L: PunchLink + Send + Sync + 'static,
-    P: Fn() -> Vec<SocketAddr> + Clone + Send + 'static,
+    P: Fn(&[SocketAddr]) -> Vec<SocketAddr> + Clone + Send + 'static,
 {
     let burst = move |batch| probe_batch(probes.clone(), batch);
     let ground = real_ground(sink, resources, nodes, None);
@@ -426,7 +427,7 @@ fn responder<L, P, G>(
 ) -> impl std::future::Future<Output = ()> + use<L, P, G>
 where
     L: PunchLink + Send + Sync,
-    P: Fn() -> Vec<SocketAddr> + Send,
+    P: Fn(&[SocketAddr]) -> Vec<SocketAddr> + Send,
     G: Ground,
 {
     serve_peer_with(
@@ -453,7 +454,7 @@ pub(super) async fn drive_workers<L, P, G, F, Fut>(
     burst: F,
 ) where
     L: PunchLink + Send + Sync + 'static,
-    P: Fn() -> Vec<SocketAddr> + Clone + Send + 'static,
+    P: Fn(&[SocketAddr]) -> Vec<SocketAddr> + Clone + Send + 'static,
     G: Ground,
     F: Fn(OfferBatch) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
@@ -516,7 +517,7 @@ async fn serve_peer<L, P>(
     channel: L,
 ) where
     L: PunchLink + Send,
-    P: Fn() -> Vec<SocketAddr> + Send,
+    P: Fn(&[SocketAddr]) -> Vec<SocketAddr> + Send,
 {
     serve_peer_with(peer, provider, batches, channel, None::<Spray<Real>>).await;
 }
@@ -531,7 +532,7 @@ pub(super) async fn serve_peer_with<L, P, G>(
     mut spray: Option<Spray<G>>,
 ) where
     L: PunchLink + Send,
-    P: Fn() -> Vec<SocketAddr> + Send,
+    P: Fn(&[SocketAddr]) -> Vec<SocketAddr> + Send,
     G: Ground,
 {
     // The burst and walk state of this peer: the trial's memory, so that a key
@@ -554,7 +555,7 @@ pub(super) async fn serve_peer_with<L, P, G>(
         if offer.kind != Kind::Offer {
             continue;
         }
-        let candidates = provider();
+        let candidates = provider(&offer.candidates);
         // Nothing to answer: skip without touching the epoch state.
         if candidates.is_empty() {
             punch::trace_offer(offer.candidates.len(), "none");
@@ -603,7 +604,9 @@ pub(super) async fn serve_peer_with<L, P, G>(
 /// walk of the next slice of the peer's port set costs megabytes of uplink, so it
 /// runs once per [`punch::WALK_MIN_INTERVAL`] and at most
 /// [`punch::WALKS_PER_RUN`] times; the bursts in between probe the offered
-/// candidates only.
+/// candidates only. An Offer of a peer that knows no outer address yet names private
+/// addresses alone: its burst keeps an interval of its own and spends no walk, so
+/// that the public address of the next Offer is probed at once.
 fn hand_over(
     pace: &mut Pace,
     peer: [u8; 32],
@@ -615,10 +618,14 @@ fn hand_over(
         // The retries of one epoch start one burst only.
         return;
     }
+    let private = only_private(&candidates);
+    let last = if private {
+        &mut pace.last_private
+    } else {
+        &mut pace.last_batch
+    };
     // The tokio (pausable) monotonic clock.
-    let early = pace
-        .last_batch
-        .is_some_and(|started| started.elapsed() < punch::BURST_MIN_INTERVAL);
+    let early = last.is_some_and(|started| started.elapsed() < punch::BURST_MIN_INTERVAL);
     // A suppressed burst still tracks the epoch.
     pace.last_epoch = Some(epoch);
     if candidates.is_empty() || early {
@@ -627,9 +634,10 @@ fn hand_over(
     // Stamp BEFORE the handover: at most one burst per interval per peer, even
     // when the channel is full and the batch is skipped.
     let now = tokio::time::Instant::now();
-    pace.last_batch = Some(now);
+    *last = Some(now);
     // Number 0 walks nothing; like the stamp above, a walk slot is spent here.
-    let walk = pace.walks < punch::WALKS_PER_RUN
+    let walk = !private
+        && pace.walks < punch::WALKS_PER_RUN
         && pace
             .last_walk
             .is_none_or(|at| at.elapsed() >= punch::WALK_MIN_INTERVAL);
