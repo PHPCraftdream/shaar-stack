@@ -34,7 +34,8 @@ mod relay;
 mod trial;
 pub(in crate::startup) use denial::Denial;
 pub(in crate::startup::role) use held::{
-    HELD_SESSIONS, Held, LaneLink, LaneStream, denial_ends, end_of, ends_owner, state_of,
+    HELD_SESSIONS, Held, LaneLink, LaneStream, denial_ends, end_of, ends_owner, same_session,
+    state_of,
 };
 pub(crate) use lane::{LaneAddresses, LaneDial, LaneYgg, PhaseRefusals, Refreshes};
 pub(in crate::startup::role) use relay::{negotiated, reserve_once};

@@ -59,6 +59,82 @@ async fn disconnect_reaches_pending_standby_after_native_recovers() {
     .await;
 }
 
+/// Regression: an open on the standby ended with its dead session after the direct path had come
+/// back, and took the restored direct session with it.
+#[tokio::test(start_paused = true)]
+async fn stale_standby_open_keeps_restored_native_owner_for_reuse() {
+    let (native, standby) = (World::new(Next::Fail), World::new(Next::Link));
+    let (world, side) = (Rc::clone(&native), Rc::clone(&standby));
+    side.mute.set(true);
+    with_standby_lane(&native, &standby, |opens, actions| async move {
+        let mut paths = world.paths.subscribe();
+        let pending = request(&opens).await;
+        dialed(&side, 1).await;
+
+        world.next.set(Next::Link);
+        tokio::time::advance(Duration::from_secs(60)).await;
+        dialed(&world, 2).await;
+        drop(
+            paths
+                .wait_for(|path| *path == Some(StreamPath::Native))
+                .await
+                .expect("native route remains published"),
+        );
+
+        side.dead.set(1);
+        side.close_link(1);
+        assert_eq!(
+            pending.await.expect("stale standby open answers"),
+            Err(ForwardError::PeerClosed)
+        );
+        assert_eq!(*paths.borrow(), Some(StreamPath::Native));
+        assert_eq!(open(&opens).await, Ok((2, PathKind::Native)));
+        assert_eq!(world.dials(), 2, "reuse the restored native link");
+        assert_eq!(world.owners.get(), 1, "keep the restored owner");
+        drop(actions);
+    })
+    .await;
+}
+
+/// Disconnect preempts both the active and queued opens; neither can start a replacement owner.
+#[tokio::test(start_paused = true)]
+async fn disconnect_preempts_active_and_queued_opens_without_redial() {
+    let (native, standby) = (World::new(Next::Fail), World::new(Next::Link));
+    let (world, side) = (Rc::clone(&native), Rc::clone(&standby));
+    side.mute.set(true);
+    with_standby_lane(&native, &standby, |opens, actions| async move {
+        let first = request(&opens).await;
+        dialed(&world, 1).await;
+        dialed(&side, 1).await;
+        let mut second = request(&opens).await;
+        assert_eq!((world.owners.get(), world.dials()), (1, 1));
+
+        assert_eq!(
+            act(&actions, Action::Disconnect("queued-close".into())).await,
+            Ok(())
+        );
+        // Answered before the close was: an open left in the queue would dial after it.
+        assert_eq!(
+            second.try_recv().expect("answered by now"),
+            Err(ForwardError::PeerClosed)
+        );
+        assert_eq!(
+            first.await.expect("first open answered"),
+            Err(ForwardError::PeerClosed)
+        );
+        assert_eq!(side.reason.borrow().as_slice(), b"queued-close");
+        assert_eq!((world.owners.get(), world.dials()), (1, 1));
+
+        side.mute.set(false);
+        side.next.set(Next::Fail);
+        world.next.set(Next::Link);
+        assert_eq!(open(&opens).await, Ok((2, PathKind::Native)));
+        assert_eq!(world.owners.get(), 2, "fresh open builds one owner");
+        assert_eq!(world.dials(), 2, "only the fresh open dials native");
+    })
+    .await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn stale_and_disconnected_owners_keep_preference_and_direct_pacing() {
     for disconnect in [false, true] {

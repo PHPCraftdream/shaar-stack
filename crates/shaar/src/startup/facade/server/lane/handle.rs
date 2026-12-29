@@ -1,14 +1,74 @@
 //! The handle of one started destination lane, and what an ended lane answers.
 
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
+use std::task::Poll;
 
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 
-use super::{Claim, Lane, Lanes, OpenReply, PeerError};
+use super::{Claim, Lane, LaneOpenReply, Lanes, PeerError};
 use crate::identity::PeerKey;
 use crate::network::{ForwardError, NetworkError};
 use crate::startup::facade::{OpenedStream, SdkError, StreamPath};
+
+/// Ends a lane that is to hold no place (`gone`) once no caller waits for it.
+pub(super) fn leave(
+    gone: bool,
+    commands: &mpsc::Receiver<LaneOpenReply>,
+    lane: &Weak<Lane>,
+) -> bool {
+    let leaves = gone && commands.is_empty();
+    if leaves && let Some(lane) = lane.upgrade() {
+        lane.unfound();
+    }
+    leaves
+}
+
+/// What `open` gave, or `None` once its caller has given up, which drops `open`.
+pub(super) async fn wanted<T, R>(
+    reply: &mut oneshot::Sender<T>,
+    open: impl Future<Output = R>,
+) -> Option<R> {
+    tokio::select! {
+        biased;
+        () = reply.closed() => None,
+        outcome = open => Some(outcome),
+    }
+}
+
+/// The lane close watcher, kept separate from the open future so it can wake a pending open.
+pub(super) async fn close_signal(close: &mut Option<watch::Receiver<u64>>, born: u64) {
+    match close {
+        Some(receiver) => {
+            let _ = receiver.wait_for(|value| *value != born).await;
+        }
+        None => std::future::pending().await,
+    }
+}
+
+/// Polls the reply and the open only while the generation of the open stands. The count is held
+/// over each poll, so a close comes before or after the hand-over to the role, never between the
+/// check and the hand-over; the poll itself never waits and takes no close.
+pub(super) async fn wanted_while_open<R>(
+    reply: &mut oneshot::Sender<R>,
+    open: impl Future<Output = R>,
+    lane: &Weak<Lane>,
+    born: u64,
+) -> Result<Option<R>, ()> {
+    let mut wanted = std::pin::pin!(wanted(reply, open));
+    std::future::poll_fn(|cx| {
+        let Some(lane) = lane.upgrade() else {
+            return Poll::Ready(Err(()));
+        };
+        let closes = lane.closes.borrow();
+        if *closes != born {
+            return Poll::Ready(Err(()));
+        }
+        wanted.as_mut().poll(cx).map(Ok)
+    })
+    .await
+}
 
 impl super::LaneClient {
     pub(in crate::startup::facade::server) fn observer(&self) -> crate::ConnectionObserver {
@@ -25,7 +85,7 @@ impl super::LaneClient {
 pub(in crate::startup::facade::server) struct LaneHandle {
     pub(in crate::startup::facade::server) actions:
         Option<mpsc::Sender<super::super::attached::Request>>,
-    pub(in crate::startup::facade::server) opens: mpsc::Sender<OpenReply>,
+    pub(in crate::startup::facade::server) opens: mpsc::Sender<super::LaneOpenReply>,
     pub(in crate::startup::facade::server) stop: watch::Sender<bool>,
     /// The path watch of a key-only lane.
     pub(in crate::startup::facade::server) paths: Option<watch::Receiver<Option<StreamPath>>>,
@@ -71,7 +131,7 @@ impl LaneHandle {
     }
 
     pub(in crate::startup::facade::server) fn new(
-        opens: mpsc::Sender<OpenReply>,
+        opens: mpsc::Sender<super::LaneOpenReply>,
         stop: watch::Sender<bool>,
         paths: Option<watch::Receiver<Option<StreamPath>>>,
         observer: crate::ConnectionObserver,

@@ -59,8 +59,8 @@ use super::Server;
 use super::attached::{AttachedClient, Search};
 pub use super::lane::PeerError;
 use super::lane::{
-    Claim, LANE_QUEUE, Lane, LaneClient, LaneHandle, Lanes, peer_down, record_addresses, run_lane,
-    start_client,
+    Claim, LANE_QUEUE, Lane, LaneClient, LaneHandle, LaneOpenReply, Lanes, peer_down,
+    record_addresses, run_lane, start_client,
 };
 use crate::identity::Identity;
 use crate::network::ForwardError;
@@ -320,7 +320,7 @@ impl Peer {
         let _ = lane.joined().await;
         let (client, search) = self.build_lane_client(target).await?;
         let paths = client.paths();
-        let (opens, commands) = mpsc::channel(LANE_QUEUE);
+        let (opens, commands) = mpsc::channel::<LaneOpenReply>(LANE_QUEUE);
         let (stop, stopped) = watch::channel(false);
         let server_stop = self.server_stop.clone();
         let weak = Arc::downgrade(lane);

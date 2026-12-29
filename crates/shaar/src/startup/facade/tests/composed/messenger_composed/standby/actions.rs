@@ -236,9 +236,14 @@ async fn a_close_ends_the_opens_that_wait_for_a_record_and_a_later_open_is_serve
     let destination = key(B);
 
     flake.mark("waiting_opens");
-    // The bootstrap is silent: one open runs beside its lookup and one waits behind it.
+    // The bootstrap is silent: one open runs beside its lookup and one waits behind it. A third
+    // is queued too, but its caller is not polled again until the close has been answered and the
+    // lane had time to take it: it must not dial for a contact that is closed.
+    let mut slow = Box::pin(a.connect(PeerTarget::by_key(destination)));
     let closed = async {
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(futures::poll!(slow.as_mut()).is_pending());
+        tokio::time::sleep(Duration::from_secs(1)).await;
         a.close(destination, "not now").await
     };
     let ended = timeout(WAIT, async {
@@ -257,6 +262,9 @@ async fn a_close_ends_the_opens_that_wait_for_a_record_and_a_later_open_is_serve
         ),
         "{ended:?}"
     );
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let slow = timeout(WAIT, slow).await.expect("the slow caller ends");
+    assert!(matches!(slow, Err(SdkError::Closed)), "{slow:?}");
     flake.mark("place_free");
     timeout(WAIT, async {
         while a.reserve_destination(key(NEXT)).is_err() {

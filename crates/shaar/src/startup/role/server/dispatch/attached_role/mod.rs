@@ -31,7 +31,8 @@ use crate::startup::facade::server::attached::{Action, Request};
 use crate::startup::resources::SharedResources;
 use crate::startup::role::OpenReply;
 use crate::startup::role::client::route_link::{
-    HELD_SESSIONS, Held, LaneLink, LaneStream, Refreshes, denial_ends, end_of, ends_owner, state_of,
+    HELD_SESSIONS, Held, LaneLink, LaneStream, Refreshes, denial_ends, end_of, ends_owner,
+    same_session, state_of,
 };
 use crate::startup::role::dialers::{LaneAddresses, LaneDial, LaneYgg, NativeDialer};
 use crate::startup::role::server_close::DeskClaim;
@@ -259,6 +260,10 @@ async fn serve_opens<S, D, F>(
     let mut redial = false;
     loop {
         if let Some((reason, reply)) = controls.closing.take() {
+            // Drop queued opens from the owner being closed before acknowledging.
+            while let Ok(queued) = requests.try_recv() {
+                let _ = queued.send(Err(ForwardError::PeerClosed));
+            }
             // Superseded sessions can outlive even the owner that dialed them.
             for kept in &held.0 {
                 match &kept.route {
@@ -509,10 +514,15 @@ where
         if state_of(&route).0 {
             held.keep(route, users);
         } else {
-            // Releases the dead session's admission slot before the answer.
+            // The owner may have moved to another session since; only its own dead one ends it.
+            let current = owner.as_ref().and_then(StandbyOwner::route);
+            let stands = current
+                .is_some_and(|current| state_of(&current).0 && !same_session(&route, &current));
             drop(route);
             held.release_ended();
-            discard(owner, paths).await;
+            if !stands {
+                discard(owner, paths).await;
+            }
         }
         return Some(opened.map(|stream| (stream, kind)));
     }
