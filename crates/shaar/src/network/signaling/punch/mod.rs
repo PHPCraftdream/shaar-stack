@@ -34,6 +34,8 @@ mod scan;
 #[cfg(test)]
 pub(crate) use carrier::carrier_punched_for_tests;
 pub(crate) use carrier::{CarrierPunch, connect_via_punched, route};
+#[cfg(test)]
+pub(crate) use scan::SCAN_SLICE;
 pub(crate) use scan::{ScanEpoch, scan_then_connect};
 
 /// Maximum candidates carried per punch message and probe burst.
