@@ -183,12 +183,8 @@ async fn create_new_error_paths_create_nothing() {
     let err = Identity::create_new(&as_dir)
         .await
         .expect_err("directory as path");
-    // Unix exclusive creation reports EEXIST for a directory entry; the
-    // Windows native file-only create reports an I/O failure instead.
-    #[cfg(unix)]
+    // Any entry under the final name is taken, a directory too, on every system.
     assert!(matches!(err, IdentityError::AlreadyExists), "got {err:?}");
-    #[cfg(windows)]
-    assert!(matches!(err, IdentityError::Io(_)), "got {err:?}");
     assert!(as_dir.is_dir(), "directory must remain");
     assert!(
         std::fs::read_dir(&as_dir).unwrap().next().is_none(),
