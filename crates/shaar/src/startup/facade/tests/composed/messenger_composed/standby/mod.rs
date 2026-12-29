@@ -520,15 +520,15 @@ async fn two_first_dials_that_are_both_given_up_leave_no_place_taken() {
 /// Turns red if the view of a Client stays on a path that is dead, or if the silence of a cut
 /// path does not show before the route moves.
 async fn client_returns_from_standby(manual: bool) {
-    const SERVER: u8 = 238;
-    const CLIENT: u8 = 239;
+    // The two cases run side by side, and one process holds a key once.
+    let (host, guest) = if manual { (238, 239) } else { (236, 237) };
     let (bootstrap, bootstrap_address) = bootstrap_loopback().await;
     let (socket, address) = super::own_listener::socket().await;
     drop(socket);
     let (served_probe, _served) = Probe::new(None);
     let mut server = started(super::own_listener::server(
-        SERVER,
-        vec![key(CLIENT)],
+        host,
+        vec![key(guest)],
         bootstrap_address.into(),
         address,
         vec![],
@@ -540,15 +540,13 @@ async fn client_returns_from_standby(manual: bool) {
         vec![bootstrap_address.to_string()],
         vec![format!("tcp://{address}")],
     );
-    let client = crate::startup::facade::Client::builder(
-        super::super::messenger::marked(CLIENT),
-        key(SERVER),
-    )
-    .server_address(loopback_of(server.local_addr().expect("a bound address")))
-    .network(crate::startup::facade::Network::Custom(network))
-    .fallback(Fallback::Standby)
-    .build()
-    .expect("the Client builds");
+    let client =
+        crate::startup::facade::Client::builder(super::super::messenger::marked(guest), key(host))
+            .server_address(loopback_of(server.local_addr().expect("a bound address")))
+            .network(crate::startup::facade::Network::Custom(network))
+            .fallback(Fallback::Standby)
+            .build()
+            .expect("the Client builds");
     let mut client = tokio::time::timeout(WAIT, client.start())
         .await
         .expect("the Client starts in time")
@@ -563,7 +561,7 @@ async fn client_returns_from_standby(manual: bool) {
         .expect("the direct open resolves")
         .expect("the direct open");
     assert_eq!(direct.path(), StreamPath::Native);
-    assert_reply(&exchange(direct, b"before").await, key(CLIENT), b"before");
+    assert_reply(&exchange(direct, b"before").await, key(guest), b"before");
     assert_eq!(view.snapshot().path, Some(StreamPath::Native));
 
     use crate::ConnectionActionError as Error;
@@ -603,7 +601,7 @@ async fn client_returns_from_standby(manual: bool) {
             assert_eq!(view.snapshot().path, Some(expected));
             assert_reply(
                 &exchange(opened, b"preferred").await,
-                key(CLIENT),
+                key(guest),
                 b"preferred",
             );
         })
@@ -646,7 +644,7 @@ async fn client_returns_from_standby(manual: bool) {
         .expect("the standby open resolves")
         .expect("the standby open");
     assert_eq!(standby.path(), StreamPath::YggdrasilStandby);
-    assert_reply(&exchange(standby, b"after").await, key(CLIENT), b"after");
+    assert_reply(&exchange(standby, b"after").await, key(guest), b"after");
 
     // The bootstrap stays silent, so the configured address is the only return route in both cases.
     if manual {
@@ -661,7 +659,7 @@ async fn client_returns_from_standby(manual: bool) {
         }
         let recovered = client.connect_with_path().await.unwrap();
         assert_eq!(recovered.path(), StreamPath::Native);
-        assert_reply(&exchange(recovered, b"back").await, key(CLIENT), b"back");
+        assert_reply(&exchange(recovered, b"back").await, key(guest), b"back");
     })
     .await
     .expect(if manual {
@@ -677,7 +675,7 @@ async fn client_returns_from_standby(manual: bool) {
         .await
         .unwrap()
         .unwrap();
-    assert_reply(&exchange(reopened, b"again").await, key(CLIENT), b"again");
+    assert_reply(&exchange(reopened, b"again").await, key(guest), b"again");
 
     flake.mark("shutdown");
     client.request_stop();
