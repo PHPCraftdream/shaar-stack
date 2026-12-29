@@ -91,6 +91,15 @@ pub(in crate::startup::role) fn state_of<N: LaneLink, Y: LaneLink>(
     }
 }
 
+/// Whether both routes are the same session.
+pub(in crate::startup::role) fn same_session<N, Y>(one: &Route<N, Y>, other: &Route<N, Y>) -> bool {
+    match (one, other) {
+        (Route::Native(one), Route::Native(other)) => std::sync::Arc::ptr_eq(one, other),
+        (Route::Yggdrasil(one), Route::Yggdrasil(other)) => std::sync::Arc::ptr_eq(one, other),
+        _ => false,
+    }
+}
+
 /// Resolves once the link of `route` has ended.
 pub(in crate::startup::role) async fn end_of<N: LaneLink, Y: LaneLink>(route: &Route<N, Y>) {
     match route {

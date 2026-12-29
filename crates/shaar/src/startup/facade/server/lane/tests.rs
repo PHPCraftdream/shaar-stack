@@ -9,9 +9,10 @@ use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, timeout};
 
+use super::handle::wanted;
 use super::{
-    AttachedClient, LaneClient, LaneHandle, Lanes, Search, gone_error, open_beside, peer_down,
-    run_lane, session_gone, start_client, wanted, while_busy,
+    AttachedClient, LaneClient, LaneHandle, LaneOpenReply, Lanes, Search, gone_error, open_beside,
+    peer_down, run_lane, session_gone, start_client, while_busy,
 };
 use crate::identity::{Identity, PeerKey};
 use crate::native_discovery::runtime::owner::RuntimeError;
@@ -215,7 +216,7 @@ async fn a_lane_refused_before_an_empty_lookup_leaves_when_it_answers() {
     let search = Search::new(LaneAddresses::looking(), Box::pin(lookup));
     let mut lanes = Lanes::new(1);
     let lane = lanes.register(key(1)).expect("a free place");
-    let (opens, commands) = mpsc::channel(4);
+    let (opens, commands) = mpsc::channel::<LaneOpenReply>(4);
     let (_stop, stopped) = watch::channel(false);
     let (_server_stop, server_stopped) = watch::channel(false);
     let task = tokio::spawn(run_lane(
@@ -228,7 +229,10 @@ async fn a_lane_refused_before_an_empty_lookup_leaves_when_it_answers() {
         Arc::default(),
     ));
     let (reply, refused) = oneshot::channel();
-    opens.send(reply).await.expect("the lane takes the open");
+    opens
+        .send(LaneOpenReply { closes: 0, reply })
+        .await
+        .expect("the lane takes the open");
     let refused = timeout(PROMPT, refused)
         .await
         .expect("the open is answered while the lookup runs")
@@ -247,6 +251,104 @@ async fn a_lane_refused_before_an_empty_lookup_leaves_when_it_answers() {
         .expect("the lane joins its client");
     assert!(lane.is_unfound());
     lanes.register(key(2)).expect("the place is free");
+}
+
+/// Turns red if a failed open ends a lane without a record whose route has come up meanwhile, as
+/// when an old standby dies after the punched direct path stands.
+#[tokio::test]
+async fn a_lane_with_a_route_outlives_a_failed_open_and_an_empty_lookup() {
+    let key = PeerKey::of(&Identity::from_seed([3; 32]));
+    let refusing = AttachedClient::refusing(ForwardError::PathUnavailable).await;
+    let refusing = refusing.with_path(crate::StreamPath::Native);
+    let lookup = async { Err(SdkError::Peer(PeerError::NotFound)) };
+    let search = Search::new(LaneAddresses::looking(), Box::pin(lookup));
+    let lane = Lanes::new(1).register(key).expect("a free place");
+    let (opens, commands) = mpsc::channel::<LaneOpenReply>(4);
+    let (stop, stopped) = watch::channel(false);
+    let (_server_stop, server_stopped) = watch::channel(false);
+    let task = tokio::spawn(run_lane(
+        LaneClient::Attached(refusing),
+        Some(search),
+        commands,
+        stopped,
+        server_stopped,
+        Arc::downgrade(&lane),
+        Arc::default(),
+    ));
+    for _ in 0..2 {
+        let (reply, answer) = oneshot::channel();
+        let sent = opens.send(LaneOpenReply { closes: 0, reply }).await;
+        sent.expect("the lane stays");
+        let answer = timeout(PROMPT, answer).await.expect("in time");
+        let answer = answer.expect("the lane answers");
+        let unavailable = matches!(
+            answer,
+            Err(SdkError::Forward(ForwardError::PathUnavailable))
+        );
+        assert!(unavailable, "{answer:?}");
+    }
+    assert!(!lane.is_unfound());
+    stop.send(true).expect("the lane runs");
+    let joined = timeout(PROMPT, task).await.expect("the lane stops");
+    joined.expect("no panic").expect("the client joins");
+}
+
+/// A close invalidates an open queued before the lane receiver first polls it.
+#[tokio::test]
+async fn an_unpolled_open_from_before_close_is_rejected_and_a_fresh_open_runs() {
+    let key = PeerKey::of(&Identity::from_seed([0xD1; 32]));
+    let refusing = AttachedClient::refusing(ForwardError::Capacity).await;
+    let lane = Lanes::new(1).register(key).expect("a free place");
+    let (opens, commands) = mpsc::channel::<LaneOpenReply>(4);
+    let (stop, stopped) = watch::channel(false);
+    let (_server_stop, server_stopped) = watch::channel(false);
+
+    let (stale_reply, stale_answer) = oneshot::channel();
+    opens
+        .send(LaneOpenReply {
+            closes: 0,
+            reply: stale_reply,
+        })
+        .await
+        .expect("the stale open queues before the lane starts");
+    lane.closes.send_modify(|closes| *closes += 1);
+    let task = tokio::spawn(run_lane(
+        LaneClient::Attached(refusing),
+        None,
+        commands,
+        stopped,
+        server_stopped,
+        Arc::downgrade(&lane),
+        Arc::default(),
+    ));
+    let stale = timeout(PROMPT, stale_answer)
+        .await
+        .expect("stale open answered")
+        .expect("lane answers stale open");
+    assert!(matches!(stale, Err(SdkError::Closed)), "{stale:?}");
+
+    let (fresh_reply, fresh_answer) = oneshot::channel();
+    opens
+        .send(LaneOpenReply {
+            closes: 1,
+            reply: fresh_reply,
+        })
+        .await
+        .expect("fresh open queues");
+    let fresh = timeout(PROMPT, fresh_answer)
+        .await
+        .expect("fresh open answered")
+        .expect("lane answers fresh open");
+    assert!(matches!(
+        fresh,
+        Err(SdkError::Forward(ForwardError::Capacity))
+    ));
+    stop.send(true).expect("lane stop signal is open");
+    timeout(PROMPT, task)
+        .await
+        .expect("lane stops")
+        .expect("lane task does not panic")
+        .expect("client joins");
 }
 
 #[test]
@@ -293,13 +395,17 @@ async fn an_open_after_the_drain_of_a_denied_lane_keeps_the_denial() {
         .expect("removed");
 
     let lane = Lanes::new(1).register(server.key()).expect("a place");
-    let (opens, commands) = mpsc::channel(4);
+    let (opens, commands) = mpsc::channel::<LaneOpenReply>(4);
     let (stop, stopped) = watch::channel(false);
     let handle = LaneHandle::new(opens, stop, None, crate::ConnectionObserver::ended(), None);
     let mut queued = Vec::new();
     for _ in 0..2 {
         let (reply, answer) = oneshot::channel();
-        handle.opens.send(reply).await.expect("queued");
+        handle
+            .opens
+            .send(LaneOpenReply { closes: 0, reply })
+            .await
+            .expect("queued");
         queued.push(answer);
     }
     let task = tokio::spawn(run_lane(
@@ -323,7 +429,14 @@ async fn an_open_after_the_drain_of_a_denied_lane_keeps_the_denial() {
     }
     let _ = timeout(PROMPT, task).await.expect("the lane ends");
     let (reply, _answer) = oneshot::channel();
-    assert!(handle.opens.send(reply).await.is_err(), "the queue closed");
+    assert!(
+        handle
+            .opens
+            .send(LaneOpenReply { closes: 0, reply })
+            .await
+            .is_err(),
+        "the queue closed"
+    );
     let late = handle.unanswered(false, true);
     assert!(matches!(late, SdkError::AccessDenied), "{late:?}");
     let cut = handle.unanswered(true, true);

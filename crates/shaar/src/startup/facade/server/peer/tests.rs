@@ -10,7 +10,7 @@ use super::{ContactRetry, Peer, PeerTarget};
 use crate::identity::{Identity, PeerKey};
 use crate::network::ForwardError;
 use crate::startup::facade::SdkError;
-use crate::startup::facade::server::lane::{LANE_QUEUE, Lane, LaneHandle, Lanes};
+use crate::startup::facade::server::lane::{LANE_QUEUE, Lane, LaneHandle, LaneOpenReply, Lanes};
 
 fn identity([first, second]: [u8; 2]) -> Identity {
     let mut seed = [0; 32];
@@ -67,7 +67,7 @@ impl Peer {
 /// A Peer whose one place is free again.
 async fn peer_without_lane(caller: [u8; 2]) -> Peer {
     let target = key([0xE1, 0x40]);
-    let (opens, _commands) = mpsc::channel(LANE_QUEUE);
+    let (opens, _commands) = mpsc::channel::<LaneOpenReply>(LANE_QUEUE);
     let stop = watch::channel(false).0;
     let observer = crate::ConnectionObserver::ended();
     let handle = LaneHandle::new(opens, stop, None, observer, None);
@@ -157,10 +157,44 @@ async fn retry_values_take_no_place_outlive_a_failed_lane_and_are_bounded() {
 }
 
 #[tokio::test]
+async fn held_close_notification_does_not_hold_cancelled_first_build_slot() {
+    let target = key([0xE1, 0x4A]);
+    let other = key([0xE1, 0x4B]);
+    let peer = peer_without_lane([0xE1, 0x49]).await;
+    let claim = peer
+        .claim(target)
+        .expect("the destination slot is available");
+    let close_notification = peer
+        .close_notification(target)
+        .expect("registered lane has a close notification target");
+    let (holding, held) = tokio::sync::oneshot::channel();
+    let (release, released) = tokio::sync::oneshot::channel();
+    let close = tokio::spawn(async move {
+        holding
+            .send(())
+            .expect("test is waiting for close to hold its target");
+        let _close_notification = close_notification;
+        released.await.expect("test releases close");
+    });
+    held.await.expect("close now holds its notification target");
+
+    // Cancel the first build while close is still holding the sender. Its target
+    // must not keep the lane (and its map entry) alive.
+    drop(claim);
+    assert_eq!(peer.destination_count(), 0);
+    drop(
+        peer.claim(other)
+            .expect("the cancelled build freed the only slot"),
+    );
+    release.send(()).expect("close is still holding its target");
+    close.await.expect("close task completes");
+}
+
+#[tokio::test]
 async fn connect_rechecks_delivered_reply_against_captured_generation() {
     let target_key = key([0xE1, 0x03]);
     let denied = Arc::new(AtomicBool::new(false));
-    let (opens, mut commands) = mpsc::channel(LANE_QUEUE);
+    let (opens, mut commands) = mpsc::channel::<LaneOpenReply>(LANE_QUEUE);
     let (stop, _stopped) = watch::channel(false);
     let original = LaneHandle::new(
         opens,
@@ -179,10 +213,11 @@ async fn connect_rechecks_delivered_reply_against_captured_generation() {
     ));
     let reply = commands
         .try_recv()
-        .expect("connect queued its lane request");
+        .expect("connect queued its lane request")
+        .reply;
 
     // Replace the map's current handle while this caller still awaits the original reply.
-    let (replacement_opens, _replacement_commands) = mpsc::channel(LANE_QUEUE);
+    let (replacement_opens, _replacement_commands) = mpsc::channel::<LaneOpenReply>(LANE_QUEUE);
     let (replacement_stop, _replacement_stopped) = watch::channel(false);
     lane.install(LaneHandle::new(
         replacement_opens,
@@ -202,7 +237,7 @@ async fn connect_rechecks_delivered_reply_against_captured_generation() {
 async fn connect_preserves_ordinary_failure_without_denial() {
     let target_key = key([0xE1, 0x05]);
     let denied = Arc::new(AtomicBool::new(false));
-    let (opens, mut commands) = mpsc::channel(LANE_QUEUE);
+    let (opens, mut commands) = mpsc::channel::<LaneOpenReply>(LANE_QUEUE);
     let (stop, _stopped) = watch::channel(false);
     let handle = LaneHandle::new(
         opens,
@@ -222,7 +257,8 @@ async fn connect_preserves_ordinary_failure_without_denial() {
     ));
     let reply = commands
         .try_recv()
-        .expect("connect queued its lane request");
+        .expect("connect queued its lane request")
+        .reply;
     reply
         .send(Err(SdkError::Forward(ForwardError::Deadline)))
         .expect("the outer caller remains waiting");
@@ -236,7 +272,7 @@ async fn connect_preserves_ordinary_failure_without_denial() {
 async fn connect_keeps_a_typed_target_failure_despite_a_published_denial() {
     let target_key = key([0xE1, 0x07]);
     let denied = Arc::new(AtomicBool::new(true));
-    let (opens, mut commands) = mpsc::channel(LANE_QUEUE);
+    let (opens, mut commands) = mpsc::channel::<LaneOpenReply>(LANE_QUEUE);
     let (stop, _stopped) = watch::channel(false);
     let handle = LaneHandle::new(
         opens,
@@ -256,7 +292,8 @@ async fn connect_keeps_a_typed_target_failure_despite_a_published_denial() {
     ));
     let reply = commands
         .try_recv()
-        .expect("connect queued its lane request");
+        .expect("connect queued its lane request")
+        .reply;
     reply
         .send(Err(SdkError::Forward(ForwardError::TargetUnavailable)))
         .expect("the outer caller remains waiting");
@@ -274,7 +311,7 @@ async fn all_actions_end_promptly_after_peer_wait_even_with_an_open_action_queue
     use tokio::time::timeout;
 
     let target = key([0xE1, 0x09]);
-    let (opens, _commands) = mpsc::channel(LANE_QUEUE);
+    let (opens, _commands) = mpsc::channel::<LaneOpenReply>(LANE_QUEUE);
     let (stop, _stopped) = watch::channel(false);
     let (actions, mut inbox) = mpsc::channel(1);
     let mut handle = LaneHandle::new(opens, stop, None, crate::ConnectionObserver::ended(), None);

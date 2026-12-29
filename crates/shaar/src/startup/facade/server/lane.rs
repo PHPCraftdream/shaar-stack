@@ -36,7 +36,7 @@ use crate::startup::resources::SharedResources;
 
 mod handle;
 pub(super) use handle::LaneHandle;
-use handle::gone_error;
+use handle::{close_signal, gone_error, leave, wanted_while_open};
 
 /// The first and the longest pause before a held resolver is asked again.
 const BUSY_PAUSE: Duration = Duration::from_millis(20);
@@ -173,8 +173,13 @@ pub(super) struct Lane {
     pub(super) policy: Mutex<Option<crate::path::PolicyConfig>>,
 }
 
-/// One queued open: the caller's answer channel.
 pub(super) type OpenReply = oneshot::Sender<Result<OpenedStream, SdkError>>;
+
+/// One lane-queued open carries the close generation observed before enqueueing.
+pub(super) struct LaneOpenReply {
+    pub(super) closes: u64,
+    pub(super) reply: OpenReply,
+}
 
 /// One destination lane's running client: a Direct Client or the live
 /// Server's attached Client role for a key-only destination.
@@ -469,15 +474,6 @@ async fn either_stop(lane: &mut watch::Receiver<bool>, server: &mut watch::Recei
     }
 }
 
-/// What `open` gave, or `None` once its caller has given up, which drops `open`.
-async fn wanted<T, R>(reply: &mut oneshot::Sender<T>, open: impl Future<Output = R>) -> Option<R> {
-    tokio::select! {
-        biased;
-        () = reply.closed() => None,
-        outcome = open => Some(outcome),
-    }
-}
-
 /// One open of the client, beside the lane's record lookup while that runs. An open that finds
 /// no route before the lookup has answered waits for the answer and, when it gave addresses, is
 /// made once more, unless the contact was closed since (`wanted_still`).
@@ -517,15 +513,6 @@ async fn open_beside(
     }
 }
 
-/// Ends a lane that is to hold no place (`gone`) once no caller waits for it.
-fn leave(gone: bool, commands: &mpsc::Receiver<OpenReply>, lane: &Weak<Lane>) -> bool {
-    let leaves = gone && commands.is_empty();
-    if leaves && let Some(lane) = lane.upgrade() {
-        lane.unfound();
-    }
-    leaves
-}
-
 /// Owns one started destination client: opens streams in arrival order, answers
 /// every queued open, stops on the lane stop signal or a stop request of the
 /// Server, clears the lane handle when the client role ended on its own, ends a
@@ -534,7 +521,7 @@ fn leave(gone: bool, commands: &mpsc::Receiver<OpenReply>, lane: &Weak<Lane>) ->
 pub(super) async fn run_lane(
     mut client: LaneClient,
     mut search: Option<Search>,
-    mut commands: mpsc::Receiver<OpenReply>,
+    mut commands: mpsc::Receiver<LaneOpenReply>,
     mut stopped: watch::Receiver<bool>,
     mut server_stopped: watch::Receiver<bool>,
     lane: Weak<Lane>,
@@ -560,7 +547,24 @@ pub(super) async fn run_lane(
                 continue;
             }
         };
-        let Some(mut reply) = command else { break };
+        let Some(command) = command else { break };
+        // The caller's generation was fixed before enqueueing.
+        let LaneOpenReply {
+            closes: born,
+            mut reply,
+        } = command;
+        let closes = || lane.upgrade().map(|lane| *lane.closes.borrow());
+        if closes() != Some(born) {
+            let _ = reply.send(Err(SdkError::Closed));
+            if leave(
+                search.as_ref().is_some_and(Search::forsaken),
+                &commands,
+                &lane,
+            ) {
+                break;
+            }
+            continue;
+        }
         // A caller that gave up while its open waited costs nothing.
         if reply.is_closed() {
             let gone = search.as_ref().is_some_and(Search::forsaken);
@@ -569,24 +573,37 @@ pub(super) async fn run_lane(
             }
             continue;
         }
-        let closes = || lane.upgrade().map(|lane| *lane.closes.borrow());
-        let born = closes();
-        let open = open_beside(&mut client, &mut search, || closes() == born);
+        let mut close = lane.upgrade().map(|lane| lane.closes.subscribe());
+        let close_signal = close_signal(&mut close, born);
+        let open = Box::pin(open_beside(&mut client, &mut search, || true));
         let outcome = tokio::select! {
             biased;
             () = either_stop(&mut stopped, &mut server_stopped) => {
                 let _ = reply.send(Err(SdkError::Closed));
                 break;
             }
-            outcome = wanted(&mut reply, open) => outcome,
-        };
-        let Some(outcome) = outcome else {
-            // A first dial that its caller gave up holds no place without a record.
-            let gone = search.as_ref().is_some_and(Search::forsaken);
-            if leave(gone, &commands, &lane) {
-                break;
+            () = close_signal => {
+                let _ = reply.send(Err(SdkError::Closed));
+                if leave(search.as_ref().is_some_and(Search::forsaken), &commands, &lane) {
+                    break;
+                }
+                continue;
             }
-            continue;
+            outcome = wanted_while_open(&mut reply, open, &lane, born) => outcome,
+        };
+        let outcome = match outcome {
+            Ok(Some(outcome)) => outcome,
+            // Closed meanwhile, or given up by its caller.
+            ended => {
+                if ended.is_err() {
+                    let _ = reply.send(Err(SdkError::Closed));
+                }
+                let gone = search.as_ref().is_some_and(Search::forsaken);
+                if leave(gone, &commands, &lane) {
+                    break;
+                }
+                continue;
+            }
         };
         match outcome {
             Ok(opened) => {
@@ -638,11 +655,16 @@ pub(super) async fn run_lane(
                 commands.close();
                 let _ = reply.send(Err(gone_error(direct, &error, &joined)));
                 while let Ok(queued) = commands.try_recv() {
-                    let _ = queued.send(Err(gone_error(direct, &error, &joined)));
+                    let _ = queued.reply.send(Err(gone_error(direct, &error, &joined)));
                 }
                 return joined;
             }
             Err(error) => {
+                // A route that came up beside the failed open is one, before any stream used it.
+                let routed = client.paths().is_some_and(|paths| paths.borrow().is_some());
+                if let Some(search) = search.as_mut().filter(|_| routed) {
+                    search.route_found();
+                }
                 let missed = search.as_ref().and_then(Search::missed);
                 let Some(missed) = missed.filter(|_| no_route(&error)) else {
                     if let Some(search) = search.as_mut().filter(|_| no_route(&error)) {
@@ -660,7 +682,7 @@ pub(super) async fn run_lane(
                 commands.close();
                 let _ = reply.send(Err(unfound_answer(&error, missed)));
                 while let Ok(queued) = commands.try_recv() {
-                    let _ = queued.send(Err(unfound_answer(&error, missed)));
+                    let _ = queued.reply.send(Err(unfound_answer(&error, missed)));
                 }
                 return joined;
             }

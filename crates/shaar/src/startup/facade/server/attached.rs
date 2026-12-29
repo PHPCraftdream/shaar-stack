@@ -245,6 +245,12 @@ impl AttachedClient {
 
 #[cfg(test)]
 impl AttachedClient {
+    /// The same client with a route that stands.
+    pub(super) fn with_path(mut self, path: StreamPath) -> Self {
+        self.paths = watch::channel(Some(path)).1;
+        self
+    }
+
     /// A client whose role answers every open with `refusal` and dials nothing.
     pub(super) async fn refusing(refusal: ForwardError) -> Self {
         let (opener, mut requests) = mpsc::channel::<OpenReply>(OPEN_QUEUE);

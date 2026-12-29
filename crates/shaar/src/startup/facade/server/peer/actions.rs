@@ -1,9 +1,7 @@
 //! Actions address an installed lane generation, never a new destination.
 
-use std::sync::Arc;
-
 use super::super::attached::Action;
-use super::super::lane::{Lane, PeerError};
+use super::super::lane::{Lane, LaneOpenReply, PeerError};
 use super::{Peer, PeerTarget};
 use crate::ConnectionActionError as Error;
 use crate::identity::PeerKey;
@@ -17,20 +15,32 @@ impl Lane {
     pub(super) fn closed_signal(&self) -> watch::Receiver<u64> {
         self.closes.subscribe()
     }
+}
 
-    /// Counts a close without telling the waiting opens. Returns whether there are any.
-    fn forbid_retries(&self) -> bool {
-        self.closes.send_if_modified(|closes| {
-            *closes += 1;
-            false
-        });
-        self.closes.receiver_count() > 0
+impl Peer {
+    /// Clones the close notification target without holding the lane itself.
+    pub(super) fn close_notification(&self, key: PeerKey) -> Option<watch::Sender<u64>> {
+        self.lanes
+            .lock()
+            .expect("the peer lane map lock")
+            .by_key
+            .get(&key)
+            .map(|lane| lane.closes.clone())
     }
+}
 
-    /// Tells the waiting opens of the last close.
-    fn release_opens(&self) {
-        self.closes.send_modify(|_| {});
-    }
+/// Counts a close without telling the waiting opens. Returns whether there are any.
+fn forbid_retries(closes: &watch::Sender<u64>) -> bool {
+    closes.send_if_modified(|count| {
+        *count += 1;
+        false
+    });
+    closes.receiver_count() > 0
+}
+
+/// Tells the waiting opens of the last close.
+fn release_opens(closes: &watch::Sender<u64>) {
+    closes.send_modify(|_| {});
 }
 
 /// Resolves once the contact is paused; never without a Server.
@@ -104,7 +114,14 @@ impl Peer {
                     return Ok(None);
                 };
                 let (reply, answer) = oneshot::channel();
-                let answered = match handle.opens.send(reply).await {
+                let answered = match handle
+                    .opens
+                    .send(LaneOpenReply {
+                        closes: born,
+                        reply,
+                    })
+                    .await
+                {
                     Ok(()) => answer.await.ok(),
                     Err(_) => None,
                 };
@@ -209,22 +226,16 @@ impl Peer {
         if self.stop_asked() || server.ended() {
             return Err(Error::Ended);
         }
-        // Weak: an extra holder would keep the place of a lane that nobody else wants.
-        let lane = self
-            .lanes
-            .lock()
-            .expect("the peer lane map lock")
-            .by_key
-            .get(&key)
-            .map(Arc::downgrade)
-            .unwrap_or_default();
-        let waiting = lane.upgrade().is_some_and(|lane| lane.forbid_retries());
+        // Clone the notification target while the map still owns the lane. Keeping the
+        // lane itself here would keep its destination slot occupied after a cancelled build.
+        let closes = self.close_notification(key);
+        let waiting = closes.as_ref().is_some_and(forbid_retries);
         let inbound = server.close(key, reason).await;
         // The opens leave after the action is queued, so that a route which only one of them
         // holds is still there to take the reason.
         let release = || {
-            if let Some(lane) = lane.upgrade() {
-                lane.release_opens();
+            if let Some(closes) = &closes {
+                release_opens(closes);
             }
         };
         let action = Action::Disconnect(reason.to_owned());
