@@ -338,15 +338,8 @@ impl WorkGate {
         let Some(task_slot) = self.task_slot(id) else {
             return (None, notify, Some(outer));
         };
-        let stale = if self.tasks[task_slot]
-            .outer
-            .as_ref()
-            .is_none_or(|current| !Arc::ptr_eq(current, &outer) && !current.will_wake(&outer))
-        {
-            self.tasks[task_slot].outer.replace(outer)
-        } else {
-            Some(outer)
-        };
+        // A reused slot may still hold the waker of its last task: the one given is kept.
+        let stale = self.tasks[task_slot].outer.replace(outer);
         if !lane_worker(lane) {
             // The Host lane is metered but never queued or slot-limited;
             // it must still LOSE safely when retirement or a completed

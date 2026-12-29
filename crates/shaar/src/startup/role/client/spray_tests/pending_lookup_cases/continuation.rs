@@ -80,7 +80,7 @@ async fn the_record_released_in_the_last_answered_punch_is_dialed_before_exhaust
     tokio::time::pause();
     let begin = Instant::now();
     // The punch copy lands at 500 ms, the delayed Answer at 810 ms centres the real scan
-    // running to 1110 ms; the record arrives at 900 ms, inside it.
+    // running past 1080 ms; the record arrives at 900 ms, inside it.
     let answered = tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(900)).await;
         assert!(release.send(Ok(vec![address])).is_ok());
@@ -96,7 +96,10 @@ async fn the_record_released_in_the_last_answered_punch_is_dialed_before_exhaust
     );
     let spent = begin.elapsed();
     let candidate = first_trace(&events, "candidate").expect("the record was dialed");
-    assert_at(candidate.at - begin, Duration::from_millis(1110));
+    assert_at(
+        candidate.at - begin,
+        Duration::from_millis(500) + ANSWER_DELAY + SCAN,
+    );
     assert!(
         candidate.at - begin < spent,
         "the record was dialed inside the spent attempt"

@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import re
 import sys
 import tempfile
 import unittest
@@ -149,6 +150,22 @@ class YggPreparationChecks(unittest.TestCase):
         self.assertEqual(prepare.scope("Cargo.toml"), "record")
         self.assertEqual(prepare.scope("crates/yggdrasil/src/lib.rs"), "extract")
         self.assertEqual(prepare.scope("crates/ironwood/Cargo.toml"), "extract")
+
+
+class RecipeIdentity(unittest.TestCase):
+    """The recipe digest covers every input, and the native-graph audit pins the current one."""
+
+    def test_every_recipe_input_is_in_the_digest(self):
+        present = {path.relative_to(prepare.HERE).as_posix()
+                   for path in prepare.HERE.rglob("*") if path.suffix in (".py", ".json")}
+        self.assertEqual(set(prepare.RECIPE_FILES), present)
+
+    def test_native_graph_pins_the_current_recipe(self):
+        closure = prepare.HERE.parent / "native-graph/fixture/baseline/ygg_closure.py"
+        pins = re.findall(r'^PREPARED_RECIPE = "([0-9a-f]{64})"$',
+                          closure.read_text(encoding="utf-8"), re.MULTILINE)
+        data = json.dumps(prepare.recipe(), sort_keys=True, separators=(",", ":")).encode()
+        self.assertEqual(pins, [hashlib.sha256(data).hexdigest()])
 
 
 class ProductWorkspaceContract(unittest.TestCase):

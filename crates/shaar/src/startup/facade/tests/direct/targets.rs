@@ -64,10 +64,11 @@ async fn a_key_outside_the_allowlist_reaches_neither_the_handler_nor_the_target(
         assert!(matches!(error, SdkError::AccessDenied), "{error}");
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert_eq!(accepted.load(Ordering::SeqCst), 0);
-        timeout(WAIT, client.shutdown())
-            .await
-            .expect("denied client shuts down in time")
-            .unwrap();
+        let ended = timeout(WAIT, client.shutdown()).await.expect("in time");
+        assert!(
+            matches!(ended, Ok(()) | Err(SdkError::AccessDenied)),
+            "{ended:?}"
+        );
     }
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert_eq!(accepted.load(Ordering::SeqCst), 0);

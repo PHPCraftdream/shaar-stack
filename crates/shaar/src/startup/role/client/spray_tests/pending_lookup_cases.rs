@@ -132,7 +132,7 @@ async fn dialer_with_keys(
 /// The real slice that `scan_then_connect` misses on a scripted candidate: the probe stub of
 /// the punch round keeps the slice's I/O pending, so the miss is paid by the clock alone,
 /// and the answer delay delays only the reply.
-const SCAN: Duration = Duration::from_millis(300);
+const SCAN: Duration = crate::network::signaling::punch::SCAN_SLICE;
 const ANSWER_DELAY: Duration = Duration::from_millis(310);
 
 /// The punch Offers and spray Offers the scripted punch sent at or after `begin`, as
@@ -166,7 +166,7 @@ async fn hard_world(dialer: &NativeDialer) -> Arc<TrialWorld> {
 /// The second-copy case driven through the standby owner: a delayed answering punch loses
 /// the first Offer copy and answers the second after 310 ms; the scripted candidate pays
 /// the real `scan_then_connect` slice, so the trial of the same epoch starts at
-/// 500 + 310 + 300 ms — before the ordinary retry of the 2 s attempt policy.
+/// 500 + 310 ms and that slice, before the ordinary retry of the 2 s attempt policy.
 #[tokio::test]
 async fn a_second_copy_punch_offers_the_trial_of_its_epoch_before_the_retry() {
     let mut dialer = dialer(&RoleEventLog::new(), Link::Answering).await;
