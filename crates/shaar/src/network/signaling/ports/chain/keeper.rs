@@ -21,7 +21,7 @@ use tokio::{
 use super::ChainGrant;
 use crate::network::observe::SinkContext;
 use crate::network::signaling::ports::mapping::{
-    Gateway, MapError, Mapping, Timing, release, renew,
+    Gateway, MapError, Mapping, Timing, discard_relocation, release, renew_into,
 };
 
 /// One hop of the chain: the gateway to ask, the client the mapping was claimed
@@ -223,6 +223,8 @@ async fn keep(
         release_chain(&hops, None).await;
         return;
     }
+    // The hop of the renewal in flight and a port that it was newly granted.
+    let (mut renewing, mut made) = (0, None);
     'keeping: loop {
         // Wake at the earliest of the renewal dues and the lease deadlines.
         let wake = due
@@ -248,14 +250,16 @@ async fn keep(
         let Some(index) = due.iter().position(|due| *due <= Instant::now()) else {
             continue;
         };
+        (renewing, made) = (index, None);
         let result = {
             let hop = &hops[index];
-            let request = renew(
+            let request = renew_into(
                 hop.address,
                 hop.client,
                 &hop.mapping,
                 timing.lifetime,
                 timing.request_budget,
+                &mut made,
             );
             tokio::pin!(request);
             // The lease deadline is selected before the renewal answer, so `Lost`
@@ -309,6 +313,11 @@ async fn keep(
             due[index] = renewal_due(mapping, timing.min_renew);
             hops[index].mapping = result.expect("the renewal was granted");
             lost = None;
+            // The outer router may have got another public address meanwhile.
+            if let Some(outer) = outer_of(&hops) {
+                let now = ChainState::Mapped { outer };
+                state.send_if_modified(|state| std::mem::replace(state, now.clone()) != now);
+            }
         } else {
             let reason = lost.unwrap_or_else(|| match &result {
                 Err(MapError::Refused(_)) => "refused",
@@ -326,5 +335,10 @@ async fn keep(
     if let Some(reason) = lost {
         crate::network::observe::emit(format!("shaar: chain outcome=lost reason={reason}"));
     }
-    release_chain(&hops, spared.try_recv().ok()).await;
+    let spared = spared.try_recv().ok();
+    let hop = &hops[renewing];
+    if Some(hop.address) != spared && hops.first().map(|first| first.address) != spared {
+        discard_relocation(hop.address, hop.client, &hop.mapping, made).await;
+    }
+    release_chain(&hops, spared).await;
 }

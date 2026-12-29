@@ -379,7 +379,7 @@ fn upnp_mapping(
 /// Renews `mapping` for `lifetime` more. A PCP or NAT-PMP mapping gets the same request with the
 /// same nonce, asking for the external port the gateway assigned, and the answer replaces the
 /// mapping; a UPnP mapping gets its request again at the endpoint it was made at.
-/// cancel-safe: yes.
+/// cancel-safe: NO — a port that the gateway newly granted stays until its lease ends.
 pub async fn renew(
     gateway: SocketAddr,
     local: IpAddr,
@@ -387,27 +387,73 @@ pub async fn renew(
     lifetime: Duration,
     budget: Duration,
 ) -> Result<Mapping, MapError> {
-    renew_noting(gateway, local, mapping, lifetime, budget)
-        .await
-        .map(|(mapping, _)| mapping)
-        .map_err(|failure| failure.error)
+    let mut made = None;
+    let result = renew_into(gateway, local, mapping, lifetime, budget, &mut made).await;
+    if result.is_err() {
+        discard_relocation(gateway, local, mapping, made).await;
+    }
+    result
 }
 
+/// [`renew`] that leaves a port newly granted on the way in `made`, for a caller that can be
+/// stopped meanwhile and gives it back itself with [`discard_relocation`].
+pub(super) async fn renew_into(
+    gateway: SocketAddr,
+    local: IpAddr,
+    mapping: &Mapping,
+    lifetime: Duration,
+    budget: Duration,
+    made: &mut Option<Mapping>,
+) -> Result<Mapping, MapError> {
+    Box::pin(renew_noting(
+        gateway, local, mapping, lifetime, budget, made,
+    ))
+    .await
+    .map(|(mapping, _)| mapping)
+    .map_err(|failure| failure.error)
+}
+
+/// Same-port grants belong to the held lease, never to rollback. IGDv2 release
+/// verifies ownership again; verification and deletion share one budget.
+pub(super) async fn discard_relocation(
+    gateway: SocketAddr,
+    local: IpAddr,
+    held: &Mapping,
+    made: Option<Mapping>,
+) {
+    if let Some(grant) = made.filter(|m| m.external_port != held.external_port) {
+        let _ = timeout_at(
+            Instant::now() + RELEASE_BUDGET,
+            Box::pin(release(gateway, local, &grant)),
+        )
+        .await;
+    }
+}
+
+/// cancel-safe: yes if the caller rolls back `made` on cancellation or failure.
 async fn renew_noting(
     gateway: SocketAddr,
     local: IpAddr,
     mapping: &Mapping,
     lifetime: Duration,
     budget: Duration,
+    made: &mut Option<Mapping>,
 ) -> Result<(Mapping, Option<u32>), MapFailure> {
     let ports = (mapping.internal_port, mapping.external_port);
     if let Some(igd) = &mapping.details.igd {
-        let (external_port, lease_deadline) = match mapping.transport {
-            Transport::Udp => upnp::renew(igd, local, ports, lifetime, budget).await?,
-            Transport::Tcp => upnp::renew_tcp(igd, local, ports, lifetime, budget).await?,
-        };
+        let (external_port, lease_deadline, external_ip) = Box::pin(upnp::renew(
+            igd,
+            local,
+            ports,
+            mapping.transport,
+            lifetime,
+            budget,
+            made,
+        ))
+        .await?;
         let renewed = Mapping {
             external_port,
+            external_ip: external_ip.or(mapping.external_ip),
             lifetime,
             details: MappingDetails {
                 lease_deadline,
@@ -500,6 +546,13 @@ async fn map_with(
         }
         Ok((pcp::Reply::NatPmpOnly, _)) | Err(MapError::Silent) => {}
         Err(error) => return Err(error.into()),
+    }
+    // NAT-PMP maps to the source of the packet: with a route that changed since the lookup that
+    // is another address than the one the listener was checked against.
+    if transport == Transport::Tcp
+        && socket.local_addr().ok().map(|bound| bound.ip()) != Some(local)
+    {
+        return Err(MapError::Io.into());
     }
     let request = match transport {
         Transport::Udp => natpmp::map_request(internal_port, external_port, seconds),

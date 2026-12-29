@@ -136,6 +136,7 @@ async fn a_upnp_mapping_is_renewed_and_released_at_its_own_endpoint() {
             "AddPortMapping",
             "GetExternalIPAddress",
             "AddPortMapping",
+            "GetExternalIPAddress",
             "DeletePortMapping"
         ]
     );

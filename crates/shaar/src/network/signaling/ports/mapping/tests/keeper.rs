@@ -127,7 +127,7 @@ async fn a_silent_home_gateway_is_looked_up_again() {
     let (gateway, _seen) = watch::channel(None);
     let (stop, stopped) = oneshot::channel();
     let task = tokio::spawn(keep(
-        (Source::Home, INTERNAL, Transport::Udp, FAST),
+        (Source::Home, INTERNAL, Transport::Udp, None, FAST),
         sender,
         gateway,
         stopped,
@@ -167,7 +167,7 @@ async fn a_named_gateway_is_never_looked_up() {
     let (gateway, _seen) = watch::channel(Some(named));
     let (stop, stopped) = oneshot::channel();
     let task = tokio::spawn(keep(
-        (Source::Fixed(named), INTERNAL, Transport::Udp, FAST),
+        (Source::Fixed(named), INTERNAL, Transport::Udp, None, FAST),
         sender,
         gateway,
         stopped,
@@ -601,7 +601,7 @@ async fn a_home_keeper_exposes_the_gateway_only_after_its_lookup() {
     let (sender, mut state) = watch::channel(State::Pending);
     let (stop, stopped) = oneshot::channel();
     let task = tokio::spawn(keep(
-        (Source::Home, INTERNAL, Transport::Udp, FAST),
+        (Source::Home, INTERNAL, Transport::Udp, None, FAST),
         sender,
         gateway,
         stopped,
@@ -639,7 +639,7 @@ async fn a_stop_after_a_failed_renewal_still_deletes_at_the_granting_router() {
         ..FAST
     };
     let task = tokio::spawn(keep(
-        (Source::Home, INTERNAL, Transport::Udp, timing),
+        (Source::Home, INTERNAL, Transport::Udp, None, timing),
         sender,
         gateway,
         stopped,

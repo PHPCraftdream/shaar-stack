@@ -509,45 +509,22 @@ pub(super) async fn map_noting(
 }
 
 /// Asks again for a mapping that [`map`] made: the same request, which the gateway reads as a
-/// renewal. cancel-safe: yes.
+/// renewal. cancel-safe: yes when the caller reconciles `made` after cancellation.
 pub(super) async fn renew(
     igd: &Igd,
     local: IpAddr,
     ports: (u16, u16),
+    transport: Transport,
     lifetime: Duration,
     budget: Duration,
-) -> Result<(u16, Option<Instant>), MapError> {
+    made: &mut Option<Mapping>,
+) -> Result<(u16, Option<Instant>, Option<IpAddr>), MapError> {
     let deadline = Instant::now() + budget;
-    add(
-        igd,
-        local,
-        ports,
-        Transport::Udp,
-        lifetime,
-        deadline,
-        &mut None,
-    )
-    .await
-}
-
-pub(super) async fn renew_tcp(
-    igd: &Igd,
-    local: IpAddr,
-    ports: (u16, u16),
-    lifetime: Duration,
-    budget: Duration,
-) -> Result<(u16, Option<Instant>), MapError> {
-    let deadline = Instant::now() + budget;
-    add(
-        igd,
-        local,
-        ports,
-        Transport::Tcp,
-        lifetime,
-        deadline,
-        &mut None,
-    )
-    .await
+    let (external_port, lease_deadline) =
+        add(igd, local, ports, transport, lifetime, deadline, made).await?;
+    let external_ip = external_address(igd, deadline).await;
+    // WAN refresh is optional; retain a confirmed lease if it times out.
+    Ok((external_port, lease_deadline, external_ip))
 }
 async fn external_address(igd: &Igd, deadline: Instant) -> Option<IpAddr> {
     let body = soap(igd, "GetExternalIPAddress", "", deadline).await.ok()?;

@@ -435,6 +435,7 @@ async fn returned_port_is_used_for_renewal_and_verified_before_release() {
             "AddPortMapping",
             "AddAnyPortMapping",
             "GetSpecificPortMappingEntry",
+            "GetExternalIPAddress",
             "GetSpecificPortMappingEntry",
             "DeletePortMapping"
         ]
@@ -451,12 +452,12 @@ async fn returned_port_is_used_for_renewal_and_verified_before_release() {
             .contains("<NewExternalPort>0</NewExternalPort>")
     );
     assert!(
-        posts[7]
+        posts[8]
             .body
             .contains("<NewExternalPort>52346</NewExternalPort>")
     );
     assert!(
-        posts[8]
+        posts[9]
             .body
             .contains("<NewExternalPort>52346</NewExternalPort>")
     );
