@@ -236,6 +236,7 @@ where
     }
     let names = resolve_names(
         mainline.hosts(),
+        !mainline.bootstrap().is_empty(),
         deadline,
         |_| None::<std::future::Ready<Result<Ipv4Addr, BootstrapDnsFailure>>>,
         |host| Some(lookup(host.name().to_owned(), host.port())),
@@ -269,6 +270,7 @@ where
     }
     let names = resolve_names(
         mainline.hosts(),
+        !mainline.bootstrap().is_empty(),
         deadline,
         |host| Some(resolve(host.name())),
         |_| None::<std::future::Ready<io::Result<Vec<SocketAddr>>>>,
@@ -377,6 +379,7 @@ where
     }
     let names = resolve_names(
         mainline.hosts(),
+        !mainline.bootstrap().is_empty(),
         deadline,
         |host| Some(resolve(host.name())),
         |host| Some(lookup(host.name().to_owned(), host.port())),

@@ -606,6 +606,33 @@ async fn a_found_answer_committed_after_the_dial_gave_up_is_collected_once() {
     );
 }
 
+/// Regression: a dial that gave up between the task's look at the state and its next wait was not
+/// noticed, and the stored record was never reported. The task is held in exactly that place.
+#[tokio::test(start_paused = true)]
+async fn a_dial_given_up_right_after_the_look_still_reports_the_found_record() {
+    let mut fix = retry_fixture(vec![found()]);
+    let (looked, go_on) = fix.lookup.hold_next_look();
+    expect_start(&mut fix.started).await;
+    let until = Instant::now() + Duration::from_secs(30);
+    {
+        let mut wait = std::pin::pin!(fix.lookup.wait(until));
+        poll_wait_once(&mut wait).await;
+        release_gate(&mut fix.gates, 0, "release the found walk");
+        let held = tokio::time::timeout(SETTLE, looked.notified()).await;
+        held.expect("the task looks at the stored answer");
+    }
+    go_on.notify_one();
+    let line = tokio::time::timeout(SETTLE, fix.lookup.first_line()).await;
+    line.expect("the abandoned success is reported");
+    let ended = tokio::time::timeout(SETTLE, fix.lookup.finish()).await;
+    ended.expect("a success ends the task");
+    let answer = fix.lookup.wait(until).await.expect("still collectible");
+    assert!(answer.1.is_ok());
+    let lines = fix.lookup.taken_lines();
+    assert_eq!(lines.len(), 1, "one line, none by the collection");
+    assert!(lines[0].contains("outcome=found record=1 late=yes"));
+}
+
 /// LOOKUP-RETRY-1m: a non-miss error that settles while a dial's `wait` is still pending
 /// is terminal: the abandoned wait makes the task report the one line and stop — no walk
 /// ever follows a terminal non-miss answer. The `wait` is genuinely polled once, so its

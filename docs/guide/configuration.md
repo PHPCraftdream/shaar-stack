@@ -130,7 +130,10 @@ exactly one redacted line per downgraded name, when the mode is `auto` (the only
 fallback); an unanswered system lookup emits no line. The line goes to the installed `LogSink`.
 Without a sink, CLI and file-configured roles use stderr; SDK builder telemetry is silent.
 
-The start does not wait for the slowest name. 500 ms after the first usable address the role goes on
+The start does not wait for the slowest name. Beside a configured numeric address the names have
+1.5 s from the start: the number is not proven to work, so an ordinary lookup may still join it, but
+silent names do not hold the start (a dead number with a name slower than that needs a restart, or
+names alone). Otherwise, 500 ms after the first usable address the role goes on
 with what it has: enough for the usual spread of parallel lookups, small against the 3 s first-byte
 criterion. In `auto` a system answer alone never cuts off a name whose encrypted lookup is still
 running: the 500 ms start at the first agreed answer, or once no encrypted lookup is pending. A name
