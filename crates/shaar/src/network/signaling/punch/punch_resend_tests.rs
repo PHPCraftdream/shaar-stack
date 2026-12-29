@@ -131,7 +131,11 @@ async fn the_answered_address_of_another_private_network_is_not_dialed() {
     // A private network that this host is not in, and an address beside it when it has one.
     let home = crate::network::home_address();
     let inside_ten = home.is_some_and(|home| home.octets()[0] == 10);
-    let foreign = if inside_ten { "172.31.254.9:1" } else { "10.254.254.9:1" };
+    let foreign = if inside_ten {
+        "172.31.254.9:1"
+    } else {
+        "10.254.254.9:1"
+    };
     let public: SocketAddr = "198.51.100.9:1".parse().unwrap();
     let mut expected = vec![public];
     if let Some(home) = home.filter(std::net::Ipv4Addr::is_private) {

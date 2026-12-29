@@ -1,7 +1,7 @@
 //! The outer address that a connected device of the owner sees for our QUIC socket: when it is
 //! asked for, how long it is kept, and what the punch candidates take from it.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -10,8 +10,8 @@ use tokio::time::Instant;
 use super::SharedResources;
 use crate::config::address_scope::is_public_ip;
 use crate::identity::PeerKey;
-use crate::network::{NetworkError, home_address};
 use crate::network::signaling::punch;
+use crate::network::{NetworkError, home_address};
 
 /// The shortest time between two questions to one key.
 const ASK_PAUSE: Duration = Duration::from_secs(60);
