@@ -390,19 +390,26 @@ print('READ', len(data), data == b'readable')
                     0,
                     "no group/other permissions at open"
                 );
+                // The bytes go to a sibling; the final name does not exist yet.
+                assert!(!key_path.exists());
+                let mut entries = std::fs::read_dir(&dir.0)?.map(|entry| entry.map(|e| e.path()));
+                let stage = entries
+                    .find(|entry| entry.as_ref().is_ok_and(|path| *path != control))
+                    .expect("the sibling is there")?;
                 // Denied read BEFORE the first seed byte is written.
-                run_as_nobody(&key_path, uid, "DENIED\n");
+                run_as_nobody(&stage, uid, "DENIED\n");
                 file.write_all(bytes)?;
                 file.flush()?;
                 file.sync_all()?;
                 assert_eq!(file.metadata()?.len(), 32);
                 // Denied read AFTER the actual 32-byte write.
-                run_as_nobody(&key_path, uid, "DENIED\n");
+                run_as_nobody(&stage, uid, "DENIED\n");
                 Ok(())
             },
             File::sync_all,
         )
         .expect("key creation with reader probes must succeed");
+        run_as_nobody(&key_path, uid, "DENIED\n");
         assert_eq!(
             std::fs::read(&key_path).expect("read back key"),
             seed.as_ref(),
