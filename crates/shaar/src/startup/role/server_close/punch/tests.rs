@@ -140,6 +140,32 @@ async fn link_local_offers_are_answered_but_start_no_batch() {
     no_batch(&mut batches).await;
 }
 
+/// The address that an offering peer has behind another router is not probed beside its public
+/// one; the address in the network of this host is.
+#[tokio::test]
+async fn the_offered_address_of_another_private_network_is_not_probed() {
+    // A private network that this host is not in, and an address beside it when it has one.
+    let home = crate::network::home_address();
+    let inside_ten = home.is_some_and(|home| home.octets()[0] == 10);
+    let foreign = if inside_ten {
+        "172.31.254.9:1"
+    } else {
+        "10.254.254.9:1"
+    };
+    let public: SocketAddr = "198.51.100.9:1".parse().unwrap();
+    let mut expected = vec![public];
+    if let Some(home) = home.filter(std::net::Ipv4Addr::is_private) {
+        let [a, b, c, _] = home.octets();
+        expected.push(SocketAddr::from(([a, b, c, 77], 1)));
+    }
+    let mut offered = expected.clone();
+    offered.insert(1, foreign.parse().unwrap());
+    let (in_tx, _out_rx, mut batches) = serve_with(vec![public], 4).await;
+    in_tx.send(offer_with(1, offered)).await.unwrap();
+    let batch = timeout(Duration::from_secs(1), batches.recv()).await;
+    assert_eq!(batch.unwrap().expect("batch").candidates, expected);
+}
+
 #[tokio::test(start_paused = true)]
 async fn same_epoch_forwards_one_batch_new_epoch_a_second() {
     let candidates = vec!["198.51.100.9:4433".parse().unwrap()];

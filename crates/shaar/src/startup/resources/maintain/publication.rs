@@ -11,9 +11,9 @@ use crate::config::PublishAddress;
 use crate::native_discovery::compose_record;
 use crate::native_discovery::runtime::owner::{PublicationHandle, RuntimeError};
 use crate::native_discovery::runtime::publisher::PublicationStatus;
+use crate::network::home_address;
 use crate::network::signaling::ports::chain::ChainState;
 use crate::network::signaling::ports::mapping::State;
-use crate::startup::resources::outer_address::home_address;
 
 pub(super) enum Event {
     Stop,

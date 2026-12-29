@@ -9,7 +9,7 @@ mod forwarding;
 pub(crate) mod session;
 pub(crate) mod signaling;
 use crate::identity::Identity;
-use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 pub(crate) use admission::AllowlistObserver;
@@ -137,6 +137,19 @@ impl RunningSlot {
         let slot = self.join(&dial)?;
         dial.dial_in(&slot, crate::identity::PeerKey::from_iroh(peer), address)
             .await
+    }
+}
+
+/// The IPv4 address of this host toward its router: the source that the system picks for a
+/// foreign address. The socket is only connected, so nothing is sent. Asked anew each time, it
+/// follows a change of the network; `None` without a route.
+pub(crate) fn home_address() -> Option<Ipv4Addr> {
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    // TEST-NET-1: routed as any foreign address, owned by nobody.
+    socket.connect((Ipv4Addr::new(192, 0, 2, 1), 9)).ok()?;
+    match socket.local_addr().ok()?.ip() {
+        IpAddr::V4(ip) if !ip.is_unspecified() && !ip.is_loopback() => Some(ip),
+        _ => None,
     }
 }
 
