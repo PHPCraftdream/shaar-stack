@@ -20,6 +20,7 @@ use crate::identity::{Identity, PeerKey};
 use crate::native_discovery::runtime::owner::LoopbackPeer;
 use crate::network::{Allowlist, Limits, RelayFixture};
 use crate::path::PathKind;
+use crate::startup::resources::hidden_home;
 use crate::startup::role::{RoleEvent, serve_client_with_events, serve_server_with_events};
 
 use super::fixtures::{
@@ -263,6 +264,8 @@ async fn pinned_relay_negotiation_carries_native_payload_with_zero_relay_payload
             std::net::SocketAddr::V4(address) => address,
             std::net::SocketAddr::V6(_) => panic!("silent bootstrap must bind IPv4"),
         };
+        // The relay has to bring the two together, not the home address of this machine.
+        hidden_home::hide(PeerKey::from_iroh(client_key));
         // REAL relay settings in BOTH configs: negotiation goes through the
         // pinned relay, while the cold lookup stays dead.
         let client_config: &'static ClientConfig = Box::leak(Box::new(client_role_config(

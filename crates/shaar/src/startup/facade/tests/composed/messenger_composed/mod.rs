@@ -367,6 +367,7 @@ mod own_listener {
     use super::key_only::{bootstrap_loopback, exchange};
     use crate::config::Fallback;
     use crate::startup::facade::{Client, Peer, PeerKey, PeerTarget, Server, StreamPath};
+    use crate::startup::resources::hidden_home;
 
     pub(super) async fn probe(from: &Peer, to: u8) {
         let composition = from.composition().expect("a composed Peer");
@@ -515,6 +516,7 @@ mod own_listener {
         ))
         .await;
         let (a_probe, _) = Probe::new(None);
+        hidden_home::hide(key(A));
         let mut a = super::standby::started(composed_server_in(
             Fallback::Standby,
             A,
@@ -583,6 +585,7 @@ mod own_listener {
         ))
         .await;
         let (client_probe, _) = Probe::new(None);
+        hidden_home::hide(key(CLIENT));
         let mut client = super::standby::started(composed_server_in(
             Fallback::Standby,
             CLIENT,

@@ -139,7 +139,7 @@ impl SharedResources {
     /// sends to it and opens its own firewall, and a later round names the rest.
     pub(crate) fn punch_candidates(&self, local: SocketAddr) -> Vec<SocketAddr> {
         let mut candidates = self.known_candidates(local);
-        push_home(&mut candidates, local, home_address());
+        push_home(&mut candidates, local, own_home(local));
         candidates
     }
 
@@ -153,7 +153,7 @@ impl SharedResources {
         offered: &[SocketAddr],
     ) -> Vec<SocketAddr> {
         let mut candidates = self.known_candidates(local);
-        let home = home_address().filter(|home| {
+        let home = own_home(local).filter(|home| {
             !candidates.is_empty()
                 || is_public_ipv4(*home)
                 || offered.iter().any(|address| beside(address, *home))
@@ -176,6 +176,55 @@ impl SharedResources {
             candidates.push(seen);
         }
         candidates
+    }
+}
+
+/// The address of this host toward its router, as the punch over the socket at `local` knows it.
+fn own_home(local: SocketAddr) -> Option<Ipv4Addr> {
+    #[cfg(test)]
+    if hidden_home::is(local.port()) {
+        return None;
+    }
+    #[cfg(not(test))]
+    let _ = local;
+    home_address()
+}
+
+/// Test seam: two devices of one case share a machine, so they meet at its home address. A case
+/// whose direct path must stay closed hides that address from the one that dials.
+#[cfg(test)]
+pub(crate) mod hidden_home {
+    use std::sync::{Mutex, MutexGuard, PoisonError};
+
+    use crate::identity::{Identity, PeerKey};
+
+    static HIDDEN: Mutex<(Vec<PeerKey>, Vec<u16>)> = Mutex::new((Vec::new(), Vec::new()));
+
+    fn hidden() -> MutexGuard<'static, (Vec<PeerKey>, Vec<u16>)> {
+        HIDDEN.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Every endpoint that `key` binds later does not know its home address.
+    pub(crate) fn hide(key: PeerKey) {
+        hidden().0.push(key);
+    }
+
+    /// The endpoint bound to `port` knows it again.
+    pub(crate) fn show(port: u16) {
+        hidden().1.retain(|hidden| *hidden != port);
+    }
+
+    /// `identity` took `port`, which an endpoint of another case may have held before.
+    pub(crate) fn bound(identity: &Identity, port: u16) {
+        show(port);
+        let mut hidden = hidden();
+        if hidden.0.contains(&PeerKey::of(identity)) {
+            hidden.1.push(port);
+        }
+    }
+
+    pub(super) fn is(port: u16) -> bool {
+        hidden().1.contains(&port)
     }
 }
 

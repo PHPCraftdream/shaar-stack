@@ -84,9 +84,11 @@ pub(super) async fn bind(
     .await?;
     // Cases of one process take the same ports of the fixed set (leaf SET-1b) one after another.
     #[cfg(test)]
-    crate::startup::role::server_close::forget_punch_candidates_for_tests(
-        endpoint.local_addr().port(),
-    );
+    {
+        let port = endpoint.local_addr().port();
+        crate::startup::role::server_close::forget_punch_candidates_for_tests(port);
+        super::hidden_home::bound(identity, port);
+    }
     Ok(endpoint)
 }
 

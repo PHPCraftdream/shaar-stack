@@ -5,6 +5,7 @@
 
 mod actions;
 mod economy;
+mod first_meeting;
 
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -23,6 +24,7 @@ use super::{empty_server, start_recording};
 use crate::config::Fallback;
 use crate::native_discovery::runtime::owner::LoopbackPeer;
 use crate::startup::facade::{Peer, PeerError, PeerKey, PeerTarget, SdkError, Server, StreamPath};
+use crate::startup::resources::hidden_home;
 use crate::startup::role::server_close::set_punch_candidates_for_tests;
 
 pub(super) async fn started(server: Server) -> Peer {
@@ -71,6 +73,7 @@ async fn unrecorded(tag_a: u8, tag_b: u8, seed: u8) -> Unrecorded {
     let (b, record, _) = start_recording(b_server, &mut bootstrap).await;
     let silent = silent_punch(&b);
     let (a_probe, _a_signal) = Probe::new(None);
+    hidden_home::hide(key(tag_a));
     let a_server = composed_server_in(
         Fallback::Standby,
         tag_a,
@@ -321,6 +324,7 @@ async fn a_key_without_a_record_stays_not_found_unless_the_lane_can_stand_by() {
     let mut peer_b = started(b_server).await;
     let _silent = silent_punch(&peer_b);
     let (a_probe, _a_signal) = Probe::new(None);
+    hidden_home::hide(key(A));
     let a_server = composed_server_in(
         Fallback::Standby,
         A,

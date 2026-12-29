@@ -6,6 +6,7 @@
 use tokio::sync::mpsc;
 
 use crate::network::{AdmissionSlots, KeyAccess, NativeGate, NetworkError, Session, YggDial};
+use crate::startup::resources::hidden_home;
 use crate::startup::role::server_close::set_punch_candidates_for_tests;
 
 use super::lane_cases::{started, stopped};
@@ -54,6 +55,7 @@ async fn standing_with(
     handler: StreamHandler,
     hits: Arc<AtomicUsize>,
 ) -> Standing {
+    hidden_home::hide(PeerKey::of(&Identity::from_seed(seed(tag))));
     let (bootstrap, bootstrap_address) = silent_udp_bootstrap();
     let text = format!(
         "target: 127.0.0.1:9\npublish_address: off\nfallback: standby\nnetwork: {{\n    \

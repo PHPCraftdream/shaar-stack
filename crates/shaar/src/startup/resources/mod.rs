@@ -45,6 +45,8 @@ pub(crate) use maintain::{Maintenance, PublicationControl, PublicationControlErr
 // The startup facade re-export consumes this path in non-test builds, so
 // the former unused-imports expectation is retired, not replaced.
 pub(crate) use outer_address::OuterAddress;
+#[cfg(test)]
+pub(crate) use outer_address::hidden_home;
 pub(crate) use start::SharedResourcesStart;
 #[cfg(test)]
 pub(crate) use test_access::StageControls;
