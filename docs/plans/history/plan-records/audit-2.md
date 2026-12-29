@@ -94,6 +94,14 @@ shutdown case; then the deadline. Each with a run of its own and the eight contr
 **Why it waits:** it changes socket ownership in the bridge and about twenty tests for a report that reads wrong on the
 peer's side. It is below the work that changes whether or how fast a path opens.
 
+**Read again on 2026-12-29, after the actions on a connection were merged.** A close with a reason is now something a
+user asks for. Over ordinary direct QUIC and over the standby it is sent while the endpoint is alive; over a punched
+session the socket may be detached first, so the reason can be lost there. Only a refusal at admission already waits for
+its frame (at most eight at once, at most 1 s each). Decided: a narrow leaf before the engine patch. First a case with
+the real drop of a punched session that expects the reason before the idle timeout; then the explicit closes use the
+wait that a refusal uses; then a role that stops waits for it, the command line Client included. The permit of the
+socket above stays a design: if the narrow leaf cannot be built without it, the leaf stops there.
+
 ## Control of a connection (design, 2026-12-28)
 
 **Decision of the owner (2026-12-28):** the user controls the connections fully: how often the ends check

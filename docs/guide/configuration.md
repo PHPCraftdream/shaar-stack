@@ -204,8 +204,8 @@ signaling relay, it runs over the Yggdrasil bridge control channel when availabl
 signaling relay, it uses the authenticated carrier channel instead. The Server answers authenticated
 punch offers and fires bounded probe bursts over the selected channel; each side prints one stderr
 line per punch attempt (exact grammar in [operations.md](operations.md)). Neither channel enables
-relay payload. A configured relay is a libp2p relay node that you must supply; this repository ships
-no relay program.
+relay payload. A configured relay is a libp2p relay node that you must supply: this repository ships no
+separate relay program, but a composed Server can run one for named keys (`network.own_relay`).
 
 ## Validation order and error messages
 

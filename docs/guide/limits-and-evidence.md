@@ -33,7 +33,7 @@ This page separates source-verified limits, what ran in GitHub CI, local device 
 
 ### Yggdrasil
 
-- The adapter wraps a pinned, lifecycle-patched Yggdrasil-ng core (commit `c9a54f1587bb133a06072596484c972a336db0d2`, MPL-2.0 for the pinned `ironwood` and `yggdrasil` packages) behind a safe Rust API. Peers are dialed from the `network.ygg.peers` list (1 to 4 URIs); the transport opens no listening port and no TUN device.
+- The adapter wraps a pinned, lifecycle-patched Yggdrasil-ng core (commit `c9a54f1587bb133a06072596484c972a336db0d2`, MPL-2.0 for the pinned `ironwood` and `yggdrasil` packages) behind a safe Rust API. Peers are dialed from the `network.ygg.peers` list (1 to 4 URIs); the transport opens no TUN device, and it opens a listening port only on a Server that sets `network.ygg.listen` (off by default).
 - **Bounded public observation:** a smoke contacted the public Mainline bootstrap nodes and both listed Yggdrasil peers; run 43671098240 completed one exact exchange whose Yggdrasil-standby route was inferred by exclusion, and run 43751396899 directly observed the route as Yggdrasil standby without a punch exchange. This is not general Yggdrasil interoperability evidence. **Unverified:** broad interoperability with deployed Yggdrasil nodes or reliability across the public network.
 - Yggdrasil datagrams are unreliable by contract; the product carries payload over a reliable stream layer built on them (**Verified** in fixtures only).
 

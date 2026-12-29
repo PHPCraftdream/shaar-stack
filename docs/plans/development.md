@@ -384,6 +384,18 @@ tests that depended on the speed of a loaded runner. One change was merged and h
    to write the repair without it.
 7. Before a push run the local reader of limits, first lines and new test binaries on the branch.
 
+#### Lane pipeline, sixth review (2026-12-29)
+
+1. **One CI run per stack of branches.** Leaves that build on each other are pushed as one train; an older run is
+   cancelled once a newer one contains its commits.
+2. **The watch reports the first failed job**, not the end of the run: a repair starts up to an hour earlier.
+3. **After the first broken stream of a lane the engineer finishes the leaf.** Four streams broke in one night, and
+   each restart cost more than the rest of the work.
+4. A leaf that is written waits as pending, blocked by the task of its train; in progress means that somebody works.
+5. The limits are read again after every rebase: two leaves that each fit into a directory did not fit together.
+6. **A test that is made into two cases gets keys, ports and names of its own for each.** The cases of one binary run
+   side by side; a copied fixed key cost a full run.
+
 ### 6.4. Bounded delivery commitment after the second process review
 
 The immediate outcome and the D1 sequencing of the second process review (items 1 and 2) are archived in [the development plan records](history/plan-records/development.md). Rules carried forward: a new proof mechanism is justified only by a specific unmet case, and source integration and accepted process acceptance are separate milestones.
