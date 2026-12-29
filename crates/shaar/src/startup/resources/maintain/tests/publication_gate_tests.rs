@@ -473,7 +473,7 @@ async fn a_withdraw_against_a_closed_owner_is_typed_and_the_loop_stays_withheld(
 }
 
 #[test]
-fn only_changed_over_cap_sockets_clear_the_reflexive_signal() {
+fn five_sockets_make_a_record_and_only_a_change_clears_the_reflexive_signal() {
     let key = Identity::from_seed(Wide(0xA7, 0xD4).bytes()).public_key_bytes();
     let id = iroh_base::EndpointId::from_bytes(&key).expect("endpoint key");
     let endpoint = |last| {
@@ -482,12 +482,13 @@ fn only_changed_over_cap_sockets_clear_the_reflexive_signal() {
         EndpointAddr::from_parts(id, sockets)
     };
     let mut previous = endpoint(5);
-    assert!(snapshot(&previous).is_empty());
+    assert_eq!(snapshot(&previous).len(), 5);
     let hint = Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)));
     let mut signal = hint;
     for expected in [None, hint] {
         let base = publication::endpoint_update(&mut previous, endpoint(6), || signal = None);
-        assert!(base.is_empty());
+        let record = publication::recompose(&base, &None, None, None, PublishAddress::Off);
+        assert_eq!(record, base[..4]);
         assert_eq!(signal, expected);
         signal = hint;
     }

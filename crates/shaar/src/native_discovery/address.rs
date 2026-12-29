@@ -7,17 +7,17 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV6};
 
 use crate::config::PublishAddress;
 use crate::config::address_scope::{
-    Ipv4Scope, ipv4_scope, is_dialable, is_link_local, is_public_ipv4,
+    Ipv4Scope, ipv4_scope, is_dialable, is_link_local, is_public_ip, is_public_ipv4,
 };
 
 const MAX_ADDRESSES: usize = 4;
 
 /// The address list to publish: the endpoint snapshot and, only with an
 /// opt-in mode (`plain` or `encrypted`) and a usable vote, ONE extra entry (the voted public IP
-/// with the local QUIC port). The cap of four holds: when the snapshot is
-/// already full its last (least specific) local entry yields its slot. `off`,
-/// no vote, an unusable vote or no local IP address leave the snapshot
-/// untouched. The vote is untrusted input: a wrong address is not
+/// with the local QUIC port). The cap of four holds: a longer list keeps the
+/// entries of [`fitted`]. `off`, no vote, an unusable vote or no local IP
+/// address add nothing. `home` is the address of this host toward its router.
+/// The vote is untrusted input: a wrong address is not
 /// authenticated and costs a client at most one bounded dial slice, and an
 /// address the record policy would reject is never added, so a hostile vote
 /// cannot invalidate the whole record. Documentation ranges are publishable:
@@ -28,32 +28,58 @@ const MAX_ADDRESSES: usize = 4;
 /// chain candidate replaces the vote-derived extra entry entirely: the extra
 /// entry is then the outer router's granted address and the vote contributes
 /// nothing; an absent or invalid candidate keeps the vote composition.
-pub(crate) fn compose_published(
+pub(crate) fn compose_record(
     base: &[TransportAddr],
     chain: Option<SocketAddr>,
     vote: Option<IpAddr>,
     granted_port: Option<u16>,
     publish: PublishAddress,
+    home: Option<Ipv4Addr>,
 ) -> Vec<TransportAddr> {
-    let mut addresses = base.to_vec();
-    if publish == PublishAddress::Off {
-        return addresses;
+    let extra = match publish {
+        PublishAddress::Off => None,
+        _ => chain
+            .filter(|candidate| valid_chain_candidate(*candidate))
+            .or_else(|| vote_extra(base, vote, granted_port)),
     }
-    let Some(candidate) = chain
-        .filter(|candidate| valid_chain_candidate(*candidate))
-        .or_else(|| vote_extra(base, vote, granted_port))
-    else {
-        return addresses;
-    };
-    let extra = TransportAddr::Ip(candidate);
-    if addresses.contains(&extra) {
-        return addresses;
-    }
-    if addresses.len() >= MAX_ADDRESSES {
-        addresses.pop();
-    }
-    addresses.push(extra);
+    .map(TransportAddr::Ip);
+    let added = extra.clone().filter(|extra| !base.contains(extra));
+    let room = MAX_ADDRESSES - usize::from(added.is_some());
+    let mut addresses = fitted(base, room, extra.as_ref(), home);
+    addresses.extend(added);
     addresses
+}
+
+/// At most `room` entries of `base`, in its order. A longer list keeps, in this order of
+/// importance: `extra` when it is one of them, the address toward the router (`home`), public
+/// addresses, the others in the order of `base`. Dropping the last ones by order alone lost the
+/// address of the real network behind those of virtual adapters. The endpoint reports its
+/// addresses sorted, so equal sets give equal lists.
+fn fitted(
+    base: &[TransportAddr],
+    room: usize,
+    extra: Option<&TransportAddr>,
+    home: Option<Ipv4Addr>,
+) -> Vec<TransportAddr> {
+    if base.len() <= room {
+        return base.to_vec();
+    }
+    let rank = |address: &TransportAddr| match address {
+        _ if Some(address) == extra => 0,
+        TransportAddr::Ip(socket) if !is_dialable(*socket) || !portable_v6(*socket) => 5,
+        TransportAddr::Ip(socket) => match socket.ip().to_canonical() {
+            ip if home.map(IpAddr::V4) == Some(ip) => 1,
+            ip if is_public_ip(ip) => 2,
+            ip if is_link_local(ip) || ip.is_loopback() => 4,
+            _ => 3,
+        },
+        _ => 5,
+    };
+    let mut order: Vec<usize> = (0..base.len()).collect();
+    order.sort_by_key(|&index| rank(&base[index]));
+    order.truncate(room);
+    order.sort_unstable();
+    order.into_iter().map(|index| base[index].clone()).collect()
 }
 
 /// The vote-derived extra candidate: the voted public IP with the effective
@@ -212,6 +238,72 @@ mod publish_tests {
 
     fn local() -> Vec<TransportAddr> {
         vec![ip("192.168.1.5", 7777), ip("10.0.0.2", 7777)]
+    }
+
+    /// The record of a host that does not know its address toward a router.
+    fn compose_published(
+        base: &[TransportAddr],
+        chain: Option<SocketAddr>,
+        vote: Option<IpAddr>,
+        granted_port: Option<u16>,
+        publish: PublishAddress,
+    ) -> Vec<TransportAddr> {
+        compose_record(base, chain, vote, granted_port, publish, None)
+    }
+
+    /// Regression (2026-12-29, live): three virtual adapters and the Wi-Fi. The public address
+    /// took the place of the Wi-Fi one, the only one that a phone beside it could reach.
+    #[test]
+    fn the_address_toward_the_router_keeps_its_place_beside_the_public_one() {
+        let base = ["10.129.0.4", "172.28.0.1", "172.30.0.1", "192.168.1.5"].map(|a| ip(a, 7777));
+        let home = Some(Ipv4Addr::new(192, 168, 1, 5));
+        let compose =
+            |publish, home| compose_record(&base, None, vote("8.8.8.8"), None, publish, home);
+        let public = ip("8.8.8.8", 7777);
+        assert_eq!(
+            compose(PublishAddress::Plain, home),
+            [base[0].clone(), base[1].clone(), base[3].clone(), public]
+        );
+        assert_eq!(compose(PublishAddress::Off, home), base);
+        // Another network: the kept address follows it.
+        let moved = compose(PublishAddress::Plain, Some(Ipv4Addr::new(172, 30, 0, 1)));
+        assert!(moved.contains(&base[2]) && !moved.contains(&base[3]));
+    }
+
+    /// Regression: a host with more than four addresses, as one with IPv6 often is, published
+    /// nothing at all, not even its public address.
+    #[test]
+    fn more_addresses_than_places_still_make_a_record_with_the_useful_ones() {
+        let v6 = |last: u16| ip(&format!("2606:4700::{last:x}"), 7778);
+        let home = ip("192.168.1.5", 7777);
+        for count in [5, 9] {
+            let mut base = vec![
+                ip("10.129.0.4", 7777),
+                ip("169.254.3.3", 7777),
+                home.clone(),
+            ];
+            base.extend((1..=count - 3).map(v6));
+            let compose = |publish| {
+                let home = Some(Ipv4Addr::new(192, 168, 1, 5));
+                compose_record(&base, None, vote("8.8.8.8"), None, publish, home)
+            };
+            let public = ip("8.8.8.8", 7777);
+            let plain = [home.clone(), v6(1), v6(2), public];
+            assert_eq!(compose(PublishAddress::Plain), plain, "{count}");
+            let off = compose(PublishAddress::Off);
+            assert_eq!(off.len(), MAX_ADDRESSES, "{count}");
+            assert!(off.contains(&home) && !off.contains(&base[1]));
+            assert!(validate_transport_addresses(&off).is_ok());
+        }
+    }
+
+    /// A public address that is one of the host's own is never the one that yields.
+    #[test]
+    fn an_own_public_address_is_kept_in_a_long_list() {
+        let base = ["10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.4", "8.8.8.8"].map(|a| ip(a, 7777));
+        let composed = compose_published(&base, None, vote("8.8.8.8"), None, PublishAddress::Plain);
+        assert_eq!(composed.len(), MAX_ADDRESSES);
+        assert!(composed.contains(&base[4]));
     }
 
     #[test]
