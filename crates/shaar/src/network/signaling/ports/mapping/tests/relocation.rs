@@ -30,6 +30,17 @@ fn kept(source: Source, first: Gateway) -> Kept {
 }
 
 fn kept_with_lookup(source: Source, first: Gateway, stall: bool) -> Kept {
+    kept_on(source, first, stall, Transport::Udp, None, DEFAULT_TIMING)
+}
+
+fn kept_on(
+    source: Source,
+    first: Gateway,
+    stall: bool,
+    transport: Transport,
+    concrete_ip: Option<IpAddr>,
+    timing: Timing,
+) -> Kept {
     let router = Arc::new(Mutex::new(Some(first)));
     let lookups = Arc::new(AtomicUsize::new(0));
     let (current, counted) = (Arc::clone(&router), Arc::clone(&lookups));
@@ -37,7 +48,7 @@ fn kept_with_lookup(source: Source, first: Gateway, stall: bool) -> Kept {
     let (cell, seen) = watch::channel(None);
     let (stop, stopped) = oneshot::channel();
     let task = tokio::spawn(keep(
-        (source, INTERNAL, Transport::Udp, DEFAULT_TIMING),
+        (source, INTERNAL, transport, concrete_ip, timing),
         sender,
         cell,
         stopped,
@@ -88,6 +99,79 @@ impl Kept {
             .expect("stops in time")
             .expect("keeper task joins");
     }
+}
+
+async fn move_tcp(concrete_ip: Option<IpAddr>) {
+    let router = fake(|_, request| {
+        let port = if request[23] == 2 { 52_222 } else { 51_111 };
+        vec![grant(request, port, 7200)]
+    })
+    .await;
+    let first = gateway(router.address);
+    let moved = Gateway {
+        local: IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)),
+        ..first
+    };
+    let timing = Timing {
+        recheck: Duration::from_millis(250),
+        ..DEFAULT_TIMING
+    };
+    let mut kept = kept_on(
+        Source::Home,
+        first,
+        false,
+        Transport::Tcp,
+        concrete_ip,
+        timing,
+    );
+    mapped_state(&mut kept.state, 51_111).await;
+    assert_eq!(router.requests()[0][36], 6);
+    kept.move_to(Some(moved));
+
+    if concrete_ip.is_some() {
+        timeout(
+            Duration::from_secs(8),
+            kept.state
+                .wait_for(|state| *state == State::Unavailable(MapError::NoGateway)),
+        )
+        .await
+        .expect("route change detected")
+        .expect("keeper alive");
+        assert_eq!(*kept.seen.borrow(), Some(moved));
+        // Back in its own network the listener is mapped again.
+        kept.move_to(Some(first));
+        mapped_state(&mut kept.state, 51_111).await;
+    } else {
+        mapped_state(&mut kept.state, 52_222).await;
+        assert_eq!(*kept.seen.borrow(), Some(moved));
+    }
+    kept.stop().await;
+    let requests = router.requests();
+    let moved_requests: Vec<_> = requests.iter().filter(|r| r[23] == 2).collect();
+    if concrete_ip.is_some() {
+        assert!(moved_requests.is_empty(), "no mapping on mismatched route");
+    } else {
+        assert_eq!(moved_requests[0][36], 6, "new mapping uses TCP");
+        assert_eq!(moved_requests[0][42..44], INTERNAL.to_be_bytes());
+    }
+}
+
+#[tokio::test]
+async fn concrete_tcp_keeper_rejects_a_changed_gateway_local_address() {
+    let _flake = crate::startup::facade::tests::Flake959Guard::new(
+        "concrete_tcp_keeper_local_address",
+        || "TCP keeper must not map a different local address".to_owned(),
+    );
+    move_tcp(Some(LOCAL)).await;
+}
+
+#[tokio::test]
+async fn wildcard_tcp_keeper_follows_gateway_local_address_changes() {
+    let _flake = crate::startup::facade::tests::Flake959Guard::new(
+        "wildcard_tcp_keeper_local_address",
+        || "wildcard TCP keeper follows the new local address".to_owned(),
+    );
+    move_tcp(None).await;
 }
 
 fn deletions(requests: &[Vec<u8>]) -> Vec<&Vec<u8>> {
@@ -330,6 +414,94 @@ fn upnp_gateway(address: SocketAddr) -> Gateway {
         upnp: address,
         local: LOCAL,
     }
+}
+
+async fn stop_relocated_grant(transport: Transport, hold: &'static str) {
+    let reached = Arc::new(tokio::sync::Notify::new());
+    let signal = Arc::clone(&reached);
+    let adds = AtomicUsize::new(0);
+    let holds = AtomicUsize::new(0);
+    let script = igd::Script {
+        description: igd::description(&[(
+            "urn:schemas-upnp-org:service:WANIPConnection:2",
+            "/ctl/IP2",
+        )]),
+        soap: Box::new(move |name, body| {
+            let q = body.contains("<NewExternalPort>52345<");
+            match name {
+                "AddPortMapping" if !body.contains("<NewLeaseDuration>0<") => igd::fault(725),
+                "AddPortMapping" if adds.fetch_add(1, Ordering::SeqCst) != 0 => igd::fault(718),
+                "AddAnyPortMapping" if !body.contains("<NewLeaseDuration>0<") => igd::fault(725),
+                "AddAnyPortMapping" => (
+                    200,
+                    igd::answer(name, "<NewReservedPort>52345</NewReservedPort>"),
+                ),
+                "GetSpecificPortMappingEntry" if !q && adds.load(Ordering::SeqCst) > 1 => (
+                    200,
+                    igd::answer(
+                        name,
+                        "<NewInternalClient>127.0.0.2</NewInternalClient>\
+                         <NewInternalPort>48896</NewInternalPort>",
+                    ),
+                ),
+                _ if name == hold
+                    && adds.load(Ordering::SeqCst) > 1
+                    && holds.fetch_add(1, Ordering::SeqCst) == 0 =>
+                {
+                    signal.notify_one();
+                    (0, String::new())
+                }
+                _ => (igd::Script::standard().soap)(name, body),
+            }
+        }),
+        ..igd::Script::standard()
+    };
+    let router = igd::start(script).await;
+    let first = upnp_gateway(router.ssdp);
+    let timing = Timing {
+        lifetime: Duration::from_secs(2),
+        min_renew: Duration::ZERO,
+        ..DEFAULT_TIMING
+    };
+    let mut kept = kept_on(Source::Fixed(first), first, false, transport, None, timing);
+    mapped_state(&mut kept.state, INTERNAL).await;
+    timeout(Duration::from_secs(8), reached.notified())
+        .await
+        .expect("permanent replacement granted and follow-up in flight");
+    kept.stop().await;
+    let posts = router.posts();
+    let deletes: Vec<_> = posts
+        .iter()
+        .filter(|p| p.action.ends_with("#DeletePortMapping"))
+        .collect();
+    assert_eq!(deletes.len(), 1, "{posts:?}");
+    assert!(deletes[0].body.contains("<NewExternalPort>52345<"));
+    let protocol = format!("<NewProtocol>{}<", transport.token());
+    assert!(deletes[0].body.contains(&protocol));
+    let checks: Vec<_> = posts
+        .iter()
+        .filter(|p| {
+            p.action.ends_with("#GetSpecificPortMappingEntry") && p.body.contains(&protocol)
+        })
+        .collect();
+    for port in [INTERNAL, 52_345] {
+        let tag = format!("<NewExternalPort>{port}<");
+        assert_eq!(checks.iter().filter(|p| p.body.contains(&tag)).count(), 2);
+    }
+}
+
+#[tokio::test]
+async fn stop_checks_permanent_add_any_during_confirmation_and_wan_refresh() {
+    let _flake =
+        crate::startup::facade::tests::Flake959Guard::new("keeper_stop_permanent_add_any", || {
+            "stop must verify and delete only the replacement port".to_owned()
+        });
+    Box::pin(stop_relocated_grant(
+        Transport::Tcp,
+        "GetSpecificPortMappingEntry",
+    ))
+    .await;
+    Box::pin(stop_relocated_grant(Transport::Udp, "GetExternalIPAddress")).await;
 }
 
 #[tokio::test]

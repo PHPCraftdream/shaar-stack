@@ -404,6 +404,11 @@ async fn connection(
         }
         (script.soap)(&name, body)
     };
+    // A scripted zero status holds just this request until the client cancels.
+    if status == 0 {
+        let _ = stream.read(&mut chunk).await;
+        return;
+    }
     let head = if script.chunked && method == "GET" {
         format!("HTTP/1.1 {status} X\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
     } else {
@@ -431,7 +436,7 @@ async fn connection(
 
 #[cfg(test)]
 mod tcp_tests {
-    use super::super::{delete_for, map_noting, renew_tcp};
+    use super::super::{delete_for, map_noting, renew};
     use super::{EXTERNAL, Script, answer, description, external_answer, fault, start};
     use crate::network::signaling::ports::mapping::{
         DEFAULT_TIMING, Gateway, RouterMapping, Transport,
@@ -445,6 +450,117 @@ mod tcp_tests {
     const INTERNAL: u16 = 48_896;
     const LIFETIME: Duration = Duration::from_secs(7200);
     const BUDGET: Duration = Duration::from_secs(2);
+
+    #[tokio::test]
+    async fn tcp_upnp_renew_refreshes_external_ip_and_preserves_it_when_lookup_fails() {
+        use crate::network::signaling::ports::mapping::{Protocol, map_upnp_noting, renew};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let _flake = crate::startup::facade::tests::Flake959Guard::new(
+            "tcp_upnp_renew_external_ip_refresh",
+            || {
+                "UPnP TCP renewal refreshes public address and preserves it on failed lookup"
+                    .to_owned()
+            },
+        );
+        let external_lookups = Arc::new(AtomicUsize::new(0));
+        let lookups = Arc::clone(&external_lookups);
+        let script = Script {
+            description: description(&[(
+                "urn:schemas-upnp-org:service:WANIPConnection:2",
+                "/ctl/IP2",
+            )]),
+            soap: Box::new(move |name, _| match name {
+                "AddPortMapping" => (200, answer(name, "")),
+                "GetSpecificPortMappingEntry" => (
+                    200,
+                    answer(
+                        name,
+                        &format!(
+                            "<NewInternalClient>{LOCAL}</NewInternalClient><NewInternalPort>{INTERNAL}</NewInternalPort>"
+                        ),
+                    ),
+                ),
+                "GetExternalIPAddress" => match lookups.fetch_add(1, Ordering::SeqCst) {
+                    0 | 5 => (200, external_answer()),
+                    1 | 2 => (
+                        200,
+                        answer(
+                            name,
+                            "<NewExternalIPAddress>198.51.100.23</NewExternalIPAddress>",
+                        ),
+                    ),
+                    4 => (
+                        200,
+                        answer(name, "<NewExternalIPAddress>0.0.0.0</NewExternalIPAddress>"),
+                    ),
+                    _ => fault(501),
+                },
+                _ => fault(401),
+            }),
+            ..Script::standard()
+        };
+        let gateway = start(script).await;
+        let router = Gateway {
+            address: "127.0.0.1:9".parse().unwrap(),
+            upnp: gateway.ssdp,
+            local: LOCAL,
+        };
+        let mapping = map_upnp_noting(
+            router,
+            INTERNAL,
+            LIFETIME,
+            BUDGET,
+            Transport::Tcp,
+            &mut None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(mapping.external_ip, Some(IpAddr::V4(EXTERNAL)));
+        assert_eq!(mapping.transport, Transport::Tcp);
+
+        let mut missing_ip = mapping.clone();
+        missing_ip.external_ip = None;
+        let discovered = renew(router.address, router.local, &missing_ip, LIFETIME, BUDGET)
+            .await
+            .unwrap();
+        assert_eq!(
+            discovered.external_ip,
+            Some("198.51.100.23".parse().unwrap())
+        );
+
+        let refreshed = renew(router.address, router.local, &mapping, LIFETIME, BUDGET)
+            .await
+            .unwrap();
+        assert_eq!(
+            refreshed.external_ip,
+            Some("198.51.100.23".parse().unwrap())
+        );
+        let failed_refresh = renew(router.address, router.local, &refreshed, LIFETIME, BUDGET)
+            .await
+            .unwrap();
+        assert_eq!(failed_refresh.external_ip, refreshed.external_ip);
+        let no_address = renew(
+            router.address,
+            router.local,
+            &failed_refresh,
+            LIFETIME,
+            BUDGET,
+        )
+        .await
+        .unwrap();
+        assert_eq!(no_address.external_ip, failed_refresh.external_ip);
+        let recovered = renew(router.address, router.local, &no_address, LIFETIME, BUDGET)
+            .await
+            .unwrap();
+        assert_eq!(recovered.external_ip, Some(IpAddr::V4(EXTERNAL)));
+        assert_eq!(external_lookups.load(Ordering::SeqCst), 6);
+        assert!(failed_refresh.details.lease_deadline.is_some());
+        assert_eq!(failed_refresh.protocol, Protocol::Upnp);
+    }
 
     #[tokio::test]
     async fn tcp_upnp_add_renew_and_delete_name_tcp_and_preserve_the_assigned_port() {
@@ -494,10 +610,18 @@ mod tcp_tests {
         assert_eq!(external_port, 52_345);
         assert_eq!(external, Some(IpAddr::V4(EXTERNAL)));
         assert_eq!(
-            renew_tcp(&igd, LOCAL, (INTERNAL, external_port), LIFETIME, BUDGET)
-                .await
-                .unwrap()
-                .0,
+            renew(
+                &igd,
+                LOCAL,
+                (INTERNAL, external_port),
+                Transport::Tcp,
+                LIFETIME,
+                BUDGET,
+                &mut None,
+            )
+            .await
+            .unwrap()
+            .0,
             52_345
         );
         delete_for(&igd, LOCAL, INTERNAL, external_port, Transport::Tcp, BUDGET)

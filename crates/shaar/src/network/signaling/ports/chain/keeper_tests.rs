@@ -514,6 +514,34 @@ async fn a_silent_outer_renewal_with_a_live_lease_loses_the_chain() {
     assert_emitted(&chain.lines, &["shaar: chain outcome=lost reason=silent"]);
 }
 
+/// Regression: a renewal that named another public address of the outer router changed nothing
+/// in the published state.
+#[tokio::test(start_paused = true)]
+async fn an_outer_renewal_with_another_public_address_is_published() {
+    let now = Instant::now();
+    let mut chain = chain(
+        now + Duration::from_secs(7200),
+        now + Duration::from_secs(7200),
+        Duration::from_secs(4),
+        Duration::from_secs(2),
+    )
+    .await;
+    mapped_state(&mut chain.state, OUTER_ENDPOINT).await;
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let (request, answer, _) = chain.outer.request().await;
+    assert!(!is_release(&request), "the outer hop is due first");
+    let moved = Ipv4Addr::new(203, 0, 113, 77);
+    let mut reply = pcp_answer(&request, 0, OUTER_EXTERNAL_PORT);
+    reply[4..8].copy_from_slice(&7200_u32.to_be_bytes());
+    reply[44..60].copy_from_slice(&moved.to_ipv6_mapped().octets());
+    answer.send(reply).expect("the gateway answer is delivered");
+    let endpoint = SocketAddr::from((moved, OUTER_EXTERNAL_PORT));
+    mapped_state(&mut chain.state, endpoint).await;
+    let stopper = tokio::spawn(chain.keeper.stop());
+    outer_release_then_inner(&mut chain.outer, &mut chain.inner).await;
+    stopper.await.expect("stop joins");
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_inner_renewal_that_changes_the_endpoint_loses_the_chain() {
     let now = Instant::now();

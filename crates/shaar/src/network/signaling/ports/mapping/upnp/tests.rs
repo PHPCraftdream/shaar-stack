@@ -565,18 +565,29 @@ async fn a_renewal_asks_again_at_the_same_endpoint_without_a_new_search() {
     let gateway = fake::start(Script::standard()).await;
     let (igd, _) = map_ports(&gateway).await.unwrap();
     let initial_gets = gateway.gets();
-    assert!(
-        !initial_gets.is_empty(),
-        "the initial discovery fetched the description"
-    );
+    assert!(!initial_gets.is_empty(), "description fetched");
     let initial_searches = super::search_invocations(gateway.ssdp);
     assert!(initial_searches >= 1, "{initial_searches}");
-    renew(&igd, LOCAL, (INTERNAL, INTERNAL), LIFETIME, BUDGET)
-        .await
-        .unwrap();
+    let ports = (INTERNAL, INTERNAL);
+    renew(
+        &igd,
+        LOCAL,
+        ports,
+        Transport::Udp,
+        LIFETIME,
+        BUDGET,
+        &mut None,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         gateway.actions(),
-        ["AddPortMapping", "GetExternalIPAddress", "AddPortMapping"]
+        [
+            "AddPortMapping",
+            "GetExternalIPAddress",
+            "AddPortMapping",
+            "GetExternalIPAddress"
+        ]
     );
     let posts = gateway.posts();
     let add_paths: Vec<&str> = posts

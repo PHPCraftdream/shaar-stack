@@ -159,12 +159,14 @@ impl RouterMapping {
                 Source::Home,
                 bound.port(),
                 Transport::Tcp,
+                (!bound.ip().is_unspecified()).then_some(bound.ip()),
                 DEFAULT_TIMING,
             )),
             Self::Gateway(gateway, timing) => Some(Keeper::spawn(
                 Source::Fixed(gateway),
                 bound.port(),
                 Transport::Tcp,
+                (!bound.ip().is_unspecified()).then_some(bound.ip()),
                 timing,
             )),
         }
@@ -185,12 +187,14 @@ impl RouterMapping {
                 Source::Home,
                 bound.port(),
                 Transport::Udp,
+                None,
                 DEFAULT_TIMING,
             )),
             Self::Gateway(gateway, timing) => Some(Keeper::spawn(
                 Source::Fixed(gateway),
                 bound.port(),
                 Transport::Udp,
+                None,
                 timing,
             )),
         }
@@ -211,16 +215,22 @@ impl Keeper {
     /// Starts keeping a mapping of `port` to the same external port at `gateway`.
     #[must_use]
     pub fn start(gateway: Gateway, port: u16, timing: Timing) -> Self {
-        Self::spawn(Source::Fixed(gateway), port, Transport::Udp, timing)
+        Self::spawn(Source::Fixed(gateway), port, Transport::Udp, None, timing)
     }
 
     /// Starts keeping a TCP mapping of `port` at `gateway`.
     #[must_use]
     pub fn start_tcp(gateway: Gateway, port: u16, timing: Timing) -> Self {
-        Self::spawn(Source::Fixed(gateway), port, Transport::Tcp, timing)
+        Self::spawn(Source::Fixed(gateway), port, Transport::Tcp, None, timing)
     }
 
-    fn spawn(source: Source, port: u16, transport: Transport, timing: Timing) -> Self {
+    fn spawn(
+        source: Source,
+        port: u16,
+        transport: Transport,
+        concrete_ip: Option<std::net::IpAddr>,
+        timing: Timing,
+    ) -> Self {
         let (sender, state) = watch::channel(State::Pending);
         // A named gateway is known before the task runs; a home router only after its lookup.
         let (gateway, seen) = watch::channel(match source {
@@ -231,7 +241,7 @@ impl Keeper {
         // The keeper announces outcome changes through the thread-local sink;
         // carry the role sink captured at this spawn edge into the task.
         let task = tokio::spawn(SinkContext::capture().wrap(keep(
-            (source, port, transport, timing),
+            (source, port, transport, concrete_ip, timing),
             sender,
             gateway,
             stopped,
@@ -360,7 +370,13 @@ fn is_live(mapping: &Mapping) -> bool {
 /// The task of a keeper; `lookup` names the home router (a parameter so that a test can move the
 /// router between two lookups).
 async fn keep<F, Fut>(
-    (source, port, transport, timing): (Source, u16, Transport, Timing),
+    (source, port, transport, concrete_ip, timing): (
+        Source,
+        u16,
+        Transport,
+        Option<std::net::IpAddr>,
+        Timing,
+    ),
     state: watch::Sender<State>,
     seen: watch::Sender<Option<Gateway>>,
     mut stopped: oneshot::Receiver<()>,
@@ -386,7 +402,7 @@ async fn keep<F, Fut>(
     // One outstanding periodic lookup at a time: a failed attempt leaves the job so that no
     // repeated blocking lookup is started while one is still in flight.
     let mut checking: Option<std::pin::Pin<Box<Fut>>> = None;
-    'keeping: loop {
+    loop {
         // A home router is looked up until one is named; the mapping starts after that.
         let gateway = if let Some(found) = known {
             found
@@ -434,35 +450,58 @@ async fn keep<F, Fut>(
                 let _ = release(old.address, old.local, &mapping).await;
             }
         }
-        let result = if let Some(mapping) = held.as_ref() {
-            let request = renew_noting(
-                gateway.address,
-                gateway.local,
-                mapping,
-                timing.lifetime,
-                timing.request_budget,
-            );
-            tokio::pin!(request);
-            let deadline = mapping.details.lease_deadline;
-            match deadline {
-                Some(deadline) => tokio::select! {
+        // A listener on one address is not reached by a mapping to another one.
+        let elsewhere = concrete_ip.is_some_and(|ip| ip != gateway.local);
+        let result = if elsewhere {
+            Err(super::MapFailure::from(MapError::NoGateway))
+        } else if let Some(mapping) = held.as_ref() {
+            let mut made = None;
+            let answered = {
+                let mut request = Box::pin(renew_noting(
+                    gateway.address,
+                    gateway.local,
+                    mapping,
+                    timing.lifetime,
+                    timing.request_budget,
+                    &mut made,
+                ));
+                tokio::select! {
                     biased;
-                    _ = &mut stopped => break 'keeping,
-                    () = sleep_until(deadline) => {
-                        publish_pending(&mut pending, &state);
-                        tokio::select! {
-                            biased;
-                            _ = &mut stopped => break 'keeping,
-                            result = &mut request => result,
+                    _ = &mut stopped => None,
+                    result = async {
+                        if let Some(deadline) = mapping.details.lease_deadline {
+                            tokio::select! {
+                                biased;
+                                () = sleep_until(deadline) => publish_pending(&mut pending, &state),
+                                result = &mut request => return result,
+                            }
                         }
+                        request.await
+                    } => Some(result),
+                }
+            };
+            let rollback = super::discard_relocation(gateway.address, gateway.local, mapping, made);
+            match answered {
+                None => {
+                    // Stop owns both leases. A slow old entry must not starve the new one.
+                    let old = async {
+                        if is_live(mapping) {
+                            let _ =
+                                Box::pin(release(gateway.address, gateway.local, mapping)).await;
+                        }
+                    };
+                    let _ = timeout(super::RELEASE_BUDGET, async {
+                        tokio::join!(rollback, old);
+                    })
+                    .await;
+                    return;
+                }
+                Some(result) => {
+                    if result.is_err() {
+                        rollback.await;
                     }
-                    result = &mut request => result,
-                },
-                None => tokio::select! {
-                    biased;
-                    _ = &mut stopped => break 'keeping,
-                    result = &mut request => result,
-                },
+                    result
+                }
             }
         } else {
             let mut made = None;
@@ -551,7 +590,7 @@ async fn keep<F, Fut>(
                 // Silence or a socket error may mean that the home router or the local address
                 // changed; the next try looks the router up again. A named gateway stays.
                 if matches!(source, Source::Home)
-                    && matches!(error, MapError::Silent | MapError::Io)
+                    && (elsewhere || matches!(error, MapError::Silent | MapError::Io))
                 {
                     if held.as_ref().is_some_and(|m| m.protocol != Protocol::Upnp) {
                         check_at = Instant::now();
@@ -561,7 +600,10 @@ async fn keep<F, Fut>(
                 }
                 state.send_replace(State::Unavailable(error));
                 pending = false;
-                let wait = if matches!(
+                let wait = if elsewhere {
+                    // Its own network may be back at any lookup.
+                    timing.silent_retry.min(timing.recheck)
+                } else if matches!(
                     error,
                     MapError::Silent | MapError::Unsupported | MapError::NoGateway
                 ) {
