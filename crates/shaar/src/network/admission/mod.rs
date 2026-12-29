@@ -477,6 +477,7 @@ impl Endpoint {
             established: None,
             owner: None,
             resume: None,
+            socket_kept: std::sync::atomic::AtomicBool::new(false),
             origin: Some(origin),
         })
     }

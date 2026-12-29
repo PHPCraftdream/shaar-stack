@@ -37,13 +37,20 @@ pub(crate) mod handover;
 #[cfg(test)]
 mod handover_tests;
 #[cfg(test)]
+#[path = "tests/program_close.rs"]
+pub(crate) mod program_close;
+#[cfg(test)]
 mod tests;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Most refused hit endpoints that stay attached at once to send their close.
 static REFUSAL_FLUSHES: Semaphore = Semaphore::const_new(8);
-/// Longest a refused hit endpoint stays attached for that.
-const REFUSAL_FLUSH: Duration = Duration::from_secs(1);
+/// Most hit endpoints that stay attached at once to send the close that the program asked for.
+/// Apart from the refusals, which strangers can cause.
+const CLOSE_PLACES: u32 = 32;
+static CLOSE_FLUSHES: Semaphore = Semaphore::const_new(CLOSE_PLACES as usize);
+/// Longest a hit endpoint stays attached to send its close.
+const FLUSH_BOUND: Duration = Duration::from_secs(1);
 
 /// Test-only pause between the accept's peer checks and its `admit()` (finding 2 regression):
 /// one gate per endpoint, so parallel tests never share it. The test arms it, waits for the
@@ -463,10 +470,19 @@ impl HitEndpoint {
     /// wait. No resume may follow on this socket. Above [`REFUSAL_FLUSHES`], or with no
     /// runtime, the socket is detached at once and the peer learns by its idle timeout.
     pub(in crate::network) fn close_after_flush(self) {
-        let (Ok(place), Ok(runtime)) = (
-            REFUSAL_FLUSHES.try_acquire(),
-            tokio::runtime::Handle::try_current(),
-        ) else {
+        self.flush_within(&REFUSAL_FLUSHES);
+    }
+
+    /// [`Self::close_after_flush`] for a connection that this side has closed itself, so that the
+    /// peer gets the reason. Above [`CLOSE_PLACES`] the peer learns by its idle timeout.
+    pub(in crate::network) fn close_after_own_close(self) {
+        self.flush_within(&CLOSE_FLUSHES);
+    }
+
+    fn flush_within(self, places: &'static Semaphore) {
+        let (Ok(place), Ok(runtime)) =
+            (places.try_acquire(), tokio::runtime::Handle::try_current())
+        else {
             return self.close_in_background();
         };
         // The role's joined close waits for this task through the lease.
@@ -474,7 +490,7 @@ impl HitEndpoint {
         let lease = crate::network::cleanup::acquire_lease(queue.as_ref());
         runtime.spawn(async move {
             let _held = (place, lease);
-            let _ = tokio::time::timeout(REFUSAL_FLUSH, self.inner.close()).await;
+            let _ = tokio::time::timeout(FLUSH_BOUND, self.inner.close()).await;
             self.handle.detach();
         });
     }
@@ -495,5 +511,15 @@ impl HitEndpoint {
         {
             runtime.spawn(close);
         }
+    }
+}
+
+/// Waits until the closes that the program asked for have left, at most [`FLUSH_BOUND`]. For a
+/// role that runs without a cleanup queue, as in the command line programs: its runtime ends
+/// with it, and a task that still sends would end too. Elsewhere the queue waits for them.
+/// cancel-safe: YES.
+pub(crate) async fn closes_sent() {
+    if crate::network::cleanup::current().is_none() {
+        let _ = tokio::time::timeout(FLUSH_BOUND, CLOSE_FLUSHES.acquire_many(CLOSE_PLACES)).await;
     }
 }

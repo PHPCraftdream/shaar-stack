@@ -265,11 +265,15 @@ impl ControlConnection {
 
 impl Drop for ControlConnection {
     fn drop(&mut self) {
+        let asked = super::closed_here(&self.connection);
         self.connection.close(VarInt::from_u32(0), b"");
-        // After the close, so that its frame goes out before the endpoint
-        // drains and lets go of the hit socket.
+        // As the end of a hit session: a close that the program asked for leaves first.
         if let Some(owner) = self.owner.take() {
-            owner.close_in_background();
+            if asked {
+                owner.close_after_own_close();
+            } else {
+                owner.close_in_background();
+            }
         }
     }
 }

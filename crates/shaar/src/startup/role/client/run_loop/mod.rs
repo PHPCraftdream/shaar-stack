@@ -523,6 +523,8 @@ pub(super) async fn close_parts(mut parts: ClientParts) -> Result<(), StartupErr
     }
     // Joins both dialer sides; `drop(owner)` releases the dialers and their Arc clones before the exclusive unwraps.
     if let Some(mut owner) = parts.live.owner.take() {
+        // The links are closed by name first: the end of a punched one is sent only when asked.
+        let _ = owner.disconnect("").await;
         if owner.close().await.is_err() {
             first_error.get_or_insert(StartupError::Close {
                 stage: "path-owner",
@@ -530,6 +532,8 @@ pub(super) async fn close_parts(mut parts: ClientParts) -> Result<(), StartupErr
         }
         drop(owner);
     }
+    parts.live.lease = None;
+    crate::network::closes_sent().await;
     // Delete the router mapping of the endpoint's port, within the keeper's short bound.
     if let Some(keeper) = parts.mapping.take() {
         keeper.stop().await;

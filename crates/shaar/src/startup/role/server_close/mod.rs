@@ -150,9 +150,10 @@ fn spawn_session_inner(
             };
             // A hit session that the path lost (leaf RESUME-1) is accepted again over its own
             // socket for a while: the mapping may be alive. Anything else ends the task, a
-            // session whose key was removed included.
-            let lost =
-                matches!(result, Err(ForwardError::PathUnavailable)) && !session.is_revoked();
+            // session that this Server closed or whose key was removed included.
+            let lost = matches!(result, Err(ForwardError::PathUnavailable))
+                && !session.is_revoked()
+                && !session.closed_here();
             let kept = if may_resume(lost, resumes) {
                 resume.take()
             } else {

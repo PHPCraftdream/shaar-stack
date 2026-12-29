@@ -1931,7 +1931,7 @@ The connection actions on a `RunningClient` and the outbound route actions on a 
 | `RunningServer` | Closes registered inbound sessions for that key only. Admission is unchanged, so the contact can reconnect. |
 | `Peer` | Attempts the Server close and drops the outbound key-only route owner. Either side alone can suffice. The next open can rebuild the owner. This is not `forget` or a ban. |
 
-The reason must be 0–64 printable ASCII bytes (space through `~`), otherwise `InvalidReason`. Connected paths, including composed outbound paths, send it as a QUIC application close reason. Success does not confirm remote delivery. A local `close()` does not set your own `last_close_reason`.
+The reason must be 0–64 printable ASCII bytes (space through `~`), otherwise `InvalidReason`. Connected paths, including composed outbound paths, send it as a QUIC application close reason. Over a punched path the socket stays open for the close for at most one second, and a Client or Server that stops waits for that. Success does not confirm remote delivery. A local `close()` does not set your own `last_close_reason`.
 
 A Client `close()` interrupts pending `connect()` and `connect_with_path()` calls with `SdkError::Closed`. A key-only lane handles actions even while waiting for a route or stream setup. Preference changes and `try_direct` do not restart that open. A Peer `close()` ends every open of that key that still waits, for its lane, its route or its record, with `SdkError::Closed`, and none of them is tried again; a later open is served as usual. The lane keeps its preference and `try_direct` request history across owner replacement, including after `close()`.
 

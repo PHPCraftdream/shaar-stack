@@ -126,11 +126,13 @@ impl AdmissionPermit {
 pub(crate) use admission::budget::{
     Activation, Budget as RegistryBudget, BudgetError as RegistryBudgetError, Registration,
 };
-pub(crate) use admission::hit::HitResume;
 pub(crate) use admission::hit::handover::{
     Direction as HitDirection, Handover, HitDenial, HitSink, RESUME_WINDOW, ResumeReport,
     keep_resume, may_resume, resume_window,
 };
+#[cfg(test)]
+pub(crate) use admission::hit::program_close::{hit_pair, told};
+pub(crate) use admission::hit::{HitResume, closes_sent};
 #[doc(hidden)]
 pub use error::RefusalLines;
 pub use error::{FailureKind, NetworkError};

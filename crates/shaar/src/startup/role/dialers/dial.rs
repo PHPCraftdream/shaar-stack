@@ -550,6 +550,9 @@ impl<P: NativePort> Dialer for NativeDialer<P> {
                 events.record_trace("resume", Some(native_resume_line(Err(token), 0)));
             }
         }
+        if kept.is_some() {
+            link.leave_socket();
+        }
         self.resume = kept.map(|kept| (kept, std::time::Instant::now()));
         // A still-valid record can name the socket of the lost process.
         self.candidates.clear();

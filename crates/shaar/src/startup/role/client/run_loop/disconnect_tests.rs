@@ -129,3 +129,61 @@ async fn disconnect_reaches_the_superseded_standby_worker_and_the_native_lease()
     .await
     .unwrap();
 }
+
+/// Turns red if a Client that stops takes the socket of its punched session away before the
+/// peer is told, or if its joined close does not wait for that.
+#[tokio::test]
+async fn a_stopped_client_tells_the_peer_of_its_punched_session() {
+    let mut flake = Flake959Guard::new("hit", || "client stop over a punched session".into());
+    timeout(Duration::from_secs(60), async {
+        let (dialed, accepted) = crate::network::hit_pair(
+            &Identity::from_seed([0xA4; 32]),
+            &Identity::from_seed([0xA5; 32]),
+        )
+        .await;
+        let (native, install, _retain) = side();
+        let (fallback, _initial, _withdraw) = side();
+        install.try_send(dialed).unwrap();
+        let owner =
+            StandbyOwner::new(native, fallback, Mode::Signal, PolicyConfig::default()).unwrap();
+        let (mut live, _pending_open, _opens) = shutdown_denial_tests::parts(None);
+        live.owner = Some(Box::new(owner));
+        let (path, mut observed) = watch::channel(None);
+        live.path_observer = Some(Box::new(move |kind| {
+            path.send_replace(kind);
+        }));
+        let (listening, _) = watch::channel(None);
+        flake.mark("native");
+        let mut shutdown = std::pin::pin!(async {
+            let up = observed.wait_for(|kind| *kind == Some(PathKind::Native));
+            drop(up.await.unwrap());
+        });
+        run_parts(&mut live, None, &listening, None, None, None, &mut shutdown)
+            .await
+            .unwrap();
+        flake.mark("close");
+        close_parts(ClientParts {
+            start: SharedResources::detached_start_for_tests(),
+            resources: SharedResources::detached_for_tests(),
+            live,
+            native: None,
+            joined: false,
+            mapping: None,
+        })
+        .await
+        .unwrap();
+        flake.mark("told");
+        let closed = timeout(Duration::from_secs(3), accepted.close_handle().closed())
+            .await
+            .expect("the peer does not wait for its idle timeout");
+        assert!(
+            matches!(
+                closed,
+                iroh::endpoint::ConnectionError::ApplicationClosed(_)
+            ),
+            "{closed:?}"
+        );
+    })
+    .await
+    .unwrap();
+}

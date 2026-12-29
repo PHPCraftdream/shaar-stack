@@ -102,6 +102,14 @@ the real drop of a punched session that expects the reason before the idle timeo
 wait that a refusal uses; then a role that stops waits for it, the command line Client included. The permit of the
 socket above stays a design: if the narrow leaf cannot be built without it, the leaf stops there.
 
+**Built the same day, as decided and without the permit.** The end of a session tells its two cases apart by who closed
+it. If this side closed it, by an action or by the stop of its role, the endpoint stays attached until the frame has
+left, at most 1 s and at most 32 at once. In every other case it detaches at once, as before, because a resume may use
+the socket; the dialer marks a session whose socket a resume took over, so a close that comes later cannot bring a
+second reader. On the way: a Server that closed a punched session itself took that for a lost path and waited up to
+20 s for the peer to come back; it does not any more. Not changed: a session that is only dropped, and the closes of a
+failed handover.
+
 ## Control of a connection (design, 2026-12-28)
 
 **Decision of the owner (2026-12-28):** the user controls the connections fully: how often the ends check

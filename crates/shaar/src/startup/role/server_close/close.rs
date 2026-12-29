@@ -456,6 +456,7 @@ pub(in crate::startup::role) async fn close_parts(
             }
         }
     }
+    crate::network::closes_sent().await;
     // Every session has joined: the account stops counting toward the shares.
     drop(parts.activation.take());
     // Joined adapter close in rank order; each adapter's close is idempotent

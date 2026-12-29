@@ -107,6 +107,8 @@ pub struct Session {
     /// Set only by the hit sink: the handover that made the session, so that a resume can make
     /// another over the same socket (leaf RESUME-1).
     pub(super) resume: Option<std::sync::Arc<super::Handover>>,
+    /// A resume uses the socket of this hit session from now on: its end lets go at once.
+    pub(super) socket_kept: std::sync::atomic::AtomicBool,
     /// Which local endpoint key and exact admission pool accepted this session;
     /// set only by the network constructors, read by the Server ingress.
     pub(super) origin: Option<Origin>,
@@ -118,6 +120,14 @@ pub(in crate::network) fn denied(connection: &Connection) -> bool {
         connection.close_reason(),
         Some(ConnectionError::ApplicationClosed(reason))
             if reason.error_code == VarInt::from_u32(ACCESS_DENIED)
+    )
+}
+
+/// Whether this side closed `connection`.
+pub(in crate::network) fn closed_here(connection: &Connection) -> bool {
+    matches!(
+        connection.close_reason(),
+        Some(ConnectionError::LocallyClosed)
     )
 }
 
@@ -196,6 +206,18 @@ impl Session {
     pub(crate) fn hit_resume(&self) -> Option<super::admission::hit::HitResume> {
         let handover = self.resume.as_ref()?;
         self.owner.as_ref()?.resume(std::sync::Arc::clone(handover))
+    }
+
+    /// Notes that a resume takes the socket over, while something may still hold this session: a
+    /// later close must not keep a second endpoint on it.
+    pub(crate) fn leave_socket(&self) {
+        self.socket_kept
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether this side closed the connection, by an action of the program or at its stop.
+    pub(crate) fn closed_here(&self) -> bool {
+        closed_here(&self.connection)
     }
 
     /// How long the hit path of a hit session was silent (leaf SILENCE-1); `None` for every other
@@ -402,11 +424,18 @@ impl Drop for Session {
         if let Some(error) = self.connection.close_reason() {
             self.observer.remember_close(&error);
         }
+        let asked =
+            self.closed_here() && !self.socket_kept.load(std::sync::atomic::Ordering::Acquire);
         self.connection.close(VarInt::from_u32(0), b"");
-        // After the close, so that its frame goes out before the endpoint drains and lets go of
-        // the hit socket; with no runtime left the endpoint is simply dropped.
+        // After the close; with no runtime left the endpoint is simply dropped. A session that
+        // the program closed first sends its reason and lets go of the hit socket after that.
+        // Any other lets go at once: a resume may use the socket.
         if let Some(owner) = self.owner.take() {
-            owner.close_in_background();
+            if asked {
+                owner.close_after_own_close();
+            } else {
+                owner.close_in_background();
+            }
         }
     }
 }

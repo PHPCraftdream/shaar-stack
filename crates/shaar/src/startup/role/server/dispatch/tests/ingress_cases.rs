@@ -19,7 +19,7 @@ use crate::startup::role::server::dispatch::ingress::Ingress;
 use crate::startup::role::server::dispatch::{
     AdmissionGate, Dispatcher, Rejection, ServicePlan, admit_or_reject,
 };
-use crate::startup::role::server_close::spawn_session_forced_path_loss_for_tests;
+use crate::startup::role::server_close::{spawn_session, spawn_session_forced_path_loss_for_tests};
 
 use super::helpers::{
     WAIT, bound, bound_shared, dialed, dialed_shared, dispatch_one, echo_target, key_of, marked,
@@ -627,4 +627,39 @@ async fn a_hit_resumed_at_the_session_cap_is_refused_and_its_client_is_told_at_o
     })
     .await
     .expect("the refused resume case finishes in time");
+}
+
+/// Turns red if a Server that closes a punched session waits for it to come back, or if the
+/// Client does not get the reason.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hit_that_the_server_closes_ends_its_task_and_tells_the_reason() {
+    let (server, client) = (marked(0x28), marked(0x29));
+    let client_key = key_of(&client);
+    let slots = AdmissionSlots::of(1);
+    let (session, hit_client) = delivered_hit(&server, &client, &slots).await;
+    let allow = Allowlist::new(&[client_key]).expect("allowlist builds");
+    let plan = ServicePlan::of_handler(pong_handler(Arc::default()));
+    let dispatcher = Dispatcher::new(&server, &slots, &allow, plan, None);
+    let admitted = admit_or_reject(&dispatcher, session).expect("the hit is admitted");
+    let (_stop_tx, stop_rx) = watch::channel(false);
+    let mut serving = JoinSet::new();
+    let parked = Arc::new(AtomicUsize::new(0));
+    spawn_session(
+        &mut serving,
+        PathKind::Native,
+        admitted.into_inner(),
+        dispatcher,
+        &stop_rx,
+        4,
+        Arc::clone(&parked),
+        watch::channel(0).0,
+    );
+    assert!(allow.close_sessions(client_key, b"goodbye"));
+    let (_path, _report) = timeout(Duration::from_secs(5), serving.join_next())
+        .await
+        .expect("the task does not wait for a resume")
+        .expect("one session task was dispatched")
+        .expect("the session task does not panic");
+    assert_eq!(parked.load(Ordering::SeqCst), 0);
+    assert_eq!(crate::network::told(&hit_client).await, b"goodbye");
 }
