@@ -22,8 +22,8 @@ use crate::startup::preflight::secure::a3;
 use crate::startup::{BootstrapSystemFailure, StartupError};
 
 use super::{
-    RESOLVE_DEADLINE, SYSTEM_RESOLVE_DEADLINE, a3_seam, dispatch_mode, emit_downgrade_lines,
-    resolve_auto_with, resolve_network,
+    RESOLVE_DEADLINE, a3_seam, dispatch_mode, emit_downgrade_lines, resolve_auto_with,
+    resolve_network,
 };
 
 #[cfg(test)]
@@ -298,10 +298,10 @@ async fn auto_deadline_reason_and_the_two_named_windows_never_overlap() {
         .expect("typed marker");
     assert_eq!(downgrade.reason, BootstrapDnsDowngradeReason::Deadline);
     assert_eq!(calls.get(), 1);
-    // The separate system budget: BOTH stages must be pending for the whole
-    // 10 s to be consumed — the encrypted stage takes its own 5 s first,
-    // then the system lookup that never answers ends at its own fresh 5 s
-    // bound. The numeric entry is never resolved through either stage.
+    // Beside a numeric entry a silent name holds the start for the numeric grace
+    // alone; it used to hold it for both budgets, 10 s. The numeric entry is never
+    // resolved, and a name given up in the encrypted stage is no downgrade. Both
+    // budgets without a number: `all_names_silent_use_both_budgets_and_keep_the_typed_error`.
     let settings = auto_network(&["gone.example:6881", "192.0.2.10:6881"]);
     let started = Instant::now();
     let deadline = started + RESOLVE_DEADLINE;
@@ -309,18 +309,9 @@ async fn auto_deadline_reason_and_the_two_named_windows_never_overlap() {
         .await
         .expect("the numeric entry survives")
         .unwrap();
-    assert_eq!(
-        started.elapsed(),
-        RESOLVE_DEADLINE + SYSTEM_RESOLVE_DEADLINE
-    );
-    assert_eq!(
-        resolved.bootstrap_dns_downgraded_count(),
-        1,
-        "the failed name alone was downgraded"
-    );
-    let marker = resolved.bootstrap_dns_downgrades()[0];
-    assert_eq!(marker.reason, BootstrapDnsDowngradeReason::Deadline);
-    assert!(!marker.answered, "the system stage never answered");
+    assert_eq!(started.elapsed(), super::early::NUMERIC_GRACE);
+    assert_eq!(resolved.bootstrap_dns_downgraded_count(), 0);
+    assert_eq!(resolved.mainline().unwrap().bootstrap().len(), 1);
 }
 
 #[tokio::test]

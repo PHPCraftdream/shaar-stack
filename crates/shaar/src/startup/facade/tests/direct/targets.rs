@@ -23,6 +23,9 @@ async fn a_fixed_target_echoes_the_exact_bytes() {
 
 #[tokio::test]
 async fn a_key_outside_the_allowlist_reaches_neither_the_handler_nor_the_target() {
+    use crate::startup::facade::tests::Flake959Guard;
+
+    let mut flake = Flake959Guard::new("setup", || "direct allowlist denial".into());
     let calls = Arc::new(AtomicUsize::new(0));
     let (target, accepted) = echo_target().await;
     let handled = server_builder()
@@ -39,26 +42,52 @@ async fn a_key_outside_the_allowlist_reaches_neither_the_handler_nor_the_target(
         .start()
         .await
         .unwrap();
+    flake.mark("outsider denials");
+
+    // Each denied attempt must surface the typed admission error, either at
+    // start or at the first stream open. No generic transport failure counts.
     for server in [&handled, &forwarded] {
-        // Client seed 3 is not allowlisted: the start or the first stream is refused.
-        match client_of(3, server).await {
-            Err(error) => assert!(
-                matches!(error, SdkError::AccessDenied | SdkError::Network(_)),
-                "{error}"
-            ),
-            Ok(client) => {
-                let result = timeout(WAIT, client.connect()).await.expect("answers");
-                assert!(result.is_err(), "a denied client must not get a stream");
+        let client = match Box::pin(client_of(3, server)).await {
+            Err(error) => {
+                assert!(matches!(error, SdkError::AccessDenied), "{error}");
+                assert_eq!(calls.load(Ordering::SeqCst), 0);
+                assert_eq!(accepted.load(Ordering::SeqCst), 0);
+                continue;
             }
-        }
+            Ok(client) => client,
+        };
+        let error = match timeout(WAIT, Box::pin(client.connect())).await {
+            Err(_) => panic!("denied connect resolves in time"),
+            Ok(Err(error)) => error,
+            Ok(Ok(_stream)) => panic!("an outsider must not get a stream"),
+        };
+        assert!(matches!(error, SdkError::AccessDenied), "{error}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(accepted.load(Ordering::SeqCst), 0);
+        timeout(WAIT, client.shutdown())
+            .await
+            .expect("denied client shuts down in time")
+            .unwrap();
     }
-    tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert_eq!(accepted.load(Ordering::SeqCst), 0);
-    // The allowlisted client still works on the same Servers.
+    flake.mark("allowed exchanges");
+
+    // Both existing Servers remain usable by their allowlisted client.
+    let client = client_of(2, &handled).await.unwrap();
+    assert_eq!(
+        exchange(&client, b"ping").await,
+        format!("pong:ping:{}", key(2)).into_bytes()
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(accepted.load(Ordering::SeqCst), 0);
+    client.shutdown().await.unwrap();
+
     let client = client_of(2, &forwarded).await.unwrap();
     assert_eq!(exchange(&client, b"ok").await, b"ok");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(accepted.load(Ordering::SeqCst), 1);
+    client.shutdown().await.unwrap();
     handled.shutdown().await.unwrap();
     forwarded.shutdown().await.unwrap();
 }

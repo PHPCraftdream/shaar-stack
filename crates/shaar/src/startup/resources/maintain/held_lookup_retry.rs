@@ -103,6 +103,20 @@ fn notify_stored<T>(state: &std::sync::Arc<Shared<T>>) {
     state.stored_signal.notify_one();
 }
 
+/// Test-only: the hold of [`HeldLookup::hold_next_look`].
+#[cfg(test)]
+async fn held_look<T>(state: &std::sync::Arc<Shared<T>>) {
+    let gate = state
+        .look_gate
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    if let Some((looked, go_on)) = gate {
+        looked.notify_one();
+        go_on.notified().await;
+    }
+}
+
 /// Stores one completed walk's answer for a dial that has not yet given up: no line is
 /// emitted, the answer stays collectible, and the task keeps watching for the dial's verdict.
 fn store_for_waiting_dial<T>(
@@ -163,6 +177,8 @@ impl<T: Send + 'static> HeldLookup<T> {
             line_signal: tokio::sync::Notify::new(),
             #[cfg(test)]
             stored_signal: tokio::sync::Notify::new(),
+            #[cfg(test)]
+            look_gate: Mutex::new(None),
         });
         let state = std::sync::Arc::clone(&shared);
         // SDK child: carry the captured sink into the retrying task so its walk
@@ -331,7 +347,7 @@ impl<T: Send + 'static> HeldLookup<T> {
                                         break Step::Stop;
                                     }
                                     if held.late && !late_mark_seen {
-                                        if Instant::now() >= deadline {
+                                        if !success && Instant::now() >= deadline {
                                             // A late mark racing the absolute deadline must not
                                             // win the biased select over the ready deadline
                                             // sleep: no walk starts past the deadline, no line
@@ -347,6 +363,8 @@ impl<T: Send + 'static> HeldLookup<T> {
                                         say = stored_report.take();
                                     }
                                 }
+                                #[cfg(test)]
+                                held_look(&state).await;
                                 if let Some((outcome, record)) = say {
                                     super::report_line(&state, &outcome, record, true, took);
                                     if success {
@@ -368,10 +386,10 @@ impl<T: Send + 'static> HeldLookup<T> {
                                     // deadline — it starts now, one pause late at most.
                                     break Step::Retry;
                                 }
-                                // Swallow the settle or late-mark bump; before the pause ends
-                                // the retry never starts early — the loop keeps waiting for
-                                // the pause.
-                                seen.borrow_and_update();
+                                // Before the pause ends the retry never starts early: the loop
+                                // keeps waiting. `changed` has consumed the bump it woke for; a
+                                // later one, such as a late mark set after the look above, must
+                                // wake it again, or a stored success is never reported.
                             }
                             changed = status.changed() => {
                                 if changed.is_err() || matches!(*status.borrow(), Status::Closed) {

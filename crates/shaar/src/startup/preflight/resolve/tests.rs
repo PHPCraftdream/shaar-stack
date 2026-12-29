@@ -255,11 +255,11 @@ async fn no_usable_system_entry_fails_with_a_redacted_error() {
 
 #[tokio::test(start_paused = true)]
 async fn a_system_lookup_that_never_answers_ends_at_the_shared_deadline() {
-    let settings = network_with_mode(Some("system"), &["slow.example:6881", "192.0.2.10:6881"]);
+    let settings = network_with_mode(Some("system"), &["slow.example:6881"]);
     let started = Instant::now();
     let deadline = started + RESOLVE_DEADLINE;
     let wrong = Cell::new(0);
-    let resolved = dispatch_mode(
+    let refused = dispatch_mode(
         Some(&settings),
         deadline,
         wrong_handler(&wrong),
@@ -271,14 +271,9 @@ async fn a_system_lookup_that_never_answers_ends_at_the_shared_deadline() {
         },
         wrong_handler(&wrong),
     )
-    .await
-    .unwrap()
-    .unwrap();
+    .await;
+    assert!(refused.is_err(), "nothing is left to start with");
     assert_eq!(started.elapsed(), RESOLVE_DEADLINE);
-    assert_eq!(
-        resolved.mainline().unwrap().bootstrap(),
-        [v4(192, 0, 2, 10, 6881)]
-    );
 }
 
 #[tokio::test]

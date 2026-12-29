@@ -17,7 +17,7 @@ use crate::native_discovery::runtime::publisher::warm_cache::{self, Stored};
 use crate::startup::preflight::secure::BootstrapDnsFailure;
 use crate::startup::{BootstrapSystemFailure, StartupError};
 
-use super::early::RESOLVE_GRACE;
+use super::early::{NUMERIC_GRACE, RESOLVE_GRACE};
 use super::warm::warm_start;
 use super::{
     RESOLVE_DEADLINE, SYSTEM_RESOLVE_DEADLINE, emit_downgrade_lines, resolve_auto_with,
@@ -273,6 +273,53 @@ async fn the_system_mode_gives_up_a_silent_name_too() {
         resolved.bootstrap_start_notes(),
         [BootstrapStartNote::SystemGivenUp]
     );
+}
+
+/// Regression: beside a configured number a silent name held the start for its whole budgets,
+/// 5 s and in `auto` 10 s.
+#[tokio::test(start_paused = true)]
+async fn a_silent_name_beside_a_number_is_given_up_after_the_numeric_grace_in_every_mode() {
+    let hosts = ["one.example:6881", "192.0.2.10:6881"];
+    for mode in ["verified", "system", "auto"] {
+        let settings = network(mode, &hosts);
+        let calls = AtomicU32::new(0);
+        let started = Instant::now();
+        let until = started + RESOLVE_DEADLINE;
+        let encrypted = verified(Script::Silent, Script::Silent, Arc::default());
+        let plain = system(Script::Silent, Script::Silent, &calls);
+        let resolved = match mode {
+            "verified" => resolve_verified_with(&settings, until, encrypted).await,
+            "system" => resolve_with(&settings, until, plain).await,
+            _ => resolve_auto_with(&settings, until, encrypted, plain).await,
+        };
+        let resolved = resolved.unwrap().unwrap();
+        assert_eq!(started.elapsed(), NUMERIC_GRACE, "{mode}");
+        let number = v4([192, 0, 2, 10]);
+        assert_eq!(resolved.mainline().unwrap().bootstrap(), [number], "{mode}");
+        assert_eq!(resolved.bootstrap_start_notes().len(), 1, "{mode}");
+    }
+}
+
+/// A number may be dead: a name of ordinary speed still joins it, and its answer does not
+/// lengthen the wait for the others.
+#[tokio::test(start_paused = true)]
+async fn a_slower_name_still_joins_a_number() {
+    let settings = network(
+        "verified",
+        &["one.example:6881", "two.example:6881", "192.0.2.10:6881"],
+    );
+    let started = Instant::now();
+    let resolved = resolve_verified_with(
+        &settings,
+        started + RESOLVE_DEADLINE,
+        verified(Script::Answer(1_200, ONE), Script::Silent, Arc::default()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(started.elapsed(), NUMERIC_GRACE);
+    let number = v4([192, 0, 2, 10]);
+    assert_eq!(resolved.mainline().unwrap().bootstrap(), [number, v4(ONE)]);
 }
 
 #[tokio::test(start_paused = true)]

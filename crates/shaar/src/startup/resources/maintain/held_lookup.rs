@@ -94,7 +94,17 @@ struct Shared<T> {
     /// synchronize on the store without taking the answer.
     #[cfg(test)]
     stored_signal: tokio::sync::Notify,
+    /// Test-only: the retrying task tells the first signal after its next look at the state and
+    /// waits for the second one.
+    #[cfg(test)]
+    look_gate: Mutex<Option<LookGate>>,
 }
+
+#[cfg(test)]
+pub(crate) type LookGate = (
+    std::sync::Arc<tokio::sync::Notify>,
+    std::sync::Arc<tokio::sync::Notify>,
+);
 
 /// One lookup at a time, on an abortable task of its own. An attempt that gives up waiting
 /// leaves the task running and marked late; the next attempt collects the answer without a new
@@ -241,6 +251,8 @@ impl<T: Send + 'static> HeldLookup<T> {
             line_signal: tokio::sync::Notify::new(),
             #[cfg(test)]
             stored_signal: tokio::sync::Notify::new(),
+            #[cfg(test)]
+            look_gate: Mutex::new(None),
         });
         let state = std::sync::Arc::clone(&shared);
         // SDK child (test-only seam): carry the captured sink into the lookup task
@@ -429,6 +441,19 @@ impl<T: Send + 'static> HeldLookup<T> {
     #[cfg(test)]
     pub(crate) async fn first_stored_answer(&self) {
         self.shared.stored_signal.notified().await;
+    }
+
+    /// Holds the retrying task once, right after its next look at the state.
+    #[cfg(test)]
+    pub(crate) fn hold_next_look(&self) -> LookGate {
+        let gate = LookGate::default();
+        let mut slot = self
+            .shared
+            .look_gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *slot = Some(gate.clone());
+        gate
     }
 
     /// Drains this lookup's own test line sink, so parallel cases never share lines.

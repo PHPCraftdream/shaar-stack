@@ -1,5 +1,6 @@
 //! The per-name lookup race: every name runs its own stages concurrently, and
-//! the start goes on [`RESOLVE_GRACE`] after it has something usable. Names
+//! the start goes on [`RESOLVE_GRACE`] after it has something usable, and with
+//! a numeric entry [`NUMERIC_GRACE`] after it began at the latest. Names
 //! still pending then are dropped with their lookups: nothing is spawned, so a
 //! late answer is neither used nor cached.
 
@@ -20,6 +21,12 @@ use super::{BootstrapSystemFailure, SYSTEM_RESOLVE_DEADLINE, first_usable};
 /// long enough that a slower second node is rarely lost, small against the
 /// 3 s first-byte criterion.
 pub(super) const RESOLVE_GRACE: Duration = Duration::from_millis(500);
+
+/// How long names may still answer beside a configured numeric address. The
+/// number is not proven to work, so the names get longer than beside an answer:
+/// an ordinary lookup still ends in time and backs a dead number up, while
+/// silent names no longer hold the start for their whole budgets.
+pub(super) const NUMERIC_GRACE: Duration = Duration::from_millis(1_500);
 
 /// The stage a name is waiting in.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -64,10 +71,12 @@ fn may_go_on(names: &[Name]) -> bool {
 /// Runs the stages of every host; `None` from `verified` or `system` means the
 /// mode has no such stage. `deadline` bounds the first stage; a system stage
 /// that follows an encrypted failure gets [`SYSTEM_RESOLVE_DEADLINE`] from
-/// that failure. At most four hosts, so the scans stay constant.
+/// that failure. `numeric` says that the configuration also names a number.
+/// At most four hosts, so the scans stay constant.
 /// cancel-safe: YES — every lookup is owned here and drops with the future.
 pub(super) async fn resolve_names<'h, V, VF, S, SF>(
     hosts: &'h [BootstrapHost],
+    numeric: bool,
     deadline: Instant,
     verified: V,
     system: S,
@@ -114,7 +123,8 @@ where
             pending,
         });
     }
-    let mut go_on_at: Option<Instant> = None;
+    let mut go_on_at = numeric.then(|| Instant::now() + NUMERIC_GRACE);
+    let mut answered = false;
     loop {
         let next = match go_on_at {
             Some(at) => timeout_at(at, running.next()).await.ok().flatten(),
@@ -140,8 +150,10 @@ where
             Answer::System(Ok(address)) => name.address = Some(address),
             Answer::System(Err(failure)) => name.system = Some(failure),
         }
-        if go_on_at.is_none() && may_go_on(&names) {
-            go_on_at = Some(Instant::now() + RESOLVE_GRACE);
+        if !answered && may_go_on(&names) {
+            answered = true;
+            let graced = Instant::now() + RESOLVE_GRACE;
+            go_on_at = Some(go_on_at.map_or(graced, |at| at.min(graced)));
         }
     }
     names
