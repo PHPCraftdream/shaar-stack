@@ -4,6 +4,8 @@
 //!
 //! Exactly 32 raw bytes (the Ed25519 seed), no headers, no magic; or, when the key is kept
 //! encrypted (leaf KEY-2), the 94-byte file of [`seal`], told apart by its length and its magic.
+//! 32 bytes that begin with that magic are a cut encrypted file, never a seed; such a seed is
+//! refused when it is written.
 //!
 //! # Reading (invariant I4)
 //!
@@ -19,15 +21,14 @@
 //!
 //! # Creation (invariants I3 + I4)
 //!
-//! Unix: `OpenOptions::read(true).write(true).create_new(true).mode(0o600)`
-//! — O_EXCL|O_CREAT with mode 0600 in a single syscall, so there is NO
-//! create→chmod window; the DACL/mode is in place before the first seed
-//! byte. Windows: `shaar_platform::winfile::create_private_new` (DACL
-//! `D:P(A;;FA;;;OW)` installed before the first byte). Exactly one of N
-//! concurrent creators wins; losers get `AlreadyExists`; nothing is ever
-//! overwritten. On write/sync failure the file is removed ONLY if this
-//! call created it (create_new succeeded, so no pre-existing key bytes
-//! were ever involved).
+//! The bytes go to a new sibling file with a random name, are synced, and only then get the final
+//! name, which is therefore absent or complete at every moment. The sibling is owner-only before
+//! its first byte: on Unix one `O_EXCL` open with mode 0600, on Windows
+//! `shaar_platform::winfile::create_private_new` (DACL `D:P(A;;FA;;;OW)`). The name is given by a
+//! hard link, which never replaces anything; where links are refused (the private folder of an
+//! Android application, some file systems) Unix renames under a lock. Exactly one
+//! of N concurrent creators wins, losers get `AlreadyExists`. An interrupted creation leaves at
+//! most the sibling, which nobody reads and which blocks nothing.
 //!
 //! # Trusted-parent assumption
 //!
@@ -37,11 +38,7 @@
 //! that is a symbolic link this holds for every directory entry that resolves
 //! the link or holds its target and the staged file, not only for the link's
 //! parent; the replacement follows the link once and then acts on the target.
-//! Creation is
-//! also not crash-atomic: a crash mid-write can leave a short file that
-//! fails to LOAD — the safe direction (a broken file never resurrects a
-//! fake identity and is never silently overwritten). `load_or_create`
-//! under a race: exactly one process wins; losers get an error, never a
+//! `load_or_create` under a race: exactly one process wins; losers get an error, never a
 //! second identity.
 //!
 //! All functions here are blocking and are invoked only from
@@ -168,6 +165,7 @@ pub(super) fn load_stored_opened(mut file: File) -> Result<Stored, IdentityError
         }
     }
     match length {
+        32 if seal::is_sealed(&buf[..length]) => Err(IdentityError::InvalidFormat),
         32 => {
             // Single copy out of the zeroizing staging buffer.
             let mut seed = zeroize::Zeroizing::new([0u8; 32]);
@@ -188,12 +186,21 @@ pub fn create_new_blocking(path: &Path, seed: &[u8; 32]) -> Result<(), IdentityE
 /// the portable text form of a key is kept in such a file.
 pub fn create_private_new_blocking(path: &Path, data: &[u8]) -> Result<(), IdentityError> {
     use std::io::Write;
+    readable(data)?;
     create_new_with_io(
         path,
         data,
         |file, bytes| file.write_all(bytes),
         File::sync_all,
     )
+}
+
+/// Refuses a seed that could not be told from a cut encrypted file when it is read back.
+fn readable(data: &[u8]) -> Result<(), IdentityError> {
+    match data.len() {
+        32 if seal::is_sealed(data) => Err(IdentityError::InvalidFormat),
+        _ => Ok(()),
+    }
 }
 
 /// An exclusive claim on the staged file `<key file>.new`, taken before the key file is read so
@@ -275,6 +282,7 @@ impl StagedClaim {
         verify: impl FnOnce(&[u8]) -> bool,
     ) -> Result<(), IdentityError> {
         use std::io::Write;
+        readable(bytes)?;
         let mut file = self
             .file
             .take()
@@ -353,17 +361,69 @@ where
     W: FnOnce(&mut File, &[u8]) -> std::io::Result<()>,
     S: FnOnce(&File) -> std::io::Result<()>,
 {
-    let mut file = open_private_new(path)?;
-    // We own this file exclusively (O_EXCL / CREATE_NEW succeeded): on any
-    // write failure remove it — no pre-existing key bytes were involved.
-    let write_result = write(&mut file, data).and_then(|()| sync(&file));
-    if let Err(e) = write_result {
-        drop(file);
-        let _ = std::fs::remove_file(path);
-        return Err(IdentityError::from(e));
-    }
+    // Known at once in the ordinary case; the publication decides it.
+    absent(path)?;
+    let random = iroh_base::SecretKey::generate().to_bytes();
+    let name: String = random[..16].iter().map(|b| format!("{b:02x}")).collect();
+    let stage = parent_of(path).join(format!(".shaar-key-{name}"));
+    let mut file = open_private_new(&stage)?;
+    let written = write(&mut file, data).and_then(|()| sync(&file));
+    // Closed first: a Windows private handle shares nothing.
+    drop(file);
+    let published = match written {
+        Ok(()) => publish(&stage, path, |stage, path| std::fs::hard_link(stage, path)),
+        Err(error) => Err(error.into()),
+    };
+    // Gone after a rename, a second name after a link, a leftover after a failure.
+    let _ = std::fs::remove_file(&stage);
+    published?;
     sync_parent(path);
     Ok(())
+}
+
+/// `AlreadyExists` for any entry, a dangling symbolic link too.
+fn absent(path: &Path) -> Result<(), IdentityError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Err(IdentityError::AlreadyExists),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Gives the complete `stage` its final name `path`, never replacing an entry.
+fn publish(
+    stage: &Path,
+    path: &Path,
+    link: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> Result<(), IdentityError> {
+    match link(stage, path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err(IdentityError::AlreadyExists)
+        }
+        // A rename replaces, so the look and the rename are one step for every creator that comes
+        // here: under a lock of this program, and under one of the directory against others. A
+        // target without file locks has only the first; the folder of an Android application
+        // belongs to one program.
+        #[cfg(unix)]
+        Err(_) => {
+            static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let _one = ONE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let directory = File::open(parent_of(path))?;
+            match directory.lock() {
+                Err(error) if error.kind() != std::io::ErrorKind::Unsupported => {
+                    return Err(error.into());
+                }
+                _ => {}
+            }
+            absent(path)?;
+            Ok(std::fs::rename(stage, path)?)
+        }
+        #[cfg(not(unix))]
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// Unix: flushes the directory of `path`, so that a new or renamed entry survives a power
@@ -379,11 +439,149 @@ pub(super) fn sync_parent(path: &Path) {
 }
 
 /// The directory that holds `path`; a bare file name lies in the current one.
-#[cfg(any(unix, test))]
 pub(super) fn parent_of(path: &Path) -> &Path {
     match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
+    }
+}
+
+#[cfg(test)]
+mod creation_regression_tests {
+    use super::*;
+    use crate::identity::Identity;
+    use std::io::Write;
+
+    fn fixture() -> std::path::PathBuf {
+        let directory = std::env::temp_dir().join(format!(
+            "shaar-store-regression-{}-{:02x?}",
+            std::process::id(),
+            &iroh_base::SecretKey::generate().to_bytes()[..8]
+        ));
+        std::fs::create_dir(&directory).expect("create fixture");
+        directory
+    }
+
+    #[test]
+    fn interrupted_encrypted_stage_is_hidden_and_retry_ignores_orphan() {
+        let directory = fixture();
+        let path = directory.join("key");
+        let seed = zeroize::Zeroizing::new([8; 32]);
+        let encrypted = seal::seal(&seed, "retry-password", seal::DEFAULT_COST).unwrap();
+        let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = create_new_with_io(
+                &path,
+                &encrypted,
+                |file, bytes| {
+                    file.write_all(&bytes[..32])?;
+                    panic!("simulated interruption after 32 encrypted bytes");
+                },
+                File::sync_all,
+            );
+        }));
+        assert!(interrupted.is_err());
+        let entries = std::fs::read_dir(&directory)
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+        let orphan_file = File::open(entries[0].path()).unwrap();
+        check_private_file(&orphan_file).unwrap();
+        let orphan = std::fs::read(entries[0].path()).unwrap();
+        assert_eq!(orphan, encrypted[..32]);
+        assert!(matches!(load_if_present_blocking(&path), Ok(None)));
+        assert!(matches!(
+            load_blocking(&path),
+            Err(IdentityError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound
+        ));
+        create_private_new_blocking(&path, &encrypted).unwrap();
+        let opened = load_with_password_blocking(&path, "retry-password").unwrap();
+        assert_eq!(*opened, *seed);
+        assert!(matches!(
+            load_blocking(&path),
+            Err(IdentityError::PasswordRequired)
+        ));
+        let file = File::open(&path).unwrap();
+        check_private_file(&file).unwrap();
+        let expected = Identity::from_seed(*seed);
+        let loaded_identity = Identity::from_seed(*opened);
+        assert_eq!(
+            loaded_identity.public_key_bytes(),
+            expected.public_key_bytes()
+        );
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn a_racing_final_name_is_never_replaced() {
+        let directory = fixture();
+        let path = directory.join("key");
+        let error = create_new_with_io(
+            &path,
+            &[8; 32],
+            |file, bytes| {
+                file.write_all(bytes)?;
+                std::fs::write(&path, [6; 32])?;
+                Ok(())
+            },
+            File::sync_all,
+        )
+        .unwrap_err();
+        assert!(matches!(error, IdentityError::AlreadyExists));
+        assert_eq!(std::fs::read(&path).unwrap(), [6; 32]);
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    /// Where hard links are refused the name is still given once and replaces nothing.
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_link_falls_back_to_a_rename_that_replaces_nothing() {
+        let directory = fixture();
+        let (stage, path) = (directory.join("stage"), directory.join("key"));
+        let refuse = |_: &Path, _: &Path| Err(std::io::ErrorKind::PermissionDenied.into());
+        std::fs::write(&stage, [8; 32]).unwrap();
+        publish(&stage, &path, refuse).unwrap();
+        assert!(!stage.exists());
+        assert_eq!(std::fs::read(&path).unwrap(), [8; 32]);
+
+        std::fs::write(&stage, [9; 32]).unwrap();
+        let taken = publish(&stage, &path, refuse);
+        assert!(matches!(taken, Err(IdentityError::AlreadyExists)));
+        assert_eq!(std::fs::read(&path).unwrap(), [8; 32]);
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(directory.join("nowhere"), &path).unwrap();
+        let taken = publish(&stage, &path, refuse);
+        assert!(matches!(taken, Err(IdentityError::AlreadyExists)));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn truncated_encrypted_magic_is_not_a_plain_seed() {
+        let directory = fixture();
+        let path = directory.join("key");
+        let mut bytes = [0; 32];
+        bytes[..seal::MAGIC.len()].copy_from_slice(seal::MAGIC);
+        // Such a seed is refused before anything is written, also in place of a good key.
+        let refused = create_private_new_blocking(&path, &bytes);
+        assert!(matches!(refused, Err(IdentityError::InvalidFormat)));
+        assert!(!path.exists());
+        create_new_blocking(&path, &[5; 32]).unwrap();
+        let refused = replace_blocking(&path, &bytes, |_| true);
+        assert!(matches!(refused, Err(IdentityError::InvalidFormat)));
+        assert_eq!(std::fs::read(&path).unwrap(), [5; 32]);
+        std::fs::remove_file(&path).unwrap();
+        create_new_with_io(
+            &path,
+            &bytes,
+            |file, bytes| file.write_all(bytes),
+            File::sync_all,
+        )
+        .unwrap();
+        assert!(matches!(
+            load_stored_blocking(&path),
+            Err(IdentityError::InvalidFormat)
+        ));
+        let _ = std::fs::remove_dir_all(directory);
     }
 }
 
