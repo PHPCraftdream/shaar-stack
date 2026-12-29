@@ -56,8 +56,18 @@ fn probe(route: WorkRoute) -> impl FnMut(&Waker, Owner) -> (Arc<Waker>, Waker) {
     }
 }
 
+/// A real executor: `will_wake` of two no-op wakers is not reliable across codegen units.
+#[derive(Default)]
+struct Flag(AtomicUsize);
+impl std::task::Wake for Flag {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
 #[test]
 fn repeated_live_polls_use_indexed_first_last_and_unmatched_routes() {
+    let outer = Waker::from(Arc::new(Flag::default()));
     let cell = Arc::new(ActivationCell::new(1));
     let servers: Vec<_> = (1..=64u8)
         .map(|n| {
@@ -70,10 +80,10 @@ fn repeated_live_polls_use_indexed_first_last_and_unmatched_routes() {
         .collect();
     for server in [&servers[0], &servers[63]] {
         let mut poll = probe(server.clone());
-        let (cached, _) = poll(Waker::noop(), server.owner);
+        let (cached, _) = poll(&outer, server.owner);
         let (owners, keys) = cell.reads();
         for _ in 0..4 {
-            assert!(Arc::ptr_eq(&cached, &poll(Waker::noop(), server.owner).0));
+            assert!(Arc::ptr_eq(&cached, &poll(&outer, server.owner).0));
         }
         assert_eq!(cell.reads(), (owners + 4, keys));
     }
@@ -85,11 +95,11 @@ fn repeated_live_polls_use_indexed_first_last_and_unmatched_routes() {
         let client = cell.stage_client(Some([key; 32]));
         cell.commit(Owner::Client);
         let mut poll = probe(client);
-        let (cached, _) = poll(Waker::noop(), owner);
+        let (cached, _) = poll(&outer, owner);
         let before = cell.counters();
         let (owners, keys) = cell.reads();
         for _ in 0..4 {
-            assert!(Arc::ptr_eq(&cached, &poll(Waker::noop(), owner).0));
+            assert!(Arc::ptr_eq(&cached, &poll(&outer, owner).0));
         }
         // Routability and post-Pending refresh each resolve both indexes.
         assert_eq!(cell.reads(), (owners + 8, keys + 8));
@@ -100,13 +110,6 @@ fn repeated_live_polls_use_indexed_first_last_and_unmatched_routes() {
 
 #[test]
 fn captured_gate_waker_notifies_only_the_replacement_executor() {
-    #[derive(Default)]
-    struct Flag(AtomicUsize);
-    impl std::task::Wake for Flag {
-        fn wake(self: Arc<Self>) {
-            self.0.fetch_add(1, Ordering::SeqCst);
-        }
-    }
     let cell = Arc::new(ActivationCell::new(1));
     let mut poll = probe(route(&cell, 103, one()));
     let old = Arc::new(Flag::default());
@@ -121,6 +124,7 @@ fn captured_gate_waker_notifies_only_the_replacement_executor() {
 
 #[test]
 fn live_client_migrates_home_before_server_slot_reuse() {
+    let outer = Waker::from(Arc::new(Flag::default()));
     let cell = Arc::new(ActivationCell::new(1));
     let key = Some([9; 32]);
     let client = cell.stage_client(key);
@@ -129,19 +133,19 @@ fn live_client_migrates_home_before_server_slot_reuse() {
     let slot = cell.indexed_slot(server.owner).unwrap();
     assert_eq!(cell.key_slot([9; 32]), None);
     let mut poll = probe(client);
-    let (cached, _) = poll(Waker::noop(), Owner::Client);
+    let (cached, _) = poll(&outer, Owner::Client);
     cell.commit(server.owner);
-    poll(Waker::noop(), server.owner);
+    poll(&outer, server.owner);
     assert_eq!(cell.key_slot([9; 32]), Some(slot));
     drop(server);
     assert_eq!(cell.key_slot([9; 32]), None);
     assert_eq!(cell.indexed_slot(Owner::Server(102)), None);
-    poll(Waker::noop(), Owner::Client);
+    poll(&outer, Owner::Client);
     let replacement = cell.stage_server_keyed(Some([8; 32]), 104, one()).unwrap();
     cell.commit(replacement.owner);
     assert_eq!(cell.indexed_slot(replacement.owner), Some(slot));
     assert_eq!(cell.indexed_slot(Owner::Server(102)), None);
-    assert!(Arc::ptr_eq(&cached, &poll(Waker::noop(), Owner::Client).0));
+    assert!(Arc::ptr_eq(&cached, &poll(&outer, Owner::Client).0));
     assert_eq!(cell.counters().registrations, 1);
 }
 
