@@ -3,6 +3,7 @@
 //! standby, under paused time.
 
 use std::cell::{Cell, RefCell};
+use std::net::SocketAddr;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -12,6 +13,7 @@ use crate::native_discovery::runtime::owner::RuntimeError;
 use crate::startup::role::client::route_link::PhaseRefusals;
 
 mod actions;
+mod pause_cases;
 
 /// Turns red if a dialed link is not told, or an owner given up for a refusal stays told.
 #[tokio::test(start_paused = true)]

@@ -325,7 +325,7 @@ impl ServerRole {
     ) -> Option<crate::startup::role::server::dispatch::attached::AttachedStack> {
         match &self.phase {
             ServerPhase::Admitted(parts) | ServerPhase::Live(parts) => {
-                dispatch::attached::stack_of(parts)
+                dispatch::attached::stack_of(parts, &self.allowlist)
             }
             _ => None,
         }

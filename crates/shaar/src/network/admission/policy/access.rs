@@ -152,6 +152,7 @@ impl Allowlist {
             .map(|(rank, key)| Entry {
                 key,
                 access: KeyAccess::Active,
+                paused: false,
                 rank,
             })
             .collect();
@@ -173,10 +174,47 @@ impl Allowlist {
         })
     }
 
+    /// Whether `key` is paused: present, and refused until the resume.
+    pub(crate) fn is_paused(&self, key: PeerKey) -> bool {
+        self.table
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_paused(&key)
+    }
+
+    /// Pauses a present key; its access, place and rotation stay.
+    pub(crate) fn pause(&self, key: PeerKey) -> Result<(), AccessError> {
+        self.set_paused(key, true)
+    }
+
+    /// Ends the pause of a present key.
+    pub(crate) fn resume(&self, key: PeerKey) -> Result<(), AccessError> {
+        self.set_paused(key, false)
+    }
+
+    fn set_paused(&self, key: PeerKey, paused: bool) -> Result<(), AccessError> {
+        let mut table = self
+            .table
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let at = table
+            .entries
+            .binary_search_by(|entry| entry.key.cmp(&key))
+            .map_err(|_| AccessError::Absent)?;
+        if std::mem::replace(&mut table.entries[at].paused, paused) != paused {
+            table.changed();
+        }
+        Ok(())
+    }
+
     /// Whether `key` is in state [`KeyAccess::Active`]: one binary search
     /// under the short read lock, no allocation.
     pub(crate) fn contains(&self, key: &PeerKey) -> bool {
-        self.lookup(key) == KeyLookup::Active
+        let table = self
+            .table
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        table.access_of(key) == Some(KeyAccess::Active)
     }
 
     /// [`Self::contains`] for a key held as bytes: no point decompression.
@@ -213,6 +251,7 @@ impl Allowlist {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match table.entries.binary_search_by(|entry| entry.key.cmp(key)) {
+            Ok(at) if table.entries[at].paused => KeyLookup::Paused,
             Ok(at) => match table.entries[at].access {
                 KeyAccess::Active => KeyLookup::Active,
                 KeyAccess::Refused => KeyLookup::Refused,
@@ -314,7 +353,15 @@ impl Allowlist {
             let rank = table.next_rank;
             table.next_rank += 1;
             let access = KeyAccess::Active;
-            table.entries.insert(at, Entry { key, access, rank });
+            table.entries.insert(
+                at,
+                Entry {
+                    key,
+                    access,
+                    paused: false,
+                    rank,
+                },
+            );
             table.changed();
         }
         table.removed.retain(|&(_, removed)| removed != key);
@@ -440,7 +487,10 @@ impl Allowlist {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // A moved contact keeps its control channel and gets no new data session.
-        if table.access_of(&key) != Some(KeyAccess::Active) || table.rotations.is_moved(&key) {
+        if table.access_of(&key) != Some(KeyAccess::Active)
+            || table.is_paused(&key)
+            || table.rotations.is_moved(&key)
+        {
             return Err(Refusal::Inactive);
         }
         let id = table
@@ -478,7 +528,7 @@ impl Allowlist {
             .table
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if table.access_of(&key) != Some(KeyAccess::Active) {
+        if table.access_of(&key) != Some(KeyAccess::Active) || table.is_paused(&key) {
             return Err(Refusal::Inactive);
         }
         if table.controls.has_open(&key) {

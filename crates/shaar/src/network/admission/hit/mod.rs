@@ -371,7 +371,7 @@ impl HitEndpoint {
         // only on the data ALPN. An unbound accept records nothing.
         match self.allowlist.lookup(&remote) {
             KeyLookup::Active => {}
-            refusal @ (KeyLookup::Refused | KeyLookup::Absent) => {
+            refusal @ (KeyLookup::Refused | KeyLookup::Paused | KeyLookup::Absent) => {
                 connection.close(VarInt::from_u32(ACCESS_DENIED), b"");
                 if refusal == KeyLookup::Absent
                     && expected == Some(remote)

@@ -15,8 +15,9 @@
 use std::fmt;
 
 use crate::identity::PeerKey;
-use crate::network::{AccessError as TableError, KeyAccess};
+use crate::network::{AccessError as TableError, KeyAccess, KeyPause};
 
+use super::super::RunningServer;
 use super::control::ServerControl;
 
 /// Whether the live sessions of a removed key are closed.
@@ -73,6 +74,23 @@ impl From<TableError> for AccessError {
             TableError::Reserved => Self::Reserved,
             TableError::Absent => Self::UnknownKey,
         }
+    }
+}
+
+impl RunningServer {
+    /// [`ServerControl::pause_contact`] on this Server.
+    pub fn pause_contact(&self, key: PeerKey) -> Result<(), AccessError> {
+        self.control().pause_contact(key)
+    }
+
+    /// [`ServerControl::resume_contact`] on this Server.
+    pub fn resume_contact(&self, key: PeerKey) -> Result<(), AccessError> {
+        self.control().resume_contact(key)
+    }
+
+    /// [`ServerControl::is_contact_paused`] on this Server.
+    pub fn is_contact_paused(&self, key: PeerKey) -> bool {
+        self.control().is_contact_paused(key)
     }
 }
 
@@ -170,6 +188,33 @@ impl ServerControl {
             .allowlist()
             .set_access(key, access)
             .map_err(AccessError::from)
+    }
+
+    /// Pauses one contact: its new sessions and control connections are refused as those of an
+    /// unknown key. A session that is up and its streams go on until they end or are closed.
+    /// The key keeps its access, its place and its rotation; other keys see nothing. The pause
+    /// is not saved and ends with the Server or with the removal of the key.
+    /// Pausing twice is a success; a key that is not in the allowlist is
+    /// [`AccessError::UnknownKey`].
+    pub fn pause_contact(&self, key: PeerKey) -> Result<(), AccessError> {
+        self.open_table()?;
+        self.cell.allowlist().pause(key).map_err(AccessError::from)
+    }
+
+    /// Ends the pause of one contact; the errors are those of [`Self::pause_contact`].
+    pub fn resume_contact(&self, key: PeerKey) -> Result<(), AccessError> {
+        self.open_table()?;
+        self.cell.allowlist().resume(key).map_err(AccessError::from)
+    }
+
+    /// Whether the contact is paused; `false` for a key that is not in the allowlist.
+    pub fn is_contact_paused(&self, key: PeerKey) -> bool {
+        self.cell.allowlist().is_paused(key)
+    }
+
+    /// The live pause of `key`, for whoever dials it.
+    pub(in crate::startup::facade) fn pause_of(&self, key: PeerKey) -> KeyPause {
+        KeyPause::new(self.cell.allowlist().clone(), key)
     }
 
     fn open_table(&self) -> Result<(), AccessError> {

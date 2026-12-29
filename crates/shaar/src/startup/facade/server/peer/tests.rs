@@ -6,7 +6,7 @@ use std::task::{Context, Poll, Waker};
 
 use tokio::sync::{Semaphore, mpsc, watch};
 
-use super::{Peer, PeerTarget};
+use super::{ContactRetry, Peer, PeerTarget};
 use crate::identity::{Identity, PeerKey};
 use crate::network::ForwardError;
 use crate::startup::facade::SdkError;
@@ -40,6 +40,7 @@ fn peer_with_lane(caller: [u8; 2], target: PeerKey, handle: LaneHandle) -> (Peer
             server: None,
             stack: None,
             lanes: Arc::new(std::sync::Mutex::new(lanes)),
+            retries: std::sync::Mutex::default(),
             stopping: AtomicBool::new(false),
             server_stop,
             cursor: None,
@@ -61,6 +62,98 @@ impl Peer {
             .by_key
             .len()
     }
+}
+
+/// A Peer whose one place is free again.
+async fn peer_without_lane(caller: [u8; 2]) -> Peer {
+    let target = key([0xE1, 0x40]);
+    let (opens, _commands) = mpsc::channel(LANE_QUEUE);
+    let stop = watch::channel(false).0;
+    let observer = crate::ConnectionObserver::ended();
+    let handle = LaneHandle::new(opens, stop, None, observer, None);
+    let (peer, _lane) = peer_with_lane(caller, target, handle);
+    assert!(peer.forget(target).await.unwrap());
+    peer
+}
+
+const RETRY: ContactRetry = ContactRetry {
+    loss_grace_ms: 1_200,
+    retry_base_ms: 700,
+    retry_cap_ms: 5_000,
+    maintenance_cap_ms: 50_000,
+    max_attempts: 8,
+};
+
+/// Turns red if a refused value replaces the good ones or does not name its field, or if
+/// `None` or a forgotten contact leaves values behind.
+#[tokio::test]
+async fn the_retry_values_of_a_contact_are_checked_kept_cleared_and_forgotten() {
+    let peer = peer_without_lane([0xE1, 0x41]).await;
+    let target = key([0xE1, 0x42]);
+    let role = peer.connection;
+    let own = crate::ConnectionSettings {
+        loss_grace_ms: 1_200,
+        retry_base_ms: 700,
+        retry_cap_ms: 5_000,
+        maintenance_cap_ms: 50_000,
+        max_attempts: 8,
+        ..role
+    };
+    peer.set_contact_retry(target, Some(RETRY)).unwrap();
+    assert_eq!(peer.connection_of(target), own);
+    assert_eq!(peer.connection_of(key([0xE1, 0x43])), role, "no other");
+
+    let refused = ContactRetry {
+        retry_cap_ms: 100,
+        ..RETRY
+    };
+    let error = peer.set_contact_retry(target, Some(refused)).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            SdkError::Network(crate::network::NetworkError::InvalidConnectionSetting {
+                field: "connection.retry_cap_ms"
+            })
+        ),
+        "{error:?}"
+    );
+    assert_eq!(peer.connection_of(target), own, "the good values stay");
+
+    peer.set_contact_retry(target, None).unwrap();
+    assert_eq!(peer.connection_of(target), role);
+    peer.set_contact_retry(target, Some(RETRY)).unwrap();
+    assert!(!peer.forget(target).await.unwrap(), "no lane is there");
+    assert_eq!(peer.connection_of(target), role);
+}
+
+/// Turns red if values take a destination place or go with a lane that found no route, or if
+/// their number has no bound.
+#[tokio::test]
+async fn retry_values_take_no_place_outlive_a_failed_lane_and_are_bounded() {
+    let peer = peer_without_lane([0xE1, 0x45]).await;
+    let target = key([0xE1, 0x44]);
+    peer.set_contact_retry(target, Some(RETRY)).unwrap();
+    assert_eq!(peer.destination_count(), 0);
+    drop(peer.claim(target).expect("the one place is free"));
+    assert_eq!(peer.destination_count(), 0, "a first dial that failed");
+    assert_eq!(peer.connection_of(target).max_attempts, 8);
+
+    for other in 1..super::HARD_PEER_LIMIT {
+        let other = key([0xE2, u8::try_from(other).unwrap()]);
+        peer.set_contact_retry(other, Some(RETRY)).unwrap();
+    }
+    let full = peer.set_contact_retry(key([0xE3, 1]), Some(RETRY));
+    assert!(
+        matches!(
+            full,
+            Err(SdkError::Peer(super::PeerError::LimitReached {
+                limit: super::HARD_PEER_LIMIT
+            }))
+        ),
+        "{full:?}"
+    );
+    peer.set_contact_retry(target, Some(RETRY))
+        .expect("a contact that has values may change them");
 }
 
 #[tokio::test]

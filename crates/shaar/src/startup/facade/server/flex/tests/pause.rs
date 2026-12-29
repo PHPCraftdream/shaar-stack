@@ -4,6 +4,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::broadcast;
 use tokio::time::timeout;
 
@@ -13,14 +14,99 @@ use crate::startup::facade::tests::direct::{
     WAIT, client_of, exchange, key as direct_key, loopback, pong_handler,
 };
 use crate::{
-    AllowList, ControlError, PublicationFailure, SdkError, Server, ServerBuilder, ServerEvent,
-    ServingState,
+    AccessError, AllowList, ControlError, PublicationFailure, SdkError, Server, ServerBuilder,
+    ServerEvent, ServingState,
 };
 
 use super::pause_fixture::{
     assert_direct_refused, at_or_after_stopping, clean_shutdown, next_event, pause_direct_identity,
     start_direct_with, wait_state,
 };
+
+#[tokio::test]
+async fn contact_pause_is_per_key_keeps_live_sessions_and_resumes_admission() {
+    Box::pin(async {
+        use crate::startup::facade::tests::Flake959Guard;
+
+        let mut flake =
+            Flake959Guard::new("setup", || "per-contact inbound pause on loopback".into());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let server = start_direct_with(0x09, Arc::clone(&calls), &[2, 3], false).await;
+        let paused_key = direct_key(2);
+        let other_key = direct_key(3);
+        assert_eq!(
+            server.pause_contact(direct_key(8)),
+            Err(AccessError::UnknownKey)
+        );
+        let control = server.control();
+        assert_eq!(
+            control.pause_contact(direct_key(8)),
+            Err(AccessError::UnknownKey)
+        );
+        flake.mark("initial_sessions");
+        let existing = client_of(2, &server)
+            .await
+            .expect("initial contact connects");
+        let mut opened = timeout(WAIT, existing.connect_with_path())
+            .await
+            .expect("existing stream opens in time")
+            .expect("existing stream opens");
+        opened
+            .stream_mut()
+            .write_all(b"before")
+            .await
+            .expect("initial request bytes write");
+        control
+            .pause_contact(paused_key)
+            .expect("known contact pauses");
+        assert!(control.is_contact_paused(paused_key));
+        assert!(!server.is_contact_paused(other_key));
+        opened
+            .stream_mut()
+            .write_all(b"-still-open")
+            .await
+            .expect("same live stream accepts bytes after pause");
+        opened
+            .stream_mut()
+            .shutdown()
+            .await
+            .expect("same stream request finishes");
+        let mut reply = Vec::new();
+        opened
+            .stream_mut()
+            .read_to_end(&mut reply)
+            .await
+            .expect("same stream reply reads");
+        assert_eq!(
+            reply,
+            format!("pong:before-still-open:{paused_key}").as_bytes()
+        );
+        let active = client_of(3, &server).await.expect("other contact connects");
+        assert_eq!(
+            exchange(&active, b"other-serves").await,
+            format!("pong:other-serves:{other_key}").into_bytes()
+        );
+        flake.mark("paused_refusal");
+        assert_direct_refused(2, &server, &calls, 2).await;
+        control
+            .resume_contact(paused_key)
+            .expect("known contact resumes");
+        assert!(!server.is_contact_paused(paused_key));
+        let _ = timeout(WAIT, existing.shutdown()).await;
+        flake.mark("resumed_reconnect");
+        let reconnected = client_of(2, &server)
+            .await
+            .expect("contact reconnects after resume");
+        assert_eq!(
+            exchange(&reconnected, b"reconnected").await,
+            format!("pong:reconnected:{paused_key}").into_bytes()
+        );
+        let _ = timeout(WAIT, active.shutdown()).await;
+        let _ = timeout(WAIT, reconnected.shutdown()).await;
+        clean_shutdown(server).await;
+    })
+    .await;
+}
 
 #[tokio::test]
 async fn direct_pause_keeps_live_sessions_and_refuses_new_clients_until_resume() {

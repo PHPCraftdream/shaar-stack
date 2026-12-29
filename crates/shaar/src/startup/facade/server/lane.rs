@@ -60,6 +60,8 @@ pub enum PeerError {
     LookupFailed,
     /// The destination peer could not be reached by this open.
     PeerDown,
+    /// The contact is paused on this Peer, which dials it again after the resume.
+    ContactPaused,
     /// The Peer already holds as many distinct destination Clients as its limit.
     LimitReached {
         /// The limit this Peer was started with.
@@ -74,6 +76,7 @@ impl fmt::Display for PeerError {
             Self::NotFound => f.write_str("no address record was found for the key"),
             Self::LookupFailed => f.write_str("the address record lookup failed"),
             Self::PeerDown => f.write_str("the destination peer could not be reached"),
+            Self::ContactPaused => f.write_str("the contact is paused"),
             Self::LimitReached { limit } => {
                 write!(
                     f,
@@ -165,6 +168,9 @@ pub(super) struct Lane {
     probe: OnceLock<(PeerKey, PeerKey)>,
     #[cfg(test)]
     pub(super) builds: std::sync::atomic::AtomicUsize,
+    /// The path policy that the last attached client was started with.
+    #[cfg(test)]
+    pub(super) policy: Mutex<Option<crate::path::PolicyConfig>>,
 }
 
 /// One queued open: the caller's answer channel.
@@ -229,6 +235,8 @@ impl Lane {
             probe: OnceLock::new(),
             #[cfg(test)]
             builds: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            policy: Mutex::new(None),
         }
     }
 

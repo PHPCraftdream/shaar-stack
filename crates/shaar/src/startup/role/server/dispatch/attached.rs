@@ -11,7 +11,8 @@ use std::time::Duration;
 use tokio::sync::{Semaphore, watch};
 
 use crate::network::observe::SinkHandle;
-use crate::network::{NativeDial, SignaledEndpoint, YggDial};
+use crate::network::{ForwardError, NativeDial, SignaledEndpoint, YggDial};
+use crate::path::StandbyError;
 use crate::startup::resources::SharedResources;
 use crate::startup::role::client::route_link::Refreshes;
 use crate::startup::role::server::ServerParts;
@@ -143,10 +144,24 @@ pub(crate) struct AttachedStack {
     /// The rest between the refresh walks of the lanes that share this stack.
     pub(crate) refreshes: Arc<Refreshes>,
     pub(crate) policy: crate::path::PolicyConfig,
+    /// The live admission table, used to gate autonomous retries for this peer.
+    pub(crate) allowlist: crate::network::Allowlist,
+}
+
+/// Maps a spent owner's outcome to the answer of an open; `None` is a closed lane.
+pub(in crate::startup) fn owner_error(spent: StandbyError) -> Option<ForwardError> {
+    match spent {
+        StandbyError::Exhausted | StandbyError::Unavailable => Some(ForwardError::PathUnavailable),
+        StandbyError::Denied => Some(ForwardError::AccessDenied),
+        StandbyError::Closed => None,
+    }
 }
 
 /// Builds the stack from the live parts; `None` without a live endpoint.
-pub(in crate::startup::role) fn stack_of(parts: &ServerParts) -> Option<AttachedStack> {
+pub(in crate::startup::role) fn stack_of(
+    parts: &ServerParts,
+    allowlist: &crate::network::Allowlist,
+) -> Option<AttachedStack> {
     parts
         .endpoint
         .as_ref()
@@ -164,6 +179,7 @@ pub(in crate::startup::role) fn stack_of(parts: &ServerParts) -> Option<Attached
             turn: Arc::new(Semaphore::new(1)),
             refreshes: Arc::default(),
             policy: parts.policy,
+            allowlist: allowlist.clone(),
         })
 }
 

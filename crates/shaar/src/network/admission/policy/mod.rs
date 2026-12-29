@@ -18,7 +18,7 @@ pub(crate) use access::AllowlistObserver;
 use observer::RefusalLog;
 pub use observer::{RefusalReceiver, UnlistedRefusal};
 pub(super) use pending::Verdict;
-pub(crate) use places::FALLBACK_PLACES;
+pub(crate) use places::{FALLBACK_PLACES, KeyPause};
 
 /// The most keys one table holds.
 const MAX_KEYS: usize = 256;
@@ -70,6 +70,8 @@ pub(crate) enum KeyLookup {
     Active,
     /// The key is present but [`KeyAccess::Refused`]: close as unknown, record nothing.
     Refused,
+    /// The key is present but temporarily paused: refuse admission without changing access.
+    Paused,
     /// The table does not hold the key: close as unknown, and on the data
     /// path the call site may hand it to the refusal observer.
     Absent,
@@ -79,6 +81,8 @@ pub(crate) enum KeyLookup {
 struct Entry {
     key: PeerKey,
     access: KeyAccess,
+    /// Transient live admission pause; independent of access and rotation state.
+    paused: bool,
     /// Place order: start keys in key order, then run-time additions.
     rank: u64,
 }
@@ -143,6 +147,12 @@ impl Table {
     pub(in crate::network) fn access_of(&self, key: &PeerKey) -> Option<KeyAccess> {
         let at = self.entries.binary_search_by(|entry| entry.key.cmp(key));
         at.ok().map(|at| self.entries[at].access)
+    }
+
+    /// Whether a present key is transiently paused for inbound admission.
+    pub(in crate::network) fn is_paused(&self, key: &PeerKey) -> bool {
+        let at = self.entries.binary_search_by(|entry| entry.key.cmp(key));
+        at.ok().is_some_and(|at| self.entries[at].paused)
     }
 }
 

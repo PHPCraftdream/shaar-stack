@@ -78,6 +78,38 @@ impl Allowlist {
     }
 }
 
+/// The pause of one key, read live by whoever dials that key.
+pub(crate) struct KeyPause {
+    allowlist: Allowlist,
+    key: PeerKey,
+    changes: watch::Receiver<u64>,
+}
+
+impl KeyPause {
+    pub(crate) fn new(allowlist: Allowlist, key: PeerKey) -> Self {
+        let changes = allowlist.changes();
+        Self {
+            allowlist,
+            key,
+            changes,
+        }
+    }
+
+    /// Whether the key is paused now.
+    pub(crate) fn is_on(&self) -> bool {
+        self.allowlist.is_paused(self.key)
+    }
+
+    /// Resolves once the key is paused (`on`) or is not. cancel-safe: YES.
+    pub(crate) async fn turns(&mut self, on: bool) {
+        while self.is_on() != on {
+            if self.changes.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+}
+
 /// The keys of `entries` in rank order; ranks are distinct.
 fn by_rank(entries: &[Entry]) -> Vec<PeerKey> {
     let mut ranked: Vec<(u64, PeerKey)> = entries

@@ -27,7 +27,6 @@ impl AdmissionSlots {
 pub(in crate::network) mod policy;
 pub(crate) use policy::AccessError;
 pub(crate) use policy::AllowlistObserver;
-pub(crate) use policy::FALLBACK_PLACES;
 pub(crate) use policy::Refusal;
 pub(super) use policy::dial_address;
 pub(super) use policy::native_ip;
@@ -35,6 +34,7 @@ pub(super) use policy::native_ip;
 use policy::pending::PendingHandshake;
 use policy::pending::{HandshakeOutcome, Pending};
 pub use policy::{Allowlist, KeyAccess, Limits};
+pub(crate) use policy::{FALLBACK_PLACES, KeyPause};
 pub use policy::{RefusalReceiver, UnlistedRefusal};
 pub(crate) mod budget;
 pub(crate) mod hit;

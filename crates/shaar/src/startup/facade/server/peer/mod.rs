@@ -12,7 +12,8 @@
 //! native stack. A destination's lane is created once and reused; concurrent
 //! opens of the same destination share it. Outbound targets are never added to
 //! the inbound allowlist of the Server: the Server has already started with
-//! the caller's list, which this module never reads or edits.
+//! the caller's list. The one thing read from it is the pause of a contact: a
+//! paused one is not dialed.
 //!
 //! A composed Server is accepted: its Direct targets dial through the Direct
 //! Clients above, and [`Peer::resolve`] looks a key's address record up through
@@ -51,7 +52,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use tokio::sync::{Semaphore, mpsc, oneshot, watch};
+use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::task::JoinHandle;
 
 use super::Server;
@@ -63,7 +64,7 @@ use super::lane::{
 };
 use crate::identity::Identity;
 use crate::network::ForwardError;
-use crate::startup::facade::{OpenedStream, PeerKey, RunningServer, SdkError, ServerControl};
+use crate::startup::facade::{PeerKey, RunningServer, SdkError, ServerControl};
 use crate::startup::role::LaneAddresses;
 use crate::startup::role::server::dispatch::attached::AttachedStack;
 
@@ -139,6 +140,8 @@ pub struct Peer {
     /// The composed Server's attach seam; `None` for a Direct Server.
     pub(in crate::startup::facade) stack: Option<AttachedStack>,
     lanes: Arc<Mutex<Lanes>>,
+    /// The retry values of single contacts, kept until they are cleared or forgotten.
+    retries: Mutex<retry_api::Retries>,
     stopping: AtomicBool,
     /// `true` after a stop request of the Server, also one through its control.
     server_stop: watch::Receiver<bool>,
@@ -165,6 +168,8 @@ impl fmt::Debug for Peer {
     }
 }
 mod actions;
+mod retry_api;
+pub use retry_api::ContactRetry;
 #[path = "watch.rs"]
 mod observation;
 #[cfg(test)]
@@ -214,6 +219,7 @@ impl Peer {
             server: Some(server),
             stack,
             lanes: Arc::new(Mutex::new(Lanes::new(destinations))),
+            retries: Mutex::default(),
             stopping: AtomicBool::new(false),
             server_stop,
             cursor: None,
@@ -244,101 +250,12 @@ impl Peer {
             .control()
     }
 
-    /// Opens one stream to `target` and proves its admission.
-    ///
-    /// The first call for a distinct key builds and starts one destination
-    /// lane; later calls reuse it, and a later target with the same key keeps
-    /// the first registered lane. Concurrent calls for the same destination
-    /// share that one lane. A Direct target builds one Direct Client with a
-    /// clone of this Peer's identity and is accepted by both Direct and
-    /// composed Peers. A key-only target is accepted only by a composed Peer
-    /// ([`PeerError::NotComposed`] for a Direct Peer, before any destination is
-    /// registered), requires the live attach stack ([`SdkError::Closed`] when
-    /// the Server has ended), and dials the key's record candidates natively
-    /// through the live Server's native stack, with the Server's Yggdrasil
-    /// standby while the native path is missing, where it has one; its record lookup
-    /// is a network one, never served from the lookup cache. A Direct
-    /// destination that went away answers [`PeerError::PeerDown`], and the
-    /// next open rebuilds its lane (the peer may have come back); a key-only
-    /// destination's errors stay `SdkError::Forward(..)`, a denial `SdkError::AccessDenied`. A lane that can stand by
-    /// is built at once, its lookup beside it; one whose lookup finds nothing and whose
-    /// first open finds no route goes, and that open answers as the lookup did. A first build that
-    /// fails (a lookup without a record, a failed lookup, a failed start) frees
-    /// the destination slot again before the error returns, so failed dials
-    /// never exhaust the destination limit; so does a dropped first build, unless
-    /// another call holds the same destination. A new destination
-    /// beyond that limit is refused with [`PeerError::LimitReached`] before
-    /// its lane starts. A stop request, through this Peer or its
-    /// [`ServerControl`], refuses new opens with
-    /// [`SdkError::Closed`], and an open waiting for room in a lane's bounded
-    /// queue ends with [`SdkError::Closed`] when the stop arrives, as does an
-    /// open cut by [`Peer::forget`].
-    /// cancel-safe: NO — cancellation abandons the caller's result; the
-    /// destination may still observe the open.
-    pub async fn connect(&self, target: PeerTarget) -> Result<OpenedStream, SdkError> {
-        if self.stop_asked() {
-            return Err(SdkError::Closed);
-        }
-        if target.address().is_none() {
-            if self.direct {
-                return Err(SdkError::Peer(PeerError::NotComposed));
-            }
-            if self.stack.is_none() || self.server.as_ref().is_some_and(RunningServer::ended) {
-                return Err(SdkError::Closed);
-            }
-        }
-        loop {
-            let claim = self.claim(target.key())?;
-            let mut closes = claim.lane().closed_signal();
-            let born = *closes.borrow();
-            let served = async {
-                let Some(handle) = self.lane_handle(&claim, target).await? else {
-                    return Ok(None);
-                };
-                let (reply, answer) = oneshot::channel();
-                let answered = match handle.opens.send(reply).await {
-                    Ok(()) => answer.await.ok(),
-                    Err(_) => None,
-                };
-                Ok::<_, SdkError>(Some((handle, answered)))
-            };
-            let served = tokio::select! {
-                biased;
-                // [`Peer::close`]: the lane drops what its caller no longer waits for.
-                Ok(_) = closes.wait_for(|closes| *closes != born) => return Err(SdkError::Closed),
-                served = served => served?,
-            };
-            let Some((handle, answered)) = served else {
-                continue;
-            };
-            // The lane ended for want of a record and a route: its place is freed here.
-            let unfound = claim.lane().is_unfound();
-            let Some(outcome) = answered else {
-                // It ended under this open, which asks a new one.
-                if unfound && !self.stop_asked() {
-                    continue;
-                }
-                let cut = self.stop_asked() || claim.lane().is_retired();
-                let error = handle.unanswered(cut, target.address().is_some());
-                #[cfg(feature = "peer-probe")]
-                handle.record_unanswered(self.key(), target.key(), &error);
-                return Err(error);
-            };
-            if unfound {
-                let _starting = claim.lane().starting.lock().await;
-                // A panicked lane task has no caller of its own to be reported to here.
-                let _ = self.discard(&claim).await;
-            }
-            return handle.recheck_direct_denial(outcome);
-        }
-    }
-
     /// Stops and joins the destination lane of `key` and frees its slot, so the
     /// next [`Peer::connect`] of that key builds a new lane (a key-only target
     /// looks its record up again). `Ok(true)` when a lane was registered at the
     /// call, `Ok(false)` when there was none; [`SdkError::Closed`] once this
     /// Peer or its Server was asked to stop. The Server, its allowlist and the other lanes
-    /// are not touched.
+    /// are not touched. The retry values of the contact go too.
     ///
     /// Forgetting cuts the streams already opened through the lane, Direct and
     /// key-only alike: the lane's QUIC connection closes, later I/O on them
@@ -359,6 +276,7 @@ impl Peer {
         if self.stop_asked() {
             return Err(SdkError::Closed);
         }
+        self.drop_retry(key);
         let registered = self
             .lanes
             .lock()
@@ -410,6 +328,11 @@ impl Peer {
         let mut handle = LaneHandle::new(opens, stop, paths, observer, client.direct_denial());
         if let LaneClient::Attached(attached) = &client {
             handle.actions = Some(attached.actions.clone());
+            #[cfg(test)]
+            lane.policy
+                .lock()
+                .expect("the peer lane policy lock")
+                .replace(attached.policy);
         }
         let denial = handle.denial();
         #[cfg(feature = "peer-probe")]
@@ -604,10 +527,11 @@ impl Peer {
         target: PeerTarget,
     ) -> Result<(LaneClient, Option<Search>), SdkError> {
         let key = target.key();
+        let settings = self.connection_of(key);
         if let Some(address) = target.address() {
             let stop = self.server_stop.clone();
             let (own, history) = (&self.identity, self.close_history(key));
-            let client = start_client(own, key, address, self.connection, history, stop)
+            let client = start_client(own, key, address, settings, history, stop)
                 .await
                 .map_err(|error| {
                     if peer_down(&error) {
@@ -638,7 +562,8 @@ impl Peer {
             }
             None => (self.resolve_addresses(key, true).await?.into(), None),
         };
-        let stack = self.stack.clone().ok_or(SdkError::Closed)?;
+        let mut stack = self.stack.clone().ok_or(SdkError::Closed)?;
+        stack.policy = settings.policy();
         let client = AttachedClient::start(stack, self.address, key, addresses).await?;
         Ok((LaneClient::Attached(client), search))
     }

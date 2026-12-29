@@ -1870,6 +1870,8 @@ let settings = shaar::ConnectionSettings {
 
 Pass this value to `Endpoint::bind_with_settings` after its existing bind arguments, or to a `ClientBuilder` or `ServerBuilder` with `.connection(settings)`. A `Peer` receives its settings through the Server builder before `Peer::start`. See the complete direct-server ktav example, [`server-direct.ktav`](examples/server-direct.ktav).
 
+One contact of a `Peer` can have retry values of its own: `Peer::set_contact_retry(key, Some(ContactRetry { .. }))`, and `None` gives it those of the Peer back. `ContactRetry` holds `loss_grace_ms`, `retry_base_ms`, `retry_cap_ms`, `maintenance_cap_ms` and `max_attempts`, with the limits below; a refused value is named by its field, and the 8500 limit holds for every contact of a Peer that has a payload standby. The values take effect with the next lane of the contact, not on a lane that stands. They last until they are cleared or the contact is forgotten, and at most 32 contacts have them. `check_interval_ms`, `path_idle_ms`, `idle_ms` and `slow_failover` stay values of the role: a Server learns which contact it speaks to only after the handshake. A Server dials nobody, so it has no retry values.
+
 `check_interval_ms` accepts 500..=5000; iroh ignores higher checks. `path_idle_ms` must be greater than twice `check_interval_ms` and no more than 15000; iroh clamps higher path-idle settings. `idle_ms` must be greater than `path_idle_ms` and no more than 60000. Both communicating ends must set a slower `check_interval_ms` to reduce periodic checks and save traffic; each sends checks on its own schedule, so a default end keeps sending faster checks. Slower checks, or higher idle and loss-grace settings, can mean a longer interruption before a dead direct path is detected. The nominal 8500 limit applies only to payload standby: `idle_ms + check_interval_ms + loss_grace_ms` above 8500 requires `slow_failover: true`. Both ends need compatible settings and must opt in to accept that longer interruption. Direct-only roles have no payload standby budget. Settings do not change stream migration: open streams do not move to another path.
 
 ## `shaar::startup` (composed roles)
@@ -1908,10 +1910,17 @@ A view keeps no connection alive. Reading it costs no traffic and starts no task
 
 ### Connection actions
 
-These async methods return `Result<(), shaar::ConnectionActionError>`. On a `RunningClient` they target its Server. On a `Peer`, pass the contact's `PeerKey` first. On a `Peer`, route actions require an existing outbound key-only lane with a live route owner. They do not create a lane or control a separate Direct dial, even if the connection view shows an inbound session.
+The connection actions on a `RunningClient` and the outbound route actions on a `Peer` are async and return `Result<(), shaar::ConnectionActionError>`. On a `Peer`, pass the contact's `PeerKey` first. Route actions require an existing outbound key-only lane with a live route owner; they do not create a lane or control a separate Direct dial, even if the connection view shows an inbound session.
 
 - `try_direct()` requests a new native attempt. It starts the search over: a configured `server_address` that an earlier failure or loss set aside is dialed again. Success means the request was accepted, not that the link came up. Watch the connection for the result. An existing native link gives `AlreadyDirect`. Each Client role (Direct or composed) and each key-only Peer lane accepts at most four requests in a rolling 60 seconds, at least one second apart (`RateLimited`).
 - `prefer(path)` favors `StreamPath::Native` or `StreamPath::YggdrasilStandby` for future streams. Until that path is usable, automatic selection still applies. Existing streams do not move. `prefer_automatic()` clears the preference. `GenericBackup` and standby without standby support give `UnsupportedPath`. A Direct Client accepts native and automatic selection as no-ops.
+
+`pause_contact(key)`, `resume_contact(key)` and `is_contact_paused(key)` on a `RunningServer`, a `ServerControl` and a `Peer` are synchronous and pause one contact:
+
+- New sessions and control connections of the key are refused as those of an unknown key. A session that is up and its streams go on until they end or the program closes them with `close`.
+- The key keeps its access, its place and its rotation, and other keys see nothing. The pause is not saved: it ends with the Server and with the removal of the key.
+- A `Peer` does not dial the contact either. `connect` answers `SdkError::Peer(PeerError::ContactPaused)` at once and builds no lane, and an open that still waits ends the same way. A key-only lane whose link ends in the pause dials again after the resume.
+- Pausing twice is a success. A key that is not in the allowlist gives `AccessError::UnknownKey`; the query answers `false` for it.
 
 `close(reason: &str)` on a Client and `close(key, reason)` on a Server or Peer have different effects:
 
@@ -2026,6 +2035,7 @@ export startup::facade::ClientStatus
 export startup::facade::ConnectionSettings
 export startup::facade::Contact
 export startup::facade::ContactProgress
+export startup::facade::ContactRetry
 export startup::facade::ContactState
 export startup::facade::ControlError
 export startup::facade::DEFAULT_LIVE_LIMIT

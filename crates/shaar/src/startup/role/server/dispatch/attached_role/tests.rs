@@ -101,7 +101,7 @@ impl World {
     }
 
     /// Every connection closes.
-    fn cut_links(&self) {
+    pub(super) fn cut_links(&self) {
         for number in 1..=self.dials() {
             self.close_link(number);
         }
@@ -237,6 +237,23 @@ pub(super) async fn with_lane<Script>(
 ) where
     Script: Future<Output = Option<oneshot::Sender<()>>>,
 {
+    with_pausable_lane(world, never_paused(), script).await;
+}
+
+/// The pause of a key that no list holds.
+fn never_paused() -> KeyPause {
+    let key = PeerKey::of(&crate::identity::Identity::from_seed([0x90; 32]));
+    KeyPause::new(crate::network::Allowlist::default(), key)
+}
+
+/// [`with_lane`] under the pause of its contact.
+pub(super) async fn with_pausable_lane<Script>(
+    world: &Rc<World>,
+    pause: KeyPause,
+    script: impl FnOnce(Opens, oneshot::Sender<()>) -> Script,
+) where
+    Script: Future<Output = Option<oneshot::Sender<()>>>,
+{
     let (opens, requests) = mpsc::channel(4);
     let (stop, stopped) = oneshot::channel::<()>();
     let built = Rc::clone(world);
@@ -259,6 +276,7 @@ pub(super) async fn with_lane<Script>(
         world.refusals.subscribe(),
         build,
         world.paths.clone(),
+        pause,
     );
     let driven = async {
         if let Some(stop) = script(opens, stop).await {
@@ -307,60 +325,6 @@ pub(super) async fn dialed(world: &World, count: u32) {
         .wait_for(|dials| *dials == count)
         .await
         .expect("the lane dials");
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_session_without_paths_is_kept_for_its_streams_until_it_ends() {
-    let world = World::new(Next::Link);
-    let script = Rc::clone(&world);
-    with_lane(&world, |opens, stop| async move {
-        assert_eq!(open(&opens).await, Ok((1, PathKind::Native)));
-        script.lose_paths();
-        dialed(&script, 2).await;
-        assert_eq!(script.live_links(), 2, "the stream's session stays");
-        assert_eq!(open(&opens).await, Ok((2, PathKind::Native)));
-        assert_eq!(script.live_links(), 2, "a newer stream cuts no older one");
-        // The older connection ends; the idle lane releases its session. Under paused time the
-        // sleep ends only once the lane has nothing left to do.
-        script.close_link(1);
-        tokio::time::sleep(Duration::from_millis(1)).await;
-        assert_eq!(script.live_links(), 1);
-        Some(stop)
-    })
-    .await;
-    assert_eq!(world.live_links(), 0);
-}
-
-#[tokio::test(start_paused = true)]
-async fn an_idle_lane_holds_one_session_after_a_loss_and_a_redial() {
-    let world = World::new(Next::Link);
-    let script = Rc::clone(&world);
-    with_lane(&world, |opens, stop| async move {
-        assert_eq!(open(&opens).await, Ok((1, PathKind::Native)));
-        script.cut_links();
-        dialed(&script, 2).await;
-        assert_eq!(script.live_links(), 1, "the ended session was released");
-        Some(stop)
-    })
-    .await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_lane_keeps_no_more_than_two_sessions() {
-    let world = World::new(Next::Link);
-    let script = Rc::clone(&world);
-    with_lane(&world, |opens, stop| async move {
-        assert_eq!(open(&opens).await, Ok((1, PathKind::Native)));
-        for number in 2..=3 {
-            script.lose_paths();
-            dialed(&script, number).await;
-            assert_eq!(script.live_links(), 2, "an idle lane, before the open");
-            assert_eq!(open(&opens).await, Ok((number, PathKind::Native)));
-            assert_eq!(script.live_links(), 2);
-        }
-        Some(stop)
-    })
-    .await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -692,6 +656,7 @@ pub(super) async fn with_standby_lane<Script>(
         native.refusals.subscribe(),
         build,
         native.paths.clone(),
+        never_paused(),
     );
     tokio::join!(serve, async {
         script(opens, actions).await;

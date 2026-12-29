@@ -331,6 +331,55 @@ async fn a_peer_lane_names_a_close_that_came_before_the_open_and_dials_again() {
         .unwrap();
 }
 
+/// A Peer refuses a paused contact before creating a destination lane.
+#[tokio::test]
+async fn peer_connect_to_paused_contact_does_not_register_lane() {
+    use crate::{Peer, PeerError, PeerTarget, startup::facade::tests::Flake959Guard};
+
+    let mut flake = Flake959Guard::new("setup", || "paused direct contact outbound".into());
+    let destination_identity = fresh_identity();
+    let destination_key = PeerKey::of(&destination_identity);
+    let destination = server_builder_for(destination_identity)
+        .handler(hold)
+        .build()
+        .unwrap();
+    let destination = timeout(WAIT, destination.start()).await.unwrap().unwrap();
+    let own_server = server_builder()
+        .allow(AllowList::new([destination_key]).unwrap())
+        .handler(hold)
+        .build()
+        .unwrap();
+    let peer = timeout(WAIT, Peer::start(own_server))
+        .await
+        .unwrap()
+        .unwrap();
+
+    flake.mark("pause_contact");
+    peer.pause_contact(destination_key)
+        .expect("known contact pauses");
+    assert!(peer.is_contact_paused(destination_key));
+
+    let target = PeerTarget::direct(
+        destination_key,
+        destination.local_addr().expect("destination is bound"),
+    );
+    // One poll: the refusal waits for nothing.
+    let connect = Box::pin(peer.connect(target));
+    let result = futures::FutureExt::now_or_never(connect).expect("refused at once");
+    assert!(matches!(
+        result,
+        Err(crate::SdkError::Peer(PeerError::ContactPaused))
+    ));
+    assert_eq!(peer.destination_count(), 0, "the refusal creates no lane");
+
+    flake.mark("shutdown");
+    timeout(WAIT, peer.shutdown()).await.unwrap().unwrap();
+    timeout(WAIT, destination.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+}
+
 /// Inbound close reaches one contact's active link while another remains admitted.
 #[tokio::test]
 async fn inbound_close_ends_one_contact_and_keeps_the_other_live() {

@@ -80,8 +80,8 @@ pub use server::flex::{Domain, KeyRotationProof, RotationError, Signature};
 pub use server::flex::{RotationConfirm, RotationOffer, RotationOfferError, RotationPhase};
 pub use server::flex::{RotationFailure, RotationNotice, VerifiedRotation};
 pub use server::{
-    HARD_PEER_LIMIT, Handler, MAX_PEERS, Peer, PeerError, PeerTarget, RunningServer, Server,
-    ServerBuilder,
+    ContactRetry, HARD_PEER_LIMIT, Handler, MAX_PEERS, Peer, PeerError, PeerTarget, RunningServer,
+    Server, ServerBuilder,
 };
 
 // Only an explicit sink selects the shared generation for Server::run.

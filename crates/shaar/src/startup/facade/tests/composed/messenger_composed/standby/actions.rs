@@ -128,6 +128,67 @@ async fn key_only_actions_select_new_streams_and_deliver_the_close_reason() {
     timeout(WAIT, pair.transit.close()).await.unwrap().unwrap();
 }
 
+/// Turns red if a lane is built without the values of its contact, if a forgotten contact
+/// keeps them, or if the interruption budget is not checked for a contact without access.
+#[tokio::test]
+async fn the_next_lane_of_a_contact_is_built_with_its_retry_values() {
+    const A: u8 = 234;
+    const B: u8 = 235;
+    let mut flake = Flake959Guard::new("setup", || "retry values: 234 to 235".into());
+    let mut pair = unrecorded(A, B, 87).await;
+    let a = &pair.a;
+    let destination = key(B);
+    let role = a.connection.policy();
+    let retry = crate::ContactRetry {
+        loss_grace_ms: 1_000,
+        retry_base_ms: 600,
+        retry_cap_ms: 3_000,
+        maintenance_cap_ms: 30_000,
+        max_attempts: 4,
+    };
+    let own = crate::path::PolicyConfig {
+        loss_grace: 1_000,
+        backoff_base: 600,
+        backoff_cap: 3_000,
+        maintenance_cap: 30_000,
+        max_attempts: 4,
+        ..role
+    };
+    let over_budget = crate::ContactRetry {
+        loss_grace_ms: 3_000,
+        ..retry
+    };
+    let refused = a.set_contact_retry(key(233), Some(over_budget));
+    assert!(
+        matches!(
+            refused,
+            Err(SdkError::Network(
+                crate::network::NetworkError::InvalidConnectionSetting {
+                    field: "connection.slow_failover"
+                }
+            ))
+        ),
+        "{refused:?}"
+    );
+
+    a.set_contact_retry(destination, Some(retry)).unwrap();
+    for (phase, expected) in [("own_values", own), ("role_values", role)] {
+        flake.mark(phase);
+        let opened = timeout(WAIT, a.connect(PeerTarget::by_key(destination)))
+            .await
+            .expect("the open ends in time")
+            .expect("the standby serves the open");
+        assert_reply(&exchange(opened, b"values").await, key(A), b"values");
+        assert_eq!(a.lane_policy(destination), Some(expected), "{phase}");
+        assert!(timeout(WAIT, a.forget(destination)).await.unwrap().unwrap());
+    }
+
+    flake.mark("shutdown");
+    stop(&mut pair.a).await;
+    stop(&mut pair.b).await;
+    timeout(WAIT, pair.transit.close()).await.unwrap().unwrap();
+}
+
 /// The watch of a lane that has gone ends closed, on none.
 pub(super) async fn closed_on_none(mut paths: tokio::sync::watch::Receiver<Option<StreamPath>>) {
     let drained = async {

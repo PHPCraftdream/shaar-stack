@@ -18,6 +18,7 @@ use crate::native_discovery::runtime::owner::RuntimeError;
 use crate::network::observe::{ResolveObservation, RoutePath, client_route, elapsed_ms, emit};
 use crate::network::{NetworkError, Session, YggDial};
 use crate::path::{DialError, Dialer};
+use crate::startup::resources::SharedResources;
 
 /// How long a link must have lasted for its loss to start the pause between lookups over.
 const STABLE_LINK: Duration = Duration::from_secs(5);
@@ -217,6 +218,22 @@ pub(crate) struct Refreshes {
 }
 
 impl Refreshes {
+    /// One more lookup of the record of `key`, as [`Self::walk`] runs it.
+    /// cancel-safe: NO — a dropped lookup is abandoned; its turn and place are freed.
+    pub(crate) async fn relookup(
+        &self,
+        turn: &Semaphore,
+        resources: &SharedResources,
+        key: PublicKey,
+        withdrawn: impl std::future::Future<Output = ()>,
+    ) -> Option<Vec<SocketAddr>> {
+        let walk = |deadline: Instant| async move {
+            let resolved = resources.resolve_until(key, true, deadline).await;
+            resolved.map(|answer| answer.addresses().to_vec())
+        };
+        self.walk(turn, withdrawn, walk).await
+    }
+
     /// One refresh walk in the Peer's `turn`, once the walks asked for earlier are done and
     /// the rest is over. `None`, not run, if `withdrawn` resolves while it waits, another
     /// lookup has the turn (it queues behind none), or the resolver is still busy with a

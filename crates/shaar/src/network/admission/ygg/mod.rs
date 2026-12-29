@@ -353,7 +353,7 @@ impl YggEndpoint {
         let key = PeerKey::from_iroh(peer);
         match self.allowlist.lookup(&key) {
             KeyLookup::Active => {}
-            refusal @ (KeyLookup::Refused | KeyLookup::Absent) => {
+            refusal @ (KeyLookup::Refused | KeyLookup::Paused | KeyLookup::Absent) => {
                 connection.close(VarInt::from_u32(ACCESS_DENIED), b"");
                 if refusal == KeyLookup::Absent
                     && connection.alpn() == ALPN

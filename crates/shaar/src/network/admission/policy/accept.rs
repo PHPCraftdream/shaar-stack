@@ -129,7 +129,7 @@ impl Endpoint {
         // the Absent data handshakes whose source matched (#963.2).
         match self.allowlist.lookup(&peer) {
             KeyLookup::Active => {}
-            refusal @ (KeyLookup::Refused | KeyLookup::Absent) => {
+            refusal @ (KeyLookup::Refused | KeyLookup::Paused | KeyLookup::Absent) => {
                 // Probe: the incoming Ip port only; no raw source, no keys.
                 #[cfg(feature = "peer-probe")]
                 if let IncomingAddr::Ip(address) = outcome.source {

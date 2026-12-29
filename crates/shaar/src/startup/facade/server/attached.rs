@@ -152,6 +152,8 @@ pub(crate) struct AttachedClient {
     paths: watch::Receiver<Option<StreamPath>>,
     connection_observer: crate::network::ConnectionObserver,
     running: Running<()>,
+    #[cfg(test)]
+    pub(super) policy: crate::path::PolicyConfig,
 }
 
 impl AttachedClient {
@@ -183,6 +185,8 @@ impl AttachedClient {
             history,
         );
         let sink = stack.sink.clone();
+        #[cfg(test)]
+        let policy = stack.policy;
         let running = runtime::spawn_with_role(
             "shaar-attached-client",
             sink,
@@ -204,6 +208,8 @@ impl AttachedClient {
             paths,
             connection_observer,
             running,
+            #[cfg(test)]
+            policy,
         })
     }
 
@@ -269,6 +275,7 @@ impl AttachedClient {
             paths,
             connection_observer,
             running,
+            policy: crate::path::PolicyConfig::default(),
         }
     }
 }

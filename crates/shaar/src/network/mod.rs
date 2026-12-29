@@ -17,8 +17,8 @@ pub(crate) use admission::connection_defaults;
 pub use admission::{Allowlist, Endpoint, KeyAccess, Limits};
 // The live allowlist mutations and their typed refusal (L3a/L3b) stay crate-private.
 pub(crate) use admission::AccessError;
-pub(crate) use admission::FALLBACK_PLACES;
 pub(crate) use admission::Refusal;
+pub(crate) use admission::{FALLBACK_PLACES, KeyPause};
 // The #963.2 refusal observer: public through `ServerControl::refusal_observer`.
 pub use admission::{RefusalReceiver, UnlistedRefusal};
 pub use session::MAX_SESSIONS_PER_KEY;

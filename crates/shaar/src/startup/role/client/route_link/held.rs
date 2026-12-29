@@ -6,8 +6,10 @@ use std::sync::Arc;
 
 use tokio::sync::watch;
 
-use crate::network::{ForwardError, ForwardStats, LocalForward, ServiceStream, Session};
-use crate::path::Route;
+use crate::network::{
+    ForwardError, ForwardStats, LocalForward, NetworkError, ServiceStream, Session,
+};
+use crate::path::{Dialer, Route, StandbyOwner};
 
 /// The most sessions of an idle lane: the newest one and the one it superseded, which has lost
 /// its paths or is a standby that native replaced, and may still carry streams.
@@ -90,7 +92,7 @@ pub(in crate::startup::role) fn state_of<N: LaneLink, Y: LaneLink>(
 }
 
 /// Resolves once the link of `route` has ended.
-async fn end_of<N: LaneLink, Y: LaneLink>(route: &Route<N, Y>) {
+pub(in crate::startup::role) async fn end_of<N: LaneLink, Y: LaneLink>(route: &Route<N, Y>) {
     match route {
         Route::Native(link) => link.ended().await,
         Route::Yggdrasil(link) => link.ended().await,
@@ -194,6 +196,43 @@ impl<N: LaneLink, Y: LaneLink> Held<N, Y> {
             },
         }
     }
+}
+
+/// Whether a noted refusal ends the owner. A denial does not while the owner holds an open
+/// link: with none left the owner itself ends as denied. A full pool does not while the owner's
+/// standby holds a link or dials one: that standby may hold the slot itself.
+pub(in crate::startup::role) fn ends_owner<D, F>(
+    refusal: Option<NetworkError>,
+    owner: &Option<StandbyOwner<D, F>>,
+) -> bool
+where
+    D: Dialer + 'static,
+    D::Link: LaneLink + 'static,
+    F: Dialer + 'static,
+    F::Link: LaneLink + 'static,
+{
+    let Some(live) = owner else {
+        return true;
+    };
+    match refusal {
+        Some(NetworkError::AccessDenied) => !live.holds(LaneLink::is_open, LaneLink::is_open),
+        Some(NetworkError::Capacity) => !live.standby_in_use(),
+        _ => true,
+    }
+}
+
+/// Whether the end of a denied session takes the owner with it, as its denial would.
+pub(in crate::startup::role) fn denial_ends<D, F>(
+    denied: bool,
+    owner: &Option<StandbyOwner<D, F>>,
+) -> bool
+where
+    D: Dialer + 'static,
+    D::Link: LaneLink + 'static,
+    F: Dialer + 'static,
+    F::Link: LaneLink + 'static,
+{
+    denied && ends_owner(Some(NetworkError::AccessDenied), owner)
 }
 
 /// Type-erased forwarding handle for the active route lease. Both link types

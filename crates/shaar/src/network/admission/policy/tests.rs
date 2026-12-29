@@ -123,6 +123,36 @@ fn a_key_removed_after_the_mark_stays_out_of_an_admission_that_read_earlier() {
 }
 
 #[test]
+fn contact_pause_is_transient_idempotent_and_independent_of_access_and_places() {
+    let (a, b) = (key(1), key(2));
+    let table = Allowlist::new(&[a, b]).expect("list builds");
+    let places = table.places();
+    assert!(!table.is_paused(a));
+    assert_eq!(table.lookup(&a), KeyLookup::Active);
+
+    assert_eq!(table.pause(a), Ok(()));
+    assert_eq!(table.pause(a), Ok(()));
+    assert!(table.is_paused(a));
+    assert_eq!(table.lookup(&a), KeyLookup::Paused);
+    assert_eq!(table.lookup(&b), KeyLookup::Active);
+    let mut expected_keys = vec![a, b];
+    expected_keys.sort_unstable();
+    assert_eq!(table.keys().collect::<Vec<_>>(), expected_keys);
+    assert_eq!(table.places(), places);
+
+    assert_eq!(table.set_access(a, KeyAccess::Refused), Ok(()));
+    assert_eq!(table.lookup(&a), KeyLookup::Paused);
+    assert_eq!(table.resume(a), Ok(()));
+    assert_eq!(table.lookup(&a), KeyLookup::Refused);
+    assert_eq!(table.resume(a), Ok(()));
+    assert_eq!(table.set_access(a, KeyAccess::Active), Ok(()));
+    assert_eq!(table.lookup(&a), KeyLookup::Active);
+
+    assert_eq!(table.pause(key(3)), Err(AccessError::Absent));
+    assert_eq!(table.resume(key(3)), Err(AccessError::Absent));
+}
+
+#[test]
 fn set_access_on_an_absent_key_is_typed() {
     let table = Allowlist::new(&[key(1)]).expect("list builds");
     assert_eq!(

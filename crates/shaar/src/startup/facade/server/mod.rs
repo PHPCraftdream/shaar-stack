@@ -9,7 +9,7 @@ mod lane;
 mod peer;
 
 pub use builder::{Handler, ServerBuilder};
-pub use peer::{HARD_PEER_LIMIT, MAX_PEERS, Peer, PeerError, PeerTarget};
+pub use peer::{ContactRetry, HARD_PEER_LIMIT, MAX_PEERS, Peer, PeerError, PeerTarget};
 
 use std::future::Future;
 use std::net::SocketAddr;

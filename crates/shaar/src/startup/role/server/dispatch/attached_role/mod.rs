@@ -16,24 +16,22 @@
 #![forbid(unsafe_code)]
 
 use std::future::Future;
-use std::net::SocketAddr;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use iroh_base::EndpointId;
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::time::Instant;
 
-use super::attached::{AttachGuard, AttachedStack};
+use super::attached::{AttachGuard, AttachedStack, owner_error};
 use crate::identity::PeerKey;
-use crate::network::{ForwardError, NativeDial, NetworkError, YggClaim, YggDial};
+use crate::network::{ForwardError, KeyPause, NativeDial, NetworkError, YggClaim, YggDial};
 use crate::path::{Dialer, Mode, PathKind, PolicyConfig, Route, StandbyError, StandbyOwner};
 use crate::startup::facade::StreamPath;
 use crate::startup::facade::server::attached::{Action, Request};
 use crate::startup::resources::SharedResources;
 use crate::startup::role::OpenReply;
 use crate::startup::role::client::route_link::{
-    HELD_SESSIONS, Held, LaneLink, LaneStream, Refreshes, state_of,
+    HELD_SESSIONS, Held, LaneLink, LaneStream, Refreshes, denial_ends, end_of, ends_owner, state_of,
 };
 use crate::startup::role::dialers::{LaneAddresses, LaneDial, LaneYgg, NativeDialer};
 use crate::startup::role::server_close::DeskClaim;
@@ -64,6 +62,7 @@ pub(crate) struct AttachedRole {
     /// The hold on the peer's payload binding and the dial side that uses it.
     standby: Option<(YggClaim, YggDial)>,
     policy: PolicyConfig,
+    pause: KeyPause,
 }
 
 impl AttachedRole {
@@ -80,6 +79,7 @@ impl AttachedRole {
             turn,
             refreshes,
             policy,
+            allowlist,
         } = stack;
         let guard = gate.attach();
         Self {
@@ -93,6 +93,7 @@ impl AttachedRole {
             claim: desk.map(|desk| desk.claim(peer)),
             standby: standby.map(|dial| (dial.claim(peer.to_iroh()), dial)),
             policy,
+            pause: KeyPause::new(allowlist, peer),
         }
     }
 
@@ -123,6 +124,7 @@ impl AttachedRole {
             claim,
             standby,
             policy,
+            pause,
         } = self;
         let peer = peer.to_iroh();
         let trials = claim.as_ref().map(DeskClaim::trials);
@@ -156,63 +158,16 @@ impl AttachedRole {
             if early { owner.before_native() } else { owner }
         };
         let finding = known.find(RELOOKUP_PAUSE, RELOOKUP_CAP, || {
-            relookup(&turn, &refreshes, &lookups, peer, known.withdrawn())
+            refreshes.relookup(&turn, &lookups, peer, known.withdrawn())
         });
         tokio::select! {
-            () = serve_opens(requests, actions, stop, refusals, build, paths) => {}
+            () = serve_opens(requests, actions, stop, refusals, build, paths, pause) => {}
             () = finding => {}
         }
         if let Some(trials) = trials {
             trials.close().await;
         }
     }
-}
-
-/// One more lookup of the peer's record, as [`Refreshes::walk`] runs it.
-/// cancel-safe: NO — a dropped lookup is abandoned; its turn and place are freed.
-async fn relookup(
-    turn: &Semaphore,
-    refreshes: &Refreshes,
-    resources: &SharedResources,
-    key: EndpointId,
-    withdrawn: impl Future<Output = ()>,
-) -> Option<Vec<SocketAddr>> {
-    let walk = |deadline: Instant| async move {
-        let resolved = resources.resolve_until(key, true, deadline).await;
-        resolved.map(|answer| answer.addresses().to_vec())
-    };
-    refreshes.walk(turn, withdrawn, walk).await
-}
-
-/// Whether a noted refusal ends the owner. A denial does not while the owner holds an open
-/// link: with none left the owner itself ends as denied. A full pool does not while the owner's
-/// standby holds a link or dials one: that standby may hold the slot itself.
-fn ends_owner<D, F>(refusal: Option<NetworkError>, owner: &Option<StandbyOwner<D, F>>) -> bool
-where
-    D: Dialer + 'static,
-    D::Link: LaneLink + 'static,
-    F: Dialer + 'static,
-    F::Link: LaneLink + 'static,
-{
-    let Some(live) = owner else {
-        return true;
-    };
-    match refusal {
-        Some(NetworkError::AccessDenied) => !live.holds(LaneLink::is_open, LaneLink::is_open),
-        Some(NetworkError::Capacity) => !live.standby_in_use(),
-        _ => true,
-    }
-}
-
-/// Whether the end of a denied session takes the owner with it, as its denial would.
-fn denial_ends<D, F>(denied: bool, owner: &Option<StandbyOwner<D, F>>) -> bool
-where
-    D: Dialer + 'static,
-    D::Link: LaneLink + 'static,
-    F: Dialer + 'static,
-    F::Link: LaneLink + 'static,
-{
-    denied && ends_owner(Some(NetworkError::AccessDenied), owner)
 }
 
 /// Lane actions outlive individual dial owners.
@@ -289,6 +244,7 @@ async fn serve_opens<S, D, F>(
     mut refusals: watch::Receiver<Option<NetworkError>>,
     mut build: impl FnMut() -> StandbyOwner<D, F>,
     paths: watch::Sender<Option<StreamPath>>,
+    mut pause: KeyPause,
 ) where
     D: Dialer + 'static,
     D::Link: LaneStream<S> + 'static,
@@ -299,6 +255,8 @@ async fn serve_opens<S, D, F>(
     let mut owner: Option<StandbyOwner<D, F>> = None;
     let mut held: Held<D::Link, F::Link> = Held(Vec::with_capacity(HELD_SESSIONS));
     let mut controls = Controls::new(actions);
+    // An owner given up by a pause, which the resume builds again.
+    let mut redial = false;
     loop {
         if let Some((reason, reply)) = controls.closing.take() {
             // Superseded sessions can outlive even the owner that dialed them.
@@ -317,7 +275,12 @@ async fn serve_opens<S, D, F>(
                 None => Ok(()),
             };
             held.0.clear();
+            redial = false;
             let _ = reply.send(result);
+        }
+        if redial && !pause.is_on() {
+            redial = false;
+            owner.get_or_insert_with(|| built(&mut build, &controls));
         }
         let request = tokio::select! {
             biased;
@@ -327,7 +290,7 @@ async fn serve_opens<S, D, F>(
                 continue;
             }
             request = requests.recv() => request,
-            () = idle(&mut owner, &mut held, &mut refusals, &paths) => continue,
+            () = idle(&mut owner, &mut held, &mut refusals, &paths, &mut pause, &mut redial) => continue,
         };
         let Some(mut reply) = request else { break };
         // A caller that gave up while its open waited costs nothing.
@@ -339,6 +302,10 @@ async fn serve_opens<S, D, F>(
             () = stop.as_mut() => break,
             // The open is given up with its caller; the owner keeps its progress.
             () = reply.closed() => continue,
+            () = pause.turns(true) => {
+                let _ = reply.send(Err(ForwardError::PathUnavailable));
+                continue;
+            }
             answer = open_one(
                 &mut owner, &mut held, &mut build, &mut refusals, &paths, &mut controls,
             ) => answer,
@@ -399,13 +366,17 @@ where
 
 /// One wait while no open does: advances the owner and releases the held sessions that end.
 /// The owner is dropped once it is spent, so an absent peer costs nothing until the next open,
-/// and on a refusal, so a peer that refused is not dialed again until then.
+/// and on a refusal, so a peer that refused is not dialed again until then. While the contact
+/// is paused the owner does not advance, so nothing is dialed: it stays with a route that is
+/// open, and without one it goes, with `redial` set for the resume.
 /// cancel-safe: YES — the progress stays in the owner.
 async fn idle<D, F>(
     owner: &mut Option<StandbyOwner<D, F>>,
     held: &mut Held<D::Link, F::Link>,
     refusals: &mut watch::Receiver<Option<NetworkError>>,
     paths: &watch::Sender<Option<StreamPath>>,
+    pause: &mut KeyPause,
+    redial: &mut bool,
 ) where
     D: Dialer + 'static,
     D::Link: LaneLink + 'static,
@@ -417,14 +388,31 @@ async fn idle<D, F>(
     if denial_ends(held.release_ended(), owner) {
         return discard(owner, paths).await;
     }
-    if let Some(route) = owner.as_ref().and_then(StandbyOwner::route) {
-        held.make_room(&route);
+    let route = owner.as_ref().and_then(StandbyOwner::route);
+    if let Some(route) = &route {
+        held.make_room(route);
     }
+    let paused = pause.is_on();
+    if paused && owner.is_some() && !route.as_ref().is_some_and(|route| state_of(route).0) {
+        drop(route);
+        *redial = true;
+        return discard(owner, paths).await;
+    }
+    // Held over the wait only in a pause: otherwise the owner alone decides how long it lives.
+    let standing = route.filter(|_| paused);
+    let standing_ended = async {
+        match &standing {
+            Some(route) => end_of(route).await,
+            None => std::future::pending().await,
+        }
+    };
     let spent = tokio::select! {
         biased;
         Ok(()) = refusals.changed() => ends_owner(*refusals.borrow_and_update(), owner),
         () = held.ended() => denial_ends(held.release_ended(), owner),
-        advanced = follow(owner, paths) => advanced.is_err(),
+        () = pause.turns(!paused) => false,
+        () = standing_ended => false,
+        advanced = follow(owner, paths), if !paused => advanced.is_err(),
     };
     if spent {
         discard(owner, paths).await;
@@ -597,6 +585,22 @@ where
     }
 }
 
+/// A new owner with the choices that the program made on the lane.
+fn built<D, F>(
+    build: &mut impl FnMut() -> StandbyOwner<D, F>,
+    controls: &Controls,
+) -> StandbyOwner<D, F>
+where
+    D: Dialer + 'static,
+    D::Link: 'static,
+    F: Dialer + 'static,
+    F::Link: 'static,
+{
+    let mut live = build();
+    live.restore_actions(controls.saved.clone());
+    live
+}
+
 /// The active route of the lane, building an owner when there is none. An owner kept from an
 /// earlier open that turns out to be spent is replaced once, so every open gets a whole dial
 /// budget unless its own bound ends first. A typed refusal answers at once and drops the
@@ -619,11 +623,7 @@ where
 {
     loop {
         let fresh = owner.is_none();
-        let live = owner.get_or_insert_with(|| {
-            let mut live = build();
-            live.restore_actions(controls.saved.clone());
-            live
-        });
+        let live = owner.get_or_insert_with(|| built(build, controls));
         if let Some(route) = live.route()
             && !matches!(&route, Route::Native(a) if left.map(Weak::as_ptr) == Some(Arc::as_ptr(a)))
         {
@@ -660,15 +660,6 @@ where
                 return Err(refused.map(forward_error));
             }
         }
-    }
-}
-
-/// The answer of an open whose owner has no route; `None` is a closed lane.
-fn owner_error(spent: StandbyError) -> Option<ForwardError> {
-    match spent {
-        StandbyError::Exhausted | StandbyError::Unavailable => Some(ForwardError::PathUnavailable),
-        StandbyError::Denied => Some(ForwardError::AccessDenied),
-        StandbyError::Closed => None,
     }
 }
 
