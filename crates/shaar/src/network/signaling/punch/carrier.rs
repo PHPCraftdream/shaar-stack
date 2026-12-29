@@ -8,7 +8,7 @@
 
 use std::{
     future::Future,
-    net::IpAddr,
+    net::SocketAddr,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -27,7 +27,7 @@ use tokio::{
 use tokio::sync::watch;
 
 use super::scan::{ScanEpoch, scan_then_connect};
-use super::{PunchLink, PunchMessage, SendError, client_attempt, encode, local_candidates};
+use super::{PunchLink, PunchMessage, SendError, client_attempt, encode};
 use crate::network::observe::{SignalLog, Via};
 use crate::network::{NetworkError, Session, SignaledEndpoint, signaling::peer_id};
 
@@ -216,7 +216,7 @@ pub(crate) async fn connect_via_punched(
     peer: PublicKey,
     relay: RelayAddr,
     epoch: u32,
-    reflexive: Option<IpAddr>,
+    candidates: Vec<SocketAddr>,
     deadline: Instant,
     scan_epoch: ScanEpoch,
 ) -> Result<Session, NetworkError> {
@@ -226,7 +226,6 @@ pub(crate) async fn connect_via_punched(
     endpoint.link_via(peer, relay).await?;
     let now = Instant::now();
     let punch_deadline = now + deadline.saturating_duration_since(now) / 2;
-    let candidates = local_candidates(endpoint.local_addr(), reflexive);
     let dialer = Arc::clone(endpoint);
     let denied = Arc::new(AtomicBool::new(false));
     let noted = Arc::clone(&denied);

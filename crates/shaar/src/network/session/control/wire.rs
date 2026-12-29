@@ -16,6 +16,7 @@ pub(crate) const MAX_ANSWER_BODY: usize = 4096;
 const VERSION: u8 = 1;
 const KIND_ASK_PROOF: u8 = 1;
 const KIND_ACCEPT: u8 = 2;
+const KIND_ASK_ADDRESS: u8 = 3;
 /// Rotation id, new key and signature, after the four bytes every body starts with.
 const ACCEPT_PAYLOAD_LEN: usize = 16 + 32 + 64;
 const ACCEPT_BODY_LEN: usize = MIN_BODY + ACCEPT_PAYLOAD_LEN;
@@ -52,6 +53,7 @@ impl fmt::Debug for Acceptance {
 pub(crate) enum Request {
     AskProof,
     Accept(Acceptance),
+    AskAddress,
 }
 
 impl fmt::Debug for Request {
@@ -59,6 +61,7 @@ impl fmt::Debug for Request {
         match self {
             Self::AskProof => f.write_str("AskProof"),
             Self::Accept(_) => f.write_str("Accept(..)"),
+            Self::AskAddress => f.write_str("AskAddress"),
         }
     }
 }
@@ -72,6 +75,7 @@ pub(crate) enum Answer {
     Stale,
     Refused,
     WindowClosed,
+    Address(std::net::SocketAddr),
 }
 
 impl fmt::Debug for Answer {
@@ -84,19 +88,24 @@ impl fmt::Debug for Answer {
             Self::Stale => "Stale",
             Self::Refused => "Refused",
             Self::WindowClosed => "WindowClosed",
+            Self::Address(_) => "Address(..)",
         };
         f.write_str(name)
     }
 }
 
 // Completeness witness: constructs every `Answer` variant in the lib build.
-const _: [Answer; 6] = [
+const _: [Answer; 7] = [
     Answer::NoRotation,
     Answer::Proof([0; PROOF_PAYLOAD_LEN]),
     Answer::Accepted,
     Answer::Stale,
     Answer::Refused,
     Answer::WindowClosed,
+    Answer::Address(std::net::SocketAddr::new(
+        std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+        0,
+    )),
 ];
 
 /// Reads one request frame; an oversize prefix is refused before the body.
@@ -159,6 +168,7 @@ fn parse_request(body: &[u8]) -> Result<Request, ReadError> {
             acceptance.signature.copy_from_slice(&rest[48..]);
             Ok(Request::Accept(acceptance))
         }
+        KIND_ASK_ADDRESS if rest.is_empty() => Ok(Request::AskAddress),
         _ => Err(ReadError::Malformed),
     }
 }
@@ -181,6 +191,22 @@ fn parse_answer(body: &[u8]) -> Result<Answer, ReadError> {
         3 if rest.is_empty() => Ok(Answer::Stale),
         4 if rest.is_empty() => Ok(Answer::Refused),
         5 if rest.is_empty() => Ok(Answer::WindowClosed),
+        6 if rest.len() == 7 && rest[0] == 4 => Ok(Answer::Address(std::net::SocketAddr::from((
+            std::net::Ipv4Addr::new(rest[1], rest[2], rest[3], rest[4]),
+            u16::from_be_bytes([rest[5], rest[6]]),
+        )))),
+        6 if rest.len() == 19 && rest[0] == 6 => {
+            let mut ip = [0; 16];
+            ip.copy_from_slice(&rest[1..17]);
+            Ok(Answer::Address(std::net::SocketAddr::V6(
+                std::net::SocketAddrV6::new(
+                    std::net::Ipv6Addr::from(ip),
+                    u16::from_be_bytes([rest[17], rest[18]]),
+                    0,
+                    0,
+                ),
+            )))
+        }
         _ => Err(ReadError::Malformed),
     }
 }
@@ -202,6 +228,11 @@ pub(crate) fn encode_request(request: &Request) -> ([u8; 2 + 128], usize) {
             frame[54..118].copy_from_slice(&acceptance.signature);
             (frame, 2 + ACCEPT_BODY_LEN)
         }
+        Request::AskAddress => {
+            frame[..2].copy_from_slice(&4_u16.to_be_bytes());
+            frame[2..6].copy_from_slice(&[VERSION, KIND_ASK_ADDRESS, 0, 0]);
+            (frame, 6)
+        }
     }
 }
 
@@ -214,6 +245,12 @@ pub(crate) fn encode_answer(answer: &Answer) -> ([u8; 2 + 4 + 192], usize) {
         Answer::Stale => (3_u8, None),
         Answer::Refused => (4_u8, None),
         Answer::WindowClosed => (5_u8, None),
+        Answer::Address(_) => (6_u8, None),
+    };
+    let payload_len = match answer {
+        Answer::Address(std::net::SocketAddr::V4(_)) => 7,
+        Answer::Address(std::net::SocketAddr::V6(_)) => 19,
+        _ => 0,
     };
     let mut frame = [0_u8; 2 + 4 + PROOF_PAYLOAD_LEN];
     let length = match payload {
@@ -221,7 +258,23 @@ pub(crate) fn encode_answer(answer: &Answer) -> ([u8; 2 + 4 + 192], usize) {
             frame[6..2 + PROOF_BODY_LEN].copy_from_slice(&proof);
             PROOF_BODY_LEN
         }
-        None => MIN_BODY,
+        None => {
+            if let Answer::Address(address) = answer {
+                match address {
+                    std::net::SocketAddr::V4(address) => {
+                        frame[6] = 4;
+                        frame[7..11].copy_from_slice(&address.ip().octets());
+                        frame[11..13].copy_from_slice(&address.port().to_be_bytes());
+                    }
+                    std::net::SocketAddr::V6(address) => {
+                        frame[6] = 6;
+                        frame[7..23].copy_from_slice(&address.ip().octets());
+                        frame[23..25].copy_from_slice(&address.port().to_be_bytes());
+                    }
+                }
+            }
+            MIN_BODY + payload_len
+        }
     };
     debug_assert!(length <= MAX_ANSWER_BODY);
     frame[..2].copy_from_slice(&(length as u16).to_be_bytes());
@@ -336,6 +389,14 @@ mod tests {
         assert_eq!(read_request_frame(&mut reader).await, Ok(expected.clone()));
         let (encoded, length) = encode_request(&expected);
         assert_eq!(&encoded[..length], &accept_frame()[..]);
+
+        let mut reader = bytes_reader(vec![0, 4, 1, KIND_ASK_ADDRESS, 0, 0]);
+        assert_eq!(
+            read_request_frame(&mut reader).await,
+            Ok(Request::AskAddress)
+        );
+        let (encoded, length) = encode_request(&Request::AskAddress);
+        assert_eq!(&encoded[..length], &[0, 4, 1, KIND_ASK_ADDRESS, 0, 0]);
     }
 
     #[tokio::test]
@@ -347,9 +408,26 @@ mod tests {
             (3, Answer::Stale),
             (4, Answer::Refused),
             (5, Answer::WindowClosed),
+            (
+                6,
+                Answer::Address(std::net::SocketAddr::from(([192, 0, 2, 7], 4321))),
+            ),
+            (
+                6,
+                Answer::Address(std::net::SocketAddr::from((
+                    std::net::Ipv6Addr::LOCALHOST,
+                    4321,
+                ))),
+            ),
         ];
         for (status, answer) in expected {
-            let frame = answer_frame(status);
+            let frame = match answer {
+                Answer::Address(_) => {
+                    let (encoded, length) = encode_answer(&answer);
+                    encoded[..length].to_vec()
+                }
+                _ => answer_frame(status),
+            };
             let mut reader = bytes_reader(frame.clone());
             assert_eq!(read_answer_frame(&mut reader).await, Ok(answer));
             let (encoded, length) = encode_answer(&answer);
@@ -406,13 +484,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn address_answers_match_scripted_wire_and_malformed_forms_reject() {
+        let address = std::net::SocketAddr::from(([192, 0, 2, 7], 4321));
+        let scripted = [0, 11, 1, 6, 0, 0, 4, 192, 0, 2, 7, 0x10, 0xe1];
+        let mut reader = bytes_reader(scripted.to_vec());
+        assert_eq!(
+            read_answer_frame(&mut reader).await,
+            Ok(Answer::Address(address))
+        );
+        let (encoded, length) = encode_answer(&Answer::Address(address));
+        assert_eq!(&encoded[..length], &scripted);
+
+        let v6 = std::net::SocketAddr::V6(std::net::SocketAddrV6::new(
+            std::net::Ipv6Addr::LOCALHOST,
+            4321,
+            0,
+            0,
+        ));
+        let scripted_v6 = [
+            0, 23, 1, 6, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0x10, 0xe1,
+        ];
+        let mut reader = bytes_reader(scripted_v6.to_vec());
+        assert_eq!(
+            read_answer_frame(&mut reader).await,
+            Ok(Answer::Address(v6))
+        );
+        let (encoded, length) = encode_answer(&Answer::Address(v6));
+        assert_eq!(&encoded[..length], &scripted_v6);
+
+        for body in [
+            vec![1, 6, 0, 0, 4, 1, 2, 3],
+            vec![1, 6, 0, 0, 5, 1, 2, 3, 4, 0, 1],
+            vec![1, 6, 0, 0, 6, 0],
+            vec![1, 6, 0, 0, 7, 192, 0, 2, 7, 0x10, 0xe1],
+            vec![
+                1, 6, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+        ] {
+            let mut frame = Vec::with_capacity(2 + body.len());
+            frame.extend_from_slice(&(body.len() as u16).to_be_bytes());
+            frame.extend(body);
+            malformed_answer(frame).await;
+        }
+    }
+
+    #[tokio::test]
     async fn malformed_requests_are_refused() {
         malformed_request(vec![0, 4, 2, 1, 0, 0]).await;
         malformed_request(vec![0, 4, 1, 1, 1, 0]).await;
         malformed_request(vec![0, 4, 1, 1, 0, 1]).await;
         malformed_request(vec![0, 4, 1, 9, 0, 0]).await;
-        malformed_request(vec![0, 3, 1, 1, 0]).await;
         malformed_request(vec![0, 5, 1, 1, 0, 0, 7]).await;
+        malformed_request(vec![0, 5, 1, KIND_ASK_ADDRESS, 0, 0, 7]).await;
+        malformed_request(vec![0, 3, 1, 1, 0]).await;
         for length in [4_u16, 115, 117, 128] {
             let mut frame = accept_frame();
             set_prefix(&mut frame, length);

@@ -295,6 +295,7 @@ impl RotationAnswers for Desk {
             match request {
                 Request::AskProof => self.prove(peer),
                 Request::Accept(acceptance) => self.accept(peer, acceptance, gone).await,
+                Request::AskAddress => Answer::Refused,
             }
         })
     }

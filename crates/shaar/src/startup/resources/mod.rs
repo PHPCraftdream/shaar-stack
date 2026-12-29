@@ -31,6 +31,7 @@ pub(crate) mod maintain;
 #[cfg(not(test))]
 mod maintain;
 pub(crate) mod native;
+mod outer_address;
 mod start;
 #[cfg(test)]
 mod test_access;
@@ -43,6 +44,7 @@ pub(crate) use maintain::held_lookup::lookup_outcome;
 pub(crate) use maintain::{Maintenance, PublicationControl, PublicationControlError};
 // The startup facade re-export consumes this path in non-test builds, so
 // the former unused-imports expectation is retired, not replaced.
+pub(crate) use outer_address::OuterAddress;
 pub(crate) use start::SharedResourcesStart;
 #[cfg(test)]
 pub(crate) use test_access::StageControls;

@@ -130,6 +130,8 @@ pub(crate) struct NativeDialer<P: NativePort = Arc<SignaledEndpoint>> {
     denial: Denial,
     /// Signed-record Ygg peers are usable only by a Client with a standby.
     record_peer_standby: bool,
+    /// The question for our outer address that a new link starts; dropped with the dialer.
+    outer: tokio::task::JoinSet<()>,
     #[cfg(test)]
     events: Option<super::RoleEventLog>,
 }
@@ -249,6 +251,7 @@ impl<P: NativePort> NativeDialer<P> {
             lane: None,
             denial: Denial::default(),
             record_peer_standby: false,
+            outer: tokio::task::JoinSet::new(),
             #[cfg(test)]
             events,
         }

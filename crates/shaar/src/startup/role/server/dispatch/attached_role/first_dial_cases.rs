@@ -3,9 +3,14 @@
 // hands the lane the record when it chooses. Included into a module of
 // `attached_role_cases.rs`, so no inner doc comment is allowed here.
 
-use crate::path::{Mode, NativeObservation, PathKind, PolicyConfig, StandbyOwner};
+use crate::network::{
+    DialSlot, NativeDial, NetworkError, OuterAnswer, ProbeHandle, Session, SignaledEndpoint,
+};
+use crate::path::{Dialer, Mode, NativeObservation, PathKind, PolicyConfig, StandbyOwner};
 use crate::startup::facade::OpenedStream;
-use crate::startup::role::dialers::{LaneAddresses, LaneDial, MissingYggDialer, NativeDialer};
+use crate::startup::role::dialers::{
+    LaneAddresses, LaneDial, MissingYggDialer, NativeDialer, NativePort,
+};
 
 use super::lane_cases::stopped;
 
@@ -217,6 +222,110 @@ async fn a_record_that_arrives_between_attempts_is_dialed_at_once() {
         driving(run_a.as_mut(), driving(run_b.as_mut(), case)).await;
     }
     drop((owner, stack_a));
+    closed(a).await;
+    closed(b).await;
+    transit_closed(transit).await;
+}
+
+/// The real socket of a Server whose peer seems to be at a public address.
+#[derive(Clone)]
+struct Asking {
+    dial: NativeDial,
+    asked: Arc<AtomicUsize>,
+    seen: std::net::SocketAddr,
+}
+
+impl NativePort for Asking {
+    type Slot = DialSlot;
+
+    fn reserve(&self) -> Result<DialSlot, NetworkError> {
+        self.dial.reserve()
+    }
+
+    async fn dial_native(
+        &self,
+        slot: &DialSlot,
+        peer: iroh_base::PublicKey,
+        address: std::net::SocketAddr,
+    ) -> Result<Session, NetworkError> {
+        self.dial.dial_native(slot, peer, address).await
+    }
+
+    fn probes(&self) -> ProbeHandle {
+        NativePort::probes(&self.dial)
+    }
+
+    fn bound(&self) -> std::net::SocketAddr {
+        NativePort::bound(&self.dial)
+    }
+
+    fn carrier(&self) -> Option<&Arc<SignaledEndpoint>> {
+        None
+    }
+
+    fn ask_outer(&self, link: &Session) -> Option<OuterAnswer> {
+        assert!(
+            self.dial.ask_outer(link).is_none(),
+            "a peer at a local address is not asked"
+        );
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        let seen = self.seen;
+        Some(Box::pin(async move { Ok(seen) }))
+    }
+}
+
+/// A new link starts the question. The dialer of a rebuilt lane offers it again with its own new
+/// link, and the schedule, which is not the dialer's, refuses it inside the minute.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_link_asks_for_the_outer_address_and_a_rebuilt_lane_does_not_ask_again() {
+    let (key_a, key_b) = (key_of(61), key_of(63));
+    let (transit, port) = transit_listener(seed(62)).await;
+    let of_a = Allowlist::new(&[key_b]).expect("A's allowlist builds");
+    let of_b = Allowlist::new(&[key_a]).expect("B's allowlist builds");
+    let mut a = standing(61, port, of_a).await;
+    let mut b = standing(63, port, of_b).await;
+    let stack = a.role.attached_stack().expect("A's attach stack");
+    let outer = stack.resources.outer_address().expect("A is live");
+    let asked = Arc::new(AtomicUsize::new(0));
+    {
+        let mut shutdown_a = std::pin::pin!(std::future::pending::<()>());
+        let mut shutdown_b = std::pin::pin!(std::future::pending::<()>());
+        let mut run_a = std::pin::pin!(a.role.run(&mut shutdown_a));
+        let mut run_b = std::pin::pin!(b.role.run(&mut shutdown_b));
+        let case = async {
+            let first = std::net::SocketAddr::from(([8, 9, 10, 11], 4000));
+            for (links, port) in [(1, 4000), (2, 4001)] {
+                let seen = std::net::SocketAddr::new(first.ip(), port);
+                let lane = LaneDial {
+                    addresses: vec![b.gate.address].into(),
+                    refusals: tokio::sync::watch::channel(None).0,
+                    denied: false,
+                    informed: false,
+                };
+                let asking = Asking {
+                    dial: stack.dial.clone(),
+                    asked: Arc::clone(&asked),
+                    seen,
+                };
+                let resources = stack.resources.clone();
+                let mut dialer =
+                    NativeDialer::attached(asking, key_b.to_iroh(), resources, lane, None);
+                let deadline = tokio::time::Instant::now() + OPEN_BOUND;
+                let link = dialer.dial(deadline).await.expect("A reaches B");
+                assert_eq!(
+                    asked.load(Ordering::SeqCst),
+                    links,
+                    "each new link offers it"
+                );
+                until("the first answer is kept", || outer.seen() == Some(first)).await;
+                assert!(outer.ask(key_b).is_none(), "the pause outlives the dialer");
+                drop(link);
+                dialer.close().await.expect("the dialer closes");
+            }
+        };
+        driving(run_a.as_mut(), driving(run_b.as_mut(), case)).await;
+    }
+    drop(stack);
     closed(a).await;
     closed(b).await;
     transit_closed(transit).await;

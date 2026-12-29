@@ -30,6 +30,7 @@ use handle::{Withheld, abandoned, received};
 pub(super) mod held_lookup;
 mod publication;
 pub(super) mod replacement;
+use super::OuterAddress;
 use held_lookup::{resolve_owned, resolve_result};
 #[cfg(test)]
 use publication::RETRIES;
@@ -91,6 +92,8 @@ pub(crate) struct Maintenance {
     pub(crate) votes: watch::Receiver<Option<std::net::IpAddr>>,
     /// Single-source reflexive hint for punch candidates only; never published.
     pub(crate) hint: watch::Receiver<Option<std::net::IpAddr>>,
+    /// The outer address that a connected device sees; forgotten at an endpoint change.
+    pub(crate) outer: OuterAddress,
     /// Replaces `votes` and `hint` once the first owner has been replaced.
     pub(super) renewed: watch::Receiver<Option<Reflexive>>,
     /// Nested keeper-state watch; only the Server installs a receiver (PORT-1-3D).
@@ -124,6 +127,7 @@ pub(crate) async fn maintain(
     mut votes: Option<watch::Receiver<Option<std::net::IpAddr>>>,
     (mut withheld, publishes): (bool, bool),
     (restart, renewed): (Option<Restart>, watch::Sender<Option<Reflexive>>),
+    outer: OuterAddress,
 ) {
     let mut publisher: PublicationHandle = owner.publication_handle();
     if let Some((scheme, mapping)) = ygg_mapping.borrow_and_update().clone() {
@@ -298,6 +302,7 @@ pub(crate) async fn maintain(
             Event::Command(Some(MaintenanceCommand::Endpoint(address))) => {
                 base = publication::endpoint_update(&mut endpoint, address, || {
                     publisher.network_changed(&reflexive);
+                    outer.network_changed();
                 });
                 Event::Snapshot(recompose(
                     &base,

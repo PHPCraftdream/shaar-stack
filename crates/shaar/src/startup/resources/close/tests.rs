@@ -395,6 +395,49 @@ async fn punch_address_prefers_the_confirmed_vote_and_falls_back_to_the_hint() {
         owner_commands: owner_commands.downgrade(),
     };
     assert_eq!(resources.punch_address(), None, "nothing observed yet");
+    // OWN-ADDRESS-5: what a device sees adds its port only to an address that others confirm.
+    let local: std::net::SocketAddr = "10.0.0.5:4000".parse().expect("a socket address");
+    let outer = resources
+        .outer_address()
+        .expect("the maintenance is present");
+    let see = |text: &str| {
+        let peer = crate::identity::PeerKey::of(&crate::Identity::generate());
+        let question = outer.ask(peer).expect("a new key is asked");
+        question.finish(Ok(text.parse().expect("a socket address")));
+    };
+    see("8.9.10.11:5000");
+    assert_eq!(
+        resources.punch_candidates(local),
+        [local],
+        "nobody confirms"
+    );
+    for (confirmed, seen, offered) in [
+        (
+            "8.9.10.11",
+            "8.9.10.11:5000",
+            &["8.9.10.11:4000", "10.0.0.5:4000", "8.9.10.11:5000"][..],
+        ),
+        (
+            "8.9.10.11",
+            "8.9.10.11:4000",
+            &["8.9.10.11:4000", "10.0.0.5:4000"],
+        ),
+        (
+            "8.9.10.12",
+            "8.9.10.11:5000",
+            &["8.9.10.12:4000", "10.0.0.5:4000"],
+        ),
+    ] {
+        see(seen);
+        hint_tx.send_replace(Some(confirmed.parse().expect("an address")));
+        let texts: Vec<String> = resources
+            .punch_candidates(local)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(texts, offered, "confirmed {confirmed}, seen {seen}");
+        assert_eq!(resources.public_address(), None, "it is never published");
+    }
     let hinted: std::net::IpAddr = "203.0.113.2".parse().expect("documentation address");
     hint_tx.send_replace(Some(hinted));
     assert_eq!(

@@ -1,7 +1,7 @@
 //! Test-only access to retained production resources and genuine lifecycle barriers.
 use super::start::StartOptions;
 use super::{
-    Maintenance, PublicationStatus, RuntimeError, RuntimeOwner, SharedResources,
+    Maintenance, OuterAddress, PublicationStatus, RuntimeError, RuntimeOwner, SharedResources,
     SharedResourcesStart, SignaledEndpoint, slot_lock,
 };
 use crate::config::PublishAddress;
@@ -358,6 +358,7 @@ impl Maintenance {
             commands,
             votes: watch::channel(None).1,
             hint: watch::channel(None).1,
+            outer: OuterAddress::default(),
             renewed: watch::channel(None).1,
             mapping_watch: watch::channel(None).0,
             ygg_mapping: watch::channel(None).0,
@@ -395,6 +396,8 @@ impl Maintenance {
         // The loop gets a CLONE of the injected receiver; the original stays
         // in the returned handle, never moved and never duplicated elsewhere.
         let loop_votes = votes.clone();
+        let outer = OuterAddress::default();
+        let loop_outer = outer.clone();
         // The sink installed with `install_sink` on the spawning thread is
         // captured here, so the loop's `emit` lines reach the test channel.
         let task = tokio::spawn(SinkContext::capture().wrap(async move {
@@ -410,6 +413,7 @@ impl Maintenance {
                 Some(loop_votes),
                 (withheld, true),
                 (None, watch::channel(None).0),
+                loop_outer,
             )
             .await;
             let _ = watcher_stopped_tx.send(());
@@ -422,6 +426,7 @@ impl Maintenance {
             commands,
             votes,
             hint: watch::channel(None).1,
+            outer,
             renewed: watch::channel(None).1,
             mapping_watch,
             ygg_mapping,

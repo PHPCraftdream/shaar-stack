@@ -12,7 +12,7 @@ use crate::native_discovery::runtime::owner::{ResolvedAddresses, RuntimeError, R
 use crate::native_discovery::runtime::publisher::PublicationStatus;
 use crate::network::observe::SinkContext;
 
-use super::super::SharedResources;
+use super::super::{OuterAddress, SharedResources};
 use super::replacement::Restart;
 use super::{COMMANDS, Event, Maintenance, MaintenanceCommand, maintain};
 
@@ -215,6 +215,8 @@ impl Maintenance {
         let (client_idle, idle) = watch::channel(false);
         let votes = owner.public_address_watch();
         let hint = owner.punch_hint_watch();
+        let outer = OuterAddress::default();
+        let loop_outer = outer.clone();
         // SDK child: capture the role's sink now (this constructor runs inside the
         // wrapped startup task) and carry it into the maintenance task's polls, so
         // its `emit` lines reach the same sink; JoinHandle ownership is unchanged.
@@ -234,7 +236,8 @@ impl Maintenance {
                     ygg_mapping_install,
                     votes,
                     birth,
-                    (restart, renewed_tx)
+                    (restart, renewed_tx),
+                    loop_outer,
                 ));
                 std::future::poll_fn(|cx| {
                     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -260,6 +263,7 @@ impl Maintenance {
             commands,
             votes,
             hint,
+            outer,
             renewed,
             stop: Some(stop),
             task: Some(task),

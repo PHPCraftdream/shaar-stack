@@ -31,6 +31,25 @@ async fn unknown_refused_and_paused_control_requests_all_get_access_denied() {
         let active = bind(2, &[server_key], 1).await;
         let refused = bind(3, &[server_key], 1).await;
         let unknown = bind(4, &[server_key], 1).await;
+        let mut asked = tokio::task::JoinSet::new();
+        let (answer, ()) = tokio::join!(
+            exchange_control(&active, server_key, address, &Request::AskAddress),
+            serve_next(&mut harness, &mut asked),
+        );
+        let own = active.local_addr();
+        assert_eq!(
+            answer,
+            Ok(Answer::Address(own)),
+            "the address of the asking socket"
+        );
+        join_tasks(&mut asked).await;
+        let unknown_answer =
+            exchange_control(&unknown, server_key, address, &Request::AskAddress).await;
+        assert_eq!(
+            unknown_answer,
+            Err(NetworkError::AccessDenied),
+            "unknown AskAddress is still gated"
+        );
 
         let mut tasks = tokio::task::JoinSet::new();
         let (answer, ()) = tokio::join!(

@@ -188,7 +188,9 @@ impl Peer {
                 .map_err(|error| RotationFailure::Proof(error).into()),
             Answer::WindowClosed => Ok(RotationNotice::WindowClosed),
             Answer::Refused => Err(RotationFailure::Refused.into()),
-            Answer::Accepted | Answer::Stale => Err(SdkError::Network(NetworkError::Protocol)),
+            Answer::Accepted | Answer::Stale | Answer::Address(_) => {
+                Err(SdkError::Network(NetworkError::Protocol))
+            }
         }
     }
 
@@ -252,7 +254,9 @@ impl Peer {
             Answer::Refused => RotationFailure::Refused,
             Answer::WindowClosed => RotationFailure::WindowClosed,
             Answer::NoRotation => RotationFailure::NoRotation,
-            Answer::Proof(_) => return Err(SdkError::Network(NetworkError::Protocol)),
+            Answer::Proof(_) | Answer::Address(_) => {
+                return Err(SdkError::Network(NetworkError::Protocol));
+            }
         };
         Err(failure.into())
     }

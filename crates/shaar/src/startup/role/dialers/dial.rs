@@ -3,9 +3,10 @@
 
 use tokio::time::Instant;
 
+use crate::identity::PeerKey;
 use crate::network::observe::{
-    ResolveObservation, RoutePath, client_direct, client_native_lost, client_route, duration_ms,
-    elapsed_ms, emit, native_resume_line,
+    ResolveObservation, RoutePath, SinkContext, client_direct, client_native_lost, client_route,
+    duration_ms, elapsed_ms, emit, native_resume_line,
 };
 use crate::network::signaling::punch;
 use crate::network::{NetworkError, Session};
@@ -307,7 +308,7 @@ impl<P: NativePort> NativeDialer<P> {
                 slot.clone(),
                 peer,
                 turn,
-                self.resources.punch_address(),
+                &self.resources,
                 deadline,
                 refusals.as_ref(),
                 &self.denial,
@@ -387,13 +388,14 @@ impl<P: NativePort> NativeDialer<P> {
             return Err(DialError);
         };
         self.punch_epoch = self.punch_epoch.wrapping_add(1);
+        let candidates = self.resources.punch_candidates(endpoint.local_addr());
         let dial = punch::connect_via_punched(
             endpoint,
             self.carrier_punch.as_mut(),
             self.peer,
             relay,
             self.punch_epoch,
-            self.resources.punch_address(),
+            candidates,
             deadline,
             self.scan_epoch.clone(),
         );
@@ -408,6 +410,22 @@ impl<P: NativePort> NativeDialer<P> {
             elapsed_ms(started),
         ));
         Ok(session)
+    }
+}
+
+impl<P: NativePort> NativeDialer<P> {
+    /// Asks the peer of a new link for our outer address, in a task that ends with the dialer.
+    fn ask_outer(&mut self, link: &Session) {
+        while self.outer.try_join_next().is_some() {}
+        let Some(outer) = self.resources.outer_address() else {
+            return;
+        };
+        if let Some(answer) = self.endpoint.ask_outer(link)
+            && let Some(question) = outer.ask(PeerKey::from_iroh(self.peer))
+        {
+            let asked = async move { question.finish(answer.await) };
+            self.outer.spawn(SinkContext::capture().wrap(asked));
+        }
     }
 }
 
@@ -453,6 +471,7 @@ impl<P: NativePort> Dialer for NativeDialer<P> {
             // A deferred epoch is stale once a session is in hand.
             spray.defer = None;
         }
+        self.ask_outer(&session);
         Ok(session)
     }
 
@@ -545,6 +564,7 @@ impl<P: NativePort> Dialer for NativeDialer<P> {
             lookup.abort_and_wait().await;
         }
         self.pending_resolve = None;
+        self.outer.shutdown().await;
         // The kept socket goes with the dialer, not at some later dial (leaf RESUME-2).
         self.resume = None;
         if let Some(spray) = &mut self.spray {

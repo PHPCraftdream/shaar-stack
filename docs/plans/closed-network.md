@@ -50,7 +50,10 @@ reached; a small virtual server with a public address is the natural place.
 3. **OWN-MAP-3.** Request TCP mapping only for the first successfully bound non-loopback IPv4 `tcp` or `tls` listener, in configuration order. If granted, its external address may be published through the existing refresh path, subject to configured first-two-address selection and duplicate suppression; `publish_address: off` excludes it.
 4. **OWN-LIMITS-4.** Links per key, links in all and bytes per second inside the core; needs a change of
    the pinned core, so its hooks are read first.
-5. **OWN-ADDRESS-5.** A connected device asks the node which address it sees.
+5. **OWN-ADDRESS-5.** After a direct link to a public address a composed device asks its peer, over the
+   existing control channel, which address of its QUIC socket the peer sees: at most once a minute per key.
+   The answer adds one punch candidate, and only when the DHT vote or hint names the same IP, so a false
+   answer can name another port of the device's own address and nothing else. It is never published.
 6. **OWN-RELAY-6.** The serving side of a libp2p relay for named keys; first a reading of what the pinned
    relay behaviour can refuse before it accepts.
 

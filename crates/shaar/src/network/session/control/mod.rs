@@ -28,10 +28,12 @@ use crate::network::admission::policy::Refusal;
 use crate::network::{Allowlist, CONTROL_ALPN, NetworkError, RefusalLines, Session, observe};
 
 mod offer;
+mod outer;
 mod rotation;
 mod wire;
 
 pub(crate) use offer::{ControlPort, Offer, OfferFailure};
+pub(crate) use outer::OuterAnswer;
 pub(in crate::network) use rotation::Rotations;
 pub(crate) use rotation::{Confirmation, Flight};
 pub use rotation::{RotationOffer, RotationOfferError, RotationPhase};
@@ -388,14 +390,19 @@ async fn serve_exchange(connection: &Connection, contact: &Contact) {
     if !contact.still_admitted() {
         return refuse(ACCESS_DENIED, "shaar: control refused (gate)");
     }
-    let answer = match &contact.desk {
-        Some(desk) => {
-            let gone = Box::pin(async {
-                connection.closed().await;
-            });
-            desk.answer(contact.peer, request, gone).await
+    let answer = match request {
+        Request::AskAddress => {
+            outer::selected_ip(connection).map_or(Answer::Refused, Answer::Address)
         }
-        None => answer_without_desk(&request),
+        request => match &contact.desk {
+            Some(desk) => {
+                let gone = Box::pin(async {
+                    connection.closed().await;
+                });
+                desk.answer(contact.peer, request, gone).await
+            }
+            None => answer_without_desk(&request),
+        },
     };
     // The hook takes time: check again.
     if !contact.still_admitted() {
@@ -420,7 +427,7 @@ async fn serve_exchange(connection: &Connection, contact: &Contact) {
         Answer::Accepted => observe::emit_str("shaar: control accepted"),
         Answer::Stale => contact.refusals.note("shaar: control stale"),
         Answer::Refused => contact.refusals.note("shaar: control acceptance refused"),
-        Answer::NoRotation | Answer::WindowClosed => {}
+        Answer::NoRotation | Answer::WindowClosed | Answer::Address(_) => {}
     }
     let _ = tokio::time::timeout(CLOSE_WAIT, connection.closed()).await;
     connection.close(VarInt::from_u32(0), b"");
@@ -431,6 +438,7 @@ fn answer_without_desk(request: &Request) -> Answer {
     match request {
         Request::AskProof => Answer::NoRotation,
         Request::Accept(_) => Answer::Stale,
+        Request::AskAddress => Answer::Refused,
     }
 }
 

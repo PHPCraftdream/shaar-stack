@@ -144,13 +144,14 @@ async fn a_denied_punched_dial_is_noted_and_a_closed_one_is_not() {
         let mut link = Answering(Some(answer.expect("the answer encodes")));
         let port = Failing::new(error);
         let denial = Denial::default();
+        let resources = SharedResources::detached_for_tests();
         let (session, _) = punch_round(
             &mut link,
             port.clone(),
             (),
             key(SERVER),
             (1, punch::ScanEpoch::new()),
-            None,
+            &resources,
             Instant::now() + BOUND,
             None,
             &denial,

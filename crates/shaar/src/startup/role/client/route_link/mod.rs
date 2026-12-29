@@ -3,7 +3,7 @@
 //! which holds the native dial sequence). What a lane knows and asks of its lookups is in
 //! `lane`.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,7 +20,8 @@ use crate::network::signaling::punch::{
     self, EndReason, PunchChannel, PunchLink, PunchMessage, ScanEpoch, SendError,
 };
 use crate::network::{
-    DialSlot, NativeDial, NetworkError, ProbeHandle, Session, SignaledEndpoint, YggEndpoint,
+    DialSlot, NativeDial, NetworkError, OuterAnswer, ProbeHandle, Session, SignaledEndpoint,
+    YggEndpoint,
 };
 use crate::path::{DialError, Dialer, PathKind, StandbyError, StandbyOwner};
 use crate::startup::role::client::spray::{Real, SprayDial};
@@ -58,6 +59,11 @@ pub(crate) trait NativePort: Clone + 'static {
     fn bound(&self) -> SocketAddr;
     /// The endpoint with its signaling carrier, which the relay phase needs.
     fn carrier(&self) -> Option<&Arc<SignaledEndpoint>>;
+    /// Asks the peer of `link` which address of this socket it sees; `None` when its answer
+    /// could not be a public one.
+    fn ask_outer(&self, _link: &Session) -> Option<OuterAnswer> {
+        None
+    }
 }
 
 impl NativePort for Arc<SignaledEndpoint> {
@@ -88,6 +94,10 @@ impl NativePort for Arc<SignaledEndpoint> {
     fn carrier(&self) -> Option<&Arc<SignaledEndpoint>> {
         Some(self)
     }
+
+    fn ask_outer(&self, link: &Session) -> Option<OuterAnswer> {
+        SignaledEndpoint::native_dial(self).ask_outer(link)
+    }
 }
 
 impl NativePort for NativeDial {
@@ -116,6 +126,10 @@ impl NativePort for NativeDial {
 
     fn carrier(&self) -> Option<&Arc<SignaledEndpoint>> {
         None
+    }
+
+    fn ask_outer(&self, link: &Session) -> Option<OuterAnswer> {
+        NativeDial::ask_outer(self, link)
     }
 }
 
@@ -323,13 +337,13 @@ pub(in crate::startup::role) async fn punch_round<P: NativePort, L: PunchLink>(
     slot: P::Slot,
     peer: PublicKey,
     (epoch, scan): (u32, ScanEpoch),
-    reflexive: Option<IpAddr>,
+    resources: &crate::startup::resources::SharedResources,
     deadline: Instant,
     refusals: Option<&PhaseRefusals>,
     denial: &Denial,
     #[cfg(test)] scripted: bool,
 ) -> (Option<Session>, EndReason) {
-    let candidates = punch::local_candidates(endpoint.bound(), reflexive);
+    let candidates = resources.punch_candidates(endpoint.bound());
     let told = refusals.cloned();
     let denial = denial.clone();
     let (session, reason) = punch::client_attempt_reasoned(
