@@ -31,6 +31,8 @@ pub enum DriverCommand {
     /// Mark an incoming text as read and queue its Read acknowledgement.
     /// Send it again later when it is refused with `Backpressure`.
     MarkRead(MessageId),
+    /// Mark a message read after the owner validated it against incoming history.
+    HistoryRead(MessageId),
     /// The application has stored an incoming text: acknowledge it.
     Stored(MessageId),
     /// Send Bye and finish the session with [`SessionEnd::Closed`].
@@ -241,6 +243,7 @@ where
                         (id, conversation.enqueue_text(id, time, text))
                     }
                     Some(DriverCommand::MarkRead(id)) => (id, conversation.mark_read(id)),
+                    Some(DriverCommand::HistoryRead(id)) => (id, conversation.mark_history_read(id)),
                     Some(DriverCommand::Stored(id)) => (id, conversation.confirm_stored(id)),
                     Some(DriverCommand::Bye) => {
                         if !leaving {

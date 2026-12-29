@@ -44,6 +44,80 @@ fn hello_frame(peer: &Identity, receiver: PeerKey) -> Frame {
 }
 
 #[test]
+fn history_read_marks_an_unseen_id_without_text_replay() {
+    let local = identity(*b"pStR", 18);
+    let peer = identity(*b"pStS", 19);
+    let mut conversation = Conversation::new(&local, display("Ada"), PeerKey::of(&peer));
+    conversation.connect().expect("connect");
+    conversation
+        .mark_history_read(id(1))
+        .expect("history-authorized read is accepted");
+    conversation
+        .mark_history_read(id(1))
+        .expect("duplicate history read is harmless");
+    assert!(matches!(
+        conversation.next_outbound(),
+        Some(Frame::Hello(_))
+    ));
+    assert_eq!(conversation.next_outbound(), Some(Frame::Read(id(1))));
+    assert!(matches!(
+        conversation.receive(hello_frame(&peer, PeerKey::of(&local))),
+        Ok(Some(ConversationEvent::PeerHello(_)))
+    ));
+    assert_eq!(conversation.next_outbound(), None, "one mark, one note");
+    assert_eq!(
+        conversation.receive(text_frame(id(1), "replayed")),
+        Ok(None),
+        "the text is not surfaced again"
+    );
+    assert_eq!(conversation.next_outbound(), Some(Frame::Received(id(1))));
+    assert_eq!(conversation.next_outbound(), Some(Frame::Read(id(1))));
+}
+
+/// A text that is not saved yet is not forgotten for marks of older ones, or its own mark could
+/// later go out before it is saved.
+#[test]
+fn history_reads_never_push_out_a_text_that_waits_for_its_confirmation() {
+    let local = identity(*b"pStV", 22);
+    let peer = identity(*b"pStW", 23);
+    let mut conversation = Conversation::new(&local, display("Ada"), PeerKey::of(&peer));
+    conversation.connect().expect("connect");
+    conversation
+        .receive(hello_frame(&peer, PeerKey::of(&local)))
+        .expect("hello");
+    conversation
+        .receive(text_frame(id(0), "waits"))
+        .expect("text");
+    for n in 1..=DEDUP_WINDOW {
+        let old = id(u16::try_from(n).expect("the window fits"));
+        conversation.mark_history_read(old).expect("a known text");
+        while conversation.next_outbound().is_some() {}
+    }
+    conversation.mark_history_read(id(0)).expect("still known");
+    assert_eq!(conversation.next_outbound(), None, "not before it is saved");
+    conversation.confirm_stored(id(0)).expect("still known");
+    assert_eq!(conversation.next_outbound(), Some(Frame::Received(id(0))));
+    assert_eq!(conversation.next_outbound(), Some(Frame::Read(id(0))));
+}
+
+#[test]
+fn unknown_read_stays_refused_without_history_authorization() {
+    let local = identity(*b"pStT", 20);
+    let peer = identity(*b"pStU", 21);
+    let mut conversation = Conversation::new(&local, display("Ada"), PeerKey::of(&peer));
+    assert_eq!(
+        conversation.mark_read(id(1)),
+        Err(ConversationError::UnknownMessage)
+    );
+    conversation.connect().expect("connect");
+    assert!(matches!(
+        conversation.next_outbound(),
+        Some(Frame::Hello(_))
+    ));
+    assert_eq!(conversation.next_outbound(), None);
+}
+
+#[test]
 fn conversation_handshakes_orders_text_and_tracks_receipts() {
     let id_a = identity(*b"pStA", 1);
     let id_b = identity(*b"pStB", 2);

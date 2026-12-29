@@ -138,6 +138,9 @@ pub(super) async fn run<S: Wire>(
             DriverCommand::MarkRead(message) => {
                 let _ = conversation.mark_read(message);
             }
+            DriverCommand::HistoryRead(message) => {
+                let _ = conversation.mark_history_read(message);
+            }
             DriverCommand::Stored(message) => {
                 let _ = conversation.confirm_stored(message);
             }

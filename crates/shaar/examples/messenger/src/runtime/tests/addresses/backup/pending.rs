@@ -53,6 +53,50 @@ async fn accepting(
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_export_cut_by_the_shutdown_is_cancelled_only_while_no_file_was_touched() {
+    for replacement in [false, true] {
+        let (installation, _, _) = source().await;
+        let before = lock(&installation.picker.saved).clone();
+        installation.picker.save_barrier.send_replace(0);
+        let keys = installation.keys();
+        let exporting = tokio::spawn(async move { keys.export(secret("pw")).await });
+        let mut barrier = installation.picker.save_barrier.subscribe();
+        barrier
+            .wait_for(|step| *step >= 1)
+            .await
+            .map(drop)
+            .expect("save reached its barrier");
+        if replacement {
+            installation.picker.save_barrier.send_replace(2);
+            barrier
+                .wait_for(|step| *step >= 3)
+                .await
+                .map(drop)
+                .expect("replacement was recorded");
+        }
+
+        within(installation.app.handle.shutdown()).await;
+        let outcome = match replacement {
+            true => KeysError::SaveUnknown,
+            false => KeysError::Cancelled,
+        };
+        assert_eq!(
+            within(exporting).await.expect("export task ends"),
+            Err(outcome)
+        );
+        let saved = lock(&installation.picker.saved);
+        assert_eq!(saved.len(), before.len() + usize::from(replacement));
+        assert_eq!(&saved[..before.len()], before.as_slice());
+        if replacement {
+            assert!(
+                !saved[before.len()].is_empty(),
+                "the export wrote bytes before its reply"
+            );
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_fatal_journal_failure_blocks_export_but_the_retained_frames_agree_with_the_live_model() {
     let journal = Arc::<TestJournal>::default();
     let (source, keys, address, host, key, accept) = accepting(&journal, 191).await;

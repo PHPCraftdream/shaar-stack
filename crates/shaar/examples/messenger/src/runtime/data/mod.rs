@@ -17,8 +17,8 @@ pub use history::{
 use std::collections::HashMap;
 use std::fmt;
 use std::io::{Cursor, Read};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use shaar::PeerKey;
 use shaar::identity::Identity;
@@ -237,9 +237,14 @@ pub trait PicturePicker: Send + Sync + 'static {
     }
 
     /// Writes the sealed keys file where the user chooses; a picker without a save dialog
-    /// refuses.
-    fn save_keys(&self, file: Vec<u8>) -> impl Future<Output = Result<(), SaveError>> + Send {
-        drop(file);
+    /// refuses. `writing` is set after the choice and before the first change of a file: a call
+    /// dropped before that changes none.
+    fn save_keys(
+        &self,
+        file: Vec<u8>,
+        writing: Arc<AtomicBool>,
+    ) -> impl Future<Output = Result<(), SaveError>> + Send {
+        drop((file, writing));
         std::future::ready(Err(SaveError::Unavailable))
     }
 

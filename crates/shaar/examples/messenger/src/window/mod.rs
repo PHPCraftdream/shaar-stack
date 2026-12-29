@@ -21,6 +21,8 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::runtime::data::{Clock, PicturePicker, SaveError};
@@ -87,11 +89,16 @@ impl PicturePicker for DialogPicker {
             .unwrap_or_else(|error| picked(Err(error)))
     }
 
-    async fn save_keys(&self, file: Vec<u8>) -> Result<(), SaveError> {
+    async fn save_keys(&self, file: Vec<u8>, writing: Arc<AtomicBool>) -> Result<(), SaveError> {
         let owner = self.owner;
-        on_dialog_thread(move || replaced(shaar_platform::filedialog::save_keys(owner), &file))
+        let choice = on_dialog_thread(move || shaar_platform::filedialog::save_keys(owner))
             .await
-            .unwrap_or_else(|error| replaced(Err(error), &[]))
+            .unwrap_or_else(Err);
+        // From here on the write ends on its own thread, whoever waits.
+        writing.store(true, Ordering::Release);
+        on_dialog_thread(move || replaced(choice, &file))
+            .await
+            .unwrap_or(Err(SaveError::Failed))
     }
 
     async fn save(&self, picture: Vec<u8>) -> Result<(), SaveError> {

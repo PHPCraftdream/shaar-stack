@@ -141,7 +141,12 @@ impl<E: Env> Owner<E> {
             let Some(message) = self.next_receipt(contact) else {
                 break;
             };
-            place.send(DriverCommand::MarkRead(message));
+            // What is not yet saved is told by its confirmation.
+            place.send(if self.sessions.unconfirmed.holds(contact, message) {
+                DriverCommand::MarkRead(message)
+            } else {
+                DriverCommand::HistoryRead(message)
+            });
             self.sessions.used(contact);
         }
     }
@@ -337,8 +342,11 @@ impl<E: Env> Owner<E> {
             let _ = conversation.confirm_stored(message);
         }
         while let Some(message) = self.next_receipt(contact) {
-            // Refused only for a text this conversation never received.
-            let _ = conversation.mark_read(message);
+            let _ = if self.sessions.unconfirmed.holds(contact, message) {
+                conversation.mark_read(message)
+            } else {
+                conversation.mark_history_read(message)
+            };
         }
         let mut handed = HashSet::new();
         let mut backlog = false;

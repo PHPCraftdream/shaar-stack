@@ -4,6 +4,7 @@
 
 use std::io::Read;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use shaar::PeerKey;
 use shaar::identity::{Identity, KeyCost};
@@ -103,17 +104,23 @@ impl<E: Env> Owner<E> {
         for address in &mut published.addresses {
             address.requests_on = true;
         }
+        let writing = Arc::new(AtomicBool::new(false));
         let call = export(
             Arc::clone(&self.keys),
             Arc::clone(&self.share.picker),
             published,
             password,
+            Arc::clone(&writing),
         );
         // Export is read-only. Finish it even when model-writing callbacks are fenced.
         self.exports.spawn(async move {
             let done = tokio::select! {
                 biased;
-                _ = stopped => Err(KeysError::Cancelled),
+                _ = stopped => Err(match writing.load(Ordering::Acquire) {
+                    // The write goes on without us.
+                    true => KeysError::SaveUnknown,
+                    false => KeysError::Cancelled,
+                }),
                 done = unpanicked(call) => done.unwrap_or(Err(KeysError::Failed)),
             };
             let apply: super::super::Apply<E> = Box::new(move |owner| {
@@ -278,6 +285,9 @@ impl<E: Env> Owner<E> {
             }
         }
         self.output.addresses = true;
+        // The model was already changed in memory. A failed durable acknowledgement can mean
+        // either that the append was not written or that it was written and the reply was lost.
+        // Do not delete the keys: either outcome may need them on reopen.
         self.after_durable(revision, move |owner: &mut Self, saved| {
             for id in accepted {
                 if saved && owner.contacts.unsaved.get(&id) == Some(&revision) {
@@ -288,7 +298,7 @@ impl<E: Env> Owner<E> {
             let done = if saved {
                 Ok(report)
             } else {
-                Err(KeysError::Failed)
+                Err(KeysError::SaveUnconfirmed)
             };
             owner.end_import(reply, done);
         });
@@ -337,6 +347,7 @@ async fn export<K: KeyStore, P: PicturePicker>(
     picker: Arc<P>,
     snapshot: Snapshot,
     password: Zeroizing<String>,
+    writing: Arc<AtomicBool>,
 ) -> Result<(), KeysError> {
     let mut identities = Vec::with_capacity(snapshot.addresses.len());
     for address in &snapshot.addresses {
@@ -347,7 +358,8 @@ async fn export<K: KeyStore, P: PicturePicker>(
     let sealed = spawn_blocking(move || seal_bundle(&bundle, &password, COST))
         .await
         .map_err(|_| KeysError::Failed)??;
-    picker.save_keys(sealed).await.map_err(|error| match error {
+    let saved = picker.save_keys(sealed, writing).await;
+    saved.map_err(|error| match error {
         SaveError::Cancelled => KeysError::Cancelled,
         SaveError::Unavailable => KeysError::Unavailable,
         SaveError::Failed => KeysError::Failed,

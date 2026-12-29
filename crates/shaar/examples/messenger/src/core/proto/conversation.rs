@@ -302,6 +302,31 @@ impl Conversation {
         Ok(())
     }
 
+    /// [`Self::mark_read`] for a text that the caller holds as stored and received in this
+    /// conversation, also when an earlier run received it and this one never saw its id.
+    pub fn mark_history_read(&mut self, id: MessageId) -> Result<(), ConversationError> {
+        if self.state == ConversationState::Closed {
+            return Err(ConversationError::Closed);
+        }
+        if !self.seen.iter().any(|entry| entry.id == id) {
+            if self.seen.len() >= DEDUP_WINDOW {
+                // One that still waits for its confirmation is not forgotten for this.
+                let Some(oldest) = self.seen.iter().position(|entry| entry.stored) else {
+                    return Err(ConversationError::Backpressure);
+                };
+                let _ = self.seen.remove(oldest);
+            }
+            self.seen.push_back(SeenEntry {
+                id,
+                read: false,
+                stored: true,
+                owed: false,
+                reported: false,
+            });
+        }
+        self.mark_read(id)
+    }
+
     /// Marks a received text as read and queues one Read acknowledgement, for a text not
     /// yet stored with its confirmation; repeat calls are no-ops. `Backpressure` is
     /// temporary: send it again later, or the next connect sends it.

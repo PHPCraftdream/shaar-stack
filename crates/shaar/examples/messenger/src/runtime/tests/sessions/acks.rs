@@ -6,8 +6,8 @@ use std::sync::atomic::Ordering::SeqCst;
 use super::super::scripted::ScriptNet;
 use super::super::{App, TestJournal, within};
 use super::{
-    Side, add, address, boot, contact, friends, message, named, open, opens, pushed, send, shown,
-    started, view,
+    Side, add, address, boot, contact, friends, message, named, open, opens, pushed, read, send,
+    shown, started, view,
 };
 use crate::bridge::{
     Action, AddressState, ContactId, Event, EventBody, MessageDirection, MessageState, MessageText,
@@ -18,7 +18,78 @@ use crate::runtime::data::{Journal, Record};
 use crate::runtime::{CONTACT_UNSAVED, MAX_UNSAVED};
 
 use MessageDirection::{Incoming, Outgoing};
-use MessageState::{Delivered, Queued};
+use MessageState::{Delivered, Queued, Read};
+
+#[tokio::test(start_paused = true)]
+async fn a_restarted_receiver_can_read_saved_text_on_its_reconnected_session() {
+    let (net, mut a, mut b) = friends().await;
+    let (_, events) = a.app.ask(send(1)).await;
+    pushed(&events, &[(1, Delivered)]);
+    b.app.quiet().await;
+    b.app
+        .ask(Action::AddressStop {
+            address_id: address(),
+        })
+        .await;
+    let App {
+        handle,
+        keys,
+        journal,
+        ..
+    } = b.app;
+    within(handle.shutdown()).await;
+    let mut again = boot(&net, keys, journal);
+    again.ask(Action::PageReady).await;
+    again
+        .ask(Action::AddressStart {
+            address_id: address(),
+        })
+        .await;
+    again.ask(open()).await;
+    assert_eq!(shown(&mut again).await, [view(1, Incoming, Delivered)]);
+    again.ask(read(1)).await;
+    again.ask(read(999)).await;
+    again.ask(read(1)).await;
+    pushed(&a.app.quiet().await, &[(1, Read)]);
+    assert_eq!(shown(&mut again).await, [view(1, Incoming, Read)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restarted_receiver_can_read_saved_text_while_reconnecting() {
+    let (net, mut a, mut b) = friends().await;
+    let (_, events) = a.app.ask(send(1)).await;
+    pushed(&events, &[(1, Delivered)]);
+    b.app.quiet().await;
+    b.app
+        .ask(Action::AddressStop {
+            address_id: address(),
+        })
+        .await;
+
+    let App {
+        handle,
+        keys,
+        journal,
+        ..
+    } = b.app;
+    within(handle.shutdown()).await;
+    let mut again = boot(&net, keys, journal);
+    again.ask(Action::PageReady).await;
+    assert_eq!(shown(&mut again).await, [view(1, Incoming, Delivered)]);
+    again.ask(read(1)).await;
+    again.ask(read(999)).await;
+    again.ask(read(1)).await;
+    assert_eq!(shown(&mut a.app).await, [view(1, Outgoing, Delivered)]);
+    again
+        .ask(Action::AddressStart {
+            address_id: address(),
+        })
+        .await;
+    again.ask(open()).await;
+    pushed(&a.app.quiet().await, &[(1, Read)]);
+    assert_eq!(shown(&mut again).await, [view(1, Incoming, Read)]);
+    assert_eq!(shown(&mut a.app).await, [view(1, Outgoing, Read)]);
+}
 
 #[tokio::test(start_paused = true)]
 async fn nothing_is_acknowledged_until_the_text_is_saved() {

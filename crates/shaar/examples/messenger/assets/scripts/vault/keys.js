@@ -16,6 +16,8 @@ const PROBLEM_KEYS = {
   'limit': 'keys.error.limit',
   'unavailable': 'keys.error.unavailable',
   'acceptance_pending': 'keys.error.acceptance_pending',
+  'save_unconfirmed': 'keys.error.save_unconfirmed',
+  'save_unknown': 'keys.error.save_unknown',
   'failed': 'keys.error.failed',
   'bridge_unavailable': 'error.bridge_unavailable',
 };
