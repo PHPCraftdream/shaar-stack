@@ -411,6 +411,12 @@ async fn punch_address_prefers_the_confirmed_vote_and_falls_back_to_the_hint() {
         [local],
         "nobody confirms"
     );
+    let wildcard: std::net::SocketAddr = "0.0.0.0:4000".parse().expect("a socket address");
+    let alone = resources.punch_candidates(wildcard);
+    assert!(
+        alone.is_empty(),
+        "the own address is not offered alone: {alone:?}"
+    );
     for (confirmed, seen, offered) in [
         (
             "8.9.10.11",
@@ -438,6 +444,12 @@ async fn punch_address_prefers_the_confirmed_vote_and_falls_back_to_the_hint() {
         assert_eq!(texts, offered, "confirmed {confirmed}, seen {seen}");
         assert_eq!(resources.public_address(), None, "it is never published");
     }
+    // A socket on all addresses offers the one toward the router, after the public ones.
+    let mut expected: Vec<std::net::SocketAddr> =
+        vec!["8.9.10.12:4000".parse().expect("a socket address")];
+    let home = super::super::outer_address::home_address();
+    expected.extend(home.map(|home| std::net::SocketAddr::new(home.into(), 4000)));
+    assert_eq!(resources.punch_candidates(wildcard), expected);
     let hinted: std::net::IpAddr = "203.0.113.2".parse().expect("documentation address");
     hint_tx.send_replace(Some(hinted));
     assert_eq!(

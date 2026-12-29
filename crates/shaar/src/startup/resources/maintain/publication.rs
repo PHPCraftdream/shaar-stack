@@ -8,12 +8,12 @@ use tokio::time::Instant;
 
 use super::{PublicationControlError, PublishFuture, StatusFuture, WithdrawFuture};
 use crate::config::PublishAddress;
-use crate::native_discovery::compose_published;
+use crate::native_discovery::compose_record;
 use crate::native_discovery::runtime::owner::{PublicationHandle, RuntimeError};
 use crate::native_discovery::runtime::publisher::PublicationStatus;
 use crate::network::signaling::ports::chain::ChainState;
 use crate::network::signaling::ports::mapping::State;
-use crate::startup::resources::MAX_SNAPSHOT_ADDRESSES;
+use crate::startup::resources::outer_address::home_address;
 
 pub(super) enum Event {
     Stop,
@@ -305,7 +305,8 @@ pub(super) fn recompose_with_chain(
     publish_mode: PublishAddress,
 ) -> Vec<TransportAddr> {
     let grant = granted_port(mapping, base);
-    compose_published(base, chain, current_vote(votes), grant, publish_mode)
+    let (vote, home) = (current_vote(votes), home_address());
+    compose_record(base, chain, vote, grant, publish_mode, home)
 }
 
 /// The chain candidate for the published record (leaf C3a): only a live chain
@@ -429,17 +430,10 @@ pub(super) fn endpoint_update(
     snapshot(previous)
 }
 
-/// Consumes at most five IP candidates; over-cap and empty inputs produce an empty replacement.
+/// All IP addresses of the endpoint; the composition fits them into the record.
 pub(super) fn snapshot(address: &EndpointAddr) -> Vec<TransportAddr> {
-    let mut candidates: Vec<_> = address
-        .ip_addrs()
-        .take(MAX_SNAPSHOT_ADDRESSES + 1)
-        .map(|address| TransportAddr::Ip(*address))
-        .collect();
-    if candidates.len() > MAX_SNAPSHOT_ADDRESSES {
-        candidates.clear();
-    }
-    candidates
+    let ips = address.ip_addrs();
+    ips.map(|address| TransportAddr::Ip(*address)).collect()
 }
 
 pub(super) async fn withdraw_result(

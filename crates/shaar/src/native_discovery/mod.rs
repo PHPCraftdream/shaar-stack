@@ -14,7 +14,7 @@ mod policy;
 )]
 pub(crate) mod runtime;
 
-pub(crate) use address::compose_published;
+pub(crate) use address::compose_record;
 use address::validate_addresses;
 #[cfg(test)]
 use address::{SnapshotError, validate_snapshot, validate_transport_addresses};

@@ -1,7 +1,7 @@
 //! The outer address that a connected device of the owner sees for our QUIC socket: when it is
 //! asked for, how long it is kept, and what the punch candidates take from it.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -147,7 +147,33 @@ impl SharedResources {
         {
             candidates.push(seen);
         }
+        // Two devices behind one router reach each other only by these, and a firewall that
+        // closes unsolicited packets opens to one that this side has just sent to. Alone it is
+        // not offered: an exchange takes one answer, which would then miss the public address.
+        if local.ip().is_unspecified()
+            && !candidates.is_empty()
+            && candidates.len() < punch::MAX_CANDIDATES
+            && let Some(home) = home_address()
+        {
+            let home = SocketAddr::new(home.into(), local.port());
+            if punch::candidate_allowed(home) && !candidates.contains(&home) {
+                candidates.push(home);
+            }
+        }
         candidates
+    }
+}
+
+/// The IPv4 address of this host toward its router: the source that the system picks for a
+/// foreign address. The socket is only connected, so nothing is sent. Asked anew each time, it
+/// follows a change of the network; `None` without a route.
+pub(crate) fn home_address() -> Option<Ipv4Addr> {
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    // TEST-NET-1: routed as any foreign address, owned by nobody.
+    socket.connect((Ipv4Addr::new(192, 0, 2, 1), 9)).ok()?;
+    match socket.local_addr().ok()?.ip() {
+        IpAddr::V4(ip) if !ip.is_unspecified() && !ip.is_loopback() => Some(ip),
+        _ => None,
     }
 }
 

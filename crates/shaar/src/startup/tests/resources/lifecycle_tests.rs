@@ -437,24 +437,19 @@ async fn pending_submissions_supersede_stale_puts_and_withdraw_invalid_latest() 
             )],
         ),
         EndpointAddr::from_parts(endpoint_id(&identity), std::iter::empty()),
-        EndpointAddr::from_parts(
-            endpoint_id(&identity),
-            (0..5).map(|port| {
-                TransportAddr::Ip(
-                    format!("192.0.2.1:{}", 9300 + port)
-                        .parse()
-                        .expect("over-cap candidate"),
-                )
-            }),
-        ),
     ];
     for (index, snapshot) in invalid.into_iter().enumerate() {
         let before = current_publication(&resources).await.generation();
+        // Five addresses are published as four; they used to withdraw the record.
+        let five = (0..5).map(|port| {
+            let address = format!("192.0.2.1:{}", 9300 + 10 * index + port);
+            TransportAddr::Ip(address.parse().expect("a socket address"))
+        });
         let (mut stale_submit, (source, transaction, _signed_a, _item_a), status_a) =
             hold_snapshot(
                 &resources,
                 &mut peer,
-                valid_snapshot(&identity, &format!("127.0.0.1:{}", 9220 + index)),
+                EndpointAddr::from_parts(endpoint_id(&identity), five),
                 before,
             )
             .await;
@@ -486,7 +481,7 @@ async fn pending_submissions_supersede_stale_puts_and_withdraw_invalid_latest() 
         } else {
             assert!(
                 replacement_result.is_ok(),
-                "empty or over-cap snapshot is a local withdrawal: {replacement_result:?}"
+                "an empty snapshot is a local withdrawal: {replacement_result:?}"
             );
         }
         let latest = current_publication(&resources).await;
