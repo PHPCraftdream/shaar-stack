@@ -20,8 +20,8 @@ use crate::network::signaling::punch::{
     self, EndReason, PunchChannel, PunchLink, PunchMessage, ScanEpoch, SendError,
 };
 use crate::network::{
-    DialSlot, NativeDial, NetworkError, OuterAnswer, ProbeHandle, Session, SignaledEndpoint,
-    YggEndpoint,
+    DialSlot, NativeDial, NetworkError, OuterAnswer, ProbeHandle, RunningSlot, Session,
+    SignaledEndpoint, YggEndpoint,
 };
 use crate::path::{DialError, Dialer, PathKind, StandbyError, StandbyOwner};
 use crate::startup::role::client::spray::{Real, SprayDial};
@@ -69,20 +69,20 @@ pub(crate) trait NativePort: Clone + 'static {
 }
 
 impl NativePort for Arc<SignaledEndpoint> {
-    /// Nothing is shared: every candidate of the Client takes its own slot, as before.
-    type Slot = ();
+    /// The candidates that run beside each other share one place; nothing is held before them.
+    type Slot = RunningSlot;
 
-    fn reserve(&self) -> Result<(), NetworkError> {
-        Ok(())
+    fn reserve(&self) -> Result<RunningSlot, NetworkError> {
+        Ok(RunningSlot::default())
     }
 
     async fn dial_native(
         &self,
-        _slot: &(),
+        slot: &RunningSlot,
         peer: PublicKey,
         address: SocketAddr,
     ) -> Result<Session, NetworkError> {
-        SignaledEndpoint::connect(self, peer, address).await
+        slot.dial(self, peer, address).await
     }
 
     fn probes(&self) -> ProbeHandle {

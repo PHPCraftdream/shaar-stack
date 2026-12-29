@@ -531,6 +531,7 @@ impl SignaledEndpoint {
         self.carrier_address().expect("the endpoint has a carrier")
     }
 
+    #[cfg(test)]
     pub(crate) async fn connect(
         &self,
         peer: PublicKey,

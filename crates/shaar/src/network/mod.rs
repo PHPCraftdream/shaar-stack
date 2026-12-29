@@ -101,6 +101,45 @@ impl DialSlot {
     }
 }
 
+/// The slot of a Client's candidates that are being dialed at this moment. The first of them takes
+/// it from the pool, those that start beside it share it, and it is back in the pool when the last
+/// has ended without a session: a pool of one place must stay free between the phases of a dial,
+/// where a birthday-trial hit or the relay negotiation takes it.
+#[derive(Clone, Default)]
+pub(crate) struct RunningSlot(
+    std::sync::Arc<std::sync::Mutex<std::sync::Weak<std::sync::Mutex<Option<AdmissionPermit>>>>>,
+);
+
+impl RunningSlot {
+    /// The lock is held for the look alone, never across an await.
+    fn join(&self, dial: &NativeDial) -> Result<DialSlot, NetworkError> {
+        let mut running = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(slot) = running.upgrade() {
+            return Ok(DialSlot(slot));
+        }
+        let slot = dial.reserve()?;
+        *running = std::sync::Arc::downgrade(&slot.0);
+        Ok(slot)
+    }
+
+    /// One candidate of the Client's dial.
+    /// cancel-safe: NO — see [`NativeDial::dial_in`].
+    pub(crate) async fn dial(
+        &self,
+        endpoint: &SignaledEndpoint,
+        peer: iroh_base::PublicKey,
+        address: SocketAddr,
+    ) -> Result<Session, NetworkError> {
+        let dial = endpoint.native_dial();
+        let slot = self.join(&dial)?;
+        dial.dial_in(&slot, crate::identity::PeerKey::from_iroh(peer), address)
+            .await
+    }
+}
+
 // The ownership of one admitted slot: a Session holds exactly one for its
 // lifetime; the raw permit never leaves the admission subtree.
 /// The ownership of one admitted session slot: a newtype over the raw tokio
@@ -269,5 +308,43 @@ mod port_tests {
         assert_ne!(endpoint.local_addr().port(), port);
         endpoint.close().await;
         drop(holder);
+    }
+}
+
+#[cfg(test)]
+mod running_slot_tests {
+    use super::*;
+
+    /// Candidates beside each other hold one place together, another dial finds the pool full, and
+    /// the place is free again between the phases of a dial.
+    #[tokio::test]
+    async fn running_candidates_share_one_place_and_give_it_back() {
+        let identity = Identity::generate();
+        let peer = Identity::generate().transport_key().public();
+        let loopback = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        let one = Limits::new(1).expect("one session is a valid limit");
+        let client = SignaledEndpoint::bind(&identity, loopback, loopback, &[peer], one)
+            .await
+            .expect("the client binds");
+        let dial = client.native_dial();
+        let (running, other) = (RunningSlot::default(), RunningSlot::default());
+
+        let first = running.join(&dial).expect("the pool is free");
+        let second = running.clone().join(&dial).expect("the place is shared");
+        assert!(matches!(other.join(&dial), Err(NetworkError::Capacity)));
+        drop(first);
+        assert!(matches!(other.join(&dial), Err(NetworkError::Capacity)));
+        drop(second);
+
+        let held = other.join(&dial).expect("the last one gave it back");
+        assert!(matches!(running.join(&dial), Err(NetworkError::Capacity)));
+
+        // The candidate that connects takes the place with it; one that joins later gets none.
+        let taken = held.take().expect("the place is there");
+        assert!(other.join(&dial).expect("still running").take().is_none());
+        drop((held, taken));
+        assert!(running.join(&dial).is_ok());
+        drop(dial);
+        client.close().await.expect("the client closes");
     }
 }

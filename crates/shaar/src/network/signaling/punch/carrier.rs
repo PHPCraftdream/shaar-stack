@@ -29,7 +29,7 @@ use tokio::sync::watch;
 use super::scan::{ScanEpoch, scan_then_connect};
 use super::{PunchLink, PunchMessage, SendError, client_attempt, encode};
 use crate::network::observe::{SignalLog, Via};
-use crate::network::{NetworkError, Session, SignaledEndpoint, signaling::peer_id};
+use crate::network::{NetworkError, RunningSlot, Session, SignaledEndpoint, signaling::peer_id};
 
 /// Queued inbound messages per allowlisted peer; a full queue drops the message because the
 /// peer repeats its Offer.
@@ -263,12 +263,14 @@ async fn punch_linked(
     let dialer = Arc::clone(endpoint);
     let denied = Arc::new(AtomicBool::new(false));
     let noted = Arc::clone(&denied);
+    let slot = RunningSlot::default();
     let punched = client_attempt(
         link,
         move |address| {
             let endpoint = Arc::clone(&dialer);
             let scan_epoch = scan_epoch.clone();
             let noted = Arc::clone(&noted);
+            let slot = slot.clone();
             async move {
                 let connected = scan_then_connect(
                     address,
@@ -278,7 +280,7 @@ async fn punch_linked(
                         let probes = endpoint.probe_handle();
                         async move { probes.probe_any(peer, probe_addresses).await }
                     },
-                    |dial_address| endpoint.connect(peer, dial_address),
+                    |dial_address| slot.dial(&endpoint, peer, dial_address),
                 )
                 .await;
                 if matches!(connected, Err(NetworkError::AccessDenied)) {
