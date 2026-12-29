@@ -25,11 +25,18 @@ fn candidate() -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], 9))
 }
 
+/// A public address that never answers.
+const SILENT: SocketAddr = SocketAddr::new(
+    std::net::IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 7)),
+    40_000,
+);
+
 /// A socket whose every connect fails with one scripted error.
 #[derive(Clone)]
 struct Failing {
     error: NetworkError,
     connects: Arc<AtomicUsize>,
+    dialed: Arc<std::sync::Mutex<Vec<SocketAddr>>>,
 }
 
 impl Failing {
@@ -37,6 +44,7 @@ impl Failing {
         Self {
             error,
             connects: Arc::default(),
+            dialed: Arc::default(),
         }
     }
 }
@@ -52,9 +60,13 @@ impl NativePort for Failing {
         &self,
         _: &(),
         _: PublicKey,
-        _: SocketAddr,
+        address: SocketAddr,
     ) -> Result<Session, NetworkError> {
         self.connects.fetch_add(1, Ordering::SeqCst);
+        self.dialed.lock().unwrap().push(address);
+        if address == SILENT {
+            return std::future::pending().await;
+        }
         Err(self.error)
     }
 
@@ -68,6 +80,102 @@ impl NativePort for Failing {
 
     fn carrier(&self) -> Option<&Arc<SignaledEndpoint>> {
         None
+    }
+}
+
+#[tokio::test]
+async fn failed_hint_retries_after_empty_records_then_new_record_reopens_only_it() {
+    use crate::native_discovery::runtime::owner::ResolvedAddresses;
+    use crate::startup::resources::{HeldLookup, SharedResources};
+
+    let port = Failing::new(NetworkError::Closed);
+    let hint = candidate();
+    let mut dialer = NativeDialer::over(
+        port.clone(),
+        key(SERVER),
+        SharedResources::detached_for_tests(),
+        tokio::sync::watch::channel(None).0,
+        None,
+        None,
+    );
+    dialer.hints = vec![hint];
+    dialer.candidates = vec![hint];
+
+    let attempts = 12;
+    for attempt in 0..attempts {
+        if attempt > 0 {
+            dialer.pending_resolve = Some(HeldLookup::spawn(
+                async { Ok(ResolvedAddresses::for_tests(Vec::new())) },
+                |_| ("empty".to_owned(), 0),
+            ));
+        }
+        assert!(Box::pin(dialer.dial(Instant::now() + BOUND)).await.is_err());
+        assert_eq!(port.connects.load(Ordering::SeqCst), attempt + 1);
+        assert_eq!(dialer.failed, vec![hint]);
+        assert!(dialer.candidates.is_empty());
+        if attempt > 0 {
+            assert!(dialer.pending_resolve.is_none());
+        }
+    }
+
+    let record = port.bound();
+    dialer.pending_resolve = Some(HeldLookup::spawn(
+        async move { Ok(ResolvedAddresses::for_tests_with_sequence(vec![record], 1)) },
+        |_| ("record".to_owned(), 1),
+    ));
+    let before = port.connects.load(Ordering::SeqCst);
+    assert_eq!(*port.dialed.lock().unwrap(), vec![hint; attempts]);
+    assert!(Box::pin(dialer.dial(Instant::now() + BOUND)).await.is_err());
+    assert_eq!(port.connects.load(Ordering::SeqCst), before + 1);
+    assert_eq!(
+        port.dialed.lock().unwrap().last(),
+        Some(&record),
+        "not the hint"
+    );
+    assert_eq!(dialer.failed, vec![record]);
+    assert!(dialer.pending_resolve.is_none());
+
+    let lane = LaneDial {
+        addresses: LaneAddresses::from(Vec::new()),
+        refusals: tokio::sync::watch::channel(None).0,
+        denied: false,
+        informed: true,
+    };
+    let mut attached = NativeDialer::attached(
+        port.clone(),
+        key(SERVER),
+        SharedResources::detached_for_tests(),
+        lane,
+        None,
+    );
+    assert!(
+        Box::pin(attached.dial(Instant::now() + BOUND))
+            .await
+            .is_err()
+    );
+    assert_eq!(port.connects.load(Ordering::SeqCst), before + 1);
+}
+
+/// A configured address that never answers comes back in every attempt, and each time it is cut
+/// for the punch: a cut that is spent once would leave the later punches without time.
+#[tokio::test(start_paused = true)]
+async fn a_silent_configured_address_leaves_the_punch_its_time_in_every_attempt() {
+    let port = Failing::new(NetworkError::Closed);
+    let resources = SharedResources::detached_for_tests();
+    let note = tokio::sync::watch::channel(None).0;
+    let mut dialer = NativeDialer::over(port.clone(), key(SERVER), resources, note, None, None);
+    dialer.hints = vec![SILENT];
+    for attempt in 1..=3 {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let phase = dialer.direct_phase(&(), deadline, true, true, None).await;
+        assert!(matches!(phase, Ok(None)), "nobody answers");
+        let left = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            left >= Duration::from_secs(1),
+            "attempt {attempt}: {left:?}"
+        );
+        assert_eq!(port.connects.load(Ordering::SeqCst), attempt);
+        assert!(dialer.candidates.is_empty() && dialer.failed.is_empty());
     }
 }
 

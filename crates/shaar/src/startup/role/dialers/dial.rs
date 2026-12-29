@@ -25,22 +25,33 @@ impl<P: NativePort> NativeDialer<P> {
     /// The direct candidates of one attempt. `reserve_punch` cuts a silent public candidate so
     /// that a punch still to come has its time.
     /// cancel-safe: NO — handshakes may complete after cancellation.
-    async fn direct_phase(
+    pub(super) async fn direct_phase(
         &mut self,
         slot: &P::Slot,
         deadline: Instant,
         reserve_punch: bool,
+        use_hints_if_empty: bool,
         refusals: Option<&PhaseRefusals>,
     ) -> Result<Option<Session>, DialError> {
+        // The configured hints come back here when nothing else names an address. They keep no
+        // state: a list left behind would suppress the next lookup, a failure would be held
+        // against a record that names the same address, and each time the punch keeps its share.
+        let (mut hints, mut tried, mut cut) = (Vec::new(), Vec::new(), false);
+        let returns = use_hints_if_empty && self.lane.is_none() && self.candidates.is_empty();
+        let (candidates, failed, punch_cut) = if returns {
+            hints.clone_from(&self.hints);
+            (&mut hints, &mut tried, &mut cut)
+        } else {
+            (&mut self.candidates, &mut self.failed, &mut self.punch_cut)
+        };
         // One handle clone per candidate attempt (bounded by MAX_CANDIDATES) so
         // the connect future is owned and the seam stays injectable in tests.
         let endpoint = self.endpoint.clone();
         let (told, shared) = (refusals.cloned(), slot.clone());
         let denial = self.denial.clone();
         let peer = self.peer;
-        let listed = self.candidates.len();
-        let local = self
-            .candidates
+        let listed = candidates.len();
+        let local = candidates
             .iter()
             .filter(|a| candidate_is_local(**a))
             .count();
@@ -53,10 +64,10 @@ impl<P: NativePort> NativeDialer<P> {
         #[cfg(test)]
         let events = self.events.clone();
         let connected = dial_candidate_list(
-            &mut self.candidates,
-            &mut self.failed,
+            candidates,
+            failed,
             deadline,
-            reserve_punch.then_some(&mut self.punch_cut),
+            reserve_punch.then_some(punch_cut),
             move |address| {
                 #[cfg(test)]
                 if let Some(events) = &events {
@@ -111,7 +122,7 @@ impl<P: NativePort> NativeDialer<P> {
         let failed = self.failed.len();
         let kept = (left < LOCAL_CANDIDATE_SLICE).then(|| self.candidates.clone());
         // Only the composed Client holds a pending lookup: there is no lane to tell.
-        let connected = self.direct_phase(slot, deadline, false, None).await;
+        let connected = self.direct_phase(slot, deadline, false, false, None).await;
         if let Some(kept) = kept {
             self.candidates = kept;
             self.failed.truncate(failed);
@@ -265,7 +276,7 @@ impl<P: NativePort> NativeDialer<P> {
         let refusals = self.lane.as_ref().map(LaneDial::phase);
         let punching = (!deferred_failed && self.punch.is_some()) || self.carrier_punch.is_some();
         let connected = self
-            .direct_phase(&slot, deadline, punching, refusals.as_ref())
+            .direct_phase(&slot, deadline, punching, true, refusals.as_ref())
             .await;
         if let Some(session) = connected? {
             #[cfg(test)]

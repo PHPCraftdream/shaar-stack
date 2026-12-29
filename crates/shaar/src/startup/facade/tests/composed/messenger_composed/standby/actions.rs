@@ -8,6 +8,18 @@ use super::{
 use crate::ConnectionActionError as Error;
 use crate::startup::facade::tests::Flake959Guard;
 
+/// Keeps the original explicit recovery action as a regression.
+#[tokio::test]
+async fn the_view_of_a_client_follows_a_cut_from_direct_to_standby() {
+    Box::pin(super::client_returns_from_standby(true)).await;
+}
+
+/// Returns automatically after the direct path is restored while standby remains active.
+#[tokio::test]
+async fn a_client_returns_automatically_from_standby() {
+    Box::pin(super::client_returns_from_standby(false)).await;
+}
+
 /// A maintenance dial may already own the native slot. Only acceptance counts.
 pub(super) async fn accepted_direct<F>(request: impl Fn() -> F)
 where

@@ -519,8 +519,7 @@ async fn two_first_dials_that_are_both_given_up_leave_no_place_taken() {
 
 /// Turns red if the view of a Client stays on a path that is dead, or if the silence of a cut
 /// path does not show before the route moves.
-#[tokio::test]
-async fn the_view_of_a_client_follows_a_cut_from_direct_to_standby() {
+async fn client_returns_from_standby(manual: bool) {
     const SERVER: u8 = 238;
     const CLIENT: u8 = 239;
     let (bootstrap, bootstrap_address) = bootstrap_loopback().await;
@@ -635,10 +634,12 @@ async fn the_view_of_a_client_follows_a_cut_from_direct_to_standby() {
         .await
         .expect("the view moves to the standby");
     assert!(longest.as_secs() >= 2, "the silence showed: {longest:?}");
-    timeout(WAIT, client.prefer(StreamPath::Native))
-        .await
-        .expect("the down-path preference ends in time")
-        .expect("preferring a down direct path remains accepted");
+    if manual {
+        timeout(WAIT, client.prefer(StreamPath::Native))
+            .await
+            .expect("the down-path preference ends in time")
+            .expect("preferring a down direct path remains accepted");
+    }
     flake.mark("standby_open");
     let standby = tokio::time::timeout(WAIT, client.connect_with_path())
         .await
@@ -647,11 +648,12 @@ async fn the_view_of_a_client_follows_a_cut_from_direct_to_standby() {
     assert_eq!(standby.path(), StreamPath::YggdrasilStandby);
     assert_reply(&exchange(standby, b"after").await, key(CLIENT), b"after");
 
-    // Turns red if the request does not bring back the configured address, which the cut made
-    // the dialer drop: the bootstrap is silent, so nothing else names one.
-    flake.mark("try_direct");
+    // The bootstrap stays silent, so the configured address is the only return route in both cases.
+    if manual {
+        flake.mark("try_direct");
+        actions::accepted_direct(|| client.try_direct()).await;
+    }
     gate.set_blocked(false);
-    actions::accepted_direct(|| client.try_direct()).await;
     flake.mark("preferred_recovery");
     timeout(WAIT * 4, async {
         while view.snapshot().path != Some(StreamPath::Native) {
@@ -662,7 +664,11 @@ async fn the_view_of_a_client_follows_a_cut_from_direct_to_standby() {
         assert_reply(&exchange(recovered, b"back").await, key(CLIENT), b"back");
     })
     .await
-    .expect("the preferred path returns after the request, without an open");
+    .expect(if manual {
+        "the preferred path returns after the request, without an open"
+    } else {
+        "the preferred path returns without an open or manual direct action"
+    });
 
     flake.mark("reconnect");
     let closing = client.close("live test reconnect");

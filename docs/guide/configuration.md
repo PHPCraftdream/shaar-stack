@@ -70,7 +70,7 @@ slot and the program total (including stale-generation guards) is always enforce
 | Field | Required | Default | Rules |
 |---|---|---|---|
 | `server` | yes | none | Server public key, hex (64 characters) or base32, validated as an Ed25519 public key. This is the only locator in the composed shape. |
-| `server_address` | direct-only: yes at runtime; composed: no | none | Numeric socket address: not wildcard, not multicast, not broadcast, port nonzero, and not Sha'ar's synthetic transport prefix (`fd15:070a:510b::/48`). This prefix check is not a blanket filter on every numeric address in Yggdrasil's range. In the composed shape it is only an optional direct-address hint. |
+| `server_address` | direct-only: yes at runtime; composed: no | none | Numeric socket address: not wildcard, not multicast, not broadcast, port nonzero, and not Sha'ar's synthetic transport prefix (`fd15:070a:510b::/48`). This prefix check is not a blanket filter on every numeric address in Yggdrasil's range. In the composed shape it is an optional direct-address hint. After a loss, even while standby is active, each background attempt retries the hint once if its wait for a record yields no usable address. A pending lookup continues. |
 | `listen` | no | `127.0.0.1:2222` | Loopback socket address of the local TCP listener. Port 0 is accepted by the parser; both shapes print the chosen address as `listening=<ip:port>` on stdout. |
 | `key_file` | no | `shaar.key` | As for the server. |
 | `fallback` | no | `standby` | As for the server. |
