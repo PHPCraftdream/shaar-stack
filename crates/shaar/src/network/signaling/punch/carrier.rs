@@ -226,6 +226,40 @@ pub(crate) async fn connect_via_punched(
     endpoint.link_via(peer, relay).await?;
     let now = Instant::now();
     let punch_deadline = now + deadline.saturating_duration_since(now) / 2;
+    let (punched, denied) = punch_linked(
+        endpoint,
+        link,
+        peer,
+        epoch,
+        candidates,
+        punch_deadline,
+        scan_epoch,
+    )
+    .await;
+    match punched {
+        Some(session) => {
+            #[cfg(test)]
+            PUNCHED_FOR_TESTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(session)
+        }
+        // A denied key is not negotiated for again.
+        None if denied => Err(NetworkError::AccessDenied),
+        None => endpoint.connect_linked(peer).await,
+    }
+}
+
+/// The punch exchange over a carrier link that stands: its session, and whether the peer denied
+/// this key.
+/// cancel-safe: NO — as [`connect_via_punched`].
+async fn punch_linked(
+    endpoint: &Arc<SignaledEndpoint>,
+    link: &mut CarrierPunch,
+    peer: PublicKey,
+    epoch: u32,
+    candidates: Vec<SocketAddr>,
+    deadline: Instant,
+    scan_epoch: ScanEpoch,
+) -> (Option<Session>, bool) {
     let dialer = Arc::clone(endpoint);
     let denied = Arc::new(AtomicBool::new(false));
     let noted = Arc::clone(&denied);
@@ -255,20 +289,11 @@ pub(crate) async fn connect_via_punched(
         },
         candidates,
         epoch,
-        punch_deadline,
+        deadline,
         "client",
     )
     .await;
-    match punched {
-        Some(session) => {
-            #[cfg(test)]
-            PUNCHED_FOR_TESTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Ok(session)
-        }
-        // A denied key is not negotiated for again.
-        None if denied.load(Ordering::Acquire) => Err(NetworkError::AccessDenied),
-        None => endpoint.connect_linked(peer).await,
-    }
+    (punched, denied.load(Ordering::Acquire))
 }
 
 #[cfg(test)]
@@ -377,6 +402,64 @@ mod tests {
             drop((session, accepted));
             client.close().await.unwrap();
             server.close().await.unwrap();
+        })
+        .await
+        .expect("carrier exchange deadline");
+    }
+
+    /// Regression: the candidates of an Answer are dialed at the same time, but each took a place
+    /// of the pool, and a Client has one: behind a silent candidate no other was ever dialed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_silent_candidate_of_the_answer_does_not_stop_the_others() {
+        timeout(Duration::from_secs(30), async {
+            let (a_id, b_id) = (Identity::generate(), Identity::generate());
+            let (a_key, b_key) = (key(&a_id), key(&b_id));
+            let one = Limits::new(1).unwrap();
+            let client = SignaledEndpoint::bind(&a_id, loopback(), loopback(), &[b_key], one)
+                .await
+                .unwrap();
+            let client = Arc::new(client);
+            let mut server = endpoint(&b_id, &[a_key]).await;
+            client
+                .link_direct_for_tests(b_key, server.signaling_addr())
+                .await
+                .unwrap();
+            let mut link = CarrierPunch::new(client.punch_port().unwrap(), &b_key).unwrap();
+            let peers = [(*a_key.as_bytes(), peer_id(&a_key).unwrap())];
+            let (mut links, router) = route(server.punch_port().unwrap(), &peers);
+            tokio::spawn(router);
+            // Bound and never read: whoever dials it waits.
+            let silent = std::net::UdpSocket::bind(loopback()).unwrap();
+            let answered = vec![silent.local_addr().unwrap(), server.local_addr()];
+            let (_, mut peer_link) = links.pop().expect("one listed peer");
+            tokio::spawn(async move {
+                while let Some(raw) = peer_link.recv_raw().await {
+                    let epoch = decode(&raw).expect("an Offer").epoch;
+                    let answer = PunchMessage {
+                        kind: Kind::Answer,
+                        epoch,
+                        candidates: answered.clone(),
+                    };
+                    let sent = peer_link.send(&answer, Duration::from_secs(1)).await;
+                    assert_eq!(sent, Ok(()));
+                }
+            });
+
+            let offered = vec![client.local_addr()];
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let scan = ScanEpoch::new();
+            let dial = punch_linked(&client, &mut link, b_key, 7, offered, deadline, scan);
+            // The punch ends by itself; the accept only drives the Server meanwhile.
+            tokio::pin!(dial);
+            let (session, denied) = tokio::select! {
+                ended = &mut dial => ended,
+                _held = async {
+                    let _held = server.accept().await;
+                    std::future::pending::<()>().await
+                } => unreachable!("the accept side never ends"),
+            };
+            assert!(session.is_some() && !denied, "the second candidate answers");
+            drop(session);
         })
         .await
         .expect("carrier exchange deadline");
