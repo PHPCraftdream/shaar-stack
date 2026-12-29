@@ -25,8 +25,8 @@ use std::{
 
 use super::{MAX_CANDIDATES, peer_claimed_probe_allowed};
 use crate::config::address_scope::is_walkable_ipv4;
-use crate::network::NetworkError;
 use crate::network::signaling::ports;
+use crate::network::{INITIAL_RTT, NetworkError};
 
 /// Ports of the peer's ordered set probed by one attempt.
 pub(crate) const SCAN_PORTS_PER_ATTEMPT: usize = 20;
@@ -34,9 +34,11 @@ pub(crate) const SCAN_PORTS_PER_ATTEMPT: usize = 20;
 /// peer's order, so the slices together are the whole set once.
 pub(crate) const SCAN_RINGS: u32 = 5;
 const _: () = assert!(SCAN_PORTS_PER_ATTEMPT * SCAN_RINGS as usize == ports::PORT_COUNT);
-/// Bound of one slice probe: below one QUIC initial retransmission, so one datagram of about 1.2 KB
-/// per address of the slice.
-pub(crate) const SCAN_SLICE: Duration = Duration::from_millis(300);
+/// Bound of one slice probe: it ends before the first flight would be repeated. An equal bound
+/// left it to the timers whether every address known so far got a second flight (found by the
+/// traffic quota of the controlled network, 2026-12-29).
+pub(crate) const SCAN_SLICE: Duration = Duration::from_millis(270);
+const _: () = assert!(SCAN_SLICE.as_millis() + 30 <= 3 * INITIAL_RTT.as_millis());
 
 /// Whether the address of a peer may be walked: a port and a walkable IPv4 address; a mapped
 /// IPv6 address counts as its IPv4 form, other IPv6 addresses are not walked.

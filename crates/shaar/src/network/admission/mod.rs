@@ -67,9 +67,11 @@ pub(crate) mod negotiation_frames;
 mod negotiation_tests;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// The round trip a new connection assumes; its first flight is repeated after three of them.
+pub(crate) const INITIAL_RTT: Duration = Duration::from_millis(100);
 fn udp_transport_with_settings(settings: crate::ConnectionSettings) -> QuicTransportConfigBuilder {
     QuicTransportConfig::builder()
-        .initial_rtt(Duration::from_millis(100))
+        .initial_rtt(INITIAL_RTT)
         .max_idle_timeout(Some(VarInt::from_u32(settings.idle_ms as u32).into()))
         .default_path_max_idle_timeout(Duration::from_millis(settings.path_idle_ms))
         .default_path_keep_alive_interval(Duration::from_millis(settings.check_interval_ms))
