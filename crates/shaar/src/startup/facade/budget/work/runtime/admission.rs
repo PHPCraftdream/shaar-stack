@@ -167,7 +167,10 @@ impl ActivationCell {
             }
             if let Some(slot) = gate.account_slot_by_owner(owner) {
                 gate.accounts[slot].committed = true;
-                if let Some(key) = gate.accounts[slot].key {
+                if let Some(key) = gate.accounts[slot].key
+                    && !gate.accounts[slot].retired
+                {
+                    gate.committed_key_index.insert(key, slot);
                     gate.migrate_clients_locked(key, slot, &mut notify);
                 }
             }

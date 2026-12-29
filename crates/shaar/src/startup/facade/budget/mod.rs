@@ -366,7 +366,7 @@ pub(crate) struct GateCounters {
     pub(crate) ungated_fail_open: u64,
 }
 /// The logical owner a route charges: Client or one Server instance.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) enum Owner {
     #[default]
     Client,

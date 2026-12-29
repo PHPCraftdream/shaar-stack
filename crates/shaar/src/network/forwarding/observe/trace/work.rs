@@ -31,6 +31,19 @@ pub(crate) enum ContextFuture<F> {
     Gated(GatedFuture<F>),
 }
 
+#[cfg(test)]
+impl<F> ContextFuture<F> {
+    pub(crate) fn gated_task(&self) -> (&TaskHandle, &std::sync::Arc<std::task::Waker>) {
+        let Self::Gated(gated) = self else {
+            panic!("expected gated wrapper")
+        };
+        (
+            gated.task.as_ref().expect("registered"),
+            gated.outer_waker.as_ref().expect("cached outer"),
+        )
+    }
+}
+
 impl<F: Future> Future for ContextFuture<F> {
     type Output = F::Output;
 
@@ -76,6 +89,7 @@ pub(crate) struct GatedFuture<F> {
     future: Option<Pin<Box<F>>>,
     _lease: ActivityLease,
     task: Option<TaskHandle>,
+    outer_waker: Option<std::sync::Arc<std::task::Waker>>,
     /// Set once when registration fails: this future stays ungated for
     /// good, so the fail-open counter charges once per wrapped task.
     fail_open: bool,
@@ -96,6 +110,7 @@ impl<F: Future> GatedFuture<F> {
             future: Some(Box::pin(future)),
             _lease: lease,
             task: None,
+            outer_waker: None,
             fail_open: false,
         }
     }
@@ -115,6 +130,7 @@ impl<F: Future> GatedFuture<F> {
             // charged retrospectively. A leftover registration of a retired
             // account is released here, so no later poll reuses it.
             self.task = None;
+            self.outer_waker = None;
             return future.as_mut().poll(cx);
         }
         if self.task.is_none() {
@@ -126,8 +142,19 @@ impl<F: Future> GatedFuture<F> {
                 return future.as_mut().poll(cx);
             }
         }
-        let task = self.task.as_ref().expect("the task is registered");
-        let Poll::Ready(guard) = self.route.cell.acquire(task, self.lane, cx.waker()) else {
+        let outer_changed = self
+            .outer_waker
+            .as_ref()
+            .is_none_or(|cached| !cached.will_wake(cx.waker()));
+        if outer_changed {
+            self.outer_waker = Some(std::sync::Arc::new(cx.waker().clone()));
+        }
+        let outer = std::sync::Arc::clone(self.outer_waker.as_ref().expect("cached waker"));
+        let Poll::Ready(guard) = self.route.cell.acquire_cached(
+            self.task.as_ref().expect("the task is registered"),
+            self.lane,
+            outer,
+        ) else {
             return Poll::Pending;
         };
         let gate_waker = guard.gate_waker();
@@ -139,6 +166,7 @@ impl<F: Future> GatedFuture<F> {
             // under an inert gate waker — and the stale registration is
             // released.
             self.task = None;
+            self.outer_waker = None;
             return future.as_mut().poll(cx);
         }
         let mut inner = Context::from_waker(&gate_waker);

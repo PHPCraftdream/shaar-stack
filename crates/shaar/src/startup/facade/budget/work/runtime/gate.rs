@@ -13,7 +13,7 @@ use super::{TaskRec, WorkGate, lane_worker, next_generation};
 
 /// What one acquire returns: the turn (cost-start flag pair) when granted, the
 /// wakers to notify and the stale wakers to drop, both after unlocking.
-type Acquired = (Option<(u64, bool)>, Vec<Arc<Waker>>, Vec<Arc<Waker>>);
+type Acquired = (Option<(u64, bool)>, Vec<Arc<Waker>>, Option<Arc<Waker>>);
 
 impl WorkGate {
     /// Whether the record's CORE account is still live (not unregistered).
@@ -71,16 +71,8 @@ impl WorkGate {
             owner,
             ..super::AccountRec::default()
         };
+        self.owner_index.insert(owner, slot);
         slot
-    }
-
-    pub(in crate::startup::facade::budget) fn account_slot_by_owner(
-        &self,
-        owner: Owner,
-    ) -> Option<usize> {
-        self.accounts
-            .iter()
-            .position(|a| a.owner == owner && self.live(a))
     }
 
     /// Test-only: the exact count of LIVE registered task records —
@@ -102,6 +94,11 @@ impl WorkGate {
         stale: &mut Vec<Arc<Waker>>,
     ) {
         self.accounts[slot].retired = true;
+        if let Some(key) = self.accounts[slot].key
+            && self.committed_key_index.get(&key) == Some(&slot)
+        {
+            self.committed_key_index.remove(&key);
+        }
         let account_slot = slot as u32;
         for task_slot in 0..self.tasks.len() {
             // Copy before any mutation: the record borrow must not live
@@ -207,6 +204,9 @@ impl WorkGate {
         }
         // The core unregisters with zero outstanding grants here: every
         // live grant was settled (or refunded) before this point.
+        if self.owner_index.get(&self.accounts[slot].owner) == Some(&slot) {
+            self.owner_index.remove(&self.accounts[slot].owner);
+        }
         self.sched.unregister(self.accounts[slot].core);
         self.accounts[slot].owner = Owner::Server(u64::MAX); // tombstone
         self.accounts[slot].key = None;
@@ -335,15 +335,18 @@ impl WorkGate {
         outer: Arc<Waker>,
     ) -> Acquired {
         let mut notify = Vec::new();
-        let mut stale = Vec::new();
         let Some(task_slot) = self.task_slot(id) else {
-            // The unused executor waker drops after unlock, never under it.
-            stale.push(outer);
-            return (None, notify, stale);
+            return (None, notify, Some(outer));
         };
-        if let Some(replaced) = self.tasks[task_slot].outer.replace(Arc::clone(&outer)) {
-            stale.push(replaced);
-        }
+        let stale = if self.tasks[task_slot]
+            .outer
+            .as_ref()
+            .is_none_or(|current| !Arc::ptr_eq(current, &outer) && !current.will_wake(&outer))
+        {
+            self.tasks[task_slot].outer.replace(outer)
+        } else {
+            Some(outer)
+        };
         if !lane_worker(lane) {
             // The Host lane is metered but never queued or slot-limited;
             // it must still LOSE safely when retirement or a completed
