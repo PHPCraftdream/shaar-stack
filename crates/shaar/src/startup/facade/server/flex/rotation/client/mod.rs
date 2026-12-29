@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tokio::sync::Notify;
+use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 
 use self::route::Route;
@@ -22,6 +23,7 @@ use super::super::Domain;
 use super::desk::{MAX_PROOF_VALIDITY, acceptance_message, unix_now};
 use super::{KeyRotationProof, RotationError};
 use crate::identity::{Identity, PeerKey};
+use crate::network::observe::SinkContext;
 use crate::network::{
     Acceptance, Answer, Endpoint, FailureKind, Limits, NetworkError, Request, RotationOffer,
 };
@@ -274,10 +276,17 @@ impl Peer {
         };
         let answer = match route {
             Route::Direct(address) => {
-                // Boxed for the main thread of an embedding program, which may have 1 MiB.
-                let sent =
-                    from_own_socket(self.identity(), self.connection, peer, *address, request);
-                Box::pin(sent).await
+                // A task of its own: the backend's start and handshake take more stack than the
+                // main thread of an embedding program may have (1 MiB), and boxing their state
+                // does not move their frames. Dropping the set ends the task.
+                let (own, request) = (self.identity().clone(), request.clone());
+                let sent = from_own_socket(own, self.connection, peer, *address, request);
+                let mut task = JoinSet::new();
+                task.spawn(SinkContext::capture().wrap(sent));
+                match task.join_next().await {
+                    Some(Ok(answer)) => answer,
+                    _ => Err(NetworkError::Closed),
+                }
             }
             Route::Native(dial, addresses) => {
                 walk(addresses, |address| {
@@ -340,11 +349,11 @@ fn target_failure(error: SdkError) -> SdkError {
 
 /// A request from a socket of its own, closed before this returns.
 async fn from_own_socket(
-    identity: &Identity,
+    identity: Identity,
     settings: crate::ConnectionSettings,
     peer: PeerKey,
     address: SocketAddr,
-    request: &Request,
+    request: Request,
 ) -> Result<Answer, NetworkError> {
     let bind: SocketAddr = if address.is_ipv4() {
         (Ipv4Addr::UNSPECIFIED, 0).into()
@@ -352,7 +361,7 @@ async fn from_own_socket(
         (Ipv6Addr::UNSPECIFIED, 0).into()
     };
     let binding = Endpoint::bind_with_settings(
-        identity,
+        &identity,
         bind,
         crate::network::Allowlist::default(),
         Limits::new(1)?,
@@ -362,7 +371,7 @@ async fn from_own_socket(
         .await
         .map_err(|_| NetworkError::Deadline)??;
     let dial = endpoint.dial_handle();
-    let sent = Box::pin(persist(|| dial.control_exchange(peer, address, request)));
+    let sent = persist(|| dial.control_exchange(peer, address, &request));
     let answer = timeout(EXCHANGE_BOUND, sent).await;
     let _ = timeout(CLOSE_BOUND, endpoint.close()).await;
     answer.unwrap_or(Err(NetworkError::Deadline))

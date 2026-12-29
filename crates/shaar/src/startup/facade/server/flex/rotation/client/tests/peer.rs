@@ -481,3 +481,29 @@ async fn the_socket_of_a_request_has_the_timings_of_the_peer() {
     stop_peer(quick).await;
     stop_peer(plain).await;
 }
+
+/// Turns red (the process aborts) if a request runs the backend on the stack of its caller: the
+/// main thread of a program has 1 MiB on Windows, and the caller here has half of that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_from_a_thread_with_a_small_stack_is_answered() {
+    const ME: u8 = 240;
+    const OLD: u8 = 241;
+    let old = started(echo_server(OLD, &[ME])).await;
+    let me = peer_of(ME, OLD).await;
+    let runtime = tokio::runtime::Handle::current();
+    let (peer, target) = (&me, at(&old));
+    let notice = std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn_scoped(scope, move || runtime.block_on(ask(peer, target)))
+            .expect("the thread starts")
+            .join()
+            .expect("the request returns")
+    });
+    assert_eq!(
+        notice.expect("the old address answers"),
+        RotationNotice::NotOffered
+    );
+    stop_peer(me).await;
+    stop_server(old).await;
+}
