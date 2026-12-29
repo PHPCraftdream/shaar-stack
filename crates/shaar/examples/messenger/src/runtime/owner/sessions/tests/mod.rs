@@ -261,11 +261,11 @@ async fn a_read_mark_is_taken_only_for_a_free_place() {
         message_id: mid(3).into(),
     };
     command(&mut owner, read);
-    assert_eq!(taken(&mut inbox), [DriverCommand::MarkRead(mid(1))]);
+    assert_eq!(taken(&mut inbox), [DriverCommand::HistoryRead(mid(1))]);
 
     // The session refuses one: it waits for another event, ahead of the others.
     report(&mut owner, ConversationEvent::Read(mid(9)));
-    assert_eq!(taken(&mut inbox), [DriverCommand::MarkRead(mid(2))]);
+    assert_eq!(taken(&mut inbox), [DriverCommand::HistoryRead(mid(2))]);
     let refused = ConversationEvent::NotQueued {
         id: mid(2),
         error: ConversationError::Backpressure,
@@ -274,7 +274,7 @@ async fn a_read_mark_is_taken_only_for_a_free_place() {
     assert!(taken(&mut inbox).is_empty(), "not at once");
     for number in [2, 3] {
         report(&mut owner, ConversationEvent::Read(mid(9)));
-        assert_eq!(taken(&mut inbox), [DriverCommand::MarkRead(mid(number))]);
+        assert_eq!(taken(&mut inbox), [DriverCommand::HistoryRead(mid(number))]);
     }
     report(&mut owner, ConversationEvent::Read(mid(9)));
     assert!(taken(&mut inbox).is_empty());
@@ -320,7 +320,7 @@ async fn what_the_driver_never_took_goes_to_the_next_stream() {
         tokio::task::yield_now().await;
     }
     assert!(!task.is_finished(), "a reserved place is waited for");
-    drop(place.send(DriverCommand::MarkRead(mid(1))));
+    drop(place.send(DriverCommand::HistoryRead(mid(1))));
     bounded(task).await.expect("the session ends");
 
     let Some(Note::Ended(ended, mut back, broke)) = bounded(reported.recv()).await else {

@@ -5,7 +5,7 @@ mod pending;
 
 use std::collections::VecDeque;
 use std::io::{Cursor, Read};
-use std::sync::atomic::Ordering::SeqCst;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 
 use shaar::PeerKey;
@@ -27,6 +27,8 @@ struct KeyPicker {
     choices: Mutex<VecDeque<Vec<u8>>>,
     /// Open dialogs wait while this is false.
     open: watch::Sender<bool>,
+    /// Deterministic save barriers: 1 waits before push; 3 waits after push.
+    save_barrier: watch::Sender<u8>,
 }
 
 impl Default for KeyPicker {
@@ -35,6 +37,7 @@ impl Default for KeyPicker {
             saved: Mutex::default(),
             choices: Mutex::default(),
             open: watch::Sender::new(true),
+            save_barrier: watch::Sender::new(4),
         }
     }
 }
@@ -51,8 +54,26 @@ impl PicturePicker for Arc<KeyPicker> {
         Some(Box::new(Cursor::new(file)))
     }
 
-    async fn save_keys(&self, file: Vec<u8>) -> Result<(), SaveError> {
-        lock(&self.saved).push(file);
+    async fn save_keys(&self, file: Vec<u8>, writing: Arc<AtomicBool>) -> Result<(), SaveError> {
+        let mut barrier = self.save_barrier.subscribe();
+        if *barrier.borrow() < 4 {
+            self.save_barrier.send_replace(1);
+            barrier
+                .wait_for(|step| *step >= 2)
+                .await
+                .map(drop)
+                .map_err(|_| SaveError::Failed)?;
+            writing.store(true, SeqCst);
+            lock(&self.saved).push(file);
+            self.save_barrier.send_replace(3);
+            barrier
+                .wait_for(|step| *step >= 4)
+                .await
+                .map(drop)
+                .map_err(|_| SaveError::Failed)?;
+        } else {
+            lock(&self.saved).push(file);
+        }
         Ok(())
     }
 }
@@ -299,8 +320,58 @@ async fn an_import_is_answered_only_once_it_is_saved() {
     settle().await;
     third.app.journal.lose();
     let done = within(waiting).await.expect("the task ends");
-    assert_eq!(done, Err(KeysError::Failed));
+    assert_eq!(done, Err(KeysError::SaveUnconfirmed));
     assert!(lock(&third.app.keys.deleted).is_empty(), "it may be saved");
+
+    let keys = Arc::clone(&third.app.keys);
+    let journal = Arc::clone(&third.app.journal);
+    within(third.app.handle.shutdown()).await;
+    let reopened = Installation::over(keys, journal).await;
+    let model = reopened.model().await;
+    let address = model
+        .addresses()
+        .next()
+        .expect("committed address on reopen");
+    assert_eq!(address.label().as_str(), "Home");
+    let contact = model
+        .contacts_of(address.id())
+        .next()
+        .expect("committed contact on reopen");
+    assert_eq!(contact.name().as_str(), "Bob");
+    let identity = reopened
+        .app
+        .keys
+        .load(address.key_label())
+        .await
+        .expect("committed key on reopen");
+    assert_eq!(PeerKey::of(&identity), address.key());
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_import_with_a_missing_ack_and_no_persisted_record_reopens_empty() {
+    let (_, file, _) = source().await;
+    let third = Installation::empty().await;
+    third.app.journal.held.store(true, SeqCst);
+    third.app.journal.set_write_records(false);
+    lock(&third.picker.choices).push_back(file);
+    let keys = third.keys();
+    let waiting = tokio::spawn(async move { keys.import(secret("pw")).await });
+    settle().await;
+    third.app.journal.lose();
+    let done = within(waiting).await.expect("the task ends");
+    assert_eq!(done, Err(KeysError::SaveUnconfirmed));
+    assert!(
+        lock(&third.app.keys.deleted).is_empty(),
+        "the acknowledgement is ambiguous"
+    );
+
+    let keys = Arc::clone(&third.app.keys);
+    let journal = Arc::clone(&third.app.journal);
+    within(third.app.handle.shutdown()).await;
+    let reopened = Installation::over(keys, journal).await;
+    let model = reopened.model().await;
+    assert_eq!(model.addresses().count(), 0);
+    assert!(model.contact(ContactId::new(1)).is_none());
 }
 
 /// The file that an installation over `keys` and `model` exports under `pw`.

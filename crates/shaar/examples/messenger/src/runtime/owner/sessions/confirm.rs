@@ -74,6 +74,12 @@ impl Unconfirmed {
         self.waiting.contains_key(&contact)
     }
 
+    /// Whether this text of the contact is not yet durable; the queue is bounded by the window.
+    pub(super) fn holds(&self, contact: ContactId, message: MessageId) -> bool {
+        let queue = self.waiting.get(&contact);
+        queue.is_some_and(|queue| queue.iter().any(|&(_, waiting, _)| waiting == message))
+    }
+
     pub(super) fn forget(&mut self, contact: ContactId) {
         let queue = self.waiting.remove(&contact);
         if let Some(&(first, ..)) = queue.as_ref().and_then(VecDeque::front) {

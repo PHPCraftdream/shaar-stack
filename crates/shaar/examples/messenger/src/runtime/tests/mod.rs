@@ -74,6 +74,8 @@ struct TestJournal {
     durable: Mutex<Option<watch::Sender<Revision>>>,
     held: AtomicBool,
     unreadable: AtomicBool,
+    /// Whether appends are present when the journal is reopened.
+    write_records: AtomicBool,
     /// The end of the journal waits while this is true.
     lingers: watch::Sender<bool>,
 }
@@ -86,6 +88,7 @@ impl Default for TestJournal {
             durable: Mutex::new(Some(watch::Sender::new(0))),
             held: AtomicBool::new(false),
             unreadable: AtomicBool::new(false),
+            write_records: AtomicBool::new(true),
             lingers: watch::Sender::new(false),
         }
     }
@@ -117,6 +120,11 @@ impl TestJournal {
         *lock(&self.durable) = None;
     }
 
+    /// Whether an append also becomes visible after reopening the journal.
+    fn set_write_records(&self, writes: bool) {
+        self.write_records.store(writes, SeqCst);
+    }
+
     async fn saved(&self) -> Saved {
         self.memory.load().await.expect("the records are readable")
     }
@@ -134,7 +142,13 @@ impl Journal for Arc<TestJournal> {
         if matches!(records.as_slice(), [Record::RequestPut(_)]) {
             self.request_puts.fetch_add(1, SeqCst);
         }
-        let revision = self.memory.append(records);
+        let revision = if self.write_records.load(SeqCst) {
+            self.memory.append(records)
+        } else {
+            // Empty appends do not take a revision; return the next attempted revision while
+            // leaving the stored model unchanged.
+            self.revision().saturating_add(1)
+        };
         if !self.held.load(SeqCst)
             && let Some(durable) = lock(&self.durable).as_ref()
         {

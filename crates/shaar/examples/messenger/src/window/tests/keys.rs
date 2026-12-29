@@ -62,6 +62,8 @@ fn an_answer_is_a_script_of_fixed_words_and_counts() {
         (KeysError::Limit, "limit"),
         (KeysError::Unavailable, "unavailable"),
         (KeysError::AcceptancePending, "acceptance_pending"),
+        (KeysError::SaveUnconfirmed, "save_unconfirmed"),
+        (KeysError::SaveUnknown, "save_unknown"),
         (KeysError::Failed, "failed"),
     ] {
         let answer = Answer {

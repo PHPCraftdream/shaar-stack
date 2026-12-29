@@ -138,7 +138,8 @@ pub struct ImportReport {
     pub skipped: usize,
 }
 
-/// Why keys were not exported or imported; nothing changed then.
+/// Why keys were not exported or imported; nothing changed then, except for the two outcomes
+/// that name an unknown one.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum KeysError {
     /// The user closed the file dialog.
@@ -155,6 +156,11 @@ pub enum KeysError {
     Limit,
     /// There is no file dialog here, or the runtime has ended.
     Unavailable,
+    /// The import was applied in memory, but durable storage did not confirm it.
+    /// Keep the stored keys: the journal may have committed before its acknowledgement was lost.
+    SaveUnconfirmed,
+    /// An export was already writing when cancellation took effect; the outcome is unknown.
+    SaveUnknown,
     /// An acceptance is waiting for its save, or its save was never
     /// confirmed; the keys file could name a contact the saved state does
     /// not. Try again once it is settled.
@@ -173,6 +179,10 @@ impl fmt::Display for KeysError {
             Self::TooLarge => "the keys file is too large",
             Self::Limit => "the import is above a bound",
             Self::Unavailable => "keys cannot be exported or imported here",
+            Self::SaveUnconfirmed => {
+                "the import may or may not have been saved; reopen the messenger to check"
+            }
+            Self::SaveUnknown => "the export may or may not have been saved; check the chosen file",
             Self::AcceptancePending => "an acceptance is not saved yet; try again",
             Self::Failed => "the keys were not exported or imported",
         })

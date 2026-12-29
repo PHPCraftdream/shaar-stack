@@ -310,6 +310,8 @@ export const en = {
   'keys.error.limit': 'The import would pass the limit of addresses, contacts or admitted keys. Nothing was added.',
   'keys.error.unavailable': 'Keys cannot be exported or imported here.',
   'keys.error.acceptance_pending': 'The keys were not exported: an accepted contact is not saved yet. Retry once it is saved.',
+  'keys.error.save_unconfirmed': 'The import may or may not have been saved. Reopen the messenger to check.',
+  'keys.error.save_unknown': 'The export may or may not have been saved. Check the chosen file.',
   'keys.error.failed': 'The keys were not exported or imported. Nothing was changed.',
   'chat.path.direct': 'Connected directly.',
   'chat.path.standby': 'Connected over standby.',
