@@ -28,7 +28,7 @@ pub use load::{
 };
 pub use network::{
     BootstrapDns, BootstrapDnsDowngrade, BootstrapDnsDowngradeReason, MainlineNetwork,
-    NetworkSettings, RelayPeerId, RelayPeerIdError, SignalingNetwork, YggNetwork,
+    NetworkSettings, OwnRelayNetwork, RelayPeerId, RelayPeerIdError, SignalingNetwork, YggNetwork,
 };
 pub(crate) use network::{BootstrapHost, BootstrapStartNote};
 pub(crate) use network::{MainlineFile, NetworkFile, SignalingFile, YggFile};

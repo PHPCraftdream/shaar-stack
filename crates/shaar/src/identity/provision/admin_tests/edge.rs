@@ -2,6 +2,97 @@
 
 use super::*;
 
+/// The start of a Server loads the relay through the same function, so each refusal here is one of
+/// the start too.
+#[tokio::test]
+async fn config_check_refuses_a_relay_that_could_not_start_and_names_the_field() {
+    use crate::identity::Identity;
+    use crate::startup::facade::PeerKey;
+
+    let dir = fixture("own-relay");
+    let at = |name: &str| dir.join(name).display().to_string();
+    let server = Identity::create_new(dir.join("server.key")).await.unwrap();
+    let relay = Identity::create_new(dir.join("relay.key")).await.unwrap();
+    let sealed = Identity::generate().export_text().unwrap();
+    let password = PasswordSources::new(Some("pw".to_owned()), None);
+    import_key_encrypted(&dir.join("sealed.key"), &sealed, password)
+        .await
+        .unwrap();
+    let client = PeerKey::of(&Identity::generate());
+    let config = dir.join("server.ktav");
+    let check = async |key: &str, allowed: String, keys: String| {
+        std::fs::write(dir.join("allowed.txt"), allowed).unwrap();
+        let text = format!(
+            "target: 127.0.0.1:8080\nkey_file:: {}\nallowlist_path:: {}\nnetwork: {{\n    mainline: {{\n        bootstrap: [\n            192.0.2.10:6881\n        ]\n    }}\n    signaling: {{}}\n    ygg: {{\n        peers: [\n            tcp://127.0.0.1:9001\n        ]\n    }}\n    own_relay: {{\n        key_file:: {}\n        listen: 127.0.0.1:7000\n{keys}    }}\n}}\n",
+            at("server.key"),
+            at("allowed.txt"),
+            at(key),
+        );
+        std::fs::write(&config, text).unwrap();
+        config_command(Role::Server, &config, ConfigAction::Check).await
+    };
+    let listed = |key: PeerKey| format!("        keys: [\n            {key}\n        ]\n");
+    let (none, client_line) = (String::new(), format!("{client}\n"));
+
+    let checked = check("relay.key", client_line.clone(), none.clone()).await;
+    assert!(checked.unwrap()[0].starts_with("ok: "));
+    let checked = check("relay.key", "# none\n".to_owned(), listed(client)).await;
+    assert!(checked.unwrap()[0].starts_with("ok: "));
+    for (key, allowed, keys, field, kind) in [
+        (
+            "absent.key",
+            client_line.clone(),
+            none.clone(),
+            "key_file",
+            "RawRelayKeyRequired",
+        ),
+        (
+            "sealed.key",
+            client_line.clone(),
+            none.clone(),
+            "key_file",
+            "RawRelayKeyRequired",
+        ),
+        (
+            "server.key",
+            client_line.clone(),
+            none.clone(),
+            "key_file",
+            "InvalidKey",
+        ),
+        (
+            "relay.key",
+            format!("{}\n", PeerKey::of(&relay)),
+            none.clone(),
+            "key_file",
+            "InvalidKey",
+        ),
+        (
+            "relay.key",
+            client_line.clone(),
+            listed(PeerKey::of(&relay)),
+            "key_file",
+            "InvalidKey",
+        ),
+        (
+            "relay.key",
+            "# none\n".to_owned(),
+            none.clone(),
+            "keys",
+            "TooFew",
+        ),
+    ] {
+        let error = check(key, allowed, keys).await.unwrap_err();
+        let expected = format!("`network.own_relay.{field}` ({kind})");
+        assert!(error.contains(&expected), "{key}: {error}");
+        assert!(
+            !error.contains(&at(key)),
+            "the path is not printed: {error}"
+        );
+    }
+    assert_ne!(PeerKey::of(&server), PeerKey::of(&relay));
+}
+
 #[test]
 fn an_explicit_root_object_gains_the_network_without_a_generated_header() {
     let root = "{\n    target: 127.0.0.1:8080\n    key_file:: server.key\n    allowlist_path:: allowed.txt\n}\n";

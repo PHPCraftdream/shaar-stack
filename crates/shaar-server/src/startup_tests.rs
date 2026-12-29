@@ -199,6 +199,35 @@ async fn configured_inner_uses_shared_repeated_start_and_returns_terminal_error(
     );
 }
 
+/// The start attempts of the role are counted: a relay key file that is missing ends the start
+/// before the first one, with the field in the text and not the path.
+#[tokio::test]
+async fn a_missing_relay_key_file_ends_the_start_before_the_role_starts() {
+    let config = shaar::config::ServerConfig::from_text(
+        "target: 127.0.0.1:8080\nnetwork: {\n    mainline: {\n        bootstrap: [\n            127.0.0.1:6881\n        ]\n    }\n    signaling: {}\n    ygg: {\n        peers: [\n            tcp://127.0.0.1:9001\n        ]\n    }\n    own_relay: {\n        key_file:: absent-relay.key\n        listen: 127.0.0.1:7000\n    }\n}\n",
+        &ServerOverrides::default(),
+    )
+    .expect("composed test configuration");
+    let allowed = shaar::PeerKey::of(&shaar::Identity::generate());
+    let (result, count) = super::START_ATTEMPTS
+        .scope(Cell::new(0), async {
+            let result = super::run_configured_inner(
+                config,
+                shaar::Identity::generate(),
+                shaar::AllowList::new([allowed]).expect("one key"),
+                None,
+                "shaar-server-test",
+            )
+            .await;
+            (result, super::START_ATTEMPTS.with(Cell::get))
+        })
+        .await;
+    let error = result.expect_err("the relay key is missing");
+    assert!(error.contains("`network.own_relay.key_file`"), "{error}");
+    assert!(!error.contains("absent-relay"), "{error}");
+    assert_eq!(count, 0, "the role was not started");
+}
+
 #[tokio::test]
 async fn shutdown_ends_a_repeated_start_during_its_pause() {
     let mut role = Unnamed(0);

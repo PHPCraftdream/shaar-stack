@@ -1,0 +1,280 @@
+//! Optional pinned libp2p relay service owned by a facade Server.
+
+use std::fmt;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex, Weak};
+
+pub use shaar_p2p::relay_server::Config as RelayLimits;
+use shaar_p2p::relay_server::{Server, State};
+
+use super::facade::SdkError;
+use crate::config::{ConfigError, OwnRelayNetwork, ServerConfig, ValidationKind};
+use crate::identity::{Identity, PeerKey};
+use crate::network::{Allowlist, observe};
+
+const KEY_FILE: &str = "network.own_relay.key_file";
+const LISTEN: &str = "network.own_relay.listen";
+const KEYS: &str = "network.own_relay.keys";
+
+/// Why a relay cannot serve as it is set up.
+enum Unfit {
+    Unspecified,
+    Multicast,
+    NoKeys,
+    Identity,
+}
+
+impl From<Unfit> for SdkError {
+    fn from(unfit: Unfit) -> Self {
+        Self::Setup(match unfit {
+            Unfit::Unspecified => "relay bind address must not be unspecified",
+            Unfit::Multicast => "relay bind address must not be multicast",
+            Unfit::NoKeys => "relay keys must not be empty",
+            Unfit::Identity => "relay identity conflicts with Server or selected key",
+        })
+    }
+}
+
+/// A relay bound to a concrete unicast socket with its own identity.
+pub struct RelayService {
+    identity: Identity,
+    bind: SocketAddr,
+    keys: Option<Vec<PeerKey>>,
+    limits: RelayLimits,
+}
+
+impl RelayService {
+    /// Defaults to the Server's active keys at startup, not later changes.
+    pub fn new(identity: Identity, bind: SocketAddr) -> Self {
+        Self {
+            identity,
+            bind,
+            keys: None,
+            limits: RelayLimits::default(),
+        }
+    }
+
+    /// Replaces the startup snapshot with a nonempty list of relay peers.
+    pub fn keys(mut self, keys: impl IntoIterator<Item = PeerKey>) -> Self {
+        self.keys = Some(keys.into_iter().collect());
+        self
+    }
+
+    /// Overrides the backend's reservation and circuit limits.
+    pub fn limits(mut self, limits: RelayLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// The relay that `network.own_relay` of a Server configuration asks for. Its key file is
+    /// loaded and checked here, so that a bad one ends a start before anything binds.
+    pub async fn from_config(
+        config: &ServerConfig,
+        server: PeerKey,
+        defaults: &[PeerKey],
+    ) -> Result<Option<Self>, SdkError> {
+        match config.network().and_then(|network| network.own_relay()) {
+            Some(settings) => Box::pin(Self::load(settings, Some(server), defaults))
+                .await
+                .map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// [`Self::from_config`] over the settings alone; without `server`, whose key file can be
+    /// encrypted, that one collision is left to the start.
+    pub(crate) async fn load(
+        settings: &OwnRelayNetwork,
+        server: Option<PeerKey>,
+        defaults: &[PeerKey],
+    ) -> Result<Self, SdkError> {
+        let refused = |field, kind| SdkError::Config(ConfigError::validation(field, kind));
+        let unusable = || refused(KEY_FILE, ValidationKind::RawRelayKeyRequired);
+        let path = settings.key_file();
+        if Identity::is_encrypted(path).await.map_err(|_| unusable())? {
+            return Err(unusable());
+        }
+        let identity = Identity::load(path).await.map_err(|_| unusable())?;
+        let mut service = Self::new(identity, settings.listen());
+        service.keys = settings.keys().map(<[PeerKey]>::to_vec);
+        if let Some(max) = settings.max_reservations() {
+            service.limits.max_reservations = max;
+        }
+        service
+            .check(server, defaults)
+            .map_err(|unfit| match unfit {
+                Unfit::Unspecified | Unfit::Multicast => {
+                    refused(LISTEN, ValidationKind::InvalidAddress)
+                }
+                Unfit::NoKeys => refused(KEYS, ValidationKind::TooFew),
+                Unfit::Identity => refused(KEY_FILE, ValidationKind::InvalidKey),
+            })?;
+        Ok(service)
+    }
+
+    /// Runs the relay beside a `ServerRole` that the caller owns: start it after the role and stop
+    /// it before the role. `None` when its port cannot be bound, which is reported once.
+    pub async fn start_beside(self, defaults: &[PeerKey]) -> Result<Option<RelayHandle>, SdkError> {
+        let relay = Box::pin(self.start(defaults.iter().copied())).await?;
+        Ok(relay.map(|relay| RelayHandle { relay }))
+    }
+
+    pub(super) fn validate(&self, server: PeerKey, defaults: &[PeerKey]) -> Result<(), SdkError> {
+        self.check(Some(server), defaults).map_err(SdkError::from)
+    }
+
+    fn check(&self, server: Option<PeerKey>, defaults: &[PeerKey]) -> Result<(), Unfit> {
+        if self.bind.ip().is_unspecified() {
+            return Err(Unfit::Unspecified);
+        }
+        if self.bind.ip().is_multicast() {
+            return Err(Unfit::Multicast);
+        }
+        let selected = self.keys.as_deref().unwrap_or(defaults);
+        if selected.is_empty() {
+            return Err(Unfit::NoKeys);
+        }
+        let own = PeerKey::of(&self.identity);
+        if server == Some(own) || selected.contains(&own) {
+            return Err(Unfit::Identity);
+        }
+        Ok(())
+    }
+
+    async fn start(
+        self,
+        defaults: impl IntoIterator<Item = PeerKey>,
+    ) -> Result<Option<Relay>, SdkError> {
+        let defaults: Vec<PeerKey> = defaults.into_iter().collect();
+        self.check(None, &defaults)?;
+        let own = PeerKey::of(&self.identity);
+        let selected = self.keys.unwrap_or(defaults);
+        let allowed = selected.into_iter().map(|key| {
+            key.peer_id()
+                .parse::<libp2p_identity::PeerId>()
+                .expect("PeerKey derives a valid PeerId")
+        });
+        let key = self.identity.signaling_key().map_err(SdkError::Io)?;
+        match Server::start(key, self.bind, allowed, self.limits).await {
+            Ok(server) => {
+                let address = server.address();
+                let server = Arc::new(Mutex::new(Some(server)));
+                let status = RelayStatus {
+                    id: own.peer_id(),
+                    address,
+                    server: Arc::downgrade(&server),
+                };
+                Ok(Some(Relay { server, status }))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
+                Err(SdkError::Setup("invalid relay limits"))
+            }
+            Err(_) => {
+                observe::emit("shaar-server: relay listener outcome=bind-failed".to_owned());
+                Ok(None)
+            }
+        }
+    }
+}
+
+impl fmt::Debug for RelayService {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("RelayService(..)")
+    }
+}
+
+/// Starts the relay of a Server that has one; a port that cannot be bound leaves it without.
+pub(super) async fn start(
+    service: Option<RelayService>,
+    live: &Allowlist,
+) -> Result<Option<Relay>, SdkError> {
+    match service {
+        Some(service) => service.start(live.keys()).await,
+        None => Ok(None),
+    }
+}
+
+/// A relay that runs beside a `ServerRole`; dropping it ends the listener without a join.
+pub struct RelayHandle {
+    relay: Relay,
+}
+
+pub(super) struct Relay {
+    server: Arc<Mutex<Option<Server>>>,
+    pub(super) status: RelayStatus,
+}
+
+impl RelayHandle {
+    /// Stops the listener and joins its shutdown.
+    pub async fn stop(self) -> Result<(), SdkError> {
+        self.relay.stop().await
+    }
+}
+
+impl Relay {
+    pub(super) async fn stop(self) -> Result<(), SdkError> {
+        let server = self
+            .server
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(server) = server {
+            server.stop().await.map_err(SdkError::Io)?;
+        }
+        Ok(())
+    }
+}
+
+/// A relay observation that does not keep the listener alive.
+#[derive(Clone)]
+pub struct RelayStatus {
+    /// The relay's libp2p peer ID.
+    pub id: String,
+    /// The bound listener address.
+    pub address: SocketAddr,
+    server: Weak<Mutex<Option<Server>>>,
+}
+
+impl fmt::Debug for RelayStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("RelayStatus(..)")
+    }
+}
+
+impl RelayStatus {
+    fn read<T>(&self, inspect: impl FnOnce(&Server) -> T) -> Option<T> {
+        let slot = self.server.upgrade()?;
+        let server = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        server.as_ref().map(inspect)
+    }
+
+    /// Whether the backend still reports a listening socket.
+    pub fn running(&self) -> bool {
+        matches!(self.read(Server::state), Some(State::Listening(_)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn max_reservations(&self) -> Option<usize> {
+        self.read(|server| server.config().max_reservations)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn authenticated_refusals(&self) -> usize {
+        self.read(Server::authenticated_refusals)
+            .unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn allowed_keys(&self) -> Vec<String> {
+        self.read(|server| {
+            server
+                .allowed_keys()
+                .iter()
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+    }
+}

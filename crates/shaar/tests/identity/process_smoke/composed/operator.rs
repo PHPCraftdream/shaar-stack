@@ -103,7 +103,22 @@ pub(super) async fn scenario(
     .await?;
 
     // Findings 4 and 5 for the server: bound address line, then service stop.
-    write("op-server.ktav", format!("{server_head}{network}"))?;
+    // It also runs the relay of its owner (OWN-RELAY-6), whose port opens and closes with it.
+    key_file(&temp.0.join("op-relay.key"), [0x9f; 32]).map_err(|e| e.to_string())?;
+    let relay_port = TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| e.to_string())?;
+    let own_relay = relay_port.local_addr().map_err(|e| e.to_string())?;
+    drop(relay_port);
+    let with_relay = network
+        .strip_suffix("}\n")
+        .ok_or("the network object ends the text")?;
+    write(
+        "op-server.ktav",
+        format!(
+            "{server_head}{with_relay}own_relay: {{\nkey_file:: op-relay.key\nlisten: {own_relay}\n}}\n}}\n"
+        ),
+    )?;
     let log = temp.0.join("op-server.log");
     let index = spawn_logged(
         processes,
@@ -125,6 +140,12 @@ pub(super) async fn scenario(
     if address.port() == 0 {
         return Err("composed server reported port 0".to_owned());
     }
+    let relayed = timeout(IO_TIMEOUT, tokio::net::TcpStream::connect(own_relay)).await;
+    require(
+        matches!(relayed, Ok(Ok(_))),
+        "the own relay of a serving Server accepts no connection",
+    )?;
+    drop(relayed);
     let server_identity = Identity::from_seed([0x9d; 32]);
     let client_identity = Identity::from_seed([0x9e; 32]);
     let native_client = shaar::network::Endpoint::bind(
@@ -201,6 +222,10 @@ pub(super) async fn scenario(
         &[&format!("public_key={server_key}")],
     )
     .await?;
+
+    TcpListener::bind(own_relay)
+        .await
+        .map_err(|error| format!("the own relay kept its port after the stop: {error}"))?;
 
     // Findings 1, 4 and 5 for the client.
     write(

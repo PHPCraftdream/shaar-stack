@@ -35,6 +35,7 @@ use super::super::fixtures::{
     pub_key_hex, role_logs, server_role_config, start_listener, tuned_policy,
 };
 
+mod relay_service_case;
 // Seeds unused anywhere else in this binary (the key claim is process-wide).
 const RELAY_PUNCH_SERVICE: u8 = 0x24;
 const RELAY_PUNCH_CLIENT: u8 = 0x25;

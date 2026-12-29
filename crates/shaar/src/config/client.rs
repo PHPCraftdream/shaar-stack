@@ -273,6 +273,16 @@ impl ClientConfig {
             require_nonempty_path("key_file", path)?;
         }
 
+        if parts
+            .network
+            .as_ref()
+            .is_some_and(|network| network.own_relay.is_some())
+        {
+            return Err(ConfigError::validation(
+                "network.own_relay",
+                ValidationKind::NotApplicable,
+            ));
+        }
         if let Some(ygg) = parts
             .network
             .as_ref()

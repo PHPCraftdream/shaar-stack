@@ -11,6 +11,7 @@ use tokio::time::timeout;
 
 mod parity;
 mod redaction;
+mod relay;
 
 use super::direct::WAIT;
 use super::{FixtureDir, identity};

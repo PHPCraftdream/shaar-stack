@@ -258,6 +258,11 @@ async fn run_configured_inner(
         for byte in identity.public_key_bytes() {
             write!(&mut key_hex, "{byte:02x}").expect("hex formatting cannot fail");
         }
+        let defaults = keys.keys();
+        let own = PeerKey::of(&identity);
+        let relay_service = shaar::RelayService::from_config(&config, own, defaults)
+            .await
+            .map_err(|error| format!("own relay: {error}"))?;
         eprintln!("{program}: composed startup: public_key={key_hex} fallback={fallback}");
         let limits =
             Limits::new(MAX_SESSIONS).map_err(|_| "session limit out of range".to_owned())?;
@@ -289,28 +294,54 @@ async fn run_configured_inner(
         // still drives `role.shutdown()` instead of dropping the role into
         // the runtime-exit drop path.
         // Without internet the start is repeated until the bootstrap names resolve.
-        let started =
-            start_role_until_shutdown(&mut role, |line| eprintln!("{line}"), &mut shutdown).await;
+        let mut relay_error = None;
+        let mut relay_handle = None;
+        let started = Box::pin(start_role_until_shutdown(
+            &mut role,
+            |line| eprintln!("{line}"),
+            &mut shutdown,
+        ))
+        .await;
         let mut primary: Option<shaar::startup::StartupError> = match started {
             Some(Ok(())) => {
-                if let Some(address) = role.native_addr() {
-                    println!("bound={address} public_key={key_hex}");
-                    if let Some(announce) = announce {
-                        for line in announce {
-                            println!("{line}");
-                        }
+                if let Some(service) = relay_service {
+                    match Box::pin(service.start_beside(defaults)).await {
+                        Ok(handle) => relay_handle = handle,
+                        Err(error) => relay_error = Some(format!("own relay start: {error}")),
                     }
                 }
-                role.run(&mut shutdown).await.err()
+                if relay_error.is_none() {
+                    if let Some(address) = role.native_addr() {
+                        println!("bound={address} public_key={key_hex}");
+                        if let Some(announce) = announce {
+                            for line in announce {
+                                println!("{line}");
+                            }
+                        }
+                    }
+                    Box::pin(role.run(&mut shutdown)).await.err()
+                } else {
+                    None
+                }
             }
             Some(Err(error)) => Some(error),
             None => None,
         };
-        let secondary = role.shutdown().await.err();
+        if let Some(handle) = relay_handle
+            && let Err(error) = Box::pin(handle.stop()).await
+        {
+            relay_error = Some(format!("own relay stop: {error}"));
+        }
+        let secondary = Box::pin(role.shutdown()).await.err();
         let role_result: Result<(), String> = match (primary.take(), secondary) {
             (Some(error), Some(close)) => Err(format!("{error}; joined close failed: {close}")),
             (Some(error), None) | (None, Some(error)) => Err(error.to_string()),
             (None, None) => Ok(()),
+        };
+        let role_result = match (role_result, relay_error) {
+            (Err(role_error), Some(relay_error)) => Err(format!("{role_error}; {relay_error}")),
+            (Ok(()), Some(relay_error)) => Err(relay_error),
+            (result, None) => result,
         };
         let signal_error = signal_failure
             .lock()

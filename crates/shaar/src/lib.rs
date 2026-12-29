@@ -23,13 +23,14 @@ pub use startup::facade::{
     ContactState, ControlError, DEFAULT_LIVE_LIMIT, Domain, GroupFailure, GroupStatus, Grouping,
     HARD_LIVE_LIMIT, HARD_PEER_LIMIT, Handler, JournalSeal, KeyAccess, KeyError, KeyRotationProof,
     LogSink, MAX_PEERS, Network, NetworkSpec, OpenedStream, Peer, PeerError, PeerKey, PeerTarget,
-    PlanError, ProgramBudget, ProgramTotals, PublicationFailure, PublicationOutcome,
-    RotationBounds, RotationConfirm, RotationError, RotationFailure, RotationGroup, RotationHost,
-    RotationNotice, RotationOffer, RotationOfferError, RotationPhase, RotationPlan,
-    RotationRequest, RotationStage, RotationStatus, RotationTarget, RotationView, Rotator,
-    RotatorError, RunningClient, RunningServer, SdkError, Server, ServerBudget, ServerBuilder,
-    ServerControl, ServerEvent, Service, ServingState, SessionClose, ShareCodeError, Signature,
-    StreamPath, TargetFailure, TargetRequest, TargetServer, VerifiedRotation, plan_rotation,
+    PlanError, ProgramBudget, ProgramTotals, PublicationFailure, PublicationOutcome, RelayHandle,
+    RelayLimits, RelayService, RelayStatus, RotationBounds, RotationConfirm, RotationError,
+    RotationFailure, RotationGroup, RotationHost, RotationNotice, RotationOffer,
+    RotationOfferError, RotationPhase, RotationPlan, RotationRequest, RotationStage,
+    RotationStatus, RotationTarget, RotationView, Rotator, RotatorError, RunningClient,
+    RunningServer, SdkError, Server, ServerBudget, ServerBuilder, ServerControl, ServerEvent,
+    Service, ServingState, SessionClose, ShareCodeError, Signature, StreamPath, TargetFailure,
+    TargetRequest, TargetServer, VerifiedRotation, plan_rotation,
 };
 #[doc(hidden)]
 pub use startup::facade::{AllowAction, allowlist_command};

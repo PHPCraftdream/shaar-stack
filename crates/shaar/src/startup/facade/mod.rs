@@ -52,6 +52,7 @@ use client::Open;
 
 pub use crate::identity::{KeyError, PeerKey, ShareCodeError};
 pub use crate::network::observe::LogSink;
+pub use crate::startup::{RelayHandle, RelayLimits, RelayService, RelayStatus};
 #[cfg(test)]
 pub(crate) use budget::budget_test_hooks;
 pub use budget::{BudgetError, ProgramBudget, ProgramTotals, ServerActivation, ServerBudget};
@@ -311,6 +312,7 @@ fn network_file(network: &Network) -> Option<NetworkFile> {
                 None => (None, None),
             };
             Some(NetworkFile {
+                own_relay: None,
                 mainline: Some(MainlineFile {
                     bind: None,
                     bootstrap: Some(spec.bootstrap.iter().map(|item| value(item)).collect()),

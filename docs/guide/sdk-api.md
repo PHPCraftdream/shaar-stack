@@ -623,6 +623,20 @@ What it does with `publish_address`:
 
 The mapping changes no admission rule: the allow list applies as before.
 
+### Relay service
+
+Opt a composed Server into serving a libp2p relay by adding
+`.relay(RelayService::new(relay_identity, relay_bind_addr).keys(peer_keys).limits(relay_limits))`
+to its builder. The relay identity must be distinct from both the Server identity and the
+selected `peer_keys`. By default, the service uses the Server's initial allowlist snapshot;
+`.keys(peer_keys)` replaces that snapshot with the selected keys. The backend validates
+`RelayLimits`. Relay is opt-in: a bind failure is logged once while the Server keeps serving,
+and `RunningServer::relay()` returns `Option<&RelayStatus>` while its listener is running.
+`RelayStatus` exposes the public relay `id: String` (used for
+`network.signaling.relay`) and `address: SocketAddr`. Relay shutdown is joined with the
+Server. This does not add publication or router mapping. The own relay is supported by both
+the SDK and CLI.
+
 ### Framing messages
 
 `Framed` is an optional application-level helper that turns any
@@ -2040,6 +2054,10 @@ export startup::facade::ProgramBudget
 export startup::facade::ProgramTotals
 export startup::facade::PublicationFailure
 export startup::facade::PublicationOutcome
+export startup::facade::RelayHandle
+export startup::facade::RelayLimits
+export startup::facade::RelayService
+export startup::facade::RelayStatus
 export startup::facade::RotationBounds
 export startup::facade::RotationConfirm
 export startup::facade::RotationError

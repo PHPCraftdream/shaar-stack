@@ -545,7 +545,7 @@ pub async fn config_command(
 
 async fn check_command(role: Role, path: &Path, text: &str) -> Result<Vec<String>, String> {
     check_config_text(role, text, true).map_err(|error| format!("configuration: {error}"))?;
-    let (key_file, allowlist, address_key) = match role {
+    let (key_file, allowlist_path, address_key, own_relay) = match role {
         Role::Server => {
             let over = ServerOverrides {
                 target: Some(PLACEHOLDER_TARGET.to_owned()),
@@ -554,10 +554,15 @@ async fn check_command(role: Role, path: &Path, text: &str) -> Result<Vec<String
             let config = ServerConfig::from_text(text, &over).map_err(|e| e.to_string())?;
             let key = config.identity_key_file().ok_or("missing key_file")?;
             let list = config.allowlist_file().ok_or("missing allowlist_path")?;
+            let own_relay = config
+                .network()
+                .and_then(|network| network.own_relay())
+                .cloned();
             (
                 key.to_path_buf(),
                 Some(list.to_path_buf()),
                 config.address_key_file().map(Path::to_path_buf),
+                own_relay,
             )
         }
         Role::Client => {
@@ -570,11 +575,33 @@ async fn check_command(role: Role, path: &Path, text: &str) -> Result<Vec<String
                 config.key_file().to_path_buf(),
                 None,
                 config.address_key_file().map(Path::to_path_buf),
+                None,
             )
         }
     };
-    if let Some(path) = allowlist {
-        crate::startup::facade::AllowList::read(path)
+    let allowlist = if let Some(path) = allowlist_path {
+        Some(
+            crate::startup::facade::AllowList::read(path)
+                .await
+                .map_err(|error| error.to_string())?,
+        )
+    } else {
+        None
+    };
+    if let Some(settings) = own_relay {
+        let server = if crate::identity::Identity::is_encrypted(&key_file)
+            .await
+            .map_err(|_| "could not load configured identity key".to_owned())?
+        {
+            None
+        } else {
+            let identity = crate::identity::Identity::load(&key_file)
+                .await
+                .map_err(|_| "could not load configured identity key".to_owned())?;
+            Some(crate::startup::facade::PeerKey::of(&identity))
+        };
+        let keys = allowlist.as_ref().map_or(&[][..], |list| list.keys());
+        crate::RelayService::load(&settings, server, keys)
             .await
             .map_err(|error| error.to_string())?;
     }

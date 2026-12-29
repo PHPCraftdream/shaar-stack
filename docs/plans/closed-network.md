@@ -54,8 +54,10 @@ reached; a small virtual server with a public address is the natural place.
    existing control channel, which address of its QUIC socket the peer sees: at most once a minute per key.
    The answer adds one punch candidate, and only when the DHT vote or hint names the same IP, so a false
    answer can name another port of the device's own address and nothing else. It is never published.
-6. **OWN-RELAY-6.** The serving side of a libp2p relay for named keys; first a reading of what the pinned
-   relay behaviour can refuse before it accepts.
+6. **OWN-RELAY-6.** A composed Server may run a libp2p relay for named keys: `network.own_relay` in its
+   file, `ServerBuilder::relay` in the SDK. The relay has an identity of its own, serves the allowlist of
+   the start or an explicit list, opens after the Server and closes before it; a busy port is reported once
+   and the Server serves without it. It is not published and asks no router.
 
 **Node limits (OWN-LIMITS-4).** Allow at most one incoming link per key; refuse a duplicate. Share a limit
 of 32 incoming links across all listeners, counting handshakes. Use separate 6-second transport and

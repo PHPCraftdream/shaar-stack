@@ -19,10 +19,14 @@ use super::raw::{parse_socket_addr, require_dial_destination};
 use crate::native_discovery::runtime::publisher::relay::{MAX_RELAYS, RelayUrl};
 
 mod bootstrap;
+#[path = "ygg/own_relay.rs"]
+mod own_relay;
 pub(crate) use bootstrap::BootstrapStartNote;
 pub use bootstrap::{
     BootstrapDns, BootstrapDnsDowngrade, BootstrapDnsDowngradeReason, BootstrapHost,
 };
+pub(crate) use own_relay::OwnRelayFile;
+pub use own_relay::OwnRelayNetwork;
 
 /// The libp2p peer identity of the configured signaling relay, as the base58 text of
 /// the configuration. The backend identity type is reachable only inside the crate.
@@ -95,6 +99,8 @@ pub(crate) struct NetworkFile {
     pub(crate) signaling: Option<SignalingFile>,
     #[serde(default)]
     pub(crate) ygg: Option<YggFile>,
+    #[serde(default)]
+    pub(crate) own_relay: Option<OwnRelayFile>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -130,6 +136,7 @@ pub struct NetworkSettings {
     mainline: Option<MainlineNetwork>,
     signaling: Option<SignalingNetwork>,
     ygg: Option<ygg::YggNetwork>,
+    own_relay: Option<OwnRelayNetwork>,
     /// Bootstrap resolution mode; `Auto` retries unagreed names through the
     /// system resolver once, `Verified` never touches the system resolver.
     bootstrap_dns: BootstrapDns,
@@ -148,6 +155,7 @@ impl fmt::Debug for NetworkSettings {
             .field("mainline", &self.mainline)
             .field("signaling", &self.signaling)
             .field("ygg", &self.ygg)
+            .field("own_relay", &self.own_relay)
             .field("bootstrap_dns", &self.bootstrap_dns)
             .field("downgrades", &self.downgrades.len())
             .finish()
@@ -168,6 +176,11 @@ impl NetworkSettings {
     /// Yggdrasil peer settings, when present.
     pub fn ygg(&self) -> Option<&YggNetwork> {
         self.ygg.as_ref()
+    }
+
+    /// Own-relay listener configuration, when present.
+    pub fn own_relay(&self) -> Option<&OwnRelayNetwork> {
+        self.own_relay.as_ref()
     }
 
     /// How bootstrap host names are resolved (`auto` by default).
@@ -196,6 +209,7 @@ impl NetworkSettings {
             mainline: Some(mainline),
             signaling: self.signaling.clone(),
             ygg: self.ygg.clone(),
+            own_relay: self.own_relay.clone(),
             bootstrap_dns: self.bootstrap_dns,
             downgrades: self.downgrades.clone(),
             start_notes: self.start_notes.clone(),
@@ -355,10 +369,12 @@ pub(crate) fn parse(raw: Option<NetworkFile>) -> Result<Option<NetworkSettings>,
             ));
         }
     };
+    let own_relay = raw.own_relay.map(own_relay::parse_own_relay).transpose()?;
     Ok(Some(NetworkSettings {
         mainline,
         signaling,
         ygg,
+        own_relay,
         bootstrap_dns,
         downgrades: Vec::new(),
         start_notes: Vec::new(),

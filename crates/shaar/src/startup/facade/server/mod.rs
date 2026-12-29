@@ -8,7 +8,6 @@ pub(in crate::startup) mod flex;
 mod lane;
 mod peer;
 
-use crate::network::{ConnectionObserver, ConnectionSnapshot};
 pub use builder::{Handler, ServerBuilder};
 pub use peer::{HARD_PEER_LIMIT, MAX_PEERS, Peer, PeerError, PeerTarget};
 
@@ -26,8 +25,8 @@ use super::ConnectionSettings;
 use super::SdkLog;
 use super::runtime::{self, Ready, Running};
 use super::{
-    AllowList, BudgetError, PeerKey, ProgramBudget, SdkError, ServerBudget, Service, WorkLane,
-    WorkRole,
+    AllowList, BudgetError, PeerKey, ProgramBudget, RelayService, RelayStatus, SdkError,
+    ServerBudget, Service, WorkLane, WorkRole,
 };
 use crate::config::{PublishAddress, ServerConfig};
 use crate::identity::{AddressKey, Identity};
@@ -38,6 +37,7 @@ use crate::network::{
     NetworkError, RefusalLines, RotationAnswers, ServeReport, spawn_control,
 };
 use crate::path::PathKind;
+use crate::startup::relay;
 use crate::startup::resources::SharedResources;
 use crate::startup::role::server::dispatch::attached::AttachedStack;
 use crate::startup::role::server::dispatch::{
@@ -76,6 +76,7 @@ pub struct Server {
     /// The mapping asked for at the composed role; off by default.
     router_mapping: RouterMapping,
     rotation: RotationSettings,
+    relay: Option<RelayService>,
 }
 
 impl Server {
@@ -135,7 +136,7 @@ impl Server {
             let live = self.live_allowlist()?;
             let mut shutdown = std::pin::pin!(shutdown);
             let sink = self.log_sink.sink();
-            let drive = self.drive(&mut shutdown, live, |_, _, _| {});
+            let drive = self.drive(&mut shutdown, live, |_| {});
             return if sink.is_some() {
                 SinkContext::from_sink_option(sink).wrap_scope(drive).await
             } else {
@@ -206,7 +207,7 @@ impl Server {
             Box::new(lease),
             move |stop, mut ready: Ready<ServerReady>| {
                 let cell = Arc::clone(&role_cell);
-                async move {
+                Box::pin(async move {
                     // The guard publishes `Stopped` whenever this role future
                     // ends: on a stop, on its own end, on an error or a panic.
                     let _stopped = StopGuard::new(Arc::clone(&cell));
@@ -219,18 +220,14 @@ impl Server {
                         }
                     });
                     let outcome = server
-                        .drive(&mut stop, live, |bound, resources, stack| {
-                            if let Some(resources) = resources.as_ref()
+                        .drive(&mut stop, live, |ready_server| {
+                            if let Some(resources) = ready_server.resources.as_ref()
                                 && let Some(publication) = resources.publication_control()
                             {
                                 cell.install_publication(publication);
                             }
                             cell.serving();
-                            ready.announce(Ok(ServerReady {
-                                bound,
-                                resources,
-                                stack,
-                            }))
+                            ready.announce(Ok(ready_server))
                         })
                         .await;
                     match outcome {
@@ -241,7 +238,7 @@ impl Server {
                         }
                         other => other,
                     }
-                }
+                })
             },
         )
         .await?;
@@ -267,7 +264,7 @@ impl Server {
         self,
         shutdown: &mut Pin<&mut impl Future<Output = ()>>,
         live: Allowlist,
-        ready: impl FnOnce(Option<SocketAddr>, Option<SharedResources>, Option<AttachedStack>),
+        ready: impl FnOnce(ServerReady),
     ) -> Result<(), SdkError> {
         let Server {
             mut config,
@@ -284,6 +281,7 @@ impl Server {
             start_paused: _,
             router_mapping,
             rotation,
+            relay,
         } = self;
         let desk = rotation.desk(&identity, &live);
         // Encrypted publication needs a key from the builder or from the configuration's key file;
@@ -310,7 +308,7 @@ impl Server {
                 budget,
                 (admission, desk),
                 publication_withheld,
-                router_mapping,
+                (router_mapping, relay),
                 shutdown,
                 ready,
             )
@@ -339,11 +337,12 @@ async fn composed(
     budget: Option<ServerBudget>,
     (admission, desk): Control,
     publication_withheld: bool,
-    router_mapping: RouterMapping,
+    (router_mapping, relay): (RouterMapping, Option<RelayService>),
     shutdown: &mut Pin<&mut impl Future<Output = ()>>,
-    ready: impl FnOnce(Option<SocketAddr>, Option<SharedResources>, Option<AttachedStack>),
+    ready: impl FnOnce(ServerReady),
 ) -> Result<(), SdkError> {
     let limits = Limits::new(MAX_SESSIONS).map_err(SdkError::from)?;
+    let keys = live.clone();
     // The budget was attached once in `from_config` (or by the builder); hand it to the
     // crate-private constructor so the identity is never registered twice.
     let mut role = ServerRole::new_with_attached_budget(
@@ -372,23 +371,28 @@ async fn composed(
         () = shutdown.as_mut() => None,
         result = role.start() => Some(result),
     };
-    let mut primary = match started {
-        Some(Ok(())) => {
-            ready(
-                role.native_addr(),
-                role.shared_resources(),
-                role.attached_stack(),
-            );
-            role.run(shutdown).await.err()
-        }
-        Some(Err(error)) => Some(error),
-        None => None,
+    let primary = match started {
+        // The relay opens last, when no check of the role can still fail, and closes first.
+        Some(Ok(())) => match Box::pin(relay::start(relay, &keys)).await {
+            Ok(relay) => {
+                ready(ServerReady {
+                    bound: role.native_addr(),
+                    resources: role.shared_resources(),
+                    stack: role.attached_stack(),
+                    relay: relay.as_ref().map(|relay| relay.status.clone()),
+                });
+                let served = role.run(shutdown).await.map_err(SdkError::from);
+                match relay {
+                    Some(relay) => served.and(relay.stop().await),
+                    None => served,
+                }
+            }
+            Err(error) => Err(error),
+        },
+        Some(Err(error)) => Err(SdkError::from(error)),
+        None => Ok(()),
     };
-    let secondary = role.shutdown().await.err();
-    match (primary.take(), secondary) {
-        (Some(error), _) | (None, Some(error)) => Err(SdkError::from(error)),
-        (None, None) => Ok(()),
-    }
+    primary.and(role.shutdown().await.map_err(SdkError::from))
 }
 
 /// The facade Handler trait object wrapped as the shared role StreamHandler.
@@ -412,7 +416,7 @@ async fn direct(
     budget: Option<ServerBudget>,
     (admission, desk): Control,
     shutdown: &mut Pin<&mut impl Future<Output = ()>>,
-    ready: impl FnOnce(Option<SocketAddr>, Option<SharedResources>, Option<AttachedStack>),
+    ready: impl FnOnce(ServerReady),
 ) -> Result<(), SdkError> {
     let limits = Limits::new(MAX_SESSIONS).map_err(SdkError::from)?;
     // Binds the native endpoint using this role's validated connection settings.
@@ -445,7 +449,12 @@ async fn direct(
         .map(ServerBudget::activate)
         .transpose()
         .map_err(SdkError::Budget)?;
-    ready(Some(endpoint.local_addr()), None, None);
+    ready(ServerReady {
+        bound: Some(endpoint.local_addr()),
+        resources: None,
+        stack: None,
+        relay: None,
+    });
     let outcome = accept_loop(&mut endpoint, &dispatcher, shutdown).await;
     drop(activation);
     endpoint.close().await;
@@ -575,36 +584,10 @@ struct ServerReady {
     bound: Option<SocketAddr>,
     resources: Option<SharedResources>,
     stack: Option<AttachedStack>,
+    relay: Option<RelayStatus>,
 }
 
 impl RunningServer {
-    /// The view of the connection of `key`. It waits while the key has no session, follows the
-    /// key over reconnects, keeps nothing alive and ends when this Server stops.
-    pub fn watch_connection(&self, key: PeerKey) -> ConnectionObserver {
-        let status = self.control.status();
-        let observer = self.observer.watch_connection(key, move || {
-            matches!(
-                *status.borrow(),
-                flex::ServingState::Stopping | flex::ServingState::Stopped
-            )
-        });
-        if let Some(history) = self
-            .running
-            .ready
-            .stack
-            .as_ref()
-            .map(|stack| stack.dial.history(key))
-        {
-            observer.bind_shared_history(history);
-        }
-        observer
-    }
-
-    /// One sample of the connection of `key`.
-    pub fn connection_snapshot(&self, key: PeerKey) -> ConnectionSnapshot {
-        self.watch_connection(key).snapshot()
-    }
-
     /// The public key clients use to find this Server.
     pub fn key(&self) -> PeerKey {
         self.address
@@ -613,6 +596,15 @@ impl RunningServer {
     /// The native (QUIC) socket address; a wildcard IP means all interfaces.
     pub fn local_addr(&self) -> Option<SocketAddr> {
         self.running.ready.bound
+    }
+
+    /// The optional relay while its listener is running.
+    pub fn relay(&self) -> Option<&RelayStatus> {
+        self.running
+            .ready
+            .relay
+            .as_ref()
+            .filter(|status| status.running())
     }
 
     /// A cloneable handle to this Server's lifecycle state, events and stop

@@ -81,6 +81,9 @@ pub enum ValidationKind {
     InvalidInteger,
     /// The value is present but is not a boolean scalar.
     InvalidBoolean,
+    /// The key file of the own relay cannot be used: a readable, owner-only file with a raw,
+    /// not encrypted key is required.
+    RawRelayKeyRequired,
     /// The value is an integer but outside its permitted range (zero,
     /// negative, or above the field's maximum); no value is reported.
     OutOfRange,

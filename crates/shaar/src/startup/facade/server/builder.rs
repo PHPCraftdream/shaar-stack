@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::flex::rotation::desk::{RotationConfirm, RotationSettings};
-use super::{SdkLog, Server};
+use super::{RunningServer, SdkLog, Server, flex};
 use crate::config::{
     ConfigError, Fallback, PublishAddress, ServerConfig, ServerOverrides, ServerParts,
     ValidationKind, load_server,
@@ -19,9 +19,12 @@ use crate::config::{
 use crate::identity::{AddressKey, Identity};
 use crate::network::observe::{LogSink, SinkHandle};
 use crate::network::ports::mapping::RouterMapping;
-use crate::network::{FALLBACK_PLACES, RotationOffer, RotationPhase, ServiceStream};
+use crate::network::{
+    ConnectionObserver, ConnectionSnapshot, FALLBACK_PLACES, RotationOffer, RotationPhase,
+    ServiceStream,
+};
 use crate::startup::facade::{
-    AllowList, Network, PeerKey, ProgramBudget, ProgramTotals, SdkError, Service,
+    AllowList, Network, PeerKey, ProgramBudget, ProgramTotals, RelayService, SdkError, Service,
     attach_builder_budget, attach_config_budget, network_file,
 };
 use crate::startup::role::server::dispatch::AdmissionGate;
@@ -87,6 +90,7 @@ pub struct ServerBuilder {
     start_paused: bool,
     /// The rotation hook, proof validity and recorded rotations.
     rotation: RotationSettings,
+    relay: Option<RelayService>,
 }
 
 impl ServerBuilder {
@@ -111,6 +115,7 @@ impl ServerBuilder {
             explicit_weight: None,
             start_paused: false,
             rotation: RotationSettings::default(),
+            relay: None,
         }
     }
 
@@ -190,6 +195,12 @@ impl ServerBuilder {
     /// Listen address of the direct shape (default `0.0.0.0:0`); refused in the composed shape.
     pub fn bind(mut self, bind: SocketAddr) -> Self {
         self.bind = Some(bind);
+        self
+    }
+
+    /// Adds an optional own relay service (composed network only).
+    pub fn relay(mut self, relay: RelayService) -> Self {
+        self.relay = Some(relay);
         self
     }
 
@@ -336,6 +347,12 @@ impl ServerBuilder {
             ));
         }
         self.apply_records();
+        if let Some(relay) = &self.relay {
+            if self.network == Network::Direct {
+                return Err(SdkError::Setup("relay needs a network"));
+            }
+            relay.validate(key, self.allow.keys())?;
+        }
         if self.address_key.is_some() && self.address_key_file.is_some() {
             return Err(SdkError::Setup(
                 "address_key and address_key_file cannot both be set",
@@ -398,6 +415,7 @@ impl ServerBuilder {
             start_paused: self.start_paused,
             router_mapping: self.router_mapping,
             rotation: self.rotation,
+            relay: self.relay,
         })
     }
 }
@@ -494,7 +512,11 @@ impl Server {
             .allowlist_file()
             .ok_or_else(|| missing("allowlist_path"))?;
         let allow = AllowList::read(path).await.map_err(SdkError::AllowList)?;
-        Self::from_config(config, identity, allow)
+        let relay =
+            RelayService::from_config(&config, PeerKey::of(&identity), allow.keys()).await?;
+        let mut server = Self::from_config(config, identity, allow)?;
+        server.relay = relay;
+        Ok(server)
     }
 
     /// [`Self::from_config_file`] for a key file that `key encrypt` made: `password` opens it.
@@ -515,7 +537,11 @@ impl Server {
             .allowlist_file()
             .ok_or_else(|| missing("allowlist_path"))?;
         let allow = AllowList::read(path).await.map_err(SdkError::AllowList)?;
-        Self::from_config(config, identity, allow)
+        let relay =
+            RelayService::from_config(&config, PeerKey::of(&identity), allow.keys()).await?;
+        let mut server = Self::from_config(config, identity, allow)?;
+        server.relay = relay;
+        Ok(server)
     }
 
     /// A Server over an already validated configuration; the service is its
@@ -557,11 +583,41 @@ impl Server {
             router_mapping: RouterMapping::Off,
             priority: Vec::new(),
             rotation: RotationSettings::default(),
+            relay: None,
         })
     }
 
     #[cfg(test)]
     pub(crate) fn router_mapping_setting(&self) -> RouterMapping {
         self.router_mapping
+    }
+}
+
+impl RunningServer {
+    /// The view of the connection of `key`. It waits while the key has no session, follows the
+    /// key over reconnects, keeps nothing alive and ends when this Server stops.
+    pub fn watch_connection(&self, key: PeerKey) -> ConnectionObserver {
+        let status = self.control.status();
+        let observer = self.observer.watch_connection(key, move || {
+            matches!(
+                *status.borrow(),
+                flex::ServingState::Stopping | flex::ServingState::Stopped
+            )
+        });
+        if let Some(history) = self
+            .running
+            .ready
+            .stack
+            .as_ref()
+            .map(|stack| stack.dial.history(key))
+        {
+            observer.bind_shared_history(history);
+        }
+        observer
+    }
+
+    /// One sample of the connection of `key`.
+    pub fn connection_snapshot(&self, key: PeerKey) -> ConnectionSnapshot {
+        self.watch_connection(key).snapshot()
     }
 }

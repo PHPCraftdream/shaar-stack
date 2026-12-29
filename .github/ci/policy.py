@@ -263,6 +263,7 @@ RULES = (
     ("crates/shaar/src/startup/facade/tests/composed/weighted.rs", ("sdk-startup",)),
     ("crates/shaar/src/startup/facade/tests/composed/", ("sdk-startup",)),
     ("crates/shaar/src/startup/tests/role_tests/", ("sdk-startup",)),
+    ("crates/shaar/src/startup/resources/start/relay.rs", ("sdk-startup",)),
     ("crates/shaar/src/startup/resources/maintain/tests/held_lookup_retry_tests.rs", ("sdk-startup",)),
     (
         "crates/shaar/src/startup/resources/maintain/tests/held_lookup_retry_deadline_tests.rs",
@@ -276,6 +277,7 @@ RULES = (
     ("crates/shaar/src/config/raw/address_scope", ("sdk-config", "sdk-admission", "sdk-signaling",
                                                    "sdk-forwarding", "native-discovery", "sdk-startup")),
     ("crates/shaar/src/config/network/ygg/", ("sdk-config",)),
+    ("crates/shaar/src/config/network/", ("sdk-config",)),
     ("crates/shaar/src/config/", ("sdk-config",)),
     # Documented examples are parsed verbatim by the tests of their owners.
     ("docs/guide/sdk-example", ("sdk-startup",)),
