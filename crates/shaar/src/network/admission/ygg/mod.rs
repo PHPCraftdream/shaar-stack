@@ -339,6 +339,20 @@ impl YggEndpoint {
         })
     }
 
+    /// A peer that completed its handshake and is then refused stays counted while the engine
+    /// keeps the closing connection.
+    fn finish_inbound(
+        &mut self,
+        outcome: super::HandshakeOutcome,
+    ) -> Result<Accepted, NetworkError> {
+        let place = self.pending.completed(&outcome);
+        let accepted = self.authenticate(outcome);
+        if let Some(place) = place {
+            self.pending.settle(place, accepted.is_err());
+        }
+        accepted
+    }
+
     /// Authenticates one completed handshake and routes it by ALPN; the
     /// session slot is charged only on the data path.
     ///
@@ -347,7 +361,7 @@ impl YggEndpoint {
     /// whose carrier source matched is then handed to the shared refusal
     /// observer. No control-only attempts, mismatches or explicit refusals
     /// are recorded.
-    fn finish_inbound(&self, outcome: super::HandshakeOutcome) -> Result<Accepted, NetworkError> {
+    fn authenticate(&self, outcome: super::HandshakeOutcome) -> Result<Accepted, NetworkError> {
         let connection = outcome.connection?;
         let peer = connection.remote_id();
         let key = PeerKey::from_iroh(peer);

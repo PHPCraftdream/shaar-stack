@@ -238,6 +238,14 @@ def initial_connection(text: str) -> str:
                   "builder.frame_space_remaining() >= frame::ConnectionClose::SIZE_BOUND")
     text = replace(text, "frame::ConnectionClose::SIZE_BOUND < builder.frame_space_remaining()",
                   "frame::ConnectionClose::SIZE_BOUND <= builder.frame_space_remaining()")
+    # The peer decides its RTT and max_ack_delay, so it must not decide how long a closed
+    # connection takes a place in the bounded table. A late packet gets a stateless reset.
+    text = replace(text, "now + cmp::min(3 * pto_max, MAX_THREE_PTO)",
+                  "now + cmp::min(3 * pto_max, MAX_CLOSING)")
+    text = replace(text, "const MAX_THREE_PTO: Duration = Duration::from_secs(60);",
+                  "const MAX_THREE_PTO: Duration = Duration::from_secs(60);\n\n"
+                  "/// The longest closing or draining period of a connection.\n"
+                  "const MAX_CLOSING: Duration = Duration::from_secs(3);")
     # The regression cases live in a sibling module declared beside the tests.
     text = replace(text, "#[cfg(test)]\nmod tests {",
                   INITIAL_CASES_MODULE + "\n#[cfg(test)]\nmod tests {")

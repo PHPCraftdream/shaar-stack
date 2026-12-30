@@ -120,8 +120,19 @@ impl Endpoint {
         }
     }
 
+    /// A peer that completed its handshake and is then refused stays counted while the engine
+    /// keeps the closing connection.
+    fn finish_inbound(&mut self, outcome: HandshakeOutcome) -> Result<Accepted, NetworkError> {
+        let place = self.pending.completed(&outcome);
+        let accepted = self.authenticate(outcome);
+        if let Some(place) = place {
+            self.pending.settle(place, accepted.is_err());
+        }
+        accepted
+    }
+
     /// Authenticates one completed handshake, routing by ALPN: control through the control channel, data through the session path.
-    fn finish_inbound(&self, outcome: HandshakeOutcome) -> Result<Accepted, NetworkError> {
+    fn authenticate(&self, outcome: HandshakeOutcome) -> Result<Accepted, NetworkError> {
         let connection = outcome.connection?;
         let peer = PeerKey::from_iroh(connection.remote_id());
         // ONE table lookup: Active, explicit Refused or Absent. An unknown or

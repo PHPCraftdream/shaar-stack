@@ -307,6 +307,54 @@ fn a_close_in_the_first_packet_drains_on_the_close_timer() {
     assert!(conn.is_drained());
 }
 
+// The peer decides how long three PTO are: its answers make the RTT, and its transport
+// parameters the acknowledgement delay. The closing period has a bound of its own.
+#[test]
+fn a_slow_peer_does_not_prolong_the_closing_period() {
+    let (cert, key) = own_cert_key();
+    let mut config = ServerConfig::with_single_cert(vec![cert.clone()], key).unwrap();
+    let mut transport = crate::TransportConfig::default();
+    transport.initial_rtt(Duration::from_secs(5));
+    config.transport_config(Arc::new(transport));
+    let mut server_endpoint = Endpoint::new(
+        Arc::new(EndpointConfig::default()),
+        Some(Arc::new(config)),
+        true,
+    );
+    let (_ch, mut client) = seeded_endpoint()
+        .connect(
+            Instant::now(),
+            client_config_trusting(&cert),
+            ADDRESS,
+            "localhost",
+        )
+        .unwrap();
+    let now = Instant::now();
+    let mut buf = Vec::new();
+    client
+        .poll_transmit(now, NonZeroUsize::MIN, &mut buf)
+        .expect("the first Initial");
+    let from = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 5001);
+    let Some(DatagramEvent::NewConnection(incoming)) = server_endpoint.handle(
+        now,
+        FourTuple::new(from, None),
+        None,
+        BytesMut::from(&buf[..]),
+        &mut Vec::new(),
+    ) else {
+        panic!("the first Initial must open an incoming connection");
+    };
+    let Ok((_ch, mut conn)) = server_endpoint.accept(incoming, now, &mut Vec::new(), None) else {
+        panic!("an ordinary first Initial is accepted");
+    };
+    conn.ack_frequency.peer_max_ack_delay = Duration::from_millis((1 << 14) - 1);
+    conn.close(now, VarInt::from_u32(1), Bytes::new());
+    let deadline = conn.poll_timeout().expect("the close timer");
+    assert_eq!(deadline - now, Duration::from_secs(3));
+    conn.handle_timeout(deadline);
+    assert!(conn.is_drained());
+}
+
 // A server Retry, issued through the real `Endpoint::retry` path, hands the
 // client a Retry token that the client stores and carries on every later
 // Initial. A fitting token must leave a normal, fully padded Initial with the

@@ -1013,7 +1013,8 @@ application that serves sessions this way bounds them itself.
 The limit is fixed and control connections do not count. It concerns session
 places only: what one key holds there leaves the other keys their places, while
 pending handshakes and connections that still drain have bounds of their own,
-shared by all keys. A further session is refused and no older one is replaced:
+shared by all keys. A peer that is refused after its handshake counts among the
+pending ones, with its source, until its connection is gone (3 s at most). A further session is refused and no older one is replaced:
 it passes the handshake and is then closed at once, without the access-denied
 code. A key that was removed with `CloseLive` and allowed again finds the
 places of its closing sessions taken until they end. An SDK Server prints

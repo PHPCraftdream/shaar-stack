@@ -8,6 +8,8 @@ use crate::network::{Accepted, Allowlist, CONTROL_CONNECTIONS, Endpoint, Limits,
 
 #[path = "pending_history_tests.rs"]
 mod history;
+#[path = "refused_tests.rs"]
+mod refused;
 
 /// Seed tags: the established single-byte tags 90 and 91, and wide two-byte
 /// tags in the unused 0x61xx range for the later cases.

@@ -37,6 +37,7 @@ expected_cases=(
     closing_with_a_pending_ack_leaves_exact_close_room
     a_peer_min_ack_delay_above_the_rtt_ceiling_stays_ordered
     a_close_in_the_first_packet_drains_on_the_close_timer
+    a_slow_peer_does_not_prolong_the_closing_period
 )
 for case_name in "${expected_cases[@]}"; do
     if ! grep -Fq "connection::initial_cases::${case_name} ... ok" <<<"$receipt_text"; then

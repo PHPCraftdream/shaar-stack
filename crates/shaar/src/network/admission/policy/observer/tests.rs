@@ -214,6 +214,10 @@ async fn native_denial_peer_outcome_is_unchanged_by_observer_state() {
     .unwrap();
 
     async fn denied_dial(server: &mut Endpoint) -> PeerKey {
+        // The places of refused callers of one source are few: the last one leaves first.
+        while server.parked_places() > 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         let identity = crate::identity::Identity::generate();
         let peer_key = PeerKey::of(&identity);
         let client = Endpoint::bind(

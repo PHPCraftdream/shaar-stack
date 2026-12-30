@@ -56,7 +56,7 @@ id = "RUSTSEC-2026-0340"
 package = "quinn-proto"
 fork = "noq-proto@1.7.0"
 kind = "fork-parent"
-reason = "Repaired: budgets.py:266-273 exactly replaces the clamp ceiling in connection/ack_frequency.rs with upper = rtt.max(MIN_AUTOMATIC_ACK_DELAY).max(min_ack_delay), so the ceiling is never below the peer minimum and ordinary ordered selections are unchanged; the named case a_peer_min_ack_delay_above_the_rtt_ceiling_stays_ordered (initial_cases.rs:234-256) runs in the connection::initial_cases proto-limits step of native_retention.sh:29."
+reason = "Repaired: budgets.py:272-281 exactly replaces the clamp ceiling in connection/ack_frequency.rs with upper = rtt.max(MIN_AUTOMATIC_ACK_DELAY).max(min_ack_delay), so the ceiling is never below the peer minimum and ordinary ordered selections are unchanged; the named case a_peer_min_ack_delay_above_the_rtt_ceiling_stays_ordered (initial_cases.rs:234-256) runs in the connection::initial_cases proto-limits step of native_retention.sh:29."
 expires = 2027-03-31
 
 [[accepted]]

@@ -171,6 +171,12 @@ standard CONNECTION_REFUSED if capacity changes after Initial admission. The loc
 error variant is an intentional extension of the workspace-only patched Noq API;
 no wire format, package version or public SDK API changes.
 
+A closing or draining connection lasts at most three seconds (`MAX_CLOSING`), or
+three PTO when that is less, which is the ordinary case. RFC 9000 (10.2) advises three
+PTO, but a PTO holds the RTT and the `max_ack_delay` of the peer, so without a bound
+the peer chose how long its entry stayed (up to 60 s). After the period a late packet
+gets a stateless reset instead of a repeated CONNECTION_CLOSE.
+
 Tests use the real sans-I/O harness to hold a one-connection quota through
 Draining and prove allocation becomes possible after Drained, plus a native zero-
 quota dial requiring the exact typed error and no emitted Initial. Source-repeat

@@ -239,6 +239,16 @@ async fn pending_admitted_and_failed_attempts_have_exact_slot_accounting() {
             2,
             "a failed attempt holds no slot"
         );
+        // Its place is counted for the key until the closing connection is gone.
+        tokio::select! {
+            () = async {
+                while fix.server.pending.len() > 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            } => {}
+            result = fix.client_pump.run() => panic!("client writer stopped: {result:?}"),
+            result = fix.server_pump.run() => panic!("server writer stopped: {result:?}"),
+        }
         fix.server.allowlist = Allowlist::new(&[PeerKey::from_iroh(fix.client_key)]).unwrap();
 
         // Pending: observable before completion; the pool stays untouched.

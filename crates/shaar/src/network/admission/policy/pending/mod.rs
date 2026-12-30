@@ -48,6 +48,16 @@ pub(in crate::network::admission) struct HandshakeOutcome {
     pub(in crate::network::admission) token: Weak<()>,
 }
 
+impl HandshakeOutcome {
+    fn place(&self) -> Place {
+        Place {
+            token: self.token.clone(),
+            held: self.held,
+            held_key: self.held_key,
+        }
+    }
+}
+
 /// One concurrently driven inbound handshake, bounded by the endpoint's pending cap.
 pub(in crate::network::admission) type PendingHandshake =
     Pin<Box<dyn Future<Output = HandshakeOutcome> + Send>>;
@@ -222,14 +232,14 @@ pub(in crate::network::admission) struct Pending {
     answered: Answered,
     /// The carrier-bound key of each parked handshake that has one.
     held_keys: Vec<[u8; 32]>,
-    /// Failed handshakes whose connection still carries its admission token: their
-    /// places stay counted until the last token clone is dropped. The endpoint's
+    /// Failed and refused handshakes whose connection still carries its admission token:
+    /// their places stay counted until the last token clone is dropped. The endpoint's
     /// pending cap bounds the total, so this vec needs no bound of its own.
-    draining: Vec<Draining>,
+    draining: Vec<Place>,
 }
 
-/// A failed handshake kept only through its admission token.
-struct Draining {
+/// The place of a handshake that is no longer polled, and what it is counted under.
+pub(in crate::network::admission) struct Place {
     token: Weak<()>,
     held: Option<IpAddr>,
     held_key: Option<[u8; 32]>,
@@ -366,19 +376,37 @@ impl Pending {
     /// cancel-safe: yes — a completed handshake is taken only in the poll that returns it.
     pub(in crate::network::admission) async fn next(&mut self) -> Option<HandshakeOutcome> {
         let outcome = self.set().next().await?;
-        if outcome.connection.is_err() && outcome.token.strong_count() > 0 {
-            // The peer's connection still carries its admission token: the place
-            // stays counted until that token dies, then `reap` releases it.
-            self.draining.push(Draining {
-                token: outcome.token.clone(),
-                held: outcome.held,
-                held_key: outcome.held_key,
-            });
+        if outcome.connection.is_err() {
+            self.settle(outcome.place(), true);
+        }
+        Some(outcome)
+    }
+
+    /// The place of a completed handshake, which its caller gives back through
+    /// [`Self::settle`]; `None` for a failed one, which is settled already. Completing a
+    /// handshake proves the source, so it counts even when it had proven nothing before.
+    pub(in crate::network::admission) fn completed(
+        &mut self,
+        outcome: &HandshakeOutcome,
+    ) -> Option<Place> {
+        outcome.connection.as_ref().ok()?;
+        let mut place = outcome.place();
+        if place.held.is_none() {
+            place.held = ip_source(&outcome.source);
+            self.held.extend(place.held);
+        }
+        Some(place)
+    }
+
+    /// Frees the place of an admitted peer at once. One that was closed keeps it while the
+    /// engine keeps the connection, until `reap` finds its admission token dead.
+    pub(in crate::network::admission) fn settle(&mut self, place: Place, closed: bool) {
+        if closed && place.token.strong_count() > 0 {
+            self.draining.push(place);
         } else {
-            self.release(outcome.held, outcome.held_key);
+            self.release(place.held, place.held_key);
         }
         self.reap();
-        Some(outcome)
     }
 }
 

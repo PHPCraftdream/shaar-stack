@@ -270,7 +270,9 @@ async fn repeated_control_refusals_are_bounded_and_counted() {
         let gate = AdmissionGate::new();
         gate.close();
         let context = ControlContext::new(ControlSlots::of(), gate);
-        let mut server = bind(1, &[key(2)], 1).await;
+        // A refused caller keeps a pending place while its connection closes: ten in a row stay
+        // below the half of 32 from which one source has a share only.
+        let mut server = bind(1, &[key(2)], 32).await;
         server.attach_control(context.clone());
         let harness = Harness::start(server);
         let client = bind(2, &[server_key], 1).await;
