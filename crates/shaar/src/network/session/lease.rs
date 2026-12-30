@@ -118,11 +118,12 @@ impl Registry {
     }
 
     /// Unregisters `id`, idempotently: this frees its place, revoked or not, and
-    /// dropping the handle clone never closes the session.
-    pub(in crate::network) fn remove(&mut self, id: u64) {
-        let Ok(at) = self.sessions.binary_search_by_key(&id, |live| live.id) else {
-            return;
-        };
+    /// dropping the handle clone never closes the session. Its key, if it was registered.
+    pub(in crate::network) fn remove(&mut self, id: u64) -> Option<PeerKey> {
+        let at = self
+            .sessions
+            .binary_search_by_key(&id, |live| live.id)
+            .ok()?;
         let live = self.sessions.remove(at);
         if let Some(observer) = &live.observer
             && let Some(error) = live.handle.as_ref().and_then(Connection::close_reason)
@@ -139,6 +140,12 @@ impl Registry {
         if empty {
             self.by_key.remove(&live.key);
         }
+        Some(live.key)
+    }
+
+    /// Whether `key` has an entry, revoked ones included.
+    pub(in crate::network) fn holds(&self, key: &PeerKey) -> bool {
+        self.by_key.contains_key(key)
     }
 
     /// Returns open handles for `key` without changing registration or revocation state.
@@ -213,10 +220,10 @@ impl Registry {
     /// Whether `key` has an entry whose connection is still open. An entry of a closed
     /// connection only waits for its lease to drop: a peer that has its answer may come
     /// back before that.
-    pub(in crate::network) fn has_open(&self, key: &PeerKey) -> bool {
+    pub(in crate::network) fn has_open(&self, key: &[u8; 32]) -> bool {
         self.sessions.iter().any(|live| {
             let open = |handle: &Connection| handle.close_reason().is_none();
-            live.key == *key && live.handle.as_ref().is_some_and(open)
+            live.key.as_bytes() == key && live.handle.as_ref().is_some_and(open)
         })
     }
 

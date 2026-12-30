@@ -3,7 +3,7 @@
 """Exact lifecycle hunks for crates/yggdrasil/src/links.rs (leaf 53.2)."""
 
 ORIGINAL_SHA256 = "23d9d8f8418c853a9acb54d6ac71e5ac04fe21702beef11b27b8ca6fd1a55624"
-PATCHED_SHA256 = "88186dda86a36482251515dd362ae6aedf6b5d47b541ef1ab10a62b948014875"
+PATCHED_SHA256 = "1b8885e845c38e2eb5d95db22906a66cfcb58b86f561a1e10ce26dde233e368f"
 
 HUNKS = (
     # Hunk 1: old = lines 12..12
@@ -396,6 +396,134 @@ HUNKS += (
     if let Some(conn_id) = conn_id {
         active.unregister(conn_id).await;
     }
+''',
+    ),
+)
+
+HUNKS += (
+    (
+        b'''use tokio_util::sync::CancellationToken;
+''',
+        b'''use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
+''',
+    ),
+    (
+        b'''    remaining: usize,
+    reset: Pin<Box<tokio::time::Sleep>>,
+}
+
+impl<T> InboundReader<T> {
+    pub fn new(inner: T) -> Self {
+''',
+        b'''    remaining: usize,
+    reset: Pin<Box<tokio::time::Sleep>>,
+    /// Ends the stream, and with it the link, in the way a peer that went away does.
+    revoked: Pin<Box<WaitForCancellationFutureOwned>>,
+}
+
+impl<T> InboundReader<T> {
+    pub fn new(inner: T, revoke: CancellationToken) -> Self {
+''',
+    ),
+    (
+        b'''            reset: Box::pin(tokio::time::sleep(Duration::from_secs(1))),
+''',
+        b'''            reset: Box::pin(tokio::time::sleep(Duration::from_secs(1))),
+            revoked: Box::pin(revoke.cancelled_owned()),
+''',
+    ),
+    (
+        b'''        if buf.remaining() == 0 {
+            return std::task::Poll::Ready(Ok(()));
+        }
+        if self.remaining == 0 {
+''',
+        b'''        if buf.remaining() == 0 {
+            return std::task::Poll::Ready(Ok(()));
+        }
+        if std::future::Future::poll(self.revoked.as_mut(), cx).is_ready() {
+            return std::task::Poll::Ready(Err(std::io::ErrorKind::ConnectionAborted.into()));
+        }
+        if self.remaining == 0 {
+''',
+    ),
+    (
+        b'''    last_rx: usize,
+    last_tx: usize,
+    up: Instant,
+}
+''',
+        b'''    last_rx: usize,
+    last_tx: usize,
+    up: Instant,
+    revoke: CancellationToken,
+}
+''',
+    ),
+    (
+        b'''rx: Arc<AtomicUsize>, tx: Arc<AtomicUsize>) -> Option<u64> {
+''',
+        b'''rx: Arc<AtomicUsize>, tx: Arc<AtomicUsize>, revoke: CancellationToken) -> Option<u64> {
+''',
+    ),
+    (
+        b'''                last_tx: 0,
+                up: Instant::now(),
+''',
+        b'''                last_tx: 0,
+                up: Instant::now(),
+                revoke,
+''',
+    ),
+    (
+        b'''    async fn unregister(&self, id: u64) {
+''',
+        b'''    /// Ends the inbound links whose key `keep` refuses; each leaves the registry as it ends.
+    pub(crate) async fn revoke_inbound(&self, keep: impl Fn(&[u8; 32]) -> bool) {
+        let inner = self.inner.lock().await;
+        for conn in inner.connections.values() {
+            if conn.inbound && !keep(&conn.key) {
+                conn.revoke.cancel();
+            }
+        }
+    }
+
+    async fn unregister(&self, id: u64) {
+''',
+    ),
+    (
+        b'''            tracing::debug!("Rejected connection from {}: key not in allowed list", ip);
+            // Record failure for unauthorized keys
+            active.ban_list.record_failure(ip, "key not allowed").await;
+''',
+        b'''            // No fault of the address: other devices share it, and the key can be allowed later.
+            tracing::debug!("Rejected connection from {}: key not in allowed list", ip);
+''',
+    ),
+    (
+        b'''        Box::new(InboundReader::new(counting_stream))
+''',
+        b'''        Box::new(InboundReader::new(counting_stream, revoke.clone()))
+''',
+    ),
+    (
+        b'''    let conn: Box<dyn ironwood::types::AsyncConn> = if inbound {
+''',
+        b'''    let revoke = CancellationToken::new();
+    let conn: Box<dyn ironwood::types::AsyncConn> = if inbound {
+''',
+    ),
+    (
+        b'''priority, rx_counter, tx_counter)
+            .await;
+        duplicate = conn_id.is_none();
+        !duplicate
+''',
+        b'''priority, rx_counter, tx_counter, revoke)
+            .await;
+        duplicate = conn_id.is_none();
+        // Asked again once the link can be revoked: the key may have been removed meanwhile.
+        !duplicate && (!inbound || core.is_key_allowed(&remote_meta.public_key))
 ''',
     ),
 )

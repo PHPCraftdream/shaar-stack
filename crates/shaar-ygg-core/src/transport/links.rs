@@ -6,7 +6,7 @@ use yggdrasil::core::Core;
 
 use crate::phases::{LinksUp, Phases};
 
-/// A read-only view of the links of one node. It keeps the core alive while it exists, so drop it
+/// A view of the links of one node. It keeps the core alive while it exists, so drop it
 /// before the transport is closed and dropped.
 pub struct LinkWatch {
     core: Arc<Core>,
@@ -35,6 +35,12 @@ impl LinkWatch {
             }
         }
         up
+    }
+
+    /// Ends every inbound link whose key `keep` refuses, whatever the listeners now admit. Such a
+    /// link ends as one whose peer went away.
+    pub async fn close_inbound(&self, keep: impl Fn(&[u8; 32]) -> bool) {
+        self.core.close_inbound(keep).await;
     }
 
     /// Resolves with the set of links that are up as soon as it differs from `seen`. Cancel-safe:

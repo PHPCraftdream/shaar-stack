@@ -229,6 +229,18 @@ impl Allowlist {
         at.is_ok_and(|at| table.entries[at].access == KeyAccess::Active)
     }
 
+    /// Whether a link of the key held as bytes to the node of this Server may stay: the key is
+    /// Active, or a session that outlived its removal can still run over that link.
+    pub(crate) fn keeps_link(&self, key: &[u8; 32]) -> bool {
+        self.contains_bytes(key) || {
+            let table = self
+                .table
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            table.sessions.has_open(key) || table.dialed.has_open(key)
+        }
+    }
+
     /// Whether the key held as bytes is present and [`KeyAccess::Refused`].
     pub(crate) fn refuses(&self, key: &[u8; 32]) -> bool {
         let table = self
@@ -531,7 +543,7 @@ impl Allowlist {
         if table.access_of(&key) != Some(KeyAccess::Active) || table.is_paused(&key) {
             return Err(Refusal::Inactive);
         }
-        if table.controls.has_open(&key) {
+        if table.controls.has_open(key.as_bytes()) {
             return Err(Refusal::Full);
         }
         let id = table.controls.insert(key, handle).ok_or(Refusal::Full)?;

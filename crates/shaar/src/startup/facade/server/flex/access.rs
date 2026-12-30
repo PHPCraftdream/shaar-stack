@@ -111,7 +111,8 @@ impl ServerControl {
     /// once, for the start keys that hold a place; a start key that held one and
     /// is removed and allowed again keeps them. A dial over what a key has none
     /// of gets no typed refusal, only a timeout; native QUIC and the control
-    /// channel serve every key.
+    /// channel serve every key. The own node and the own relay of the Server admit the
+    /// key at once, unless they were given keys of their own.
     /// cancel-safe: N/A — the change commits before the call returns.
     pub fn allow_key(&self, key: PeerKey) -> Result<(), AccessError> {
         self.open_table()?;
@@ -162,6 +163,12 @@ impl ServerControl {
     /// key: once the call has returned there is no punch or trial Answer, no new
     /// burst or trial and no Yggdrasil probe reply. A burst already running is
     /// not aborted, and a datagram whose send was under way may still leave.
+    ///
+    /// The own node and the own relay of the Server, unless they were given keys of
+    /// their own, refuse the key from this call on. The relay cuts its connection at
+    /// once. The node ends its link after a second in which the close frames leave,
+    /// and with `KeepLive` only once the last session of the key has ended, because
+    /// that session can run over this link.
     /// cancel-safe: N/A — the removal and the close commit before the call
     /// returns.
     pub fn remove_key(&self, key: PeerKey, close: SessionClose) -> Result<(), AccessError> {
@@ -192,7 +199,8 @@ impl ServerControl {
 
     /// Pauses one contact: its new sessions and control connections are refused as those of an
     /// unknown key. A session that is up and its streams go on until they end or are closed.
-    /// The key keeps its access, its place and its rotation; other keys see nothing. The pause
+    /// The key keeps its access, its place and its rotation, and its links to the own node and
+    /// the own relay of the Server, which carry its traffic to others; other keys see nothing. The pause
     /// is not saved and ends with the Server or with the removal of the key.
     /// Pausing twice is a success; a key that is not in the allowlist is
     /// [`AccessError::UnknownKey`].

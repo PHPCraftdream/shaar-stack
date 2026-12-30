@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, Weak};
 
 pub use shaar_p2p::relay_server::Config as RelayLimits;
-use shaar_p2p::relay_server::{Server, State};
+use shaar_p2p::relay_server::{LiveKeys, Served, Server, State};
 
 use super::facade::SdkError;
 use crate::config::{ConfigError, OwnRelayNetwork, ServerConfig, ValidationKind};
@@ -44,7 +44,8 @@ pub struct RelayService {
 }
 
 impl RelayService {
-    /// Defaults to the Server's active keys at startup, not later changes.
+    /// Serves the Active keys of the Server as they are at each moment; a relay started with
+    /// [`Self::start_beside`] serves the keys given there.
     pub fn new(identity: Identity, bind: SocketAddr) -> Self {
         Self {
             identity,
@@ -54,7 +55,7 @@ impl RelayService {
         }
     }
 
-    /// Replaces the startup snapshot with a nonempty list of relay peers.
+    /// Serves this nonempty list instead, whatever the Server's own list becomes.
     pub fn keys(mut self, keys: impl IntoIterator<Item = PeerKey>) -> Self {
         self.keys = Some(keys.into_iter().collect());
         self
@@ -115,7 +116,7 @@ impl RelayService {
     /// Runs the relay beside a `ServerRole` that the caller owns: start it after the role and stop
     /// it before the role. `None` when its port cannot be bound, which is reported once.
     pub async fn start_beside(self, defaults: &[PeerKey]) -> Result<Option<RelayHandle>, SdkError> {
-        let relay = Box::pin(self.start(defaults.iter().copied())).await?;
+        let relay = Box::pin(self.start(defaults, None)).await?;
         Ok(relay.map(|relay| RelayHandle { relay }))
     }
 
@@ -143,20 +144,25 @@ impl RelayService {
 
     async fn start(
         self,
-        defaults: impl IntoIterator<Item = PeerKey>,
+        defaults: &[PeerKey],
+        live: Option<&Allowlist>,
     ) -> Result<Option<Relay>, SdkError> {
-        let defaults: Vec<PeerKey> = defaults.into_iter().collect();
-        self.check(None, &defaults)?;
+        self.check(None, defaults)?;
         let own = PeerKey::of(&self.identity);
-        let selected = self.keys.unwrap_or(defaults);
-        let allowed = selected.into_iter().map(|key| {
-            key.peer_id()
-                .parse::<libp2p_identity::PeerId>()
-                .expect("PeerKey derives a valid PeerId")
-        });
+        let allowed = match (&self.keys, live) {
+            (None, Some(live)) => {
+                let changes = live.changes();
+                let live = live.clone();
+                Served::Live(LiveKeys::new(move |key| live.contains_bytes(key), changes))
+            }
+            (keys, _) => {
+                let selected = keys.as_deref().unwrap_or(defaults).iter().map(relay_peer);
+                Served::Fixed(Arc::new(selected.collect()))
+            }
+        };
         let key = self.identity.signaling_key().map_err(SdkError::Io)?;
         let ended_log = observe::SinkContext::capture();
-        match Server::start(
+        match Server::start_serving(
             key,
             self.bind,
             allowed,
@@ -192,6 +198,12 @@ impl fmt::Debug for RelayService {
     }
 }
 
+fn relay_peer(key: &PeerKey) -> libp2p_identity::PeerId {
+    key.peer_id()
+        .parse()
+        .expect("PeerKey derives a valid PeerId")
+}
+
 fn on_listener_ended(log: observe::SinkContext) -> impl FnOnce() + Send + 'static {
     move || {
         let _scope = log.enter();
@@ -205,7 +217,10 @@ pub(super) async fn start(
     live: &Allowlist,
 ) -> Result<Option<Relay>, SdkError> {
     match service {
-        Some(service) => service.start(live.keys()).await,
+        Some(service) => {
+            let defaults: Vec<PeerKey> = live.keys().collect();
+            service.start(&defaults, Some(live)).await
+        }
         None => Ok(None),
     }
 }
@@ -283,15 +298,9 @@ impl RelayStatus {
     }
 
     #[cfg(test)]
-    pub(crate) fn allowed_keys(&self) -> Vec<String> {
-        self.read(|server| {
-            server
-                .allowed_keys()
-                .iter()
-                .map(ToString::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
+    pub(crate) fn serves(&self, key: PeerKey) -> bool {
+        self.read(|server| server.serves(&relay_peer(&key)))
+            .unwrap_or_default()
     }
 }
 

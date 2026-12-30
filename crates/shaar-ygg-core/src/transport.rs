@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use ed25519_dalek::SigningKey;
 use ironwood::Addr;
 use yggdrasil::config::Config;
-use yggdrasil::core::Core;
+use yggdrasil::core::{Core, KeyGate};
 
 use crate::phases::{Phase, Phases};
 use crate::registry::KeyClaim;
@@ -156,16 +156,30 @@ impl YggTransport {
     /// Start the core, listen on every listen URI and dial every peer URI.
     /// Await it to completion: dropping the future early can leave the core running.
     pub async fn start(config: YggConfig) -> Result<Self, YggError> {
-        Self::start_inner(config, false).await
+        Self::start_inner(config, false, None).await
     }
 
     /// Product-server startup: listener binds are best-effort; failures are retained as a
     /// redacted boolean while peer dials and the transport remain available.
     pub async fn start_best_effort_listen(config: YggConfig) -> Result<Self, YggError> {
-        Self::start_inner(config, true).await
+        Self::start_inner(config, true, None).await
     }
 
-    async fn start_inner(config: YggConfig, best_effort_listen: bool) -> Result<Self, YggError> {
+    /// [`Self::start_best_effort_listen`] whose listeners ask `admits` about each peer instead of
+    /// `allowed_public_keys`. A link that is up is asked about only by
+    /// [`LinkWatch::close_inbound`].
+    pub async fn start_gated_listen(
+        config: YggConfig,
+        admits: impl Fn(&[u8; 32]) -> bool + Send + Sync + 'static,
+    ) -> Result<Self, YggError> {
+        Self::start_inner(config, true, Some(Box::new(admits))).await
+    }
+
+    async fn start_inner(
+        config: YggConfig,
+        best_effort_listen: bool,
+        gate: Option<KeyGate>,
+    ) -> Result<Self, YggError> {
         let phases = Arc::new(Phases::new());
         validate(&config)?;
         let signing_key = SigningKey::from_bytes(&config.seed);
@@ -179,6 +193,9 @@ impl YggTransport {
             ..Config::default()
         };
         let core = Core::new(signing_key, core_config);
+        if let Some(gate) = gate {
+            core.set_key_gate(gate);
+        }
         core.init_links().await;
         // The links are watched by these same texts, so the dialled form is the stored one.
         let peers: Arc<[String]> = config
@@ -233,7 +250,7 @@ impl YggTransport {
         &self.bound_listeners
     }
 
-    /// A read-only view of this node's links. Drop it before closing the transport.
+    /// A view of this node's links. Drop it before closing the transport.
     pub fn link_watch(&self) -> LinkWatch {
         LinkWatch::new(
             Arc::clone(&self.core),

@@ -9,6 +9,7 @@ use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
+mod live_list;
 mod parity;
 mod redaction;
 mod relay;

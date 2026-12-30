@@ -201,7 +201,7 @@ async fn a_relay_without_a_list_of_its_own_takes_the_allowlist_of_the_server() {
         let server = server.start().await.unwrap();
         let relay = server.relay().expect("the relay listens").clone();
         assert_eq!(relay.id, id);
-        assert_eq!(relay.allowed_keys(), [allowed.peer_id()]);
+        assert!(relay.serves(allowed) && !relay.serves(PeerKey::of(&Identity::generate())));
         guard.mark("shutdown");
         server.shutdown().await.unwrap();
         assert!(!relay.running());
@@ -300,7 +300,7 @@ async fn configured_own_relay_runs_with_its_named_keys() {
         let relay = running.relay().expect("configured own relay runs").clone();
         assert!(relay.running());
         assert_eq!(relay.id, PeerKey::of(&relay_identity).peer_id());
-        assert_eq!(relay.allowed_keys(), [named.peer_id()]);
+        assert!(relay.serves(named) && !relay.serves(allowed_key));
         assert_eq!(relay.max_reservations(), Some(7));
         guard.mark("shutdown");
         running.shutdown().await.unwrap();

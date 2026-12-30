@@ -103,7 +103,8 @@ pub(in crate::network) struct Table {
     controls: Registry,
     /// The sessions that this side dialed, which a `CloseLive` removal closes with the rest.
     dialed: Registry,
-    /// Rises once per effective change of the keys, their access or their moves.
+    /// Rises once per effective change of the keys, their access or their moves, and when the
+    /// last session of a key that is not allowed ends.
     generation: watch::Sender<u64>,
     /// The optional shared refusal observer (#963.2): installed once, read
     /// through [`observer::RefusalReceiver`].
@@ -114,7 +115,9 @@ impl Table {
     /// Unregisters one session id, idempotently; for an id that a removal
     /// revoked this frees its place.
     pub(in crate::network) fn unregister_session(&mut self, id: u64) {
-        self.sessions.remove(id);
+        if let Some(key) = self.sessions.remove(id) {
+            self.session_ended(&key);
+        }
     }
 
     /// Unregisters one control-connection id, idempotently.
@@ -129,7 +132,20 @@ impl Table {
 
     /// Unregisters one dialed session id, idempotently.
     pub(in crate::network) fn unregister_dialed(&mut self, id: u64) {
-        self.dialed.remove(id);
+        if let Some(key) = self.dialed.remove(id) {
+            self.session_ended(&key);
+        }
+    }
+
+    /// The last session of a key that is no longer allowed was all that kept its link to the
+    /// node of this Server, so its end is told as a change.
+    fn session_ended(&self, key: &PeerKey) {
+        if self.access_of(key) != Some(KeyAccess::Active)
+            && !self.sessions.holds(key)
+            && !self.dialed.holds(key)
+        {
+            self.changed();
+        }
     }
 
     /// Whether the dialed session `id` is still registered.

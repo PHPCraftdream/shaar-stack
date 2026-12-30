@@ -3,7 +3,7 @@
 """Exact lifecycle hunks for crates/yggdrasil/src/core.rs (leaf 53.2)."""
 
 ORIGINAL_SHA256 = "9995d4e31105ab6d518c1f25e8869774e81d98beee4a51518f83b2b0d7dab7b5"
-PATCHED_SHA256 = "b1a5dfe7c590aab76f05402f98d7d2e36b0f3f9a2e9232e3be344c91318e7a2d"
+PATCHED_SHA256 = "4add130346b63bdfd9cf595098f6a27bd960d02a5fcbec72ed4980badb6a863e"
 
 HUNKS = (
     # Hunk 1: old = lines 7..7
@@ -244,6 +244,57 @@ HUNKS += (
         admit: impl std::future::Future<Output = bool> + Send,
     ) -> Result<(), ironwood::Error> {
         self.inner.handle_proven_conn(Addr(key), conn, priority, admit).await
+''',
+    ),
+)
+
+HUNKS += (
+    (
+        b'''/// Core wraps an ironwood EncryptedPacketConn with session type handling
+''',
+        b'''/// Whether a key may be an inbound peer now.
+pub type KeyGate = Box<dyn Fn(&[u8; 32]) -> bool + Send + Sync>;
+
+/// Core wraps an ironwood EncryptedPacketConn with session type handling
+''',
+    ),
+    (
+        b'''    pub(crate) allowed_keys: HashSet<[u8; 32]>,
+''',
+        b'''    pub(crate) allowed_keys: HashSet<[u8; 32]>,
+    /// Asked instead of `allowed_keys` once it is set.
+    key_gate: std::sync::OnceLock<KeyGate>,
+''',
+    ),
+    (
+        b'''            allowed_keys,
+            config,
+''',
+        b'''            allowed_keys,
+            key_gate: std::sync::OnceLock::new(),
+            config,
+''',
+    ),
+    (
+        b'''    /// Check if a public key is allowed to connect.
+    pub fn is_key_allowed(&self, key: &[u8; 32]) -> bool {
+''',
+        b'''    /// Asks `gate` about each inbound peer instead of the configured list. Set it before the
+    /// first listener; a second gate is ignored.
+    pub fn set_key_gate(&self, gate: KeyGate) {
+        let _ = self.key_gate.set(gate);
+    }
+
+    /// Ends every inbound link whose key `keep` refuses.
+    pub async fn close_inbound(&self, keep: impl Fn(&[u8; 32]) -> bool) {
+        self.active_links.revoke_inbound(keep).await;
+    }
+
+    /// Check if a public key is allowed to connect.
+    pub fn is_key_allowed(&self, key: &[u8; 32]) -> bool {
+        if let Some(gate) = self.key_gate.get() {
+            return gate(key);
+        }
 ''',
     ),
 )

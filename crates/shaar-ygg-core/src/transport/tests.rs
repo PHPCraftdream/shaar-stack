@@ -10,6 +10,7 @@ use crate::LinksUp;
 use crate::phases::Phase;
 
 mod first_flight;
+mod gate;
 mod limits;
 mod proof;
 

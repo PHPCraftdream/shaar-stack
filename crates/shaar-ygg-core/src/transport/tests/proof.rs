@@ -147,7 +147,7 @@ async fn restricted_listener(seed: [u8; 32], allowed: [u8; 32]) -> (YggTransport
     panic!("no reserved loopback port could be bound");
 }
 
-async fn inbound_count(transport: &YggTransport, key: [u8; 32]) -> usize {
+pub(super) async fn inbound_count(transport: &YggTransport, key: [u8; 32]) -> usize {
     let peers = transport.core.get_peers().await;
     peers
         .iter()

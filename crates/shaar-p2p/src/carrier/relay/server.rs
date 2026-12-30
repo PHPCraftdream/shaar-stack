@@ -13,7 +13,7 @@ use futures::StreamExt;
 use libp2p::{
     Multiaddr, PeerId, Swarm, Transport,
     core::{Endpoint, muxing::StreamMuxerBox, transport::PortUse, upgrade},
-    identity::Keypair,
+    identity::{Keypair, PublicKey},
     multiaddr::Protocol,
     noise, relay,
     swarm::{
@@ -111,6 +111,67 @@ const ALLOWED_TASK_RESERVE: usize = PENDING_INBOUND_LIMIT;
 // Keep one follow-on task per admitted ID reserved; unjoined tasks still count.
 const INBOUND_TASK_BOUND: usize = crate::executor::TASK_LIMIT - ALLOWED_TASK_RESERVE;
 
+/// The keys that a relay serves.
+#[derive(Clone)]
+pub enum Served {
+    /// These keys, until the relay stops.
+    Fixed(Arc<HashSet<PeerId>>),
+    /// The keys of a list that changes while the relay runs.
+    Live(LiveKeys),
+}
+
+type Allows = dyn Fn(&[u8; 32]) -> bool + Send + Sync;
+
+/// A list of Ed25519 keys that is asked anew at each connection and after each change.
+#[derive(Clone)]
+pub struct LiveKeys {
+    allows: Arc<Allows>,
+    changes: watch::Receiver<u64>,
+}
+
+impl LiveKeys {
+    /// `changes` has to be told after each removal: only then is `allows` asked about the peers
+    /// that are connected.
+    pub fn new(
+        allows: impl Fn(&[u8; 32]) -> bool + Send + Sync + 'static,
+        changes: watch::Receiver<u64>,
+    ) -> Self {
+        Self {
+            allows: Arc::new(allows),
+            changes,
+        }
+    }
+}
+
+impl Served {
+    fn fixed(peers: impl IntoIterator<Item = PeerId>) -> Self {
+        Self::Fixed(Arc::new(peers.into_iter().collect()))
+    }
+
+    fn contains(&self, peer: &PeerId) -> bool {
+        match self {
+            Self::Fixed(peers) => peers.contains(peer),
+            Self::Live(keys) => ed25519_key(peer).is_some_and(|key| (keys.allows)(&key)),
+        }
+    }
+
+    /// Resolves after a change of the list; never for a fixed one. Cancel-safe.
+    async fn changed(&mut self) {
+        if let Self::Live(keys) = self
+            && keys.changes.changed().await.is_ok()
+        {
+            return;
+        }
+        std::future::pending().await
+    }
+}
+
+/// The key that an Ed25519 peer ID spells out.
+fn ed25519_key(peer: &PeerId) -> Option<[u8; 32]> {
+    let key = PublicKey::try_decode_protobuf(peer.as_ref().digest()).ok()?;
+    Some(key.try_into_ed25519().ok()?.to_bytes())
+}
+
 /// The executor that runs the connections, and how many it had no place for.
 struct TaskBudget {
     executor: ExecutorHandle,
@@ -134,7 +195,7 @@ impl TaskBudget {
 /// Rejects non-allowlisted identities before delegating handler creation.
 pub struct NamedKeyBehaviour {
     inner: relay::Behaviour,
-    allowed: Arc<HashSet<PeerId>>,
+    allowed: Served,
     budget: Option<TaskBudget>,
     /// Maximum inbound handshakes plus established inbound connections. Keeping
     /// established IDs charged prevents connection churn from outrunning the
@@ -154,12 +215,12 @@ impl NamedKeyBehaviour {
     }
 
     pub fn new(local: PeerId, allowed: impl IntoIterator<Item = PeerId>, config: Config) -> Self {
-        Self::new_shared(local, Arc::new(allowed.into_iter().collect()), config, None)
+        Self::new_shared(local, Served::fixed(allowed), config, None)
     }
 
     fn new_shared(
         local: PeerId,
-        allowed: Arc<HashSet<PeerId>>,
+        allowed: Served,
         config: Config,
         budget: Option<TaskBudget>,
     ) -> Self {
@@ -317,7 +378,7 @@ pub enum State {
 /// Owns a named-key relay and its Swarm executor; no private key is retained after startup.
 pub struct Server {
     address: SocketAddr,
-    allowed: Arc<HashSet<PeerId>>,
+    allowed: Served,
     authenticated_refusals: Arc<AtomicUsize>,
     busy_refusals: Arc<AtomicUsize>,
     config: Config,
@@ -340,6 +401,18 @@ impl Server {
         config: Config,
         on_ended: impl FnOnce() + Send + 'static,
     ) -> io::Result<Self> {
+        Self::start_serving(key, address, Served::fixed(allowed), config, on_ended).await
+    }
+
+    /// [`Self::start`] for keys that may change meanwhile. A key that a live list drops loses its
+    /// connection, and with it its reservation and its circuits.
+    pub async fn start_serving(
+        key: Keypair,
+        address: SocketAddr,
+        allowed: Served,
+        config: Config,
+        on_ended: impl FnOnce() + Send + 'static,
+    ) -> io::Result<Self> {
         config.validate()?;
         if address.ip().is_unspecified() || address.ip().is_multicast() {
             return Err(io::Error::new(
@@ -348,8 +421,6 @@ impl Server {
             ));
         }
 
-        let allowed_set: HashSet<_> = allowed.into_iter().collect();
-        let allowed = Arc::new(allowed_set);
         let authenticated_refusals = Arc::new(AtomicUsize::new(0));
         let busy_refusals = Arc::new(AtomicUsize::new(0));
         let (state_tx, state) = watch::channel(State::Starting);
@@ -411,8 +482,9 @@ impl Server {
         self.busy_refusals.load(Ordering::Relaxed)
     }
 
-    pub fn allowed_keys(&self) -> &HashSet<PeerId> {
-        &self.allowed
+    /// Whether the relay serves `peer` now.
+    pub fn serves(&self, peer: &PeerId) -> bool {
+        self.allowed.contains(peer)
     }
 
     pub fn config(&self) -> &Config {
@@ -448,7 +520,7 @@ impl Server {
 
 #[derive(Clone)]
 struct AdmissionState {
-    allowed: Arc<HashSet<PeerId>>,
+    allowed: Served,
     authenticated_refusals: Arc<AtomicUsize>,
     busy_refusals: Arc<AtomicUsize>,
 }
@@ -508,6 +580,7 @@ async fn run(
         executor: executor.handle(),
         refusals: admission.busy_refusals,
     };
+    let mut served = admission.allowed.clone();
     let mut swarm = Swarm::new(
         transport,
         NamedKeyBehaviour::new_shared(peer, admission.allowed, limits, Some(budget)),
@@ -527,6 +600,16 @@ async fn run(
             _ = &mut stop => break Ok(()),
             result = executor.next_result() => {
                 if let Err(error) = result { break Err(error); }
+            }
+            () = served.changed() => {
+                let gone: Vec<PeerId> = swarm
+                    .connected_peers()
+                    .filter(|peer| !served.contains(peer))
+                    .copied()
+                    .collect();
+                for peer in gone {
+                    let _ = swarm.disconnect_peer_id(peer);
+                }
             }
             event = async {
                 #[cfg(test)]

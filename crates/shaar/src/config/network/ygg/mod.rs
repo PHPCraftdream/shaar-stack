@@ -51,7 +51,8 @@ impl YggNetwork {
         &self.listen
     }
 
-    /// Explicit inbound key allowlist; `None` asks Server startup to snapshot its allowlist.
+    /// Explicit inbound key allowlist; with `None` the listeners follow the allowlist
+    /// of the running Server.
     pub fn listen_keys(&self) -> Option<&[[u8; 32]]> {
         self.listen_keys.as_deref()
     }

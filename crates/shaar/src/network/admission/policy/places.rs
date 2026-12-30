@@ -69,7 +69,7 @@ impl Allowlist {
     }
 
     /// A counter that rises once for each effective change of the keys, their
-    /// access or their moves. Subscribe BEFORE the first [`Self::places`] read,
+    /// access or their moves, and when the last session of a key that is not allowed ends. Subscribe BEFORE the first [`Self::places`] read,
     /// so that no change is missed; keep no borrow of the value across a call
     /// into the table.
     pub(crate) fn changes(&self) -> watch::Receiver<u64> {

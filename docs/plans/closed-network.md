@@ -30,8 +30,9 @@ instance with the same key is refused (`KeyClaim`) and is not needed.
 empty list with a listener is refused, because the core reads an empty list as "everyone". A node that also
 dials public peers is an ordinary member of the public mesh and forwards for it, as every Yggdrasil node
 does; a node that dials none serves the owner's devices alone. The operator of the node sees keys,
-addresses, times and volume, never the content. The allowed keys are read at the start: a key added later
-reaches the Server at once, but the listener only after a restart (stated limit of the first leaf).
+addresses, times and volume, never the content. The default list is the living one: a key added later is
+admitted at once, a removed one is refused at once and loses its link (after the last session that its
+removal kept); a list named for the listener stays as given until the Server stops.
 A link counts as a device only after the device has signed a fresh number on that link (at most 6 s);
 until then nothing is routed over it and it does not take the place of the key. Stated limit: a party that
 stands between the two ends and passes everything on in both directions is on the path anyway and is not

@@ -17,7 +17,7 @@ use crate::startup::resources::test_access::{StageGates, register_owner_for_test
 use crate::startup::resources::{
     OwnerRequest, SharedState, StartupResources, Status, YggResources, slot_lock,
 };
-use crate::startup::ygg_start::start_ygg_same_identity_with_listener;
+use crate::startup::ygg_start::{ListenKeys, start_ygg_same_identity_with_listener};
 
 use super::{MainlineStart, StartupSettings};
 
@@ -94,14 +94,19 @@ pub(super) async fn run_startup(
             Err(_) => return finish_fatal(shared, StartupError::NativeBind, owner_requests).await,
         },
     };
-    // Resolve listener keys once before any networking: explicit configuration wins;
-    // otherwise snapshot only active Server keys. With no listener, do not snapshot.
-    let ygg_allowed_public_keys = if ygg_listen.is_empty() {
-        Vec::new()
-    } else {
-        ygg_listen_keys.unwrap_or_else(|| allowlist.keys().map(|key| *key.as_bytes()).collect())
+    // Named listener keys stay as given; otherwise the listeners follow the live table. A
+    // listener that would admit nobody at the start is a mistake of the configuration.
+    let (listen_keys, nobody) = match ygg_listen_keys {
+        Some(keys) => {
+            let nobody = keys.is_empty();
+            (ListenKeys::Fixed(keys), nobody)
+        }
+        None => {
+            let nobody = allowlist.keys().len() == 0;
+            (ListenKeys::Live(allowlist.clone()), nobody)
+        }
     };
-    if !ygg_listen.is_empty() && ygg_allowed_public_keys.is_empty() {
+    if !ygg_listen.is_empty() && nobody {
         return finish_fatal(
             shared,
             StartupError::from_ygg(YggError::InvalidConfig {
@@ -156,12 +161,8 @@ pub(super) async fn run_startup(
         }
     };
 
-    let retained = start_ygg_same_identity_with_listener(
-        identity,
-        &ygg_peers,
-        &ygg_listen,
-        ygg_allowed_public_keys,
-    );
+    let retained =
+        start_ygg_same_identity_with_listener(identity, &ygg_peers, &ygg_listen, listen_keys);
     slot_lock(&shared.slot)
         .resources
         .as_mut()

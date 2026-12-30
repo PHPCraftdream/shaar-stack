@@ -32,6 +32,7 @@ use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
 use crate::identity::Identity;
+use crate::network::Allowlist;
 use crate::network::observe::SinkContext;
 use crate::network::observe::emit;
 use crate::startup::facade::WorkLane;
@@ -40,6 +41,27 @@ use super::StartupError;
 
 /// How long after the start the links of the node are traced (leaf YGG-4a).
 const LINK_TRACE_WINDOW: Duration = Duration::from_secs(60);
+
+/// How long the link of a removed key stays, so that the close of its sessions can leave over it.
+const CLOSE_FLUSH: Duration = Duration::from_secs(1);
+
+/// Whom the listeners of the node admit.
+pub(crate) enum ListenKeys {
+    /// These keys, until the node stops.
+    Fixed(Vec<[u8; 32]>),
+    /// The Active keys of the live table, asked anew at each link.
+    Live(Allowlist),
+}
+
+/// Ends the inbound links of the keys that `members` no longer keeps, after each change of the
+/// table. `changes` was subscribed before the node started, so that no change is missed.
+/// Cancel-safe.
+async fn follow_keys(watch: &LinkWatch, members: &Allowlist, mut changes: watch::Receiver<u64>) {
+    while changes.changed().await.is_ok() {
+        tokio::time::sleep(CLOSE_FLUSH).await;
+        watch.close_inbound(|key| members.keeps_link(key)).await;
+    }
+}
 
 /// Prints one line per change of the configured links for the first minute of the node. Cancel-safe.
 async fn trace_links(watch: &LinkWatch) {
@@ -313,7 +335,7 @@ fn apply_close_fault_for_tests(
 }
 
 /// Starts the pinned Yggdrasil backend with the SAME Ed25519 seed as
-/// `identity`. The URI and allowed-key inputs are owned by the retained
+/// `identity`. The URIs and the rule for the listeners are owned by the retained
 /// startup task; the adapter revalidates URI syntax before creating a core.
 /// Listener bind failures are reported by a redacted product line and do not
 /// prevent the configured peers from being started.
@@ -327,14 +349,15 @@ pub(crate) fn start_ygg_same_identity(
     identity: &Identity,
     peer_uris: &[String],
 ) -> RetainedYggStart {
-    start_ygg_same_identity_with_listener(identity, peer_uris, &[], Vec::new())
+    let keys = ListenKeys::Fixed(Vec::new());
+    start_ygg_same_identity_with_listener(identity, peer_uris, &[], keys)
 }
 
 pub(crate) fn start_ygg_same_identity_with_listener(
     identity: &Identity,
     peer_uris: &[String],
     listen_uris: &[String],
-    allowed_public_keys: Vec<[u8; 32]>,
+    keys: ListenKeys,
 ) -> RetainedYggStart {
     // The seed leaves the identity only through an iroh SecretKey clone
     // (zeroize-on-drop) into this staging buffer.
@@ -342,6 +365,14 @@ pub(crate) fn start_ygg_same_identity_with_listener(
     let peer_uris = peer_uris.to_vec();
     let listen_uris = listen_uris.to_vec();
     let listen_enabled = !listen_uris.is_empty();
+    let (allowed_public_keys, live) = match keys {
+        ListenKeys::Fixed(keys) => (keys, None),
+        ListenKeys::Live(members) => (Vec::new(), Some(members)),
+    };
+    let live = live.filter(|_| listen_enabled).map(|members| {
+        let changes = members.changes();
+        (members, changes)
+    });
     let (status_tx, status_rx) = watch::channel(Status::Pending);
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let shared = Arc::new(StartupShared {
@@ -369,11 +400,16 @@ pub(crate) fn start_ygg_same_identity_with_listener(
                 group_password: None,
             };
             drop(seed);
-            let transport = match if listen_enabled {
-                YggTransport::start_best_effort_listen(config).await
-            } else {
-                YggTransport::start(config).await
-            } {
+            let started = match &live {
+                Some((members, _)) => {
+                    let members = members.clone();
+                    let admits = move |key: &[u8; 32]| members.contains_bytes(key);
+                    YggTransport::start_gated_listen(config, admits).await
+                }
+                None if listen_enabled => YggTransport::start_best_effort_listen(config).await,
+                None => YggTransport::start(config).await,
+            };
+            let transport = match started {
                 Ok(transport) => transport,
                 Err(error) => {
                     // A failed start releases its key claim (adapter contract);
@@ -396,12 +432,17 @@ pub(crate) fn start_ygg_same_identity_with_listener(
             task_shared.set_status(Status::Admitted);
             // Retain until an explicit shutdown signal arrives; a dropped sender
             // (every handle dropped without shutdown) closes the transport too.
-            // The link trace runs beside the wait and ends with it; the watch is
-            // dropped before the close so it never keeps the core alive.
+            // The link trace and the following of the table run beside the wait and end with it;
+            // the watch is dropped before the close so it never keeps the core alive.
             let mut shutdown_rx = shutdown_rx;
+            let follow = async {
+                if let Some((members, changes)) = live {
+                    follow_keys(&watch, &members, changes).await;
+                }
+            };
             tokio::select! {
                 _ = &mut shutdown_rx => {}
-                () = trace_links(&watch) => {
+                _ = async { tokio::join!(trace_links(&watch), follow) } => {
                     let _ = (&mut shutdown_rx).await;
                 }
             }
