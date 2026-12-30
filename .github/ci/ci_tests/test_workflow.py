@@ -390,7 +390,7 @@ class WorkflowTests(unittest.TestCase):
         steps = named_steps(text + LIFECYCLE)
         for name, script, digest in (
             ("Verify high-PTO shutdown negative control after production proofs", "protocol_close.sh",
-             "a4ea4ec3eaefd5e3172001746936aabe5a1ef8573303153d79c9f191662db5e8"),
+             "0923188d95661ce7be2624e2c9888f5c14fac3a274c16334ba7b8362a90e0ef4"),
             ("Diagnose native-after-signaling path lifecycle (Windows only)", "windows_native_lifecycle.sh",
              "86ee241ef65937721ba083c7c5e7c1aa21c8caf053a77aecc9409595c2a4f257"),
         ):

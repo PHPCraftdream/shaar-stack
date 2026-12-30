@@ -201,7 +201,9 @@ async fn a_handler_replacement_still_serves_admitted_clients() {
 /// its bound of 8 lines per 10 s, or loses the count of the suppressed ones at close.
 #[tokio::test]
 async fn the_direct_loop_bounds_the_lines_of_refused_dials() {
-    const DIALS: u64 = 20;
+    // More than the bound prints, fewer than half of the pending places: from there on one source
+    // has a share only, which its refused connections hold until they are gone.
+    const DIALS: u64 = 12;
     let lines = Arc::new(Mutex::new(Vec::<String>::new()));
     let sink = Arc::clone(&lines);
     let server = server_builder()

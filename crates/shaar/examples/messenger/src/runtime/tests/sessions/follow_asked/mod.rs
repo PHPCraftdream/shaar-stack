@@ -2,6 +2,7 @@
 //! runtime dials, and a conversation of the case on the stream it admits.
 
 mod crossing;
+mod probing;
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::panic::Location;
@@ -121,6 +122,11 @@ impl Raw {
     /// A conversation on the next stream the runtime dials to this key.
     async fn talk(&mut self, contact: PeerKey) -> Talk {
         let stream = within(self.streams.recv()).await.expect("dialed");
+        self.talk_on(stream, contact)
+    }
+
+    /// The conversation of this key with `contact` on `stream`.
+    fn talk_on(&self, stream: ServiceStream, contact: PeerKey) -> Talk {
         let name = DisplayName::new("Raw").expect("the name is valid");
         let mut conversation = Conversation::new(&self.identity, name, contact);
         let (commands, mut inbox) = mpsc::channel(8);

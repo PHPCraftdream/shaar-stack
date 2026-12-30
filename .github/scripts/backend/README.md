@@ -208,7 +208,8 @@ Iroh endpoint shutdown now allows at most three seconds for its existing
 `wait_all_draining()` observer. Completion still proceeds immediately when peers
 respond. Grace expiry drops only this observer, not an owner or join handle, and
 always continues through actor abort/join, runtime cancellation/join and explicit
-native socket close. The existing local-abort transformation terminates canceled
+native socket close. The engine bounds the closing period itself as well (`MAX_CLOSING`), so the
+negative control in `protocol_close.sh` lifts both bounds. The existing local-abort transformation terminates canceled
 Noq drivers and their observers even when application handles remain alive.
 No extra task, lock, registry, public configuration or dependency is introduced.
 

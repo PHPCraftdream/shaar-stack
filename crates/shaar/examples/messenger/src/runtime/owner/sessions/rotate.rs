@@ -167,7 +167,13 @@ impl<E: Env> Owner<E> {
             self.rouse(held);
         }
         if greeted {
+            // The move was confirmed while the probe ran: nothing else dials for it any more.
+            let found = self.model.contact(contact);
+            let moved = found.is_some_and(|found| found.keys().current() == target);
             self.take_offered(contact, target);
+            if moved {
+                self.dial_after_probe(contact, address);
+            }
         } else if !stale {
             // A walk that brought no session is made again later, as any that failed.
             if walked {
@@ -178,6 +184,21 @@ impl<E: Env> Owner<E> {
         self.join_if_idle(address);
         self.settle_talk(contact);
         self.fill_places(address);
+    }
+
+    /// The far end took the probe of the contact's current key for a session and ended the one it
+    /// had for it. So without a session now the contact is dialed at once: neither end was
+    /// refused, and each would wait out the pause that follows a lost session.
+    fn dial_after_probe(&mut self, contact: ContactId, address: AddressId) {
+        let own = self.model.address(address);
+        let paused = own.is_none_or(|own| own.wanted() == RunState::Paused);
+        if paused && self.pending_texts(contact).next().is_none() {
+            return;
+        }
+        if let Some(talk) = self.sessions.talks.get_mut(&contact) {
+            talk.not_before = None;
+        }
+        self.rouse(contact);
     }
 
     /// Tells the contact of an open offer, once a session and rotation, over a greeted
