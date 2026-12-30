@@ -214,7 +214,7 @@ static INSTALLED_CLIENT_WEIGHT: Mutex<Option<NonZeroU32>> = Mutex::new(None);
 
 /// The explicitly installed Client-class work weight, if any (the activation
 /// cell's shared Client account uses it when created).
-pub(in crate::startup::facade) fn installed_client_weight() -> Option<NonZeroU32> {
+pub(in crate::startup) fn installed_client_weight() -> Option<NonZeroU32> {
     *INSTALLED_CLIENT_WEIGHT
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())

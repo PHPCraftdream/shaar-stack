@@ -32,7 +32,7 @@ pub(in crate::native_discovery::runtime) use self::read::{
     Answer, RelayRead, RelayReader, read_line,
 };
 use crate::network::observe::{SinkContext, emit};
-use crate::startup::facade::WorkLane;
+use crate::startup::budget::WorkLane;
 
 /// Bytes of the public key at the head of a signed packet; a relay takes the packet without them.
 const KEY_BYTES: usize = 32;

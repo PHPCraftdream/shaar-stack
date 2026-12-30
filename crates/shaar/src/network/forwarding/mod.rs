@@ -21,7 +21,7 @@ use tokio::{
 
 use super::{STREAM_LIMIT, Session};
 use crate::network::observe::SinkContext;
-use crate::startup::facade::WorkLane;
+use crate::startup::budget::WorkLane;
 use crate::{
     identity::PeerKey,
     network::admission::budget::{Admission, Budget, BudgetError, ChargeGuard},

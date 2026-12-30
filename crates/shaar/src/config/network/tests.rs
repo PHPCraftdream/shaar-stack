@@ -107,7 +107,7 @@ fn assert_shared(network: &NetworkSettings) {
     );
 }
 
-#[path = "ygg/own_relay_tests.rs"]
+#[path = "own_relay/own_relay_tests.rs"]
 mod own_relay;
 
 #[path = "../raw/connection_tests.rs"]

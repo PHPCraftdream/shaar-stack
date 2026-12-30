@@ -146,13 +146,25 @@ class OwnershipTests(unittest.TestCase):
                 ("preflight/persist/file.rs", "sdk-bootstrap-dns", "startup::preflight::"),
                 ("preflight/resolve/tests.rs", "sdk-bootstrap-dns", "startup::preflight::"),
                 ("facade/server/flex/control.rs", "sdk-flex", "startup::facade::server::flex::"),
-                ("facade/runtime/generation/mod.rs", "sdk-runtime", "startup::facade::runtime::")):
+                ("facade/runtime/generation/mod.rs", "sdk-runtime", "startup::facade::runtime::"),
+                ("facade/runtime/generation/mod.rs", "sdk-runtime", "startup::budget::")):
             with self.subTest(path=path):
                 self.assertEqual(POLICY.select([source + path])["suites"], [suite])
                 filters = POLICY.SUITES[suite][1]
                 outside = [name for _, name in self.TESTS["shaar"]
                            if name.startswith(module) and not any(value in name for value in filters)]
                 self.assertEqual(outside, [])
+        for path, suite in (
+                ("crates/shaar/src/startup/relay.rs", "sdk-startup"),
+                ("crates/shaar/src/config/network/own_relay/mod.rs", "sdk-config"),
+                ("crates/shaar/src/config/network/own_relay/own_relay_tests.rs", "sdk-config"),
+                ("crates/shaar/src/config/network/own_relay/relay_tests.rs", "sdk-config")):
+            with self.subTest(path=path):
+                result = POLICY.select([path])
+                self.assertEqual(result["suites"], [suite])
+                expected = POLICY.SUITES[suite]
+                self.assertIn(POLICY.target("shaar", expected[1]), result["targets"])
+
         for path in ("preflight/mod.rs", "preflight/resolve.rs", "facade/server/mod.rs", "facade/client.rs",
                      "facade/runtime/generation/work.rs", "role/server/mod.rs", "resources/start/mod.rs"):
             with self.subTest(shared=path):

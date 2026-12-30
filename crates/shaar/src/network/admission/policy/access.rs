@@ -74,7 +74,7 @@ impl AllowlistObserver {
             let observers = table.sessions.observers_of(&key);
             let native = observers
                 .iter()
-                .find(|(path, _)| *path == crate::StreamPath::Native);
+                .find(|(path, _)| *path == crate::path::StreamPath::Native);
             let selected = native.or(observers.first()).map(|(path, _)| *path);
             Some((selected, observers))
         })
@@ -478,7 +478,7 @@ impl Allowlist {
         handle: Connection,
     ) -> Result<SessionLease, Refusal> {
         let observer = ConnectionObserver::attach(&handle);
-        self.register_observed(key, handle, observer, crate::StreamPath::Native)
+        self.register_observed(key, handle, observer, crate::path::StreamPath::Native)
     }
 
     /// Registers one admitted live session of `key` under the SAME write lock
@@ -492,7 +492,7 @@ impl Allowlist {
         key: PeerKey,
         handle: Connection,
         observer: ConnectionObserver,
-        path: crate::StreamPath,
+        path: crate::path::StreamPath,
     ) -> Result<SessionLease, Refusal> {
         let mut table = self
             .table

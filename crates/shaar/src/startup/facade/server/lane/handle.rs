@@ -11,8 +11,8 @@ use super::super::attached::Action;
 use super::{Claim, Lane, LaneOpenReply, Lanes, PeerError};
 use crate::ConnectionActionError as Error;
 use crate::identity::PeerKey;
-use crate::network::{ForwardError, NetworkError};
-use crate::startup::facade::{OpenedStream, SdkError, StreamPath};
+use crate::network::NetworkError;
+use crate::startup::facade::{OpenedStream, SdkError, StreamPath, denial_candidate};
 use crate::startup::role::client::run_loop::actions::ClientAction;
 
 /// Ends a lane that is to hold no place (`gone`) once no caller waits for it.
@@ -216,17 +216,12 @@ impl LaneHandle {
         outcome: Result<OpenedStream, SdkError>,
     ) -> Result<OpenedStream, SdkError> {
         match outcome {
-            Err(SdkError::Forward(
-                ForwardError::PeerClosed
-                | ForwardError::PathUnavailable
-                | ForwardError::Deadline
-                | ForwardError::Io(_)
-                | ForwardError::StreamReset
-                | ForwardError::Protocol,
-            )) if self
-                .direct_denial
-                .as_ref()
-                .is_some_and(|denied| denied.load(Ordering::SeqCst)) =>
+            Err(error @ (SdkError::Forward(_) | SdkError::Network(_)))
+                if self
+                    .direct_denial
+                    .as_ref()
+                    .is_some_and(|denied| denied.load(Ordering::SeqCst))
+                    && denial_candidate(&error) =>
             {
                 Err(SdkError::AccessDenied)
             }

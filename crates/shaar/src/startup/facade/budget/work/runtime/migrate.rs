@@ -14,10 +14,7 @@ use super::super::super::{Owner, State};
 use super::{WorkGate, lane_worker};
 
 impl WorkGate {
-    pub(in crate::startup::facade::budget) fn account_slot_by_owner(
-        &self,
-        owner: Owner,
-    ) -> Option<usize> {
+    pub(in crate::startup::budget) fn account_slot_by_owner(&self, owner: Owner) -> Option<usize> {
         #[cfg(test)]
         self.index_reads.set(self.index_reads.get() + 1);
         let slot = *self.owner_index.get(&owner)?;
@@ -42,7 +39,7 @@ impl WorkGate {
     /// keyed Client route is dynamic: the committed live same-key Server
     /// account when one exists, else the shared Client class. Server and
     /// unkeyed Client routes keep their captured owner exactly.
-    pub(in crate::startup::facade::budget) fn route_owner_of(
+    pub(in crate::startup::budget) fn route_owner_of(
         &self,
         route: &super::super::super::WorkRoute,
     ) -> Owner {

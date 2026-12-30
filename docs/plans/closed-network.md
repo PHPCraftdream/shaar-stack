@@ -13,7 +13,7 @@ separate word of the owner. This section does not approve the closed network pro
 its own Yggdrasil peers (`NetworkSpec::ygg_peers`, `network.ygg.peers`). The adapter can listen and takes a
 list of allowed keys (`crates/shaar-ygg-core/src/transport.rs`, `YggConfig`), and the core applies that list
 to incoming links only (`links.rs`, `is_key_allowed`), so dialled public peers are not affected. The product
-passes an empty `listen` and an empty key list (`crates/shaar/src/startup/ygg_start.rs`). The node is
+passes an empty `listen` and an empty key list (`crates/shaar/src/startup/resources/start/ygg_start.rs`). The node is
 therefore an option of the existing Server, with its one identity and its one Yggdrasil instance: a second
 instance with the same key is refused (`KeyClaim`) and is not needed.
 

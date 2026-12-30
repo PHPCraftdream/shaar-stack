@@ -27,7 +27,7 @@ use super::publisher::{PublicationStatus, PublishError, PublisherState, SignedSn
 use crate::identity::Identity;
 use crate::identity::address_key::AddressKey;
 use crate::network::observe::SinkContext;
-use crate::startup::facade::WorkLane;
+use crate::startup::budget::WorkLane;
 use iroh_base::{EndpointId, TransportAddr};
 use iroh_dns::pkarr::SignedPacket;
 use tracing::instrument::WithSubscriber;

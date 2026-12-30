@@ -87,6 +87,12 @@ class FullScopeTests(unittest.TestCase):
         self.assertEqual(WORKFLOW.count("process-feedback"), 1)
 
     def test_full_lint_and_test_enable_every_required_feature(self):
+        command = "cargo clippy -p shaar --lib --locked -- -D warnings"
+        lint = step("cargo clippy")
+        self.assertIn("if ${{ fromJSON(needs.plan.outputs.selection).full }}; then", lint)
+        self.assertIn(command + "\n", lint)
+        self.assertEqual(lint.count(command), 1)
+        self.assertLess(lint.index(command), lint.index("cargo clippy --workspace --lib --bins"))
         commands = [line for line in WORKFLOW.splitlines()
                     if "cargo clippy --workspace" in line or "cargo test --workspace" in line]
         self.assertEqual(len(commands), 3)

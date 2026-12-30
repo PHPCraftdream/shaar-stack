@@ -19,7 +19,7 @@ use crate::native_discovery::runtime::owner::RuntimeError;
 use crate::network::{FailureKind, ForwardError, NetworkError};
 use crate::startup::facade::client::keep_denial;
 use crate::startup::facade::tests::direct;
-use crate::startup::facade::{PeerError, SdkError};
+use crate::startup::facade::{PeerError, SdkError, denial_candidate};
 use crate::startup::role::LaneAddresses;
 use crate::{AllowList, Server, SessionClose};
 
@@ -62,6 +62,79 @@ async fn an_open_is_dropped_once_its_caller_gave_up() {
     drop(answer);
     assert_eq!(waiting.await, None);
     assert_eq!(Arc::strong_count(&alive), 1, "the open was dropped");
+}
+
+#[test]
+fn denial_candidate_classifies_every_forward_and_network_variant() {
+    let cases = [
+        (SdkError::Forward(ForwardError::InvalidTarget), false),
+        (SdkError::Forward(ForwardError::Capacity), false),
+        (SdkError::Forward(ForwardError::AccessDenied), false),
+        (SdkError::Forward(ForwardError::PathUnavailable), true),
+        (SdkError::Forward(ForwardError::PeerClosed), true),
+        (SdkError::Forward(ForwardError::TargetUnavailable), false),
+        (SdkError::Forward(ForwardError::Protocol), true),
+        (SdkError::Forward(ForwardError::Deadline), true),
+        (SdkError::Forward(ForwardError::StreamReset), true),
+        (SdkError::Forward(ForwardError::TaskFailure), false),
+        (SdkError::Forward(ForwardError::LimitReached), false),
+        (
+            SdkError::Forward(ForwardError::Io(std::io::ErrorKind::Other)),
+            true,
+        ),
+        (SdkError::Network(NetworkError::InvalidLimits), false),
+        (SdkError::Network(NetworkError::AllowlistTooLarge), false),
+        (SdkError::Network(NetworkError::InvalidAddress), false),
+        (
+            SdkError::Network(NetworkError::InvalidConnectionSetting { field: "field" }),
+            false,
+        ),
+        (SdkError::Network(NetworkError::Capacity), false),
+        (SdkError::Network(NetworkError::Closed), false),
+        (SdkError::Network(NetworkError::Deadline), false),
+        (SdkError::Network(NetworkError::AccessDenied), false),
+        (SdkError::Network(NetworkError::PeerMismatch), false),
+        (SdkError::Network(NetworkError::Protocol), false),
+        (
+            SdkError::Network(NetworkError::Bind {
+                kind: FailureKind::Other,
+            }),
+            false,
+        ),
+        (
+            SdkError::Network(NetworkError::Connect {
+                kind: FailureKind::Other,
+            }),
+            false,
+        ),
+        (
+            SdkError::Network(NetworkError::Handshake {
+                kind: FailureKind::Other,
+            }),
+            false,
+        ),
+        (
+            SdkError::Network(NetworkError::Signaling {
+                kind: FailureKind::Other,
+            }),
+            false,
+        ),
+        (
+            SdkError::Network(NetworkError::SignalingOperation {
+                kind: FailureKind::Other,
+            }),
+            false,
+        ),
+        (
+            SdkError::Network(NetworkError::NativePath {
+                kind: FailureKind::Other,
+            }),
+            false,
+        ),
+    ];
+    for (error, expected) in cases {
+        assert_eq!(denial_candidate(&error), expected, "{error:?}");
+    }
 }
 
 #[test]

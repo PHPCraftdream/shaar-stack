@@ -17,13 +17,13 @@ type Acquired = (Option<(u64, bool)>, Vec<Arc<Waker>>, Option<Arc<Waker>>);
 
 impl WorkGate {
     /// Whether the record's CORE account is still live (not unregistered).
-    pub(in crate::startup::facade::budget) fn live(&self, account: &super::AccountRec) -> bool {
+    pub(in crate::startup::budget) fn live(&self, account: &super::AccountRec) -> bool {
         self.sched.accounts[account.core.slot as usize].live
     }
 
     /// Allocates the scheduler world once, on the FIRST explicit Server:
     /// one Client account, then one per staged explicit Server, in order.
-    pub(in crate::startup::facade::budget) fn activate_locked(&mut self) {
+    pub(in crate::startup::budget) fn activate_locked(&mut self) {
         if !self.active {
             self.active = true;
             self.counters.allocations += 1;
@@ -41,7 +41,7 @@ impl WorkGate {
     /// weight, default one) when any Client boot is staged. It is NOT
     /// committed here: only the boot-acceptance commit
     /// (`commit(Owner::Client)`) makes it routable, exactly like a Server.
-    pub(in crate::startup::facade::budget) fn ensure_client_locked(&mut self) {
+    pub(in crate::startup::budget) fn ensure_client_locked(&mut self) {
         if self
             .accounts
             .iter()
@@ -80,14 +80,14 @@ impl WorkGate {
     /// stale registration survives a stop/join without trusting cumulative
     /// counter deltas (the last join of a generation replaces the cell).
     #[cfg(test)]
-    pub(in crate::startup::facade::budget) fn active_tasks(&self) -> usize {
+    pub(in crate::startup::budget) fn active_tasks(&self) -> usize {
         self.tasks
             .iter()
             .filter(|task| task.generation > 0 && !task.reclaimed)
             .count()
     }
 
-    pub(in crate::startup::facade::budget) fn retire_locked(
+    pub(in crate::startup::budget) fn retire_locked(
         &mut self,
         slot: usize,
         notify: &mut Vec<Arc<Waker>>,

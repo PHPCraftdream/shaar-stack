@@ -434,7 +434,7 @@ async fn silent_native_packet_loss_measures_twenty_first_byte_failovers() {
             let native_view = native.connection_observer();
             let native_engine = native.connection.weak_handle();
             let initial_view = owner_view.snapshot();
-            assert_eq!(initial_view.path, Some(crate::StreamPath::Native));
+            assert_eq!(initial_view.path, Some(crate::path::StreamPath::Native));
             assert!(initial_view.rtt.is_some(), "native observation lacks RTT: {initial_view:?}");
             let (_, (ordinal, byte, _)) =
                 tokio::join!(forward_exact(&native, b"n"), target.first_byte());

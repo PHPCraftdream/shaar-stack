@@ -32,14 +32,14 @@ use super::{AccountId, Grant, Scheduler, TaskId};
 /// outstanding count are read from the CORE ledger): owner, committed,
 /// retired, and `handles` (physical unregister waits for zero).
 #[derive(Default)]
-pub(in crate::startup::facade::budget) struct AccountRec {
-    pub(in crate::startup::facade::budget) core: AccountId,
-    pub(in crate::startup::facade::budget) owner: Owner,
+pub(in crate::startup::budget) struct AccountRec {
+    pub(in crate::startup::budget) core: AccountId,
+    pub(in crate::startup::budget) owner: Owner,
     /// The Server account's own peer key, for same-key Client matching;
     /// cleared at the tombstone.
-    pub(in crate::startup::facade::budget) key: Option<[u8; 32]>,
-    pub(in crate::startup::facade::budget) committed: bool,
-    pub(in crate::startup::facade::budget) retired: bool,
+    pub(in crate::startup::budget) key: Option<[u8; 32]>,
+    pub(in crate::startup::budget) committed: bool,
+    pub(in crate::startup::budget) retired: bool,
     handles: u32,
 }
 
@@ -78,10 +78,10 @@ struct TaskRec {
 /// `core_index` maps a CORE task slot to its adapter record slot in O(1)
 /// (Worker records only; Host records share `TaskId::default()`), with the
 /// record equality revalidating the core generation on lookup.
-pub(in crate::startup::facade::budget) struct WorkGate {
-    pub(in crate::startup::facade::budget) sched: Scheduler,
-    pub(in crate::startup::facade::budget) active: bool,
-    pub(in crate::startup::facade::budget) accounts: Vec<AccountRec>,
+pub(in crate::startup::budget) struct WorkGate {
+    pub(in crate::startup::budget) sched: Scheduler,
+    pub(in crate::startup::budget) active: bool,
+    pub(in crate::startup::budget) accounts: Vec<AccountRec>,
     free_accounts: Vec<u32>,
     tasks: Vec<TaskRec>,
     free_tasks: Vec<u32>,
@@ -94,16 +94,16 @@ pub(in crate::startup::facade::budget) struct WorkGate {
     committed_key_index: HashMap<[u8; 32], usize>,
     /// The ONE shared Worker slot counter `W` (the generation's worker slots).
     worker_free: usize,
-    pub(in crate::startup::facade::budget) staged_servers: Vec<(Owner, u32, Option<[u8; 32]>)>,
+    pub(in crate::startup::budget) staged_servers: Vec<(Owner, u32, Option<[u8; 32]>)>,
     /// The generation's Client boot acceptance (see `commit(Client)`):
     /// an account created later inherits it, so an already-accepted Client
     /// boot is routable as soon as the account exists.
-    pub(in crate::startup::facade::budget) client_committed: bool,
-    pub(in crate::startup::facade::budget) staged_clients: u32,
+    pub(in crate::startup::budget) client_committed: bool,
+    pub(in crate::startup::budget) staged_clients: u32,
     /// The weight of the shared Client-class account WHEN CREATED; one is
     /// the normal default, an installed Client-class weight overrides it.
     client_weight: u32,
-    pub(in crate::startup::facade::budget) counters: GateCounters,
+    pub(in crate::startup::budget) counters: GateCounters,
 }
 
 /// Generation-scoped cell; late activation enrolls wrapped descendants.
@@ -258,7 +258,7 @@ impl ActivationCell {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(client_weight);
     }
 
-    pub(in crate::startup::facade::budget) fn lock(&self) -> std::sync::MutexGuard<'_, WorkGate> {
+    pub(in crate::startup::budget) fn lock(&self) -> std::sync::MutexGuard<'_, WorkGate> {
         self.gate
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -268,7 +268,7 @@ impl ActivationCell {
     /// unlocking and drops the stale (replaced) wakers after it. No waker
     /// is woken, cloned or dropped while the gate lock is held: the lists
     /// hold `Arc<Waker>` references only.
-    pub(in crate::startup::facade::budget) fn with_dispatch<R>(
+    pub(in crate::startup::budget) fn with_dispatch<R>(
         &self,
         f: impl FnOnce(&mut WorkGate) -> (R, Vec<Arc<Waker>>, Vec<Arc<Waker>>),
     ) -> R {
@@ -283,10 +283,7 @@ impl ActivationCell {
         out
     }
 
-    pub(in crate::startup::facade::budget) fn run<R>(
-        &self,
-        f: impl FnOnce(&mut WorkGate) -> R,
-    ) -> R {
+    pub(in crate::startup::budget) fn run<R>(&self, f: impl FnOnce(&mut WorkGate) -> R) -> R {
         self.with_dispatch(move |gate| (f(gate), Vec::new(), Vec::new()))
     }
 

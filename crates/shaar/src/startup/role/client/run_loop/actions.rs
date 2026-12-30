@@ -4,6 +4,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::{ErasedClientOwner, PathKind, StartupError};
 use crate::ConnectionActionError as Error;
+use crate::startup::facade::server::valid_close_reason;
 use crate::startup::facade::{RunningClient, StreamPath};
 
 type Reply = oneshot::Sender<Result<(), Error>>;
@@ -122,7 +123,7 @@ impl RunningClient {
     /// Disconnect without stopping the Client. The next open can redial. Send
     /// the printable ASCII reason to the peer on connected paths.
     pub async fn close(&self, reason: &str) -> Result<(), Error> {
-        if reason.len() > 64 || !reason.bytes().all(|byte| (0x20..=0x7e).contains(&byte)) {
+        if !valid_close_reason(reason) {
             return Err(Error::InvalidReason);
         }
         self.send_action(|reply| {

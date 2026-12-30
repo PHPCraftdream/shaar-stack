@@ -8,14 +8,17 @@
 //! identifiers. The retained same-identity Yggdrasil start (dial-out only,
 //! zeroizing staging, joined cleanup) complements the preflight.
 
+#[path = "facade/budget/mod.rs"]
+pub(crate) mod budget;
+
 pub mod facade;
 #[path = "resources/start/node.rs"]
 mod node;
 pub(crate) mod preflight;
-#[path = "resources/start/relay.rs"]
 mod relay;
 pub(crate) mod resources;
 mod role;
+#[path = "resources/start/ygg_start.rs"]
 pub(crate) mod ygg_start;
 
 pub(crate) use facade::layout_for_total as serving_thread_layout;

@@ -476,19 +476,22 @@ where
         };
         let route = self
             .active()
-            .map(crate::StreamPath::from_kind)
+            .map(crate::path::StreamPath::from_kind)
             .filter(|path| match path {
-                crate::StreamPath::Native => self.native.link.is_some(),
-                crate::StreamPath::YggdrasilStandby => self.fallback.link.is_some(),
+                crate::path::StreamPath::Native => self.native.link.is_some(),
+                crate::path::StreamPath::YggdrasilStandby => self.fallback.link.is_some(),
                 _ => false,
             });
         let mut links = Vec::with_capacity(2);
         if let Some(link) = self.native.link.as_deref() {
-            links.push((crate::StreamPath::Native, (connections.read_native)(link)));
+            links.push((
+                crate::path::StreamPath::Native,
+                (connections.read_native)(link),
+            ));
         }
         if let Some(link) = self.fallback.link.as_deref() {
             links.push((
-                crate::StreamPath::YggdrasilStandby,
+                crate::path::StreamPath::YggdrasilStandby,
                 (connections.read_fallback)(link),
             ));
         }

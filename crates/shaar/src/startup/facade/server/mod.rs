@@ -50,6 +50,11 @@ use std::num::NonZeroU32;
 /// Most sessions a Server serves at once (the same bound as the binary).
 const MAX_SESSIONS: usize = 32;
 
+/// Whether a close reason is at most 64 printable ASCII bytes.
+pub(in crate::startup) fn valid_close_reason(reason: &str) -> bool {
+    reason.len() <= 64 && reason.bytes().all(|byte| (0x20..=0x7e).contains(&byte))
+}
+
 /// A configured Server. Nothing runs until [`Server::run`] or [`Server::start`].
 #[derive(Debug)]
 pub struct Server {

@@ -7,7 +7,7 @@ use std::{
 
 use iroh::endpoint::{Connection, WeakConnectionHandle};
 
-use crate::StreamPath;
+use crate::path::StreamPath;
 
 /// Failure to perform an explicit connection action.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -206,7 +206,7 @@ impl ConnectionObserver {
     }
 
     /// Classifies this observer as a particular composed link.
-    pub(crate) fn with_path(&self, path: crate::StreamPath) -> Self {
+    pub(crate) fn with_path(&self, path: crate::path::StreamPath) -> Self {
         let mut result = self.clone();
         result.explicit_path = Some(path);
         result

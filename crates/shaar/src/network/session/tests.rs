@@ -230,7 +230,7 @@ async fn composed_observer_retains_an_unsampled_remote_close_after_removal() {
     published
         .lock()
         .unwrap()
-        .push((crate::StreamPath::Native, connection_view));
+        .push((crate::path::StreamPath::Native, connection_view));
     history.publish(&(None, published.lock().unwrap().clone()));
     dialed
         .close_handle()

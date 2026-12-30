@@ -6,7 +6,7 @@ use tokio::{sync::oneshot, task::JoinHandle};
 
 use super::{DiscoveryConfig, bind_signaling, bind_signaling_with_discovery};
 use crate::network::observe::{SinkContext, emit_str};
-use crate::startup::facade::WorkLane;
+use crate::startup::budget::WorkLane;
 use crate::{identity::Identity, network::NetworkError};
 
 pub(super) struct Owned {

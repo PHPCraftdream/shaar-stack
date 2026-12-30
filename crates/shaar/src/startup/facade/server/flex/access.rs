@@ -16,6 +16,7 @@ use std::fmt;
 
 use crate::identity::PeerKey;
 use crate::network::{AccessError as TableError, KeyAccess, KeyPause};
+use crate::startup::facade::server::valid_close_reason;
 
 use super::super::RunningServer;
 use super::control::ServerControl;
@@ -242,7 +243,7 @@ impl RunningServer {
         key: PeerKey,
         reason: &str,
     ) -> Result<(), crate::ConnectionActionError> {
-        if reason.len() > 64 || !reason.bytes().all(|byte| (0x20..=0x7e).contains(&byte)) {
+        if !valid_close_reason(reason) {
             return Err(crate::ConnectionActionError::InvalidReason);
         }
         if self.ended() {

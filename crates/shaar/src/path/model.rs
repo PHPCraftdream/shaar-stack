@@ -79,6 +79,46 @@ impl PathKind {
     }
 }
 
+/// Which payload path opened one stream, reported by the client handle.
+/// More paths may be added in future versions: match with a wildcard arm.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamPath {
+    /// The direct native QUIC path.
+    Native,
+    /// The key-derived Yggdrasil standby path.
+    YggdrasilStandby,
+    /// A generic backup bearer that is not the Yggdrasil standby; no carrier materializes one yet.
+    GenericBackup,
+}
+
+impl StreamPath {
+    /// The established operator text of the path.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::YggdrasilStandby => "ygg-standby",
+            Self::GenericBackup => "backup",
+        }
+    }
+
+    pub(crate) const fn from_kind(kind: PathKind) -> Self {
+        match kind {
+            PathKind::Native => Self::Native,
+            // The Yggdrasil standby keeps its historical label.
+            PathKind::Yggdrasil => Self::YggdrasilStandby,
+            // Future backups are labeled honestly as generic, never as Ygg.
+            PathKind::Backup(_) => Self::GenericBackup,
+        }
+    }
+}
+
+impl std::fmt::Display for StreamPath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Upper bound of simultaneously enabled backups; the registry is fixed size.
 pub(crate) const MAX_BACKUPS: usize = 8;
 

@@ -74,7 +74,7 @@ tokio::task_local! {
 /// explicit weight the validated install also publishes the installed
 /// static under the generation `WORK` lock; without one the plain untyped
 /// path re-reads the installed weight, preserving the previous behavior.
-pub(super) fn configure_total_threads(
+pub(in crate::startup) fn configure_total_threads(
     total: usize,
     client_weight: Option<NonZeroU32>,
 ) -> Result<(), BudgetError> {
@@ -88,7 +88,9 @@ pub(super) fn configure_total_threads(
 
 /// Applies a changed Client-class weight to the CURRENT cell without
 /// touching the configured total (the threads-less weight install), typed.
-pub(super) fn install_client_weight(client_weight: NonZeroU32) -> Result<(), BudgetError> {
+pub(in crate::startup) fn install_client_weight(
+    client_weight: NonZeroU32,
+) -> Result<(), BudgetError> {
     generation::work::install_client_weight(client_weight)
 }
 

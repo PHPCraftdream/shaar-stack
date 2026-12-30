@@ -19,10 +19,10 @@
 //! Client needs the Server's address) and the composed shape
 //! ([`Network::Public`], [`Network::Custom`]: Mainline DHT, signaling, Yggdrasil).
 
-mod budget;
+pub(in crate::startup) use crate::startup::budget;
 mod client;
 mod peers;
-mod runtime;
+pub(in crate::startup) mod runtime;
 pub use crate::config::ConnectionSettings;
 pub(in crate::startup) mod server;
 
@@ -46,7 +46,7 @@ use crate::config::{ConfigError, MainlineFile, NetworkFile, SignalingFile, YggFi
 use crate::identity::{IdentityError, public_network_text};
 use crate::network::observe::SinkHandle;
 use crate::network::{ForwardError, NetworkError, ServiceStream, Session};
-use crate::path::PathKind;
+pub use crate::path::StreamPath;
 use crate::startup::StartupError;
 use client::Open;
 
@@ -58,7 +58,7 @@ pub use crate::startup::{
 #[cfg(test)]
 pub(crate) use budget::budget_test_hooks;
 pub use budget::{BudgetError, ProgramBudget, ProgramTotals, ServerActivation, ServerBudget};
-pub(crate) use budget::{TaskHandle, WorkLane, WorkRole, WorkRoute, program_hard_gate};
+pub(crate) use budget::{WorkLane, WorkRole, program_hard_gate};
 pub(crate) use budget::{attach_builder_budget, attach_config_budget};
 #[cfg(test)]
 pub(crate) use client::tracked_open;
@@ -224,6 +224,57 @@ impl std::fmt::Debug for NetworkSpec {
     }
 }
 
+/// Whether an error can become an access denial when authenticated denial evidence exists.
+pub(crate) fn denial_candidate(error: &SdkError) -> bool {
+    match error {
+        SdkError::Forward(error) => match error {
+            ForwardError::PeerClosed
+            | ForwardError::PathUnavailable
+            | ForwardError::Deadline
+            | ForwardError::Io(_)
+            | ForwardError::StreamReset
+            | ForwardError::Protocol => true,
+            ForwardError::InvalidTarget
+            | ForwardError::Capacity
+            | ForwardError::AccessDenied
+            | ForwardError::TargetUnavailable
+            | ForwardError::TaskFailure
+            | ForwardError::LimitReached => false,
+        },
+        SdkError::Network(error) => match error {
+            NetworkError::InvalidLimits
+            | NetworkError::AllowlistTooLarge
+            | NetworkError::InvalidAddress
+            | NetworkError::InvalidConnectionSetting { .. }
+            | NetworkError::Capacity
+            | NetworkError::Closed
+            | NetworkError::Deadline
+            | NetworkError::AccessDenied
+            | NetworkError::PeerMismatch
+            | NetworkError::Protocol
+            | NetworkError::Bind { .. }
+            | NetworkError::Connect { .. }
+            | NetworkError::Handshake { .. }
+            | NetworkError::Signaling { .. }
+            | NetworkError::SignalingOperation { .. }
+            | NetworkError::NativePath { .. } => false,
+        },
+        SdkError::AccessDenied
+        | SdkError::Config(_)
+        | SdkError::Identity(_)
+        | SdkError::AllowList(_)
+        | SdkError::Startup(_)
+        | SdkError::Budget(_)
+        | SdkError::Address(_)
+        | SdkError::Peer(_)
+        | SdkError::Rotation(_)
+        | SdkError::Io(_)
+        | SdkError::Setup(_)
+        | SdkError::Closed
+        | SdkError::RolePanicked => false,
+    }
+}
+
 /// The facade-level reclassification of a Direct open answer: the ordinary
 /// refusal classes read as access denied once the redacted sampler heard the
 /// denial, while the budget and target classes keep their own classification.
@@ -232,14 +283,9 @@ fn denied_open(
     denied: bool,
 ) -> Result<ServiceStream, ForwardError> {
     match opened {
-        Err(
-            ForwardError::PeerClosed
-            | ForwardError::PathUnavailable
-            | ForwardError::Deadline
-            | ForwardError::Io(_)
-            | ForwardError::StreamReset
-            | ForwardError::Protocol,
-        ) if denied => Err(ForwardError::AccessDenied),
+        Err(error) if denied && denial_candidate(&SdkError::Forward(error)) => {
+            Err(ForwardError::AccessDenied)
+        }
         opened => opened,
     }
 }
@@ -372,46 +418,6 @@ fn network_file(network: &Network) -> Option<NetworkFile> {
 fn value(text: &str) -> String {
     text.trim_matches(|c: char| c.is_whitespace() && !c.is_control())
         .to_owned()
-}
-
-/// Which payload path opened one stream, reported by [`RunningClient::connect_with_path`].
-/// More paths may be added in future versions: match with a wildcard arm.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StreamPath {
-    /// The direct native QUIC path.
-    Native,
-    /// The key-derived Yggdrasil standby path.
-    YggdrasilStandby,
-    /// A generic backup bearer that is not the Yggdrasil standby; no carrier materializes one yet.
-    GenericBackup,
-}
-
-impl StreamPath {
-    /// The established operator text of the path.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Native => "native",
-            Self::YggdrasilStandby => "ygg-standby",
-            Self::GenericBackup => "backup",
-        }
-    }
-
-    pub(crate) const fn from_kind(kind: PathKind) -> Self {
-        match kind {
-            PathKind::Native => Self::Native,
-            // The Yggdrasil standby keeps its historical label.
-            PathKind::Yggdrasil => Self::YggdrasilStandby,
-            // Future backups are labeled honestly as generic, never as Ygg.
-            PathKind::Backup(_) => Self::GenericBackup,
-        }
-    }
-}
-
-impl fmt::Display for StreamPath {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
 }
 
 /// One stream opened by [`RunningClient::connect_with_path`] together with

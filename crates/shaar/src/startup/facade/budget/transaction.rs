@@ -278,10 +278,12 @@ fn finalize_totals(
 ) -> Result<(), BudgetError> {
     if state.threads != threads || client_weight_changed {
         let configured = match threads.map(|threads| usize::try_from(threads.get())) {
-            Some(Ok(total)) => super::super::runtime::configure_total_threads(total, client_weight),
+            Some(Ok(total)) => {
+                super::super::facade::runtime::configure_total_threads(total, client_weight)
+            }
             Some(Err(_)) => Err(BudgetError::ConflictingProgramThreads),
             None => match client_weight {
-                Some(weight) => super::super::runtime::install_client_weight(weight),
+                Some(weight) => super::super::facade::runtime::install_client_weight(weight),
                 None => Ok(()),
             },
         };

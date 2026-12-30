@@ -37,7 +37,7 @@ struct LiveSession {
     /// place until its lease drops, which is when its admission permit is free.
     handle: Option<Connection>,
     observer: Option<ConnectionObserver>,
-    path: crate::StreamPath,
+    path: crate::path::StreamPath,
 }
 
 /// The live sessions of one allowlist table: monotonic ids, one close handle
@@ -72,7 +72,7 @@ impl Registry {
     /// The caller holds the table's write lock, so the registration is
     /// ordered with every live-table mutation.
     pub(in crate::network) fn insert(&mut self, key: PeerKey, handle: Connection) -> Option<u64> {
-        self.insert_with(key, handle, None, crate::StreamPath::Native)
+        self.insert_with(key, handle, None, crate::path::StreamPath::Native)
     }
 
     /// [`Self::insert`] for a data session: `None` also while `key` holds
@@ -83,7 +83,7 @@ impl Registry {
         key: PeerKey,
         handle: Connection,
         observer: ConnectionObserver,
-        path: crate::StreamPath,
+        path: crate::path::StreamPath,
     ) -> Option<u64> {
         let held = self.by_key.get(&key).map_or(0, Vec::len);
         if held >= MAX_SESSIONS_PER_KEY {
@@ -99,7 +99,7 @@ impl Registry {
         key: PeerKey,
         handle: Connection,
         observer: Option<ConnectionObserver>,
-        path: crate::StreamPath,
+        path: crate::path::StreamPath,
     ) -> Option<u64> {
         if self.sessions.len() >= MAX_LIVE_SESSIONS {
             return None;
@@ -198,7 +198,7 @@ impl Registry {
     pub(in crate::network) fn observers_of(
         &self,
         key: &PeerKey,
-    ) -> Vec<(crate::StreamPath, ConnectionObserver)> {
+    ) -> Vec<(crate::path::StreamPath, ConnectionObserver)> {
         self.sessions
             .iter()
             .rev()

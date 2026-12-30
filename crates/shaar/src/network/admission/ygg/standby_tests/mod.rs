@@ -68,10 +68,10 @@ pub(super) fn assert_ygg_view(
     let aggregate = owner_view.snapshot();
     assert!(
         aggregate.is_open()
-            && aggregate.path == Some(crate::StreamPath::YggdrasilStandby)
+            && aggregate.path == Some(crate::path::StreamPath::YggdrasilStandby)
             && aggregate
                 .usable_paths
-                .contains(&crate::StreamPath::YggdrasilStandby)
+                .contains(&crate::path::StreamPath::YggdrasilStandby)
             && aggregate.rtt.is_some(),
         "owner observation did not select live Ygg standby: {aggregate:?}; native={:?}",
         native_view.snapshot()

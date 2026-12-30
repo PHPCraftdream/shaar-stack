@@ -20,7 +20,7 @@ use super::{
 };
 use crate::network::observe::SinkContext;
 use crate::network::signaling::punch::peer_claimed_probe_allowed;
-use crate::startup::facade::WorkLane;
+use crate::startup::budget::WorkLane;
 
 /// Receive buffer of one socket; the datagrams of the trial are 21 bytes.
 const RECV_BUFFER: usize = 128;

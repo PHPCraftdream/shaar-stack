@@ -19,7 +19,6 @@ use super::raw::{parse_socket_addr, require_dial_destination};
 use crate::native_discovery::runtime::publisher::relay::{MAX_RELAYS, RelayUrl};
 
 mod bootstrap;
-#[path = "ygg/own_relay.rs"]
 mod own_relay;
 pub(crate) use bootstrap::BootstrapStartNote;
 pub use bootstrap::{
@@ -495,4 +494,5 @@ mod guide_examples_tests;
 mod bootstrap_tests;
 
 #[cfg(test)]
+#[path = "own_relay/relay_tests.rs"]
 mod relay_tests;

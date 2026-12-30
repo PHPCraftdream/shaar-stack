@@ -7,6 +7,7 @@ use crate::ConnectionActionError as Error;
 use crate::identity::PeerKey;
 use crate::network::KeyPause;
 use crate::path::PathKind;
+use crate::startup::facade::server::valid_close_reason;
 use crate::startup::facade::{OpenedStream, RunningServer, SdkError, StreamPath};
 use tokio::sync::{oneshot, watch};
 
@@ -223,7 +224,7 @@ impl Peer {
         key: PeerKey,
         reason: &str,
     ) -> Result<(), crate::ConnectionActionError> {
-        if reason.len() > 64 || !reason.bytes().all(|b| (b' '..=b'~').contains(&b)) {
+        if !valid_close_reason(reason) {
             return Err(Error::InvalidReason);
         }
         let server = self.server.as_ref().ok_or(Error::Ended)?;

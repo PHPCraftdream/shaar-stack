@@ -110,6 +110,7 @@ class PeerProbeTests(unittest.TestCase):
     def test_full_runs_enable_the_probe_feature(self):
         workflow = (Path(__file__).resolve().parents[2] / "workflows/ci.yml").read_text(encoding="utf-8")
         self.assertIn("cargo clippy --workspace --all-targets --locked --features shaar/peer-probe", workflow)
+        self.assertIn("cargo clippy -p shaar --lib --locked -- -D warnings", workflow)
         self.assertIn("cargo test --workspace --locked --features shaar/peer-probe", workflow)
 
 
