@@ -8,10 +8,11 @@
 //! open-handle permission checks apply). A Server that publishes `encrypted` seals the address
 //! list under it; a Client that holds the same key opens it. Nobody else learns the addresses.
 //!
-//! Sealing: the AEAD key is HKDF-SHA256 of the secret with the Server key and a fresh random
-//! salt, so every publication has a key of its own and a fixed nonce is safe. The associated
-//! data binds the record to its Server key and signed timestamp. The sealed list travels in the
-//! `user-data` attribute of the record (at most 245 characters), which holds exactly one key.
+//! Sealing: the AEAD key is derived with HKDF-SHA256 from the secret, the Server key, a fresh
+//! random salt, the purpose label, and the signed timestamp. The cipher uses a fixed nonce; its
+//! safety depends on the derived key material not repeating. The associated data also binds the
+//! record to its Server key and signed timestamp. The sealed list travels in the `user-data`
+//! attribute of the record (at most 245 characters), which holds exactly one key.
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -29,7 +30,9 @@ use super::store::load_blocking;
 /// Bytes of an address key.
 const KEY_BYTES: usize = 32;
 /// Marks a sealed `user-data` value; the digit is the format version.
-pub(crate) const MARK: &str = "shaar1.";
+pub(crate) const MARK: &str = "shaar2.";
+/// Previous sealed-value mark, recognized only to reject it without a legacy fallback.
+const LEGACY_MARK: &str = "shaar1.";
 /// Longest `user-data` value the record format allows.
 const MAX_USER_DATA: usize = 245;
 /// Most addresses a record carries.
@@ -38,8 +41,9 @@ const SALT_BYTES: usize = 16;
 const TAG_BYTES: usize = 16;
 /// Salt, tag, the count byte and one IPv4 entry: the smallest valid blob.
 const MIN_BLOB: usize = SALT_BYTES + TAG_BYTES + 1 + 7;
-const PURPOSE: &[u8] = b"shaar address seal v1";
-const AAD_LABEL: &[u8] = b"shaar-addr-seal-v1";
+const PURPOSE: &[u8] = b"shaar address seal v2";
+const HKDF_INFO_BYTES: usize = PURPOSE.len() + 8;
+const AAD_LABEL: &[u8] = b"shaar-addr-seal-v2";
 const AAD_BYTES: usize = AAD_LABEL.len() + 32 + 8;
 
 /// Why a sealed value was not produced or not opened. Never carries key or address material.
@@ -49,6 +53,8 @@ pub(crate) enum SealError {
     Format,
     /// Wrong key, or the value or its context (Server key, timestamp) was altered.
     Authentication,
+    /// A recognized sealed-value version has no compatible opener.
+    UnsupportedVersion,
     /// No address, too many, or a malformed address list.
     Addresses,
     /// The sealed value would not fit the record.
@@ -137,7 +143,7 @@ impl AddressKey {
 
 /// Whether a `user-data` value is a sealed address list.
 pub(crate) fn is_sealed(value: &str) -> bool {
-    value.starts_with(MARK)
+    value.starts_with(MARK) || value.starts_with(LEGACY_MARK)
 }
 
 /// Seals `addresses` for the record of `server` signed at `timestamp_us`.
@@ -244,7 +250,30 @@ fn seal_plain(
     plain: &[u8],
 ) -> Result<String, SealError> {
     let salt = random_salt();
-    let sealed = cipher(key, server, &salt)?
+    seal_plain_with_salt(key, server, timestamp_us, plain, &salt)
+}
+
+#[cfg(test)]
+fn seal_payload_with_salt(
+    key: &AddressKey,
+    server: &[u8; 32],
+    timestamp_us: u64,
+    addresses: &[SocketAddr],
+    ygg_peers: &[String],
+    salt: &[u8; SALT_BYTES],
+) -> Result<String, SealError> {
+    let plain = encode_payload(addresses, ygg_peers)?;
+    seal_plain_with_salt(key, server, timestamp_us, &plain, salt)
+}
+
+fn seal_plain_with_salt(
+    key: &AddressKey,
+    server: &[u8; 32],
+    timestamp_us: u64,
+    plain: &[u8],
+    salt: &[u8; SALT_BYTES],
+) -> Result<String, SealError> {
+    let sealed = cipher(key, server, timestamp_us, salt)?
         .encrypt(
             &Nonce::from([0u8; 12]),
             Payload {
@@ -254,7 +283,7 @@ fn seal_plain(
         )
         .map_err(|_| SealError::Format)?;
     let mut blob = Vec::with_capacity(SALT_BYTES + sealed.len());
-    blob.extend_from_slice(&salt);
+    blob.extend_from_slice(salt);
     blob.extend_from_slice(&sealed);
     let value = format!("{MARK}{}", base64url_encode(&blob));
     if value.len() > MAX_USER_DATA {
@@ -284,14 +313,20 @@ pub(crate) fn open_payload(
     if value.len() > MAX_USER_DATA {
         return Err(SealError::TooLarge);
     }
-    let encoded = value.strip_prefix(MARK).ok_or(SealError::Format)?;
+    let encoded = if let Some(encoded) = value.strip_prefix(MARK) {
+        encoded
+    } else if value.starts_with(LEGACY_MARK) {
+        return Err(SealError::UnsupportedVersion);
+    } else {
+        return Err(SealError::Format);
+    };
     let blob = base64url_decode(encoded).ok_or(SealError::Format)?;
     if blob.len() < MIN_BLOB {
         return Err(SealError::Format);
     }
     let (salt, sealed) = blob.split_at(SALT_BYTES);
     let plain = Zeroizing::new(
-        cipher(key, server, salt)?
+        cipher(key, server, timestamp_us, salt)?
             .decrypt(
                 &Nonce::from([0u8; 12]),
                 Payload {
@@ -313,13 +348,21 @@ fn random_salt() -> [u8; SALT_BYTES] {
     salt
 }
 
-fn cipher(key: &AddressKey, server: &[u8; 32], salt: &[u8]) -> Result<ChaCha20Poly1305, SealError> {
+fn cipher(
+    key: &AddressKey,
+    server: &[u8; 32],
+    timestamp_us: u64,
+    salt: &[u8],
+) -> Result<ChaCha20Poly1305, SealError> {
     let mut hkdf_salt = [0u8; 32 + SALT_BYTES];
     hkdf_salt[..32].copy_from_slice(server);
     hkdf_salt[32..32 + salt.len()].copy_from_slice(salt);
     let hkdf = Hkdf::<Sha256>::new(Some(&hkdf_salt), &key.0[..]);
+    let mut info = [0u8; HKDF_INFO_BYTES];
+    info[..PURPOSE.len()].copy_from_slice(PURPOSE);
+    info[PURPOSE.len()..].copy_from_slice(&timestamp_us.to_be_bytes());
     let mut derived = Zeroizing::new([0u8; 32]);
-    hkdf.expand(PURPOSE, &mut derived[..])
+    hkdf.expand(&info, &mut derived[..])
         .map_err(|_| SealError::Format)?;
     ChaCha20Poly1305::new_from_slice(&derived[..]).map_err(|_| SealError::Format)
 }

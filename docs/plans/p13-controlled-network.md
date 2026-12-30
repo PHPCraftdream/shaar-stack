@@ -455,11 +455,11 @@ a reviewed patch of the prepared `iroh-dns`, which was not made and is a decisio
   anything binds (`address key file could not be loaded`).
 - **Record.** The list that `plain` would publish (the snapshot and the voted public address, at
   most four entries) is sealed per publication: the AEAD key is HKDF-SHA256 of the 32-byte secret
-  with the Server key and a fresh random 16-byte salt as the HKDF salt and the purpose label
-  `shaar address seal v1`; the cipher is ChaCha20-Poly1305 with a fixed zero nonce (safe, since the
+  with the Server key and a fresh random 16-byte salt as the HKDF salt, and the purpose label
+  `shaar address seal v2` with the signed timestamp as the HKDF info; the cipher is ChaCha20-Poly1305 with a fixed zero nonce (safe, since the
   key is unique per publication); the associated data are a version label, the Server key and the
   signed timestamp in microseconds. The plaintext is a count and, per address, a family byte, the
-  octets and the port. The value is `shaar1.` plus the base64url of `salt || ciphertext || tag`
+  octets and the port. The value is `shaar2.` plus the base64url of `salt || ciphertext || tag`
   (at most 153 characters even for four IPv6 entries, within the 245 that `user-data` allows). The record carries no `addr` entry. The salt comes from the same OS entropy as identity
   generation, so no new dependency edge exists for randomness.
 - **Reader.** A Client that holds the key opens the value after the signature check, validates the
@@ -467,7 +467,8 @@ a reviewed patch of the prepared `iroh-dns`, which was not made and is a decisio
   them as published. A Client without a key gets a typed `Sealed` outcome (no address, the other
   paths are used); a wrong key, a flipped byte, a changed Server key or a re-signed timestamp is
   `SealRejected`. A record that mixes plain `addr` entries with a sealed value is rejected as
-  ambiguous. The mark `shaar1.` is reserved at the start of `user-data` for this purpose.
+  ambiguous. The mark `shaar2.` is reserved at the start of `user-data` for this purpose; the earlier
+  `shaar1.` (no timestamp in the key derivation) is recognized and refused.
 - **Dependencies.** `chacha20poly1305` (no default features, `alloc` only), `hkdf` and `sha2` from
   the locked set: direct edges of the `shaar` package, no new package and no version change. No
   home-made construction.

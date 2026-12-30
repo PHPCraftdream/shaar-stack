@@ -71,6 +71,62 @@ fn every_publication_is_fresh_but_all_of_them_open() {
 }
 
 #[test]
+fn timestamp_changes_the_live_ciphertext_key_even_with_the_same_salt() {
+    let first = mixed();
+    let second: Vec<SocketAddr> = first.iter().rev().copied().collect();
+    let salt = [0xA5; SALT_BYTES];
+    let first_plain = encode_payload(&first, &[]).unwrap();
+    let second_plain = encode_payload(&second, &[]).unwrap();
+    assert_eq!(first_plain.len(), second_plain.len());
+
+    let first_value = seal_payload_with_salt(&key(1), &SERVER, STAMP, &first, &[], &salt).unwrap();
+    let second_value =
+        seal_payload_with_salt(&key(1), &SERVER, STAMP + 1, &second, &[], &salt).unwrap();
+    assert_eq!(
+        open_addresses(&key(1), &SERVER, STAMP, &first_value).unwrap(),
+        first
+    );
+    assert_eq!(
+        open_addresses(&key(1), &SERVER, STAMP + 1, &second_value).unwrap(),
+        second
+    );
+    assert_eq!(
+        open_addresses(&key(1), &SERVER, STAMP + 1, &first_value),
+        Err(SealError::Authentication)
+    );
+
+    let first_blob = base64url_decode(first_value.strip_prefix(MARK).unwrap()).unwrap();
+    let second_blob = base64url_decode(second_value.strip_prefix(MARK).unwrap()).unwrap();
+    // Both records use the same injected salt; only timestamp and equal-size payload differ.
+    assert_eq!(&first_blob[..SALT_BYTES], &salt);
+    assert_eq!(&second_blob[..SALT_BYTES], &salt);
+    let first_ciphertext = &first_blob[SALT_BYTES..][..first_plain.len()];
+    let second_ciphertext = &second_blob[SALT_BYTES..][..second_plain.len()];
+    let ciphertext_xor: Vec<u8> = first_ciphertext
+        .iter()
+        .zip(second_ciphertext)
+        .map(|(left, right)| *left ^ *right)
+        .collect();
+    let plaintext_xor: Vec<u8> = first_plain
+        .iter()
+        .zip(second_plain.iter())
+        .map(|(left, right)| *left ^ *right)
+        .collect();
+    assert_ne!(ciphertext_xor, plaintext_xor, "the AEAD tags are excluded");
+}
+
+#[test]
+fn old_sealed_mark_is_recognized_but_refused_without_fallback() {
+    let current = seal_addresses(&key(1), &SERVER, STAMP, &mixed()).unwrap();
+    let old = format!("shaar1.{}", current.strip_prefix(MARK).unwrap());
+    assert!(is_sealed(&old));
+    assert_eq!(
+        open_payload(&key(1), &SERVER, STAMP, &old),
+        Err(SealError::UnsupportedVersion)
+    );
+}
+
+#[test]
 fn a_wrong_key_server_or_timestamp_does_not_open() {
     let value = seal_addresses(&key(1), &SERVER, STAMP, &mixed()).unwrap();
     for (label, result) in [
@@ -108,7 +164,7 @@ fn malformed_values_are_format_errors() {
     let encoded = &value[MARK.len()..];
     let cases = [
         ("no mark", encoded.to_owned()),
-        ("other mark", format!("shaar2.{encoded}")),
+        ("other mark", format!("shaar3.{encoded}")),
         ("empty body", MARK.to_owned()),
         ("too short", format!("{MARK}AAAA")),
         ("padding", format!("{value}=")),

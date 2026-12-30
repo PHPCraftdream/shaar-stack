@@ -1733,6 +1733,8 @@ The key is a 32-byte secret (`shaar::identity::AddressKey`) with redacted `Debug
 no `Clone` and zeroizing storage; the Server seals its published address record
 with it and the Client opens the record with the same key. Generate it once on
 the Server, store it or export it as text, and hand the text to Clients.
+Sealed records use `shaar2.`; the Server and Client must use the same version.
+A `shaar1.` value is refused without a legacy fallback.
 
 ```rust
 use shaar::config::PublishAddress;
