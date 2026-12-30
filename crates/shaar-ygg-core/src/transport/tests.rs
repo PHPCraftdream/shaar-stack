@@ -381,8 +381,8 @@ async fn shared_incoming_budget_refuses_at_limit_and_releases_one_slot() {
     wait_for_path(&peer, &listener).await;
     wait_for_inbound(&listener, peer.public_key(), HEALTHY_INBOUND).await;
     let mut occupied = Vec::with_capacity(INCOMING_LIMIT - HEALTHY_INBOUND);
-    for _ in 0..INCOMING_LIMIT - HEALTHY_INBOUND {
-        let mut stream = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
+    for turn in 0..INCOMING_LIMIT - HEALTHY_INBOUND {
+        let mut stream = limits::open(port, turn)
             .await
             .expect("raw incoming socket connects");
         let metadata = read_metadata_bounded(&mut stream)

@@ -65,7 +65,11 @@ reached; a small virtual server with a public address is the natural place.
    and the Server serves without it. It is not published and asks no router.
 
 **Node limits (OWN-LIMITS-4).** Allow at most one incoming link per key; refuse a duplicate. Share a limit
-of 32 incoming links across all listeners, counting handshakes. Use separate 6-second transport and
+of 32 incoming links across all listeners, counting handshakes. The handshakes of one IPv4 address or
+IPv6 /64 hold at most 8 of them at once, so silent sockets of one source leave places to a new device
+(a flood from many addresses, or from behind the address of the device itself, still can fill them). A key
+that is not allowed is refused without a ban of its address, which other devices may share. The relay has
+the same share for one source. Use separate 6-second transport and
 6-second metadata deadlines. After handshake, each incoming link (including local, transit and control
 traffic) has a 16 MiB fixed one-second window. Apply backpressure rather than disconnecting; bursts may
 cross a window boundary. Do not change outbound links or add route accounting; its cost is not justified.

@@ -695,4 +695,5 @@ mod expiry;
 #[path = "relay_server_integration/lifecycle.rs"]
 mod lifecycle;
 
+#[path = "relay_server_integration/live.rs"]
 mod live;

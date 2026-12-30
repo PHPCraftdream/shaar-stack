@@ -211,14 +211,16 @@ mod config_tests {
     }
 
     #[test]
-    fn pending_inbound_limit_refuses_then_releases_exact_ids() {
+    fn a_source_at_its_share_is_refused_until_one_of_its_connections_ends() {
         let local = Keypair::generate_ed25519().public().to_peer_id();
         let mut behaviour = NamedKeyBehaviour::new(local, [], Config::default());
         let loopback = std::net::Ipv4Addr::LOCALHOST;
         let local_addr = Multiaddr::empty().with(Protocol::Ip4(loopback));
-        let remote_addr = Multiaddr::empty().with(Protocol::Ip4(loopback));
+        let remote_addr = local_addr.clone().with(Protocol::Tcp(1));
+        let other_addr = socket_address(SocketAddr::from(([192, 0, 2, 1], 1)));
+        let share = INBOUND_PLACES / 4;
 
-        for raw_id in 1..=PENDING_INBOUND_LIMIT {
+        for raw_id in 1..=share {
             assert!(
                 behaviour
                     .handle_pending_inbound_connection(
@@ -229,7 +231,7 @@ mod config_tests {
                     .is_ok()
             );
         }
-        let refused = ConnectionId::new_unchecked(PENDING_INBOUND_LIMIT + 1);
+        let refused = ConnectionId::new_unchecked(share + 1);
         assert!(
             behaviour
                 .handle_pending_inbound_connection(refused, &local_addr, &remote_addr)
@@ -237,13 +239,18 @@ mod config_tests {
         );
 
         let released = ConnectionId::new_unchecked(1);
-        behaviour.release_pending(released);
+        let other = ConnectionId::new_unchecked(share + 2);
+        assert!(
+            behaviour
+                .handle_pending_inbound_connection(other, &local_addr, &other_addr)
+                .is_ok(),
+            "the share of one source is not that of another"
+        );
+        behaviour.places.release(released);
         assert!(
             behaviour
                 .handle_pending_inbound_connection(refused, &local_addr, &remote_addr)
                 .is_ok()
         );
-        assert!(behaviour.pending_inbound.contains(&Some(refused)));
-        assert!(!behaviour.pending_inbound.contains(&Some(released)));
     }
 }

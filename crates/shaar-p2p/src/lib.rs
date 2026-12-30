@@ -10,7 +10,7 @@ mod discovery;
 mod dns;
 mod executor;
 mod packet;
-#[path = "carrier/relay/server.rs"]
+#[path = "carrier/relay/server/mod.rs"]
 pub mod relay_server;
 
 pub use bridge::{

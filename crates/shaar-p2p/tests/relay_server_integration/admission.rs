@@ -1,6 +1,9 @@
-use std::{io::ErrorKind, net::SocketAddr};
+use std::{
+    io::ErrorKind,
+    net::{Ipv4Addr, SocketAddr},
+};
 
-use tokio::net::TcpStream;
+use tokio::net::{TcpSocket, TcpStream};
 
 use super::*;
 
@@ -70,8 +73,11 @@ async fn exchange(
     report.exchanges.set(report.exchanges.get() + 1);
 }
 
-async fn raw_connect(address: SocketAddr) -> std::io::Result<TcpStream> {
-    tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(address))
+/// Connects from the loopback address 127.0.0.`source`.
+async fn raw_connect(address: SocketAddr, source: u8) -> std::io::Result<TcpStream> {
+    let socket = TcpSocket::new_v4()?;
+    socket.bind((Ipv4Addr::new(127, 0, 0, source), 0).into())?;
+    tokio::time::timeout(Duration::from_secs(5), socket.connect(address))
         .await
         .expect("raw stranger TCP connect timeout")
 }
@@ -123,7 +129,9 @@ async fn pending_raw_handshakes_and_authenticated_strangers_preserve_allowed_adm
 
     // Simultaneous, incomplete TCP connections occupy the relay's pending
     // inbound budget while leaving their sockets open.
-    let connect_tasks = (0..RAW_HANDSHAKES).map(|_| raw_connect(server.address()));
+    // They come from many addresses, so that the share of one source is not what refuses them.
+    let connect_tasks =
+        (0..RAW_HANDSHAKES).map(|index| raw_connect(server.address(), 2 + index as u8 % 12));
     let outcomes = tokio::time::timeout(
         Duration::from_secs(10),
         futures::future::join_all(connect_tasks),
@@ -314,4 +322,34 @@ async fn pending_raw_handshakes_and_authenticated_strangers_preserve_allowed_adm
     drop(report);
     server.stop().await.expect("relay shutdown");
     close_clients(vec![a, b]).await;
+}
+
+/// Sockets of one address that say nothing leave places to a device that comes for the first time.
+#[tokio::test(flavor = "current_thread")]
+async fn silent_sockets_of_one_address_do_not_close_the_relay_to_a_new_device() {
+    let relay_key = Keypair::generate_ed25519();
+    let relay_peer = relay_key.public().to_peer_id();
+    let device = Keypair::generate_ed25519();
+    let allowed = [device.public().to_peer_id()];
+    let server = Server::start(relay_key, loopback(), allowed, config(), || {})
+        .await
+        .expect("relay starts");
+    let relay = RelayAddr::new(relay_peer, server.address()).expect("relay endpoint");
+    let connects = (0..PENDING_INBOUND_LIMIT).map(|_| raw_connect(server.address(), 2));
+    let silent = futures::future::join_all(connects).await;
+    let silent: Vec<_> = silent.into_iter().flatten().collect();
+    assert!(silent.len() > PENDING_INBOUND_LIMIT / 4);
+
+    let device = client(device, Vec::new()).await;
+    let reserved = tokio::time::timeout(Duration::from_secs(5), device.handle.reserve(relay)).await;
+    assert!(
+        matches!(reserved, Ok(Ok(_))),
+        "a new device beside {} silent sockets: {reserved:?}",
+        silent.len()
+    );
+    let closed = futures::future::join_all(silent.into_iter().map(closed_by_relay)).await;
+    let closed = closed.into_iter().filter(|closed| *closed).count();
+    assert!(closed > 0, "the share of one address was not reached");
+    close_clients(vec![device]).await;
+    server.stop().await.expect("relay stops");
 }

@@ -59,7 +59,7 @@ REG = {
 }
 
 PREPARED_ARCHIVE = "4d978c1a8714e0569fd0a3782adab2f6b81b9c9e54d733dbeaa023aaebae96c1"
-PREPARED_RECIPE = "b7ff9ef0773f5f7c8f4e72e87c5fa1d6f8c1afc2d6476074a549792638c5f78c"
+PREPARED_RECIPE = "3fba713e6ed04af618af52ea3281a2e4987bb7783b2229b7607fdb12e76eb0ee"
 
 FEATURE_ADDS = {  # a 3-tuple key binds its entry to one exact source and checksum only
     ('aead', '0.5.2'): frozenset(('alloc', 'getrandom', 'rand_core')),

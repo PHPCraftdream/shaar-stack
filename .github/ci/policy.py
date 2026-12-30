@@ -150,7 +150,7 @@ RULES = (
     # the directory prefix covers lifecycle.rs and future sibling modules.
     ("crates/shaar-p2p/tests/relay_server_integration/", ("relay-server",)),
     ("crates/shaar-p2p/tests/relay_server_integration.rs", ("relay-server",)),
-    ("crates/shaar-p2p/src/carrier/relay/server.rs", ("relay-server",)),
+    ("crates/shaar-p2p/src/carrier/relay/server/", ("relay-server",)),
     ("crates/shaar-p2p/src/carrier/relay/tests/budget.rs", ("relay-server",)),
     ("crates/shaar-p2p/src/carrier/relay/tests/listener_outcomes.rs", ("relay-server",)),
     ("crates/shaar-p2p/tests/relay_expiry/codec.rs", ("carrier-relay",)),
@@ -392,7 +392,7 @@ SUPPLEMENTAL_TESTS = (
     ("crates/shaar/src/identity/", (("shaar", "identity"),)),
     # The admission endpoint owner: the backend gate integration proof compiles it too.
     ("crates/shaar/src/network/admission/mod.rs", (("shaar", "backend_gate"),)),
-    ("crates/shaar-p2p/src/carrier/relay/server.rs", (("shaar-p2p", "relay_server_integration"),)),
+    ("crates/shaar-p2p/src/carrier/relay/server/", (("shaar-p2p", "relay_server_integration"),)),
     ("crates/shaar-p2p/src/carrier/mod.rs", (("shaar-p2p", "relay_server_integration"),)),
     ("crates/shaar-p2p/tests/relay_expiry/codec.rs", (("shaar-p2p", "relay_server_integration"),)),
     ("crates/shaar-p2p/tests/relay_server_integration/", (("shaar-p2p", "relay_server_integration"),)),

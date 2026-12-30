@@ -1,5 +1,4 @@
 use std::{
-    collections::HashSet,
     io,
     net::SocketAddr,
     sync::{
@@ -13,7 +12,7 @@ use futures::StreamExt;
 use libp2p::{
     Multiaddr, PeerId, Swarm, Transport,
     core::{Endpoint, muxing::StreamMuxerBox, transport::PortUse, upgrade},
-    identity::{Keypair, PublicKey},
+    identity::Keypair,
     multiaddr::Protocol,
     noise, relay,
     swarm::{
@@ -25,6 +24,12 @@ use libp2p::{
 use tokio::sync::watch;
 
 use crate::{ExecutorHandle, OwnedExecutor};
+
+mod places;
+mod served;
+
+use places::{INBOUND_PLACES, Places};
+pub use served::{LiveKeys, Served};
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -105,72 +110,10 @@ impl From<Config> for relay::Config {
     }
 }
 
-const PENDING_INBOUND_LIMIT: usize = 32;
-const ALLOWED_TASK_RESERVE: usize = PENDING_INBOUND_LIMIT;
+const ALLOWED_TASK_RESERVE: usize = INBOUND_PLACES;
 // The swarm is the sole production submitter and synchronously adds each pending task.
 // Keep one follow-on task per admitted ID reserved; unjoined tasks still count.
 const INBOUND_TASK_BOUND: usize = crate::executor::TASK_LIMIT - ALLOWED_TASK_RESERVE;
-
-/// The keys that a relay serves.
-#[derive(Clone)]
-pub enum Served {
-    /// These keys, until the relay stops.
-    Fixed(Arc<HashSet<PeerId>>),
-    /// The keys of a list that changes while the relay runs.
-    Live(LiveKeys),
-}
-
-type Allows = dyn Fn(&[u8; 32]) -> bool + Send + Sync;
-
-/// A list of Ed25519 keys that is asked anew at each connection and after each change.
-#[derive(Clone)]
-pub struct LiveKeys {
-    allows: Arc<Allows>,
-    changes: watch::Receiver<u64>,
-}
-
-impl LiveKeys {
-    /// `changes` has to be told after each removal: only then is `allows` asked about the peers
-    /// that are connected.
-    pub fn new(
-        allows: impl Fn(&[u8; 32]) -> bool + Send + Sync + 'static,
-        changes: watch::Receiver<u64>,
-    ) -> Self {
-        Self {
-            allows: Arc::new(allows),
-            changes,
-        }
-    }
-}
-
-impl Served {
-    fn fixed(peers: impl IntoIterator<Item = PeerId>) -> Self {
-        Self::Fixed(Arc::new(peers.into_iter().collect()))
-    }
-
-    fn contains(&self, peer: &PeerId) -> bool {
-        match self {
-            Self::Fixed(peers) => peers.contains(peer),
-            Self::Live(keys) => ed25519_key(peer).is_some_and(|key| (keys.allows)(&key)),
-        }
-    }
-
-    /// Resolves after a change of the list; never for a fixed one. Cancel-safe.
-    async fn changed(&mut self) {
-        if let Self::Live(keys) = self
-            && keys.changes.changed().await.is_ok()
-        {
-            return;
-        }
-        std::future::pending().await
-    }
-}
-
-/// The key that an Ed25519 peer ID spells out.
-fn ed25519_key(peer: &PeerId) -> Option<[u8; 32]> {
-    let key = PublicKey::try_decode_protobuf(peer.as_ref().digest()).ok()?;
-    Some(key.try_into_ed25519().ok()?.to_bytes())
-}
 
 /// The executor that runs the connections, and how many it had no place for.
 struct TaskBudget {
@@ -197,23 +140,10 @@ pub struct NamedKeyBehaviour {
     inner: relay::Behaviour,
     allowed: Served,
     budget: Option<TaskBudget>,
-    /// Maximum inbound handshakes plus established inbound connections. Keeping
-    /// established IDs charged prevents connection churn from outrunning the
-    /// executor's bounded task group; the fixed array makes refusal allocation-free.
-    pending_inbound: [Option<ConnectionId>; PENDING_INBOUND_LIMIT],
+    places: Places,
 }
 
 impl NamedKeyBehaviour {
-    fn release_pending(&mut self, id: ConnectionId) {
-        if let Some(slot) = self
-            .pending_inbound
-            .iter_mut()
-            .find(|slot| **slot == Some(id))
-        {
-            *slot = None;
-        }
-    }
-
     pub fn new(local: PeerId, allowed: impl IntoIterator<Item = PeerId>, config: Config) -> Self {
         Self::new_shared(local, Served::fixed(allowed), config, None)
     }
@@ -228,7 +158,7 @@ impl NamedKeyBehaviour {
             inner: relay::Behaviour::new(local, config.into()),
             allowed,
             budget,
-            pending_inbound: [None; PENDING_INBOUND_LIMIT],
+            places: Places::new(),
         }
     }
 }
@@ -243,18 +173,18 @@ impl NetworkBehaviour for NamedKeyBehaviour {
         local: &Multiaddr,
         remote: &Multiaddr,
     ) -> Result<(), ConnectionDenied> {
-        let Some(slot) = self.pending_inbound.iter_mut().find(|slot| slot.is_none()) else {
-            return Err(denied_capacity());
-        };
         if self.budget.as_ref().is_some_and(|budget| !budget.admits()) {
             return Err(denied_capacity());
         }
-        *slot = Some(id);
+        let source = address_to_socket(remote).map(|address| address.ip());
+        if !self.places.take(id, source) {
+            return Err(denied_capacity());
+        }
         if let Err(error) = self
             .inner
             .handle_pending_inbound_connection(id, local, remote)
         {
-            self.release_pending(id);
+            self.places.release(id);
             return Err(error);
         }
         Ok(())
@@ -268,16 +198,19 @@ impl NetworkBehaviour for NamedKeyBehaviour {
         remote: &Multiaddr,
     ) -> Result<THandler<Self>, ConnectionDenied> {
         if !self.allowed.contains(&peer) {
-            self.release_pending(id);
+            self.places.release(id);
             return Err(denied_peer());
         }
         match self
             .inner
             .handle_established_inbound_connection(id, peer, local, remote)
         {
-            Ok(handler) => Ok(handler),
+            Ok(handler) => {
+                self.places.establish(id);
+                Ok(handler)
+            }
             Err(error) => {
-                self.release_pending(id);
+                self.places.release(id);
                 Err(error)
             }
         }
@@ -314,8 +247,8 @@ impl NetworkBehaviour for NamedKeyBehaviour {
 
     fn on_swarm_event(&mut self, event: FromSwarm) {
         match event {
-            FromSwarm::ListenFailure(failure) => self.release_pending(failure.connection_id),
-            FromSwarm::ConnectionClosed(closed) => self.release_pending(closed.connection_id),
+            FromSwarm::ListenFailure(failure) => self.places.release(failure.connection_id),
+            FromSwarm::ConnectionClosed(closed) => self.places.release(closed.connection_id),
             _ => {}
         }
         self.inner.on_swarm_event(event);
@@ -694,9 +627,9 @@ fn address_to_socket(address: &Multiaddr) -> Option<SocketAddr> {
 }
 
 #[cfg(test)]
-#[path = "tests/listener_outcomes.rs"]
+#[path = "../tests/listener_outcomes.rs"]
 mod listener_outcomes;
 
 #[cfg(test)]
-#[path = "tests/budget.rs"]
+#[path = "../tests/budget.rs"]
 mod budget;

@@ -3,7 +3,7 @@
 """Exact lifecycle hunks for crates/yggdrasil/src/links.rs (leaf 53.2)."""
 
 ORIGINAL_SHA256 = "23d9d8f8418c853a9acb54d6ac71e5ac04fe21702beef11b27b8ca6fd1a55624"
-PATCHED_SHA256 = "1b8885e845c38e2eb5d95db22906a66cfcb58b86f561a1e10ce26dde233e368f"
+PATCHED_SHA256 = "a07a6e632b363cf0132476c4bf83bf79923fc4dcb00f2532afa2e7e68e7622c4"
 
 HUNKS = (
     # Hunk 1: old = lines 12..12
@@ -524,6 +524,152 @@ impl<T> InboundReader<T> {
         duplicate = conn_id.is_none();
         // Asked again once the link can be revoked: the key may have been removed meanwhile.
         !duplicate && (!inbound || core.is_key_allowed(&remote_meta.public_key))
+''',
+    ),
+)
+
+HUNKS += (
+    (
+        b'''/// Type of link connection.
+''',
+        b'''// Handshakes one source may hold at once: a source that says nothing leaves the rest of the
+// places to the others. A link that has proven its key no longer counts.
+const HANDSHAKES_PER_SOURCE: usize = MAX_CONCURRENT_INCOMING / 4;
+
+/// The sources of the incoming handshakes that have not ended, over all listeners.
+#[derive(Clone, Default)]
+pub struct Handshakes(Arc<std::sync::Mutex<Vec<IpAddr>>>);
+
+/// One running handshake of a source; dropping it ends it.
+pub struct Handshake {
+    all: Handshakes,
+    source: IpAddr,
+}
+
+impl Handshakes {
+    /// `None` when `ip`, or another address of its IPv6 /64, holds its whole share.
+    pub fn begin(&self, ip: IpAddr) -> Option<Handshake> {
+        let source = match ip.to_canonical() {
+            IpAddr::V6(ip) => IpAddr::V6((u128::from(ip) & (u128::MAX << 64)).into()),
+            ip => ip,
+        };
+        let mut running = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if running.iter().filter(|other| **other == source).count() >= HANDSHAKES_PER_SOURCE {
+            return None;
+        }
+        running.push(source);
+        Some(Handshake { all: self.clone(), source })
+    }
+}
+
+impl Drop for Handshake {
+    fn drop(&mut self) {
+        let mut running = self.all.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(at) = running.iter().position(|other| *other == self.source) {
+            running.swap_remove(at);
+        }
+    }
+}
+
+/// Type of link connection.
+''',
+    ),
+    (
+        b'''    connection_limiter: Arc<Semaphore>,
+''',
+        b'''    connection_limiter: Arc<Semaphore>,
+    /// Shared across the TCP listeners as well.
+    handshakes: Handshakes,
+''',
+    ),
+    (
+        b'''            connection_limiter: Arc::new(Semaphore::new(MAX_CONCURRENT_INCOMING)),
+''',
+        b'''            connection_limiter: Arc::new(Semaphore::new(MAX_CONCURRENT_INCOMING)),
+            handshakes: Handshakes::default(),
+''',
+    ),
+    (
+        b'''        let conn_tasks = self.conn_tasks.clone();
+
+''',
+        b'''        let conn_tasks = self.conn_tasks.clone();
+        let handshakes = self.handshakes.clone();
+
+''',
+    ),
+    (
+        b'''                                stream.set_nodelay(true).ok();
+                                tracing::debug!("Accepted connection from {}", remote);
+''',
+        b'''                                let Some(handshake) = handshakes.begin(remote.ip()) else {
+                                    tracing::debug!("Rejected connection from {} (too many handshakes of its source)", remote);
+                                    continue;
+                                };
+
+                                stream.set_nodelay(true).ok();
+                                tracing::debug!("Accepted connection from {}", remote);
+''',
+    ),
+    (
+        b'''                                    let _ = handle_connection(
+                                        LinkType::Incoming,
+                                        opts,
+                                        wrapped_stream,
+                                        &core,
+                                        &active,
+                                        &remote_str,
+                                    ).await;
+''',
+        b'''                                    let _ = handle_handshake(
+                                        LinkType::Incoming,
+                                        opts,
+                                        wrapped_stream,
+                                        &core,
+                                        &active,
+                                        &remote_str,
+                                        Some(handshake),
+                                    ).await;
+''',
+    ),
+    (
+        b'''pub(crate) async fn handle_connection(
+    link_type: LinkType,
+    options: LinkOptions,
+    mut stream: Stream,
+    core: &Arc<Core>,
+    active: &ActiveLinks,
+    uri: &str,
+) -> Result<(), String> {
+''',
+        b'''pub(crate) async fn handle_connection(
+    link_type: LinkType,
+    options: LinkOptions,
+    stream: Stream,
+    core: &Arc<Core>,
+    active: &ActiveLinks,
+    uri: &str,
+) -> Result<(), String> {
+    handle_handshake(link_type, options, stream, core, active, uri, None).await
+}
+
+/// `handle_connection` that ends `handshake` once the peer has proven its key.
+async fn handle_handshake(
+    link_type: LinkType,
+    options: LinkOptions,
+    mut stream: Stream,
+    core: &Arc<Core>,
+    active: &ActiveLinks,
+    uri: &str,
+    handshake: Option<Handshake>,
+) -> Result<(), String> {
+''',
+    ),
+    (
+        b'''        // Asked again once the link can be revoked: the key may have been removed meanwhile.
+''',
+        b'''        drop(handshake);
+        // Asked again once the link can be revoked: the key may have been removed meanwhile.
 ''',
     ),
 )
