@@ -289,11 +289,7 @@ async fn a_punched_dial_that_the_peer_refuses_answers_access_denied() {
     let of_a = Allowlist::new(&[key_b]).expect("A's allowlist builds");
     // B still answers A's Offer, but A has moved and gets no data session.
     let of_b = Allowlist::new(&[key_a]).expect("B's allowlist builds");
-    let offer = RotationOffer {
-        rotation_id: [1; 16],
-        target: key_of(0x9d),
-        window_end: 0,
-    };
+    let offer = RotationOffer::new([1; 16], key_of(0x9d), 0);
     of_b.restore_rotation(key_a, offer, RotationPhase::Moved, 0)
         .expect("A is marked moved");
     let mut a = punching_server(0x99, port, of_a, &hits_a).await;

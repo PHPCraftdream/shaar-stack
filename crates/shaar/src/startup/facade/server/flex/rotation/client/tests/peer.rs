@@ -292,10 +292,7 @@ async fn a_move_whose_answer_was_lost_is_learned_again_after_the_window() {
     stop_server(old).await;
 
     // The restart, after the window: the record is all that is left of the offer.
-    let recorded = RotationOffer {
-        window_end: unix_now() - 1,
-        ..current
-    };
+    let recorded = RotationOffer::new(current.rotation_id, current.target, unix_now() - 1);
     let calls = Arc::new(AtomicUsize::new(0));
     let restarted = echo_server(OLD, &[ME])
         .rotation_confirm(counted(Arc::clone(&calls), true))
@@ -451,12 +448,10 @@ async fn the_socket_of_a_request_has_the_timings_of_the_peer() {
         .expect("the silent socket binds");
     let address = silent.local_addr().expect("a bound socket has an address");
     let target = || PeerTarget::direct(cl_key(SILENT), address);
-    let settings = crate::ConnectionSettings {
-        check_interval_ms: 500,
-        path_idle_ms: 1_100,
-        idle_ms: 1_200,
-        ..crate::ConnectionSettings::default()
-    };
+    let settings = crate::ConnectionSettings::default()
+        .with_check_interval_ms(500)
+        .with_path_idle_ms(1_100)
+        .with_idle_ms(1_200);
     let server = echo_server(QUICK, &[SILENT])
         .connection(settings)
         .build()

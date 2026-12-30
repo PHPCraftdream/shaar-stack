@@ -130,14 +130,14 @@ async fn a_removed_and_allowed_moved_contact_is_moved_again() {
         key: key(PEER),
         state: ContactState::Active,
     }];
-    let planned = plan_rotation(&RotationRequest {
-        source: key(HOME),
-        contacts: &known,
-        chosen: &[key(PEER)],
-        grouping: Grouping::PerContact,
-        targets: &[RotationTarget::Fresh],
-        bounds: RotationBounds::DEFAULT,
-    })
+    let planned = plan_rotation(&RotationRequest::new(
+        key(HOME),
+        &known,
+        &[key(PEER)],
+        Grouping::PerContact,
+        &[RotationTarget::Fresh],
+        RotationBounds::DEFAULT,
+    ))
     .expect("plan");
     let id = rotator
         .begin(planned, Duration::from_secs(3600))

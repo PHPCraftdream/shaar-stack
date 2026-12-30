@@ -93,11 +93,7 @@ async fn a_composed_peer_asks_and_accepts_by_key_without_a_lane() {
         .await
         .expect("the composed contact starts in time")
         .expect("the composed contact starts");
-    let offer = RotationOffer {
-        rotation_id: [1; 16],
-        target: key(TARGET),
-        window_end: unix_now() + 600,
-    };
+    let offer = RotationOffer::new([1; 16], key(TARGET), unix_now() + 600);
     let control = old.server_control();
     control.offer_rotation(key(ME), offer).expect("offered");
 
@@ -195,11 +191,7 @@ async fn a_key_only_target_without_a_record_gets_no_acceptance_sent() {
         .await
         .expect("the composed contact starts in time")
         .expect("the composed contact starts");
-    let offer = RotationOffer {
-        rotation_id: [1; 16],
-        target: key(MISSING),
-        window_end: unix_now() + 600,
-    };
+    let offer = RotationOffer::new([1; 16], key(MISSING), unix_now() + 600);
     let control = old.control();
     control.offer_rotation(key(ME), offer).expect("offered");
     let trusted = PeerTarget::direct(
@@ -306,11 +298,7 @@ async fn a_composed_peer_asks_and_accepts_over_yggdrasil_without_admitting_the_t
             .expect("the Server answers over Yggdrasil");
     }
     drop(composition);
-    let offer = RotationOffer {
-        rotation_id: [1; 16],
-        target: key(TARGET),
-        window_end: unix_now() + 600,
-    };
+    let offer = RotationOffer::new([1; 16], key(TARGET), unix_now() + 600);
     let control = old.server_control();
     control.offer_rotation(key(ME), offer).expect("offered");
     let standby = me.standby_dial().expect("a standby Server").clone();

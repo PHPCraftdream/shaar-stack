@@ -449,10 +449,7 @@ async fn invalid_relay_limits_end_the_start_of_the_server() {
     timeout(WAIT * 3, async {
         let net = Net::new().await;
         let logs = sink::Lines::default();
-        let limits = RelayLimits {
-            max_reservations: 0,
-            ..RelayLimits::default()
-        };
+        let limits = RelayLimits::default().with_max_reservations(0);
         let relay = RelayService::new(Identity::generate(), loopback()).limits(limits);
         let server = builder(Identity::generate(), PeerKey::of(&Identity::generate())).relay(relay);
         guard.mark("server_start");

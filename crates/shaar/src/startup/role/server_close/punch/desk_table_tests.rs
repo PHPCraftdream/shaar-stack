@@ -208,11 +208,7 @@ async fn the_links_follow_the_places_and_never_pass_sixteen() {
     wait_linked(&desk, &places(&table)).await;
 
     // A moved contact ranks last and leaves its link to the seventeenth key.
-    let offer = RotationOffer {
-        rotation_id: [1; 16],
-        target: key(2000),
-        window_end: 0,
-    };
+    let offer = RotationOffer::new([1; 16], key(2000), 0);
     table
         .restore_rotation(first[0], offer, RotationPhase::Moved, 0)
         .expect("the contact is marked moved");

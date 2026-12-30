@@ -570,14 +570,14 @@ fn two_of_four_contacts_rotate_to_a_new_address() {
     assert_eq!(input.chosen(), &[contact_key(1), contact_key(2)]);
     let source = model.address(SOURCE).unwrap().key();
     let targets = [RotationTarget::Key(addr_key(2))];
-    let request = RotationRequest {
+    let request = RotationRequest::new(
         source,
-        contacts: input.contacts(),
-        chosen: input.chosen(),
-        grouping: Grouping::OneNewKey,
-        targets: &targets,
-        bounds: RotationBounds::DEFAULT,
-    };
+        input.contacts(),
+        input.chosen(),
+        Grouping::OneNewKey,
+        &targets,
+        RotationBounds::DEFAULT,
+    );
     let plan = plan_rotation(&request).unwrap();
     assert_eq!(plan.source(), addr_key(1));
     assert_eq!(plan.groups().len(), 1);
@@ -601,14 +601,14 @@ fn two_of_four_contacts_rotate_to_a_new_address() {
     assert_eq!(busy.contacts()[3].state, ContactState::Active);
     assert_eq!(busy.chosen(), &[contact_key(1)]);
     let fresh = [RotationTarget::Fresh];
-    let busy_request = RotationRequest {
+    let busy_request = RotationRequest::new(
         source,
-        contacts: busy.contacts(),
-        chosen: busy.chosen(),
-        grouping: Grouping::OneNewKey,
-        targets: &fresh,
-        bounds: RotationBounds::DEFAULT,
-    };
+        busy.contacts(),
+        busy.chosen(),
+        Grouping::OneNewKey,
+        &fresh,
+        RotationBounds::DEFAULT,
+    );
     assert_eq!(plan_rotation(&busy_request), Err(PlanError::ContactBusy(0)));
     let changes = step(
         &mut model,
@@ -655,14 +655,14 @@ fn two_of_four_contacts_rotate_to_a_new_address() {
     let rest = model.rotation_input(SOURCE, &[cid(3)]).unwrap();
     assert_eq!(rest.contacts(), &[active(3), active(4)]);
     assert_eq!(rest.chosen(), &[contact_key(3)]);
-    let rest_request = RotationRequest {
+    let rest_request = RotationRequest::new(
         source,
-        contacts: rest.contacts(),
-        chosen: rest.chosen(),
-        grouping: Grouping::OneNewKey,
-        targets: &fresh,
-        bounds: RotationBounds::DEFAULT,
-    };
+        rest.contacts(),
+        rest.chosen(),
+        Grouping::OneNewKey,
+        &fresh,
+        RotationBounds::DEFAULT,
+    );
     let plan = plan_rotation(&rest_request).unwrap();
     assert_eq!(plan.groups().len(), 1);
     assert_eq!(plan.groups()[0].contacts(), &[contact_key(3)]);

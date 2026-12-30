@@ -139,13 +139,12 @@ async fn the_next_lane_of_a_contact_is_built_with_its_retry_values() {
     let a = &pair.a;
     let destination = key(B);
     let role = a.connection.policy();
-    let retry = crate::ContactRetry {
-        loss_grace_ms: 1_000,
-        retry_base_ms: 600,
-        retry_cap_ms: 3_000,
-        maintenance_cap_ms: 30_000,
-        max_attempts: 4,
-    };
+    let retry = crate::ContactRetry::default()
+        .with_loss_grace_ms(1_000)
+        .with_retry_base_ms(600)
+        .with_retry_cap_ms(3_000)
+        .with_maintenance_cap_ms(30_000)
+        .with_max_attempts(4);
     let own = crate::path::PolicyConfig {
         loss_grace: 1_000,
         backoff_base: 600,
@@ -154,10 +153,7 @@ async fn the_next_lane_of_a_contact_is_built_with_its_retry_values() {
         max_attempts: 4,
         ..role
     };
-    let over_budget = crate::ContactRetry {
-        loss_grace_ms: 3_000,
-        ..retry
-    };
+    let over_budget = retry.with_loss_grace_ms(3_000);
     let refused = a.set_contact_retry(key(233), Some(over_budget));
     assert!(
         matches!(

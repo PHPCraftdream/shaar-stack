@@ -131,31 +131,9 @@ impl From<&SdkError> for ErrorCode {
     }
 }
 
-/// Whether a retry cannot heal a failed host. Only what the SDK documents as a rejected
-/// setting, list, budget or builder is named; everything else may pass.
+/// Whether a retry cannot heal a failed host. The SDK decides.
 pub(super) fn lasting(error: &SdkError) -> bool {
-    matches!(
-        error,
-        SdkError::Config(_)
-            | SdkError::AllowList(_)
-            | SdkError::Budget(_)
-            | SdkError::Setup(_)
-            | SdkError::Network(
-                NetworkError::InvalidLimits
-                    | NetworkError::AllowlistTooLarge
-                    | NetworkError::InvalidAddress
-                    | NetworkError::InvalidConnectionSetting { .. }
-            )
-            | SdkError::Startup(
-                StartupError::NetworkRequired
-                    | StartupError::TooManyAppPeers { .. }
-                    | StartupError::IdentityConflict { .. }
-                    | StartupError::InvalidPolicy
-                    | StartupError::InvalidConnectionSetting(_)
-                    | StartupError::AddressKey
-                    | StartupError::Budget(_)
-            )
-    )
+    !error.may_pass()
 }
 
 /// A failed pause or resume. `Err` means there is nothing to report: a later pause overtook
@@ -285,12 +263,29 @@ mod tests {
             SdkError::AllowList(AllowListError::TooMany),
             SdkError::Network(NetworkError::AllowlistTooLarge),
             SdkError::Startup(StartupError::AddressKey),
+            SdkError::Startup(StartupError::ServiceRequired),
             SdkError::Startup(StartupError::TooManyAppPeers { count: 17 }),
+            SdkError::Startup(StartupError::BootstrapDns(
+                shaar::startup::BootstrapDnsFailure::Closed,
+            )),
+            SdkError::Startup(StartupError::BootstrapDns(
+                shaar::startup::BootstrapDnsFailure::InvalidCatalog,
+            )),
+            SdkError::Startup(StartupError::BootstrapDns(
+                shaar::startup::BootstrapDnsFailure::InvalidName,
+            )),
         ] {
             assert!(lasting(&error), "{error}");
         }
         for error in [
             SdkError::Startup(StartupError::BootstrapUnresolved),
+            SdkError::Startup(StartupError::BootstrapDns(
+                shaar::startup::BootstrapDnsFailure::Deadline,
+            )),
+            SdkError::Startup(StartupError::BootstrapDnsLastResort {
+                verified: shaar::startup::BootstrapDnsFailure::InvalidCatalog,
+                system: shaar::startup::BootstrapSystemFailure::Lookup,
+            }),
             SdkError::Startup(StartupError::NativeBind),
             SdkError::Startup(StartupError::MainlineStart),
             SdkError::Network(NetworkError::Deadline),

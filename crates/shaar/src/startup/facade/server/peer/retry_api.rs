@@ -15,6 +15,7 @@ pub(super) type Retries = HashMap<PeerKey, ContactRetry>;
 /// The retry values of one contact, in place of those of [`crate::ConnectionSettings`] with the
 /// same names and limits. The other settings are read before a handshake names the contact, or
 /// hold for a whole role, and stay those of the Peer.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ContactRetry {
     /// How long a lost direct path may take to return before the standby carries new streams.
@@ -29,16 +30,58 @@ pub struct ContactRetry {
     pub max_attempts: u64,
 }
 
-impl ContactRetry {
-    fn over(self, role: crate::ConnectionSettings) -> crate::ConnectionSettings {
-        crate::ConnectionSettings {
-            loss_grace_ms: self.loss_grace_ms,
-            retry_base_ms: self.retry_base_ms,
-            retry_cap_ms: self.retry_cap_ms,
-            maintenance_cap_ms: self.maintenance_cap_ms,
-            max_attempts: self.max_attempts,
-            ..role
+impl Default for ContactRetry {
+    /// The values of [`ConnectionSettings::default`](crate::ConnectionSettings::default), not
+    /// those of a Peer that has others.
+    fn default() -> Self {
+        let role = crate::ConnectionSettings::default();
+        Self {
+            loss_grace_ms: role.loss_grace_ms,
+            retry_base_ms: role.retry_base_ms,
+            retry_cap_ms: role.retry_cap_ms,
+            maintenance_cap_ms: role.maintenance_cap_ms,
+            max_attempts: role.max_attempts,
         }
+    }
+}
+
+impl ContactRetry {
+    /// Sets the grace period after path loss.
+    pub const fn with_loss_grace_ms(mut self, value: u64) -> Self {
+        self.loss_grace_ms = value;
+        self
+    }
+
+    /// Sets the first retry pause.
+    pub const fn with_retry_base_ms(mut self, value: u64) -> Self {
+        self.retry_base_ms = value;
+        self
+    }
+
+    /// Sets the retry pause cap.
+    pub const fn with_retry_cap_ms(mut self, value: u64) -> Self {
+        self.retry_cap_ms = value;
+        self
+    }
+
+    /// Sets the maintenance pause cap.
+    pub const fn with_maintenance_cap_ms(mut self, value: u64) -> Self {
+        self.maintenance_cap_ms = value;
+        self
+    }
+
+    /// Sets the attempts in one retry burst.
+    pub const fn with_max_attempts(mut self, value: u64) -> Self {
+        self.max_attempts = value;
+        self
+    }
+
+    fn over(self, role: crate::ConnectionSettings) -> crate::ConnectionSettings {
+        role.with_loss_grace_ms(self.loss_grace_ms)
+            .with_retry_base_ms(self.retry_base_ms)
+            .with_retry_cap_ms(self.retry_cap_ms)
+            .with_maintenance_cap_ms(self.maintenance_cap_ms)
+            .with_max_attempts(self.max_attempts)
     }
 }
 

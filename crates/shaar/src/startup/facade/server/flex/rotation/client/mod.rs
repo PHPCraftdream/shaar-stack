@@ -46,6 +46,9 @@ const NATIVE_SHARE: Duration = Duration::from_secs(10);
 const CLOSE_BOUND: Duration = Duration::from_secs(5);
 
 /// What the old key answered when asked whether it moved.
+///
+/// More variants may be added in later versions: match with a wildcard arm.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RotationNotice {
     /// It offers this contact no move.
@@ -118,6 +121,16 @@ pub enum RotationFailure {
     Refused,
     /// The window of the offer has ended.
     WindowClosed,
+}
+
+impl RotationFailure {
+    /// See [`SdkError::may_pass`](crate::SdkError::may_pass).
+    pub(crate) fn may_pass(&self) -> bool {
+        match self {
+            Self::Proof(_) | Self::OtherKeys | Self::Stale | Self::WindowClosed => false,
+            Self::TargetUnreachable | Self::TargetDenied | Self::NoRotation | Self::Refused => true,
+        }
+    }
 }
 
 impl fmt::Display for RotationFailure {
@@ -239,11 +252,7 @@ impl Peer {
         self.request(offer.target, &target_route, &Request::AskProof)
             .await
             .map_err(target_failure)?;
-        let named = RotationOffer {
-            rotation_id: offer.rotation_id,
-            target: offer.target,
-            window_end: offer.not_after,
-        };
+        let named = RotationOffer::new(offer.rotation_id, offer.target, offer.not_after);
         let message = acceptance_message(&named, &offer.old, &own);
         let request = Request::Accept(Acceptance {
             rotation_id: offer.rotation_id,

@@ -142,14 +142,14 @@ async fn a_composed_target_is_offered_only_once_its_record_is_published() {
         key: key(CONTACT),
         state: ContactState::Active,
     }];
-    let planned = plan_rotation(&RotationRequest {
-        source: key(HOME),
-        contacts: &known,
-        chosen: &[key(CONTACT)],
-        grouping: Grouping::PerContact,
-        targets: &[RotationTarget::Fresh],
-        bounds: RotationBounds::DEFAULT,
-    })
+    let planned = plan_rotation(&RotationRequest::new(
+        key(HOME),
+        &known,
+        &[key(CONTACT)],
+        Grouping::PerContact,
+        &[RotationTarget::Fresh],
+        RotationBounds::DEFAULT,
+    ))
     .expect("plan");
     let id = rotator
         .begin(planned, Duration::from_secs(3600))

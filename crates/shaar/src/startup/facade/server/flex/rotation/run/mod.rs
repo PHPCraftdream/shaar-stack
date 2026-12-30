@@ -135,11 +135,11 @@ impl Rotation {
     }
 
     fn offer(&self, rotation_id: RotationId, group: usize) -> Option<RotationOffer> {
-        Some(RotationOffer {
+        Some(RotationOffer::new(
             rotation_id,
-            target: self.groups.get(group)?.target?,
-            window_end: self.not_after,
-        })
+            self.groups.get(group)?.target?,
+            self.not_after,
+        ))
     }
 
     /// Whether this rotation is what `begin` would make of `plan`.

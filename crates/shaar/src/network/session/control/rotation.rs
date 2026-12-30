@@ -18,6 +18,7 @@ use crate::network::{Allowlist, KeyAccess};
 const MAX_WINDOW_SECONDS: u64 = 30 * 24 * 60 * 60;
 
 /// One rotation offered to one contact key. `Debug` prints no key and no id.
+#[non_exhaustive]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct RotationOffer {
     /// The identifier of the rotation; not all zeros. Several contacts may get the same one.
@@ -30,6 +31,15 @@ pub struct RotationOffer {
 }
 
 impl RotationOffer {
+    /// Creates an offer for one contact.
+    pub const fn new(rotation_id: [u8; 16], target: PeerKey, window_end: u64) -> Self {
+        Self {
+            rotation_id,
+            target,
+            window_end,
+        }
+    }
+
     fn same_rotation(&self, other: &Self) -> bool {
         self.rotation_id == other.rotation_id && self.target == other.target
     }

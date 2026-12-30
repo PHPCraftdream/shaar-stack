@@ -78,14 +78,9 @@ fn plan_with(
     targets: &[RotationTarget],
     bounds: RotationBounds,
 ) -> Result<RotationPlan, PlanError> {
-    plan_rotation(&RotationRequest {
-        source,
-        contacts,
-        chosen,
-        grouping,
-        targets,
-        bounds,
-    })
+    plan_rotation(&RotationRequest::new(
+        source, contacts, chosen, grouping, targets, bounds,
+    ))
 }
 
 fn plan(
@@ -311,14 +306,14 @@ fn t19_planning_is_pure_and_order_dependent_only_as_documented() {
     let chosen = [a(), b(), c(), d()];
     let grouping = Partition(vec![vec![c(), a()], vec![d(), b()]]);
     let targets = [Key(n1()), Key(n2())];
-    let request = RotationRequest {
-        source: s(),
-        contacts: &contacts[..],
-        chosen: &chosen[..],
-        grouping: grouping.clone(),
-        targets: &targets[..],
-        bounds: RotationBounds::DEFAULT,
-    };
+    let request = RotationRequest::new(
+        s(),
+        &contacts[..],
+        &chosen[..],
+        grouping.clone(),
+        &targets[..],
+        RotationBounds::DEFAULT,
+    );
     let first = plan_rotation(&request).expect("first plan");
     let second = plan_rotation(&request).expect("second plan");
     assert_eq!(first, second);
@@ -375,14 +370,14 @@ fn t20_every_subset_and_grouping_satisfies_the_plan_invariants() {
             let targets: Vec<RotationTarget> = (0..group_count)
                 .map(|index| Key(key(0x21 + index as u32)))
                 .collect();
-            let request = RotationRequest {
-                source: s(),
-                contacts: &contacts[..],
-                chosen: &chosen[..],
-                grouping: grouping.clone(),
-                targets: &targets[..],
-                bounds: RotationBounds::DEFAULT,
-            };
+            let request = RotationRequest::new(
+                s(),
+                &contacts[..],
+                &chosen[..],
+                grouping.clone(),
+                &targets[..],
+                RotationBounds::DEFAULT,
+            );
             let snapshot = (contacts, chosen.clone(), grouping.clone(), targets.clone());
             let result = plan_rotation(&request);
             assert_eq!(

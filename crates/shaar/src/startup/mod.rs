@@ -313,11 +313,19 @@ impl fmt::Debug for StartupError {
 impl std::error::Error for StartupError {}
 
 impl StartupError {
-    /// Whether a later start of the same configuration can succeed where no bootstrap name
-    /// resolved.
-    fn names_may_resolve_later(&self) -> bool {
+    /// See [`SdkError::may_pass`](crate::SdkError::may_pass).
+    pub(crate) fn may_pass(&self) -> bool {
         use BootstrapDnsFailure as Verified;
         match self {
+            Self::NetworkRequired
+            | Self::ServiceRequired
+            | Self::TooManyAppPeers { .. }
+            | Self::IdentityConflict { .. }
+            | Self::InvalidPolicy
+            | Self::InvalidConnectionSetting(_)
+            | Self::AddressKey => false,
+            Self::Budget(error) => error.may_pass(),
+            Self::Ygg(error) => !matches!(error, YggStartFailure::InvalidConfig { .. }),
             // The system stage answers every one of its classes anew.
             Self::BootstrapUnresolved | Self::BootstrapDnsLastResort { .. } => true,
             Self::BootstrapDns(class) => match class {
@@ -326,10 +334,26 @@ impl StartupError {
                 | Verified::NoQuorum
                 | Verified::Overloaded => true,
                 // A closed selector and a rejected catalog stay so for the whole process.
-                Verified::Closed | Verified::InvalidName | Verified::InvalidCatalog => false,
+                Verified::Closed | Verified::InvalidCatalog | Verified::InvalidName => false,
             },
-            _ => false,
+            Self::NativeBind
+            | Self::MainlineStart
+            | Self::YggPayload
+            | Self::Close { .. }
+            | Self::Listener
+            | Self::Exhausted
+            | Self::AccessDenied
+            | Self::RelayReserve => true,
         }
+    }
+
+    /// Whether a later start of the same configuration can succeed where no bootstrap name
+    /// resolved. The command-line programs repeat only this.
+    fn names_may_resolve_later(&self) -> bool {
+        matches!(
+            self,
+            Self::BootstrapUnresolved | Self::BootstrapDns(_) | Self::BootstrapDnsLastResort { .. }
+        ) && self.may_pass()
     }
 }
 

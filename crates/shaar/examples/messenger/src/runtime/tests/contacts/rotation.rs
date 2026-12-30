@@ -113,14 +113,14 @@ pub(super) fn plan(source: PeerKey, contact: PeerKey, target: PeerKey) -> Rotati
         key: contact,
         state: ContactState::Active,
     }];
-    plan_rotation(&RotationRequest {
+    plan_rotation(&RotationRequest::new(
         source,
-        contacts: &contacts,
-        chosen: &[contact],
-        grouping: Grouping::OneNewKey,
-        targets: &[RotationTarget::Key(target)],
-        bounds: RotationBounds::DEFAULT,
-    })
+        &contacts,
+        &[contact],
+        Grouping::OneNewKey,
+        &[RotationTarget::Key(target)],
+        RotationBounds::DEFAULT,
+    ))
     .expect("the plan is valid")
 }
 

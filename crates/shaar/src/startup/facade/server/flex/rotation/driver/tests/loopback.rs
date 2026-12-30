@@ -81,10 +81,7 @@ pub(super) async fn served(peer: &Peer, server: &RunningServer) -> bool {
 }
 
 pub(super) fn host_server(server: &RunningServer) -> TargetServer {
-    TargetServer {
-        key: server.key(),
-        control: server.control(),
-    }
+    TargetServer::new(server.key(), server.control())
 }
 
 /// Asks `home` and accepts: the move of `peer` to `target`.
@@ -143,14 +140,14 @@ async fn two_of_three_contacts_move_and_stay_moved_after_a_restart_of_the_source
             state: ContactState::Active,
         })
         .collect();
-    let planned = plan_rotation(&RotationRequest {
-        source: key(HOME),
-        contacts: &known,
-        chosen: &[key(FIRST), key(SECOND)],
-        grouping: Grouping::PerContact,
-        targets: &[RotationTarget::Fresh, RotationTarget::Fresh],
-        bounds: RotationBounds::DEFAULT,
-    })
+    let planned = plan_rotation(&RotationRequest::new(
+        key(HOME),
+        &known,
+        &[key(FIRST), key(SECOND)],
+        Grouping::PerContact,
+        &[RotationTarget::Fresh, RotationTarget::Fresh],
+        RotationBounds::DEFAULT,
+    ))
     .expect("plan");
     let id = rotator
         .begin(planned, Duration::from_secs(3600))

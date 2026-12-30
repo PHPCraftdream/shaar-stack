@@ -73,6 +73,20 @@ pub(super) async fn wanted_while_open<R>(
     .await
 }
 
+impl PeerError {
+    /// See [`SdkError::may_pass`](crate::SdkError::may_pass).
+    pub(crate) fn may_pass(&self) -> bool {
+        match self {
+            Self::NotComposed => false,
+            Self::NotFound
+            | Self::LookupFailed
+            | Self::PeerDown
+            | Self::ContactPaused
+            | Self::LimitReached { .. } => true,
+        }
+    }
+}
+
 impl super::LaneClient {
     pub(in crate::startup::facade::server) fn observer(&self) -> crate::ConnectionObserver {
         match self {

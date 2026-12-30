@@ -105,10 +105,7 @@ impl Fake {
     }
 
     fn server(&self) -> TargetServer {
-        TargetServer {
-            key: self.key,
-            control: self.control.clone(),
-        }
+        TargetServer::new(self.key, self.control.clone())
     }
 
     /// The offer of this Server to the contact `tag`.
@@ -231,14 +228,14 @@ fn plan(chosen: &[u16], targets: &[RotationTarget]) -> RotationPlan {
             state: ContactState::Active,
         })
         .collect();
-    plan_rotation(&RotationRequest {
-        source: key(SOURCE),
-        contacts: &contacts,
-        chosen: &chosen,
-        grouping: Grouping::PerContact,
+    plan_rotation(&RotationRequest::new(
+        key(SOURCE),
+        &contacts,
+        &chosen,
+        Grouping::PerContact,
         targets,
-        bounds: RotationBounds::DEFAULT,
-    })
+        RotationBounds::DEFAULT,
+    ))
     .expect("fixture plan")
 }
 

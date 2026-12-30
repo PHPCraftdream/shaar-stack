@@ -264,7 +264,7 @@ impl Host for SdkHost {
         let notice = self.peer.ask_rotation(self.destination(old)?).await?;
         Ok(match notice {
             RotationNotice::Offered(offer) => Some(offer),
-            RotationNotice::NotOffered | RotationNotice::WindowClosed => None,
+            _ => None,
         })
     }
 

@@ -268,18 +268,9 @@ async fn a_client_file_and_the_builder_give_the_same_verdict() {
 fn connection_settings_match_file_validation_for_both_builders() {
     use crate::ConnectionSettings;
 
-    let settings = ConnectionSettings {
-        check_interval_ms: 1_000,
-        ..ConnectionSettings::default()
-    };
-    let invalid = ConnectionSettings {
-        check_interval_ms: 5_001,
-        ..settings
-    };
-    let composed = ConnectionSettings {
-        loss_grace_ms: 2_501,
-        ..settings
-    };
+    let settings = ConnectionSettings::default().with_check_interval_ms(1_000);
+    let invalid = settings.with_check_interval_ms(5_001);
+    let composed = settings.with_loss_grace_ms(2_501);
     let network = spec(&[BOOT], &[PEER], None);
     let connection_text = |check, loss| {
         format!("connection: {{\n    check_interval_ms: {check}\n    loss_grace_ms: {loss}\n}}\n")

@@ -60,14 +60,14 @@ fn plan(source: PeerKey, chosen: &[PeerKey], grouping: Grouping) -> RotationPlan
         Grouping::Partition(partition) => partition.len(),
     };
     let targets = vec![RotationTarget::Fresh; groups];
-    plan_rotation(&RotationRequest {
+    plan_rotation(&RotationRequest::new(
         source,
-        contacts: &contacts,
+        &contacts,
         chosen,
         grouping,
-        targets: &targets,
-        bounds: RotationBounds::HARD,
-    })
+        &targets,
+        RotationBounds::HARD,
+    ))
     .expect("fixture plan")
 }
 

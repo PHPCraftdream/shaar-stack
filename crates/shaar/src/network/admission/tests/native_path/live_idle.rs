@@ -83,10 +83,7 @@ async fn measured_pair(
 
 #[tokio::test]
 async fn public_bind_reports_invalid_connection_setting() {
-    let settings = ConnectionSettings {
-        check_interval_ms: 0,
-        ..ConnectionSettings::default()
-    };
+    let settings = ConnectionSettings::default().with_check_interval_ms(0);
     let error = match Endpoint::bind_with_settings(
         &identity(73),
         SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)),
@@ -112,13 +109,11 @@ async fn public_bind_reports_invalid_connection_setting() {
 async fn live_idle_datagrams_fall_only_when_both_ends_opt_in() {
     tokio::time::timeout(Duration::from_secs(30), async {
         let default = ConnectionSettings::default();
-        let slow = ConnectionSettings {
-            check_interval_ms: 5_000,
-            path_idle_ms: 10_500,
-            idle_ms: 11_000,
-            slow_failover: true,
-            ..default
-        };
+        let slow = default
+            .with_check_interval_ms(5_000)
+            .with_path_idle_ms(10_500)
+            .with_idle_ms(11_000)
+            .with_slow_failover(true);
         let economical = ConnectionSettings::economical();
         let (baseline_result, both_slow_result, mixed_result, economical_result) = tokio::join!(
             measured_pair(67, 68, default, default),

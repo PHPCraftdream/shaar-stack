@@ -215,14 +215,14 @@ impl<E: Env> Owner<E> {
                 shaar::Grouping::Partition(groups)
             }
         };
-        let request = RotationRequest {
-            source: source.key(),
-            contacts: input.contacts(),
-            chosen: input.chosen(),
+        let request = RotationRequest::new(
+            source.key(),
+            input.contacts(),
+            input.chosen(),
             grouping,
             targets,
-            bounds: RotationBounds::DEFAULT,
-        };
+            RotationBounds::DEFAULT,
+        );
         let plan = plan_rotation(&request).map_err(|error| ErrorCode::from(&error))?;
         Ok((input.chosen().to_vec(), plan))
     }
@@ -251,14 +251,15 @@ impl<E: Env> Owner<E> {
     pub(super) fn reoffer_plan(&self, contact: ContactId, target: PeerKey) -> Option<RotationPlan> {
         let input = self.model.reoffer_input(contact).ok()?;
         let address = self.model.contact(contact)?.address();
-        let request = RotationRequest {
-            source: self.model.address(address)?.key(),
-            contacts: input.contacts(),
-            chosen: input.chosen(),
-            grouping: shaar::Grouping::OneNewKey,
-            targets: &[RotationTarget::Key(target)],
-            bounds: RotationBounds::DEFAULT,
-        };
+        let targets = [RotationTarget::Key(target)];
+        let request = RotationRequest::new(
+            self.model.address(address)?.key(),
+            input.contacts(),
+            input.chosen(),
+            shaar::Grouping::OneNewKey,
+            &targets,
+            RotationBounds::DEFAULT,
+        );
         plan_rotation(&request).ok()
     }
 

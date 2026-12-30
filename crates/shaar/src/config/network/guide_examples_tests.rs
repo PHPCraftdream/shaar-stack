@@ -99,13 +99,11 @@ fn direct_server_example_parses_with_documented_values() {
     assert!(config.network().is_none());
     assert_eq!(
         config.connection(),
-        crate::ConnectionSettings {
-            check_interval_ms: 3000,
-            path_idle_ms: 7000,
-            idle_ms: 9000,
-            slow_failover: true,
-            ..crate::ConnectionSettings::default()
-        }
+        crate::ConnectionSettings::default()
+            .with_check_interval_ms(3_000)
+            .with_path_idle_ms(7_000)
+            .with_idle_ms(9_000)
+            .with_slow_failover(true)
     );
 }
 

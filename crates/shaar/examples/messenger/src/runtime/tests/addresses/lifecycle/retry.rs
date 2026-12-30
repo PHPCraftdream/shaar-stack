@@ -189,6 +189,64 @@ async fn a_lasting_failure_stops_the_address() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn service_required_stops_the_address_without_retrying() {
+    let net = GatedNet::default();
+    let mut app = with_addresses(&net, &["Home"]).await;
+    let host = first_host(&app).await;
+    net.inner
+        .fail_start(host, || SdkError::Startup(StartupError::ServiceRequired));
+    let (id, events) = app.ask(start("1")).await;
+    assert_eq!(
+        events,
+        [
+            listed(id, home(Starting)),
+            pushed(home(Stopped)),
+            Event::push_error(ErrorCode::StartFailed),
+        ]
+    );
+    assert_eq!(wishes(&app.journal).await, [RunState::Stopped]);
+    assert_eq!(starts(&net), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn permanent_bootstrap_dns_failures_stop_the_address_without_retrying() {
+    let cases: [(shaar::startup::BootstrapDnsFailure, fn() -> SdkError); 3] = [
+        (shaar::startup::BootstrapDnsFailure::Closed, || {
+            SdkError::Startup(StartupError::BootstrapDns(
+                shaar::startup::BootstrapDnsFailure::Closed,
+            ))
+        }),
+        (shaar::startup::BootstrapDnsFailure::InvalidCatalog, || {
+            SdkError::Startup(StartupError::BootstrapDns(
+                shaar::startup::BootstrapDnsFailure::InvalidCatalog,
+            ))
+        }),
+        (shaar::startup::BootstrapDnsFailure::InvalidName, || {
+            SdkError::Startup(StartupError::BootstrapDns(
+                shaar::startup::BootstrapDnsFailure::InvalidName,
+            ))
+        }),
+    ];
+    for (failure, error) in cases {
+        let net = GatedNet::default();
+        let mut app = with_addresses(&net, &["Home"]).await;
+        let host = first_host(&app).await;
+        net.inner.fail_start(host, error);
+        let (id, events) = app.ask(start("1")).await;
+        assert_eq!(
+            events,
+            [
+                listed(id, home(Starting)),
+                pushed(home(Stopped)),
+                Event::push_error(ErrorCode::StartFailed),
+            ]
+        );
+        assert_eq!(wishes(&app.journal).await, [RunState::Stopped]);
+        assert_eq!(starts(&net), 1, "{failure}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_host_that_keeps_ending_comes_back_after_a_growing_pause() {
     let net = GatedNet::default();
     let mut app = with_addresses(&net, &["Home"]).await;

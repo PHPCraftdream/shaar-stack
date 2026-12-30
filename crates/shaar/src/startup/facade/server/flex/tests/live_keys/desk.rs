@@ -38,11 +38,7 @@ fn key(tag: u8) -> PeerKey {
 }
 
 pub(super) fn offer(id: u8, target: PeerKey, window_end: u64) -> RotationOffer {
-    RotationOffer {
-        rotation_id: [id; 16],
-        target,
-        window_end,
-    }
+    RotationOffer::new([id; 16], target, window_end)
 }
 
 /// The acceptance `contact` sends for `offer` of the key `old`, its signed bytes laid

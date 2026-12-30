@@ -467,14 +467,14 @@ fn the_planner_takes_a_redirected_contact_that_is_offered_again() {
     assert_eq!(input.contacts()[0].state, ContactState::Active);
     assert_eq!(input.contacts()[1].state, ContactState::Redirecting);
     let targets = [RotationTarget::Key(own(TARGET))];
-    let request = RotationRequest {
-        source: own(SOURCE),
-        contacts: input.contacts(),
-        chosen: input.chosen(),
-        grouping: Grouping::OneNewKey,
-        targets: &targets,
-        bounds: RotationBounds::DEFAULT,
-    };
+    let request = RotationRequest::new(
+        own(SOURCE),
+        input.contacts(),
+        input.chosen(),
+        Grouping::OneNewKey,
+        &targets,
+        RotationBounds::DEFAULT,
+    );
     assert!(shaar::plan_rotation(&request).is_ok());
 }
 

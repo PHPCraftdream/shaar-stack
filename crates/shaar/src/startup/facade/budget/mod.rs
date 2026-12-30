@@ -90,6 +90,13 @@ pub enum BudgetError {
     WorkAccountCapacity,
 }
 
+impl BudgetError {
+    /// Only a full table empties by itself; the rest are values that do not fit each other.
+    pub(crate) fn may_pass(&self) -> bool {
+        matches!(self, Self::WorkAccountCapacity)
+    }
+}
+
 impl std::fmt::Display for BudgetError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {

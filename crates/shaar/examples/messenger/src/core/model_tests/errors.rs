@@ -102,14 +102,14 @@ fn fresh_request<'a>(
     chosen: &'a [shaar::PeerKey],
     targets: &'a [shaar::RotationTarget],
 ) -> shaar::RotationRequest<'a> {
-    shaar::RotationRequest {
+    shaar::RotationRequest::new(
         source,
         contacts,
         chosen,
-        grouping: shaar::Grouping::OneNewKey,
+        shaar::Grouping::OneNewKey,
         targets,
-        bounds: shaar::RotationBounds::DEFAULT,
-    }
+        shaar::RotationBounds::DEFAULT,
+    )
 }
 
 #[test]

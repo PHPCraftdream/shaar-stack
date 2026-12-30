@@ -76,12 +76,22 @@ impl fmt::Debug for TargetRequest {
 }
 
 /// A started target Server: its key and its control handle.
+///
+/// Construct it with [`TargetServer::new`].
+#[non_exhaustive]
 #[derive(Clone)]
 pub struct TargetServer {
     /// The key of the Server.
     pub key: PeerKey,
     /// The control handle of that Server.
     pub control: ServerControl,
+}
+
+impl TargetServer {
+    /// Creates a handle for a started target Server.
+    pub fn new(key: PeerKey, control: ServerControl) -> Self {
+        Self { key, control }
+    }
 }
 
 impl fmt::Debug for TargetServer {

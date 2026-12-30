@@ -22,6 +22,82 @@ use shaar_ygg::{YggConfig, YggError, YggTransport};
 
 const WAIT: Duration = Duration::from_secs(20);
 
+/// Turns red if a wrong setting is said to pass, or a condition that ends by itself to stay.
+#[test]
+fn an_error_says_whether_the_same_call_may_succeed_later() {
+    use crate::identity::IdentityError;
+    use crate::startup::YggStartFailure as Ygg;
+    use crate::startup::facade::{AllowListError, BudgetError, PeerError, RotationFailure};
+
+    let parsing = ConfigError::Parsing {
+        kind: "schema",
+        line: None,
+        offset: None,
+        field: None,
+    };
+    let field = "peers";
+    let lasting: Vec<SdkError> = vec![
+        SdkError::Config(parsing),
+        SdkError::AllowList(AllowListError::TooMany),
+        SdkError::Setup("missing service"),
+        SdkError::Identity(IdentityError::InvalidFormat),
+        SdkError::Identity(IdentityError::WrongPassword),
+        SdkError::Budget(BudgetError::ConflictingProgramThreads),
+        SdkError::Startup(StartupError::NetworkRequired),
+        SdkError::Startup(StartupError::ServiceRequired),
+        SdkError::Startup(StartupError::TooManyAppPeers { count: 257 }),
+        SdkError::Startup(StartupError::IdentityConflict { role: "relay" }),
+        SdkError::Startup(StartupError::InvalidPolicy),
+        SdkError::Startup(StartupError::InvalidConnectionSetting("connection.idle_ms")),
+        SdkError::Startup(StartupError::AddressKey),
+        SdkError::Startup(StartupError::Budget(BudgetError::ZeroWeight)),
+        SdkError::Startup(StartupError::Ygg(Ygg::InvalidConfig { field })),
+        SdkError::Network(NetworkError::InvalidLimits),
+        SdkError::Network(NetworkError::AllowlistTooLarge),
+        SdkError::Network(NetworkError::InvalidAddress),
+        SdkError::Network(NetworkError::InvalidConnectionSetting { field }),
+        SdkError::Forward(ForwardError::InvalidTarget),
+        SdkError::Address(AddressError::UnknownId),
+        SdkError::Address(AddressError::InvalidLimit { limit: 0 }),
+        SdkError::Address(AddressError::RegistryClosed),
+        SdkError::Peer(PeerError::NotComposed),
+        SdkError::Rotation(RotationFailure::OtherKeys),
+        SdkError::Rotation(RotationFailure::Stale),
+        SdkError::Rotation(RotationFailure::WindowClosed),
+    ];
+    for error in lasting {
+        assert!(!error.may_pass(), "{error}");
+    }
+    let passing: Vec<SdkError> = vec![
+        SdkError::AccessDenied,
+        SdkError::Closed,
+        SdkError::RolePanicked,
+        SdkError::Io(std::io::ErrorKind::Other.into()),
+        SdkError::Identity(IdentityError::Io(std::io::ErrorKind::Other.into())),
+        SdkError::Budget(BudgetError::WorkAccountCapacity),
+        SdkError::Startup(StartupError::NativeBind),
+        SdkError::Startup(StartupError::MainlineStart),
+        SdkError::Startup(StartupError::BootstrapUnresolved),
+        SdkError::Startup(StartupError::Exhausted),
+        SdkError::Startup(StartupError::Ygg(Ygg::Io)),
+        SdkError::Network(NetworkError::Capacity),
+        SdkError::Network(NetworkError::Deadline),
+        SdkError::Forward(ForwardError::TargetUnavailable),
+        SdkError::Forward(ForwardError::LimitReached),
+        SdkError::Address(AddressError::KeyInUse),
+        SdkError::Address(AddressError::LiveLimit { limit: 8 }),
+        SdkError::Peer(PeerError::NotFound),
+        SdkError::Peer(PeerError::PeerDown),
+        SdkError::Peer(PeerError::ContactPaused),
+        SdkError::Peer(PeerError::LimitReached { limit: 16 }),
+        SdkError::Rotation(RotationFailure::TargetUnreachable),
+        SdkError::Rotation(RotationFailure::Refused),
+    ];
+    for error in passing {
+        assert!(error.may_pass(), "{error}");
+    }
+}
+
 /// Turns red if a layer's denial reaches a caller in any form but the facade's one.
 #[test]
 fn every_layer_denial_is_the_one_facade_variant() {

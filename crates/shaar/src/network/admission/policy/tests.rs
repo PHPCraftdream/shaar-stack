@@ -249,11 +249,7 @@ fn places_follow_removal_and_refusal_and_never_the_key_value() {
 fn a_moved_contact_holds_a_place_only_when_one_is_left_over() {
     let keys = sorted_keys(17);
     let table = Allowlist::live(&keys, 17, key(200), None).expect("live table builds");
-    let offer = RotationOffer {
-        rotation_id: [1; 16],
-        target: key(201),
-        window_end: 0,
-    };
+    let offer = RotationOffer::new([1; 16], key(201), 0);
     let offered = table.restore_rotation(keys[0], offer, RotationPhase::Offered, 0);
     assert_eq!(offered, Ok(()));
     assert_eq!(
@@ -294,11 +290,7 @@ fn named_keys_take_the_first_places_in_the_order_given() {
     assert_eq!(table.allow(keys[18]), Ok(()));
     assert_eq!(table.places(), expected, "a run-time key goes last");
 
-    let offer = RotationOffer {
-        rotation_id: [1; 16],
-        target: key(201),
-        window_end: 0,
-    };
+    let offer = RotationOffer::new([1; 16], key(201), 0);
     let moved = table.restore_rotation(keys[17], offer, RotationPhase::Moved, 0);
     assert_eq!(moved, Ok(()));
     let mut after = expected[1..].to_vec();
@@ -337,11 +329,7 @@ fn the_generation_rises_once_per_effective_change() {
     assert_eq!(generation(), 4);
 
     // Only a move changes the places; an offer and its withdrawal do not.
-    let offer = RotationOffer {
-        rotation_id: [1; 16],
-        target: c,
-        window_end: 10,
-    };
+    let offer = RotationOffer::new([1; 16], c, 10);
     table.offer_rotation(a, offer, 0).unwrap();
     table.withdraw_rotation(&a, offer.rotation_id).unwrap();
     table.offer_rotation(a, offer, 0).unwrap();
@@ -359,11 +347,7 @@ fn the_generation_rises_once_per_effective_change() {
 #[test]
 fn a_confirmed_move_raises_the_generation_once() {
     let (a, c) = (key(1), key(3));
-    let offer = RotationOffer {
-        rotation_id: [1; 16],
-        target: c,
-        window_end: 10,
-    };
+    let offer = RotationOffer::new([1; 16], c, 10);
     // Whether the record moves the contact while the hook runs, and the hook's answer.
     for (recorded, confirmed, rises) in [(false, true, 1), (false, false, 0), (true, true, 1)] {
         let table = Allowlist::new(&[a]).expect("list builds");

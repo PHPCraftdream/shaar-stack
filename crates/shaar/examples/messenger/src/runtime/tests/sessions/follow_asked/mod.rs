@@ -89,11 +89,7 @@ impl Raw {
     /// Offers `contact` a move to `target`.
     fn offer(&self, contact: PeerKey, target: PeerKey) {
         let now = SystemTime::now().duration_since(UNIX_EPOCH);
-        let offer = RotationOffer {
-            rotation_id: [1; 16],
-            target,
-            window_end: now.expect("after 1970").as_secs() + 3600,
-        };
+        let offer = RotationOffer::new([1; 16], target, now.expect("after 1970").as_secs() + 3600);
         let control = self.peer.server_control();
         control.offer_rotation(contact, offer).expect("offered");
     }

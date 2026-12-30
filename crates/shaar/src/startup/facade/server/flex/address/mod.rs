@@ -8,14 +8,15 @@ pub use registry::{AddressId, AddressInfo, AddressRegistry, DEFAULT_LIVE_LIMIT, 
 
 use std::fmt;
 
-/// Why the SDK refused a Server address operation. No message names a key.
+/// Why the SDK refused a key or an address of a Server or Client. No message names a key.
 ///
 /// More variants may be added in later versions: match with a wildcard arm.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AddressError {
-    /// Another live Server in this process already holds this key. Other processes,
-    /// other devices with the same seed and crate-internal roles are not covered.
+    /// Another live Server, or another composed role, in this process already holds this key. A
+    /// Direct Client holds none. Other processes, other devices with the same seed and
+    /// crate-internal roles are not covered.
     KeyInUse,
     /// The registry holds a live address under this id.
     IdInUse,
@@ -37,10 +38,22 @@ pub enum AddressError {
     RegistryClosed,
 }
 
+impl AddressError {
+    /// See [`SdkError::may_pass`](crate::SdkError::may_pass).
+    pub(crate) fn may_pass(&self) -> bool {
+        match self {
+            Self::UnknownId | Self::InvalidLimit { .. } | Self::RegistryClosed => false,
+            Self::KeyInUse | Self::IdInUse | Self::LiveLimit { .. } | Self::Stopped => true,
+        }
+    }
+}
+
 impl fmt::Display for AddressError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::KeyInUse => f.write_str("another live Server in this process holds this key"),
+            Self::KeyInUse => {
+                f.write_str("another live Server or composed Client in this process holds this key")
+            }
             Self::IdInUse => f.write_str("a live address has this id"),
             Self::UnknownId => f.write_str("no address has this id"),
             Self::LiveLimit { limit } => {

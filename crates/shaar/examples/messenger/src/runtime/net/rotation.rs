@@ -400,7 +400,7 @@ impl RotationHost for Hosts {
             let table = lock(&self.0);
             let running = table.running.get(&key).filter(|found| found.open)?;
             let control = running.control.clone();
-            Some(TargetServer { key, control })
+            Some(TargetServer::new(key, control))
         });
         Box::pin(std::future::ready(found.ok_or(TargetFailure)))
     }

@@ -24,11 +24,7 @@ fn table() -> Allowlist {
 }
 
 fn offer(id: u8, target: u8, window_end: u64) -> RotationOffer {
-    RotationOffer {
-        rotation_id: [id; 16],
-        target: key(target),
-        window_end,
-    }
+    RotationOffer::new([id; 16], key(target), window_end)
 }
 
 fn phase(table: &Allowlist, contact: u8) -> Option<RotationPhase> {

@@ -24,8 +24,9 @@ use crate::startup::facade::{
     AddressError, AllowList, Client, Network, NetworkSpec, Peer, ProgramBudget, RunningClient,
     RunningServer, SdkError, Server, ServerBuilder, ServiceStream,
 };
-use crate::startup::{StartupError, YggStartFailure};
 use crate::{ServerControl, ServingState};
+
+mod sharing;
 
 fn lease_seed(tag: u8) -> [u8; 32] {
     let mut seed = [tag; 32];
@@ -437,13 +438,8 @@ async fn failed_start_releases_lease() {
         .await
         .expect("the failed start resolves in time");
     assert!(
-        matches!(
-            &failure,
-            Err(SdkError::Startup(StartupError::Ygg(
-                YggStartFailure::KeyInUse
-            )))
-        ),
-        "the blocked transit owns the Ygg key, so the start must fail with Ygg KeyInUse"
+        matches!(&failure, Err(SdkError::Address(AddressError::KeyInUse))),
+        "the facade maps a live Ygg key conflict to Address::KeyInUse"
     );
     timeout(WAIT, blocked.close())
         .await

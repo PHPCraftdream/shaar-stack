@@ -164,7 +164,7 @@ impl Owner {
         };
         let key = PeerKey::of(&identity);
         if let Some(control) = self.control(key) {
-            return Ok(TargetServer { key, control });
+            return Ok(TargetServer::new(key, control));
         }
         let allow = AllowList::new(request.contacts)?;
         let server = echo(identity, allow).build()?.start().await?;
@@ -172,7 +172,7 @@ impl Owner {
         let control = server.control();
         lock(&self.running).insert(key, control.clone());
         lock(&self.targets).push(server);
-        Ok(TargetServer { key, control })
+        Ok(TargetServer::new(key, control))
     }
 }
 
@@ -270,14 +270,14 @@ async fn offer_move(
         key,
         state: ContactState::Active,
     });
-    let plan = plan_rotation(&RotationRequest {
-        source: owner.home.key(),
-        contacts: &contacts,
-        chosen: &[bob],
-        grouping: Grouping::PerContact,
-        targets: &[RotationTarget::Fresh],
-        bounds: RotationBounds::DEFAULT,
-    })?;
+    let plan = plan_rotation(&RotationRequest::new(
+        owner.home.key(),
+        &contacts,
+        &[bob],
+        Grouping::PerContact,
+        &[RotationTarget::Fresh],
+        RotationBounds::DEFAULT,
+    ))?;
     let id = owner.rotator.begin(plan, WINDOW).await?;
     // Starts the Server of the new key, admits Bob on it, then records and gives the offer.
     owner.rotator.advance(id).await?;

@@ -119,12 +119,10 @@ async fn open_pair(settings: crate::ConnectionSettings) -> Opened {
 #[tokio::test]
 async fn configured_transport_settings_reach_both_bound_hit_endpoints() {
     tokio::time::timeout(Duration::from_secs(60), async {
-        let settings = crate::ConnectionSettings {
-            check_interval_ms: 2_500,
-            path_idle_ms: 6_000,
-            idle_ms: 9_000,
-            ..crate::ConnectionSettings::default()
-        };
+        let settings = crate::ConnectionSettings::default()
+            .with_check_interval_ms(2_500)
+            .with_path_idle_ms(6_000)
+            .with_idle_ms(9_000);
         assert!(settings.validate(false).is_ok());
         let opened = open_pair(settings).await;
         assert_eq!(opened.client.peer_id(), PeerKey::from_iroh(key(0xD2)));

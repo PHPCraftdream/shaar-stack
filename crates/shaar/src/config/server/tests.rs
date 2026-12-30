@@ -11,10 +11,7 @@ fn signal_fallback_parses_with_direct_connection_settings() {
     assert_eq!(config.fallback(), Fallback::Signal);
     assert_eq!(
         config.connection(),
-        crate::ConnectionSettings {
-            idle_ms: 9000,
-            ..crate::ConnectionSettings::default()
-        }
+        crate::ConnectionSettings::default().with_idle_ms(9_000)
     );
 }
 
@@ -31,12 +28,10 @@ fn connection_settings_parse_and_reject_bad_integers() {
     .unwrap();
     assert_eq!(
         config.connection(),
-        crate::ConnectionSettings {
-            check_interval_ms: 3000,
-            path_idle_ms: 7000,
-            idle_ms: 9000,
-            ..crate::ConnectionSettings::default()
-        }
+        crate::ConnectionSettings::default()
+            .with_check_interval_ms(3_000)
+            .with_path_idle_ms(7_000)
+            .with_idle_ms(9_000)
     );
 
     assert_eq!(

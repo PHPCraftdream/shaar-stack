@@ -47,6 +47,7 @@ pub const MAX_CONFIG_BYTES: usize = 1024 * 1024;
 /// Connection timing and failover settings for SDK-built roles.
 ///
 /// Values omitted by callers retain the current transport and policy defaults.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ConnectionSettings {
     pub check_interval_ms: u64,
@@ -79,6 +80,60 @@ impl Default for ConnectionSettings {
 }
 
 impl ConnectionSettings {
+    /// Sets the interval between liveness checks.
+    pub const fn with_check_interval_ms(mut self, value: u64) -> Self {
+        self.check_interval_ms = value;
+        self
+    }
+
+    /// Sets how long an idle path is retained.
+    pub const fn with_path_idle_ms(mut self, value: u64) -> Self {
+        self.path_idle_ms = value;
+        self
+    }
+
+    /// Sets the idle timeout.
+    pub const fn with_idle_ms(mut self, value: u64) -> Self {
+        self.idle_ms = value;
+        self
+    }
+
+    /// Sets the grace period after path loss.
+    pub const fn with_loss_grace_ms(mut self, value: u64) -> Self {
+        self.loss_grace_ms = value;
+        self
+    }
+
+    /// Sets the first retry pause.
+    pub const fn with_retry_base_ms(mut self, value: u64) -> Self {
+        self.retry_base_ms = value;
+        self
+    }
+
+    /// Sets the retry pause cap.
+    pub const fn with_retry_cap_ms(mut self, value: u64) -> Self {
+        self.retry_cap_ms = value;
+        self
+    }
+
+    /// Sets the maintenance pause cap.
+    pub const fn with_maintenance_cap_ms(mut self, value: u64) -> Self {
+        self.maintenance_cap_ms = value;
+        self
+    }
+
+    /// Sets the attempts in one retry burst.
+    pub const fn with_max_attempts(mut self, value: u64) -> Self {
+        self.max_attempts = value;
+        self
+    }
+
+    /// Enables or disables slow failover.
+    pub const fn with_slow_failover(mut self, value: bool) -> Self {
+        self.slow_failover = value;
+        self
+    }
+
     /// Checks every 2.5 s instead of every 1.5 s, so a pair that is idle sends about 40% fewer
     /// packets once both ends use it. A dead direct path is still left for a payload standby
     /// inside the same budget of 8.5 s: the longer silence is paid with a shorter grace.
@@ -152,14 +207,36 @@ mod connection_settings_tests {
     use super::ConnectionSettings;
 
     #[test]
+    fn setters_replace_only_the_named_connection_setting() {
+        let default = ConnectionSettings::default();
+        let changed = default
+            .with_check_interval_ms(2_000)
+            .with_path_idle_ms(4_500)
+            .with_idle_ms(5_500)
+            .with_loss_grace_ms(1_500)
+            .with_retry_base_ms(600)
+            .with_retry_cap_ms(3_500)
+            .with_maintenance_cap_ms(50_000)
+            .with_max_attempts(7)
+            .with_slow_failover(true);
+        assert_eq!(changed.check_interval_ms, 2_000);
+        assert_eq!(changed.path_idle_ms, 4_500);
+        assert_eq!(changed.idle_ms, 5_500);
+        assert_eq!(changed.loss_grace_ms, 1_500);
+        assert_eq!(changed.retry_base_ms, 600);
+        assert_eq!(changed.retry_cap_ms, 3_500);
+        assert_eq!(changed.maintenance_cap_ms, 50_000);
+        assert_eq!(changed.max_attempts, 7);
+        assert!(changed.slow_failover);
+        assert_eq!(default.check_interval_ms, 1_500);
+    }
+
+    #[test]
     fn the_economical_values_fit_the_failover_budget_without_a_slow_failover() {
         let settings = ConnectionSettings::economical();
         assert!(!settings.slow_failover);
         assert_eq!(settings.validate(true), Ok(()));
-        let slower = ConnectionSettings {
-            loss_grace_ms: settings.loss_grace_ms + 1,
-            ..settings
-        };
+        let slower = settings.with_loss_grace_ms(settings.loss_grace_ms + 1);
         assert_eq!(slower.validate(true), Err("connection.slow_failover"));
     }
 
@@ -169,17 +246,16 @@ mod connection_settings_tests {
         let policy = crate::path::PolicyConfig::default();
         assert_eq!(
             settings,
-            ConnectionSettings {
-                check_interval_ms: 1_500,
-                path_idle_ms: 4_000,
-                idle_ms: 5_000,
-                loss_grace_ms: 2_000,
-                retry_base_ms: 500,
-                retry_cap_ms: 4_000,
-                maintenance_cap_ms: 60_000,
-                max_attempts: 6,
-                slow_failover: false,
-            }
+            ConnectionSettings::default()
+                .with_check_interval_ms(1_500)
+                .with_path_idle_ms(4_000)
+                .with_idle_ms(5_000)
+                .with_loss_grace_ms(2_000)
+                .with_retry_base_ms(500)
+                .with_retry_cap_ms(4_000)
+                .with_maintenance_cap_ms(60_000)
+                .with_max_attempts(6)
+                .with_slow_failover(false)
         );
         assert_eq!(settings.policy(), policy);
         assert_eq!(settings.validate(true), Ok(()));
@@ -187,12 +263,10 @@ mod connection_settings_tests {
 
     #[test]
     fn transport_bounds_accept_edges_and_reject_adjacent_values() {
-        let mut settings = ConnectionSettings {
-            check_interval_ms: 500,
-            path_idle_ms: 1_001,
-            idle_ms: 60_000,
-            ..ConnectionSettings::default()
-        };
+        let mut settings = ConnectionSettings::default()
+            .with_check_interval_ms(500)
+            .with_path_idle_ms(1_001)
+            .with_idle_ms(60_000);
         assert_eq!(settings.validate(false), Ok(()));
 
         settings.check_interval_ms = 5_000;
@@ -224,10 +298,7 @@ mod connection_settings_tests {
 
     #[test]
     fn loss_grace_retry_bounds_and_ordering_are_validated() {
-        let mut settings = ConnectionSettings {
-            loss_grace_ms: 100,
-            ..ConnectionSettings::default()
-        };
+        let mut settings = ConnectionSettings::default().with_loss_grace_ms(100);
         assert_eq!(settings.validate(false), Ok(()));
         settings.loss_grace_ms = 10_000;
         assert_eq!(settings.validate(false), Ok(()));
@@ -310,14 +381,12 @@ mod connection_settings_tests {
         settings.slow_failover = true;
         assert_eq!(settings.validate(true), Ok(()));
 
-        settings = ConnectionSettings {
-            loss_grace_ms: 700,
-            retry_base_ms: 800,
-            retry_cap_ms: 1_600,
-            maintenance_cap_ms: 9_000,
-            max_attempts: 4,
-            ..ConnectionSettings::default()
-        };
+        settings = ConnectionSettings::default()
+            .with_loss_grace_ms(700)
+            .with_retry_base_ms(800)
+            .with_retry_cap_ms(1_600)
+            .with_maintenance_cap_ms(9_000)
+            .with_max_attempts(4);
         assert_eq!(
             settings.policy(),
             crate::path::PolicyConfig {

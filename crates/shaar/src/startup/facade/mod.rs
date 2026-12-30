@@ -109,6 +109,7 @@ impl SdkLog {
 }
 
 /// What the Server does with an admitted stream.
+#[non_exhaustive]
 #[derive(Clone)]
 pub enum Service {
     /// Connect to one fixed loopback TCP service and copy bytes both ways.
@@ -506,6 +507,29 @@ pub enum SdkError {
     RolePanicked,
 }
 
+impl SdkError {
+    /// Whether the same call may succeed later although the program changes nothing: the cause
+    /// can go away by itself or by an act of the other side. `false` names a wrong setting, input
+    /// or key file, which every repeat meets again.
+    ///
+    /// The SDK repeats nothing by itself. After [`SdkError::Closed`] and
+    /// [`SdkError::RolePanicked`] the handle stays ended: what may succeed is another start.
+    pub fn may_pass(&self) -> bool {
+        match self {
+            Self::Config(_) | Self::AllowList(_) | Self::Setup(_) => false,
+            Self::Identity(error) => matches!(error, crate::identity::IdentityError::Io(_)),
+            Self::Budget(error) => error.may_pass(),
+            Self::Startup(error) => error.may_pass(),
+            Self::Network(error) => error.may_pass(),
+            Self::Forward(error) => !matches!(error, ForwardError::InvalidTarget),
+            Self::Address(error) => error.may_pass(),
+            Self::Peer(error) => error.may_pass(),
+            Self::Rotation(error) => error.may_pass(),
+            Self::AccessDenied | Self::Io(_) | Self::Closed | Self::RolePanicked => true,
+        }
+    }
+}
+
 macro_rules! sdk_error_from {
     ($($source:ty => $variant:ident),+ $(,)?) => {$(
         impl From<$source> for SdkError {
@@ -541,9 +565,20 @@ macro_rules! sdk_error_from_refusable {
 }
 
 sdk_error_from_refusable! {
-    StartupError => Startup,
     NetworkError => Network,
     ForwardError => Forward,
+}
+
+impl From<StartupError> for SdkError {
+    fn from(error: StartupError) -> Self {
+        match error {
+            StartupError::AccessDenied => Self::AccessDenied,
+            StartupError::Ygg(crate::startup::YggStartFailure::KeyInUse) => {
+                Self::Address(AddressError::KeyInUse)
+            }
+            error => Self::Startup(error),
+        }
+    }
 }
 
 impl fmt::Display for SdkError {

@@ -105,11 +105,7 @@ fn counted(
 }
 
 fn offer(id: u8, target: u8) -> RotationOffer {
-    RotationOffer {
-        rotation_id: [id; 16],
-        target: cl_key(target),
-        window_end: unix_now() + 600,
-    }
+    RotationOffer::new([id; 16], cl_key(target), unix_now() + 600)
 }
 
 async fn ask(peer: &Peer, old: PeerTarget) -> Result<RotationNotice, SdkError> {

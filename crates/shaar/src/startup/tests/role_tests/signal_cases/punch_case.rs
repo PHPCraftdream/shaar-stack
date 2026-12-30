@@ -444,11 +444,7 @@ async fn punch_channels_follow_the_fallback_places() {
         let (first, (last, last_seed)) = (keys[0], clients[16]);
 
         let allowlist = Allowlist::new(&keys).expect("fixture allowlist");
-        let offer = RotationOffer {
-            rotation_id: [1; 16],
-            target: PeerKey::of(&identity(PLACES_TRANSIT)),
-            window_end: 0,
-        };
+        let offer = RotationOffer::new([1; 16], PeerKey::of(&identity(PLACES_TRANSIT)), 0);
         allowlist
             .restore_rotation(first, offer, RotationPhase::Moved, 0)
             .expect("the first key is restored as moved");

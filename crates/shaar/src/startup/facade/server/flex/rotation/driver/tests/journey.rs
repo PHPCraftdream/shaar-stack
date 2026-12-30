@@ -463,11 +463,7 @@ async fn one_rotator_owns_a_journal_file() {
     rotator.close().await;
     // A hook that a running Server still holds keeps no file.
     let reopened = second().await.expect("the file is free");
-    let offer = RotationOffer {
-        rotation_id: [1; 16],
-        target: key(T0),
-        window_end: unix_now() + 600,
-    };
+    let offer = RotationOffer::new([1; 16], key(T0), unix_now() + 600);
     assert!(!hook.confirm(key(A), offer).await);
     reopened.close().await;
     std::fs::write(bench.scratch.journal(), "version: [").expect("fixture file");

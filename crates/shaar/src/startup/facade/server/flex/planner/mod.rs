@@ -120,6 +120,7 @@ impl RotationBounds {
 /// `contacts` must repeat no key and must not contain `source`; `chosen`
 /// names the contacts to move, in the caller's order; `targets[i]` is the
 /// target of group `i`.
+#[non_exhaustive]
 #[derive(Debug)]
 pub struct RotationRequest<'a> {
     /// The source address key.
@@ -134,6 +135,27 @@ pub struct RotationRequest<'a> {
     pub targets: &'a [RotationTarget],
     /// The bounds enforced by the planner.
     pub bounds: RotationBounds,
+}
+
+impl<'a> RotationRequest<'a> {
+    /// Creates a planner request from its inputs.
+    pub fn new(
+        source: PeerKey,
+        contacts: &'a [Contact],
+        chosen: &'a [PeerKey],
+        grouping: Grouping,
+        targets: &'a [RotationTarget],
+        bounds: RotationBounds,
+    ) -> Self {
+        Self {
+            source,
+            contacts,
+            chosen,
+            grouping,
+            targets,
+            bounds,
+        }
+    }
 }
 
 /// The planned groups of one selective rotation, in group order.

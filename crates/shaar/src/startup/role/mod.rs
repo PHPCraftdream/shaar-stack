@@ -62,14 +62,12 @@ impl RoleOptions {
         payload_standby: bool,
     ) -> Result<PolicyConfig, StartupError> {
         let policy = self.policy.unwrap_or_else(|| settings.policy());
-        let chosen_settings = crate::ConnectionSettings {
-            loss_grace_ms: policy.loss_grace,
-            retry_base_ms: policy.backoff_base,
-            retry_cap_ms: policy.backoff_cap,
-            maintenance_cap_ms: policy.maintenance_cap,
-            max_attempts: u64::from(policy.max_attempts),
-            ..settings
-        };
+        let chosen_settings = settings
+            .with_loss_grace_ms(policy.loss_grace)
+            .with_retry_base_ms(policy.backoff_base)
+            .with_retry_cap_ms(policy.backoff_cap)
+            .with_maintenance_cap_ms(policy.maintenance_cap)
+            .with_max_attempts(u64::from(policy.max_attempts));
         chosen_settings
             .validate(payload_standby)
             .map_err(StartupError::InvalidConnectionSetting)?;
@@ -519,16 +517,10 @@ mod options_tests {
 
     #[test]
     fn explicit_policy_overbudget_is_allowed_for_slow_failover_or_without_standby() {
-        let slow_failover = crate::ConnectionSettings {
-            idle_ms: 20_000,
-            slow_failover: true,
-            ..crate::ConnectionSettings::default()
-        };
-        let no_slow_failover = crate::ConnectionSettings {
-            idle_ms: 20_000,
-            slow_failover: false,
-            ..crate::ConnectionSettings::default()
-        };
+        let slow_failover = crate::ConnectionSettings::default()
+            .with_idle_ms(20_000)
+            .with_slow_failover(true);
+        let no_slow_failover = crate::ConnectionSettings::default().with_idle_ms(20_000);
         let options = RoleOptions {
             policy: Some(PolicyConfig::default()),
             ..RoleOptions::default()

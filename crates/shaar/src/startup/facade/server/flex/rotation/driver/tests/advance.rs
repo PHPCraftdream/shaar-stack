@@ -82,13 +82,9 @@ async fn a_target_with_another_key_is_refused_and_never_replaces_the_recorded_on
     rotator.close().await;
     let rotator = bench.open().await;
     // A key that does not belong to the handle it came with.
-    bench.script.answer(
-        0,
-        TargetServer {
-            key: named.key,
-            control: other.control.clone(),
-        },
-    );
+    bench
+        .script
+        .answer(0, TargetServer::new(named.key, other.control.clone()));
     assert_eq!(rotator.advance(id).await, Err(RotatorError::Targets));
     assert_eq!(failure(&rotator), Some(GroupFailure::WrongKey));
     for request in bench.script.requests(0) {

@@ -451,11 +451,7 @@ fn queries_give_the_restore_offer_and_serve_views() {
         .expect("offer")
         .accept(source(), contact(0), ID, target(0), NOW)
         .expect("accept");
-    let offer = |index| RotationOffer {
-        rotation_id: ID,
-        target: target(index),
-        window_end: END,
-    };
+    let offer = |index| RotationOffer::new(ID, target(index), END);
     assert_eq!(
         journal.restore(source()),
         [

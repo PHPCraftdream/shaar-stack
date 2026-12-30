@@ -3,8 +3,8 @@
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
 
-pub use shaar_p2p::relay_server::Config as RelayLimits;
 use shaar_p2p::relay_server::{LiveKeys, Served, Server, State};
 
 use super::NodeBoard;
@@ -16,6 +16,96 @@ use crate::network::{Allowlist, observe};
 const KEY_FILE: &str = "network.own_relay.key_file";
 const LISTEN: &str = "network.own_relay.listen";
 const KEYS: &str = "network.own_relay.keys";
+
+/// The limits of a [`RelayService`]; [`Self::default`] and the `with_*` setters make one.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RelayLimits {
+    /// Maximum simultaneous reservations.
+    pub max_reservations: usize,
+    /// Maximum reservations of one peer.
+    pub max_reservations_per_peer: usize,
+    /// Lifetime of one reservation.
+    pub reservation_duration: Duration,
+    /// Maximum simultaneous circuits.
+    pub max_circuits: usize,
+    /// Maximum circuits opened by one source.
+    pub max_circuits_per_source: usize,
+    /// Maximum duration of one circuit.
+    pub max_circuit_duration: Duration,
+    /// Maximum bytes forwarded through one circuit.
+    pub max_circuit_bytes: u64,
+}
+
+impl Default for RelayLimits {
+    fn default() -> Self {
+        Self {
+            max_reservations: 2,
+            max_reservations_per_peer: 1,
+            reservation_duration: Duration::from_secs(60),
+            max_circuits: 4,
+            max_circuits_per_source: 2,
+            max_circuit_duration: Duration::from_secs(60),
+            max_circuit_bytes: 128 * 1024,
+        }
+    }
+}
+
+impl RelayLimits {
+    /// Sets the maximum simultaneous reservations.
+    pub fn with_max_reservations(mut self, value: usize) -> Self {
+        self.max_reservations = value;
+        self
+    }
+
+    /// Sets the maximum reservations per peer.
+    pub fn with_max_reservations_per_peer(mut self, value: usize) -> Self {
+        self.max_reservations_per_peer = value;
+        self
+    }
+
+    /// Sets the duration of one reservation.
+    pub fn with_reservation_duration(mut self, value: Duration) -> Self {
+        self.reservation_duration = value;
+        self
+    }
+
+    /// Sets the maximum simultaneous circuits.
+    pub fn with_max_circuits(mut self, value: usize) -> Self {
+        self.max_circuits = value;
+        self
+    }
+
+    /// Sets the maximum circuits per source.
+    pub fn with_max_circuits_per_source(mut self, value: usize) -> Self {
+        self.max_circuits_per_source = value;
+        self
+    }
+
+    /// Sets the maximum duration of one circuit.
+    pub fn with_max_circuit_duration(mut self, value: Duration) -> Self {
+        self.max_circuit_duration = value;
+        self
+    }
+
+    /// Sets the maximum bytes forwarded through one circuit.
+    pub fn with_max_circuit_bytes(mut self, value: u64) -> Self {
+        self.max_circuit_bytes = value;
+        self
+    }
+
+    fn backend(self) -> shaar_p2p::relay_server::Config {
+        shaar_p2p::relay_server::Config {
+            max_reservations: self.max_reservations,
+            max_reservations_per_peer: self.max_reservations_per_peer,
+            reservation_duration: self.reservation_duration,
+            max_circuits: self.max_circuits,
+            max_circuits_per_source: self.max_circuits_per_source,
+            max_circuit_duration: self.max_circuit_duration,
+            max_circuit_bytes: self.max_circuit_bytes,
+        }
+    }
+}
 
 /// Why a relay cannot serve as it is set up.
 enum Unfit {
@@ -100,7 +190,7 @@ impl RelayService {
         let mut service = Self::new(identity, settings.listen());
         service.keys = settings.keys().map(<[PeerKey]>::to_vec);
         if let Some(max) = settings.max_reservations() {
-            service.limits.max_reservations = max;
+            service.limits = service.limits.with_max_reservations(max);
         }
         service
             .check(server, defaults)
@@ -168,7 +258,7 @@ impl RelayService {
             key,
             self.bind,
             allowed,
-            self.limits,
+            self.limits.backend(),
             on_listener_ended(ended_log, board.clone()),
         )
         .await
@@ -319,6 +409,49 @@ mod tests {
 
     use super::*;
     use crate::network::observe::SinkHandle;
+
+    #[test]
+    fn sdk_relay_limits_keep_backend_defaults_and_convert_all_fields_at_start() {
+        let defaults = RelayLimits::default();
+        let backend = defaults.clone().backend();
+        let expected = shaar_p2p::relay_server::Config::default();
+        assert_eq!(backend.max_reservations, expected.max_reservations);
+        assert_eq!(
+            backend.max_reservations_per_peer,
+            expected.max_reservations_per_peer
+        );
+        assert_eq!(backend.reservation_duration, expected.reservation_duration);
+        assert_eq!(backend.max_circuits, expected.max_circuits);
+        assert_eq!(
+            backend.max_circuits_per_source,
+            expected.max_circuits_per_source
+        );
+        assert_eq!(backend.max_circuit_duration, expected.max_circuit_duration);
+        assert_eq!(backend.max_circuit_bytes, expected.max_circuit_bytes);
+
+        let configured = RelayLimits::default()
+            .with_max_reservations(7)
+            .with_max_reservations_per_peer(3)
+            .with_reservation_duration(std::time::Duration::from_secs(120))
+            .with_max_circuits(9)
+            .with_max_circuits_per_source(4)
+            .with_max_circuit_duration(std::time::Duration::from_secs(90))
+            .with_max_circuit_bytes(256 * 1024);
+        let backend = configured.backend();
+        assert_eq!(backend.max_reservations, 7);
+        assert_eq!(backend.max_reservations_per_peer, 3);
+        assert_eq!(
+            backend.reservation_duration,
+            std::time::Duration::from_secs(120)
+        );
+        assert_eq!(backend.max_circuits, 9);
+        assert_eq!(backend.max_circuits_per_source, 4);
+        assert_eq!(
+            backend.max_circuit_duration,
+            std::time::Duration::from_secs(90)
+        );
+        assert_eq!(backend.max_circuit_bytes, 256 * 1024);
+    }
 
     #[test]
     fn listener_end_is_written_to_the_captured_role_log() {

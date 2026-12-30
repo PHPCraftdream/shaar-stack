@@ -290,6 +290,30 @@ pub(crate) use admission::hit::HitEndpoint;
 #[cfg(test)]
 pub(crate) use signaling::RelayFixture;
 
+impl NetworkError {
+    /// See [`SdkError::may_pass`](crate::SdkError::may_pass).
+    pub(crate) fn may_pass(&self) -> bool {
+        match self {
+            Self::InvalidLimits
+            | Self::AllowlistTooLarge
+            | Self::InvalidAddress
+            | Self::InvalidConnectionSetting { .. } => false,
+            Self::Capacity
+            | Self::Closed
+            | Self::Deadline
+            | Self::AccessDenied
+            | Self::PeerMismatch
+            | Self::Protocol
+            | Self::Bind { .. }
+            | Self::Connect { .. }
+            | Self::Handshake { .. }
+            | Self::Signaling { .. }
+            | Self::SignalingOperation { .. }
+            | Self::NativePath { .. } => true,
+        }
+    }
+}
+
 #[cfg(test)]
 mod port_tests {
     use super::*;

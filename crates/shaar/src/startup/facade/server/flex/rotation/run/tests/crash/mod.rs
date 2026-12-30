@@ -32,11 +32,7 @@ fn on_disk(path: &Path) -> Journal {
 }
 
 fn offer_of(group: u16) -> RotationOffer {
-    RotationOffer {
-        rotation_id: ID,
-        target: target(group),
-        window_end: END,
-    }
+    RotationOffer::new(ID, target(group), END)
 }
 
 fn two_groups() -> RotationPlan {
@@ -251,11 +247,9 @@ impl Effects for Arc<World> {
         offer: RotationOffer,
         phase: RotationPhase,
     ) -> Result<(), RotationOfferError> {
-        let RotationOffer {
-            rotation_id,
-            target,
-            window_end,
-        } = offer;
+        let rotation_id = offer.rotation_id;
+        let target = offer.target;
+        let window_end = offer.window_end;
         let seen = match phase {
             RotationPhase::Offered => Seen::Offer(source, contact, rotation_id, target, window_end),
             RotationPhase::Moved => Seen::Moved(source, contact, rotation_id, target),

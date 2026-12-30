@@ -49,10 +49,7 @@ fn absent_slow_failover_keeps_the_default() {
 fn connection_settings_require_network_for_composed_standby_and_exempt_direct() {
     use crate::ConnectionSettings;
 
-    let direct_settings = ConnectionSettings {
-        idle_ms: 9000,
-        ..ConnectionSettings::default()
-    };
+    let direct_settings = ConnectionSettings::default().with_idle_ms(9_000);
     assert!(direct_settings.validate(false).is_ok());
 
     let signaling = signaling_with_relay(None);
@@ -87,11 +84,9 @@ fn connection_settings_require_network_for_composed_standby_and_exempt_direct() 
         ClientConfig::from_text(&client, &ClientOverrides::default())
             .unwrap()
             .connection(),
-        ConnectionSettings {
-            idle_ms: 9000,
-            slow_failover: true,
-            ..ConnectionSettings::default()
-        }
+        ConnectionSettings::default()
+            .with_idle_ms(9_000)
+            .with_slow_failover(true)
     );
 }
 
