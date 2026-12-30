@@ -52,7 +52,9 @@ use client::Open;
 
 pub use crate::identity::{KeyError, PeerKey, ShareCodeError};
 pub use crate::network::observe::LogSink;
-pub use crate::startup::{RelayHandle, RelayLimits, RelayService, RelayStatus};
+pub use crate::startup::{
+    ListenerState, NodeStatus, RelayHandle, RelayLimits, RelayService, RelayStatus,
+};
 #[cfg(test)]
 pub(crate) use budget::budget_test_hooks;
 pub use budget::{BudgetError, ProgramBudget, ProgramTotals, ServerActivation, ServerBudget};
@@ -127,6 +129,10 @@ impl std::fmt::Debug for Service {
 /// The network shape of a Server or Client.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[non_exhaustive]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a program builds one of these per role; a box would be in each of its literals"
+)]
 pub enum Network {
     /// One native QUIC socket and no discovery: the Client needs the Server's
     /// address (`server_address`).
@@ -139,9 +145,9 @@ pub enum Network {
     Custom(NetworkSpec),
 }
 
-/// Bootstrap hosts, Yggdrasil peers and an optional relay for [`Network::Custom`].
-/// `Debug` is redacted: only counts and relay presence; peer URIs can carry
-/// secrets (the same rule as the validated network settings).
+/// Bootstrap hosts, Yggdrasil peers, bootstrap DNS mode, PKARR relays and an
+/// optional signaling relay for [`Network::Custom`]. `Debug` is redacted: only
+/// counts and option presence; peer URIs and relay URLs can carry sensitive text.
 #[derive(Clone, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub struct NetworkSpec {
@@ -156,6 +162,12 @@ pub struct NetworkSpec {
     pub ygg_listen_keys: Option<Vec<String>>,
     /// Optional advertised public numeric Yggdrasil listener URIs (0..=2); Server only.
     pub ygg_advertise: Option<Vec<String>>,
+    /// A bootstrap DNS resolution mode: `auto`, `verified` or `system`.
+    /// Omitted means the file-compatible default, `auto`.
+    pub bootstrap_dns: Option<String>,
+    /// Public PKARR relay base URLs (0..=4); omitted means no relay.
+    /// A Server mirrors its record to them; a Client reads records from them beside the DHT.
+    pub pkarr_relays: Option<Vec<String>>,
     /// A pinned libp2p relay: its PeerId text and numeric address; optional.
     pub relay: Option<(String, SocketAddr)>,
 }
@@ -169,6 +181,8 @@ impl NetworkSpec {
             ygg_listen: None,
             ygg_listen_keys: None,
             ygg_advertise: None,
+            bootstrap_dns: None,
+            pkarr_relays: None,
             relay: None,
         }
     }
@@ -198,6 +212,11 @@ impl std::fmt::Debug for NetworkSpec {
             .field(
                 "ygg_advertise_count",
                 &self.ygg_advertise.as_ref().map(Vec::len),
+            )
+            .field("bootstrap_dns_present", &self.bootstrap_dns.is_some())
+            .field(
+                "pkarr_relay_count",
+                &self.pkarr_relays.as_ref().map(Vec::len),
             )
             .field("relay_present", &self.relay.is_some())
             .finish()
@@ -316,9 +335,12 @@ fn network_file(network: &Network) -> Option<NetworkFile> {
                 mainline: Some(MainlineFile {
                     bind: None,
                     bootstrap: Some(spec.bootstrap.iter().map(|item| value(item)).collect()),
-                    pkarr_relays: None,
+                    pkarr_relays: spec
+                        .pkarr_relays
+                        .as_ref()
+                        .map(|items| items.iter().map(|item| value(item)).collect()),
                 }),
-                bootstrap_dns: None,
+                bootstrap_dns: spec.bootstrap_dns.as_deref().map(value),
                 signaling: Some(SignalingFile {
                     bind: None,
                     relay,

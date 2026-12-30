@@ -158,6 +158,8 @@ pub(super) fn composed_server_in(
             ygg_listen: None,
             ygg_listen_keys: None,
             ygg_advertise: None,
+            bootstrap_dns: None,
+            pkarr_relays: None,
             relay: None,
         }))
         .fallback(fallback)

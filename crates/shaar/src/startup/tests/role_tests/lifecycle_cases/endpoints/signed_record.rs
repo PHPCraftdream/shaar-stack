@@ -123,6 +123,8 @@ async fn server(
             bootstrap: vec![peer.address.to_string()],
             ygg_listen: Some(vec![listen]),
             ygg_advertise: Some(advertise.to_vec()),
+            bootstrap_dns: None,
+            pkarr_relays: None,
             ..NetworkSpec::default()
         }))
         .fallback(Fallback::Standby)

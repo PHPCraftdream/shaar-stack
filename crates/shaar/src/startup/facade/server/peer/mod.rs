@@ -241,6 +241,12 @@ impl Peer {
         self.server.as_ref().and_then(RunningServer::local_addr)
     }
 
+    /// The relay of this Peer's Server while it listens; [`ServerControl::node`] tells why there
+    /// is none.
+    pub fn relay(&self) -> Option<&crate::RelayStatus> {
+        self.server.as_ref().and_then(RunningServer::relay)
+    }
+
     /// A cloneable handle to this Peer's Server lifecycle state, events and
     /// stop request; it observes the same Server as [`Peer::request_stop`] and
     /// [`Peer::wait`].

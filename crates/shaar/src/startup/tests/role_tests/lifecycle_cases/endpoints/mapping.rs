@@ -447,6 +447,8 @@ fn sdk_builder(tag: u8, bootstrap: SocketAddr, transit_port: u16) -> ServerBuild
             ygg_listen: None,
             ygg_listen_keys: None,
             ygg_advertise: None,
+            bootstrap_dns: None,
+            pkarr_relays: None,
             relay: None,
         }))
         .fallback(Fallback::Signal)

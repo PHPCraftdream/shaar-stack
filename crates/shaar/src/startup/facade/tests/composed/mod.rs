@@ -251,6 +251,8 @@ fn composed_server_builder(
             ygg_listen: None,
             ygg_listen_keys: None,
             ygg_advertise: None,
+            bootstrap_dns: None,
+            pkarr_relays: None,
             relay: None,
         }))
         .fallback(Fallback::Signal)
@@ -356,6 +358,8 @@ fn composed_forward_server(
             ygg_listen: None,
             ygg_listen_keys: None,
             ygg_advertise: None,
+            bootstrap_dns: None,
+            pkarr_relays: None,
             relay: None,
         }))
         .fallback(Fallback::Signal)
@@ -395,6 +399,8 @@ async fn empty_server_allowlist_rejects_omitted_ygg_listener_keys_at_startup() {
             ygg_listen: Some(vec![format!("tcp://{listen_address}")]),
             ygg_listen_keys: None,
             ygg_advertise: None,
+            bootstrap_dns: None,
+            pkarr_relays: None,
             relay: None,
         }))
         .fallback(Fallback::Signal)

@@ -16,6 +16,8 @@ fn builder(tag: u8, bootstrap: SocketAddr, transit: u16, listeners: Vec<String>)
             ygg_listen: Some(listeners),
             ygg_listen_keys: Some(vec![pub_key_hex(&identity(tag.wrapping_add(0x10)))]),
             ygg_advertise: None,
+            bootstrap_dns: None,
+            pkarr_relays: None,
             relay: None,
         }))
         .fallback(Fallback::Standby)

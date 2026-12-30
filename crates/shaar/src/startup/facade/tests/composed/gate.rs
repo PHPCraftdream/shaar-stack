@@ -240,6 +240,8 @@ async fn gate_server(
             ygg_listen: None,
             ygg_listen_keys: None,
             ygg_advertise: None,
+            bootstrap_dns: None,
+            pkarr_relays: None,
             relay: None,
         }))
         .fallback(Fallback::Signal)
@@ -438,6 +440,8 @@ async fn a_panicked_composed_server_ends_with_its_handles_kept() {
                 ygg_listen: None,
                 ygg_listen_keys: None,
                 ygg_advertise: None,
+                bootstrap_dns: None,
+                pkarr_relays: None,
                 relay: None,
             }))
             .fallback(Fallback::Signal)
@@ -556,6 +560,8 @@ async fn composed_live_ygg_admission_allows_only_configured_key() {
             ygg_listen: Some(vec![format!("tcp://{target}")]),
             ygg_listen_keys: Some(vec![upper_hex(&allowed.public_key_bytes())]),
             ygg_advertise: None,
+            bootstrap_dns: None,
+            pkarr_relays: None,
             relay: None,
         }))
         .fallback(Fallback::Signal)

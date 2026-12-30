@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 
 use super::{FixtureDir, identity, key, target};
 use crate::config::{
-    ClientOverrides, ConfigError, PublishAddress, ServerOverrides, load_client, load_server,
+    BootstrapDns, ClientOverrides, ConfigError, PublishAddress, ServerOverrides, load_client,
+    load_server,
 };
 use crate::network::ServiceStream;
 use crate::startup::facade::{
@@ -17,6 +18,7 @@ const BOOT: &str = "192.0.2.10:6881";
 const PEER: &str = "tcp://192.0.2.30:1514";
 const OK: &str = "127.0.0.1:9000";
 const REMOTE: &str = "198.51.100.8:49152";
+const MIRROR: &str = "https://pkarr.pubky.app";
 
 fn verdict<T>(built: Result<T, SdkError>) -> Option<String> {
     match built {
@@ -33,6 +35,62 @@ fn spec(bootstrap: &[&str], peers: &[&str], relay: Option<(&str, &str)>) -> Netw
     match relay {
         Some((id, address)) => spec.with_relay(id, address.parse().unwrap()),
         None => spec,
+    }
+}
+
+#[tokio::test]
+async fn a_built_server_network_matches_loaded_file_defaults_and_validation() {
+    let dir = FixtureDir::new();
+    let path = dir.0.join("server.ktav");
+    let mut verified = spec(&[BOOT], &[PEER], None);
+    verified.bootstrap_dns = Some("verified".to_owned());
+    verified.pkarr_relays = Some(vec![MIRROR.to_owned()]);
+
+    for (network, expected_mode, expected_mirrors) in [
+        (spec(&[BOOT], &[PEER], None), BootstrapDns::Auto, 0),
+        (verified, BootstrapDns::Verified, 1),
+    ] {
+        let text = format!("target:: {OK}\n{}", network_text(&network));
+        std::fs::write(&path, &text).unwrap();
+        let file = load_server(&path, &ServerOverrides::default())
+            .await
+            .unwrap();
+        let built = server(OK)
+            .network(Network::Custom(network))
+            .build()
+            .unwrap();
+        let file_network = file.network().expect("file network");
+        let built_network = built.config().network().expect("built network");
+        assert_eq!(file_network.bootstrap_dns(), built_network.bootstrap_dns());
+        assert_eq!(
+            file_network.mainline().unwrap().pkarr_relays(),
+            built_network.mainline().unwrap().pkarr_relays()
+        );
+        assert_eq!(file_network.bootstrap_dns(), expected_mode);
+        assert_eq!(
+            file_network.mainline().unwrap().pkarr_relays().len(),
+            expected_mirrors
+        );
+    }
+
+    let mut invalid_mode = spec(&[BOOT], &[PEER], None);
+    invalid_mode.bootstrap_dns = Some("unsupported-mode".to_owned());
+    let mut invalid_relay = spec(&[BOOT], &[PEER], None);
+    invalid_relay.pkarr_relays = Some(vec!["not a relay".to_owned()]);
+    for (invalid, field) in [
+        (invalid_mode, "network.bootstrap_dns"),
+        (invalid_relay, "network.mainline.pkarr_relays"),
+    ] {
+        let text = format!("target:: {OK}\n{}", network_text(&invalid));
+        std::fs::write(&path, &text).unwrap();
+        let file_error = load_server(&path, &ServerOverrides::default())
+            .await
+            .unwrap_err()
+            .to_string();
+        let builder_error = verdict(server(OK).network(Network::Custom(invalid)).build())
+            .expect("invalid builder network");
+        assert_eq!(file_error, builder_error);
+        assert!(file_error.contains(field), "{file_error}");
     }
 }
 
@@ -58,8 +116,13 @@ fn network_text(spec: &NetworkSpec) -> String {
     let listen = optional("listen", spec.ygg_listen.as_deref());
     let keys = optional("listen_keys", spec.ygg_listen_keys.as_deref());
     let advertise = optional("advertise", spec.ygg_advertise.as_deref());
+    let bootstrap_dns = spec
+        .bootstrap_dns
+        .as_ref()
+        .map_or_else(String::new, |mode| format!("    bootstrap_dns:: {mode}\n"));
+    let pkarr_relays = optional("pkarr_relays", spec.pkarr_relays.as_deref());
     format!(
-        "network: {{\n    mainline: {{\n        bootstrap: [\n{}        ]\n    }}\n    \
+        "network: {{\n{bootstrap_dns}    mainline: {{\n        bootstrap: [\n{}        ]\n{pkarr_relays}    }}\n    \
          signaling: {{\n        bind:: 0.0.0.0:0\n{relay}    }}\n    ygg: {{\n        \
          peers: [\n{}        ]\n{listen}{keys}{advertise}    }}\n}}\n",
         list(&spec.bootstrap),

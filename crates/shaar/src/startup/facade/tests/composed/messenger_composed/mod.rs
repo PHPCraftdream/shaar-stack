@@ -397,6 +397,8 @@ mod own_listener {
                 ygg_listen: Some(vec![format!("tcp://{listen}")]),
                 ygg_listen_keys: None,
                 ygg_advertise: None,
+                bootstrap_dns: None,
+                pkarr_relays: None,
                 relay: None,
             }))
             .fallback(Fallback::Standby)
@@ -461,6 +463,8 @@ mod own_listener {
                     ygg_listen: None,
                     ygg_listen_keys: None,
                     ygg_advertise: None,
+                    bootstrap_dns: None,
+                    pkarr_relays: None,
                     relay: None,
                 },
             ))
@@ -626,6 +630,9 @@ mod own_listener {
                 "observed listener outcomes: {outcomes:?}",
             );
         }
+        let node = server_peer.server_control().node();
+        assert_eq!(node.borrow().yggdrasil, crate::ListenerState::BindFailed);
+        assert!(server_peer.relay().is_none());
         stop(&mut client).await;
         stop(&mut server_peer).await;
         drop(busy_socket);

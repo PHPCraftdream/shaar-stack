@@ -232,3 +232,26 @@ impl ServerControl {
         Ok(())
     }
 }
+
+impl RunningServer {
+    /// Closes every live inbound link for one contact without changing admission. Reasons are
+    /// limited to 64 printable ASCII bytes and are sent as the QUIC application close reason.
+    /// Without a live link the answer is `NotConnected`.
+    pub async fn close(
+        &self,
+        key: PeerKey,
+        reason: &str,
+    ) -> Result<(), crate::ConnectionActionError> {
+        if reason.len() > 64 || !reason.bytes().all(|byte| (0x20..=0x7e).contains(&byte)) {
+            return Err(crate::ConnectionActionError::InvalidReason);
+        }
+        if self.ended() {
+            return Err(crate::ConnectionActionError::Ended);
+        }
+        if self.allowlist.close_sessions(key, reason.as_bytes()) {
+            Ok(())
+        } else {
+            Err(crate::ConnectionActionError::NotConnected)
+        }
+    }
+}

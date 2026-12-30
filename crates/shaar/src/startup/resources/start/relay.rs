@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, Weak};
 pub use shaar_p2p::relay_server::Config as RelayLimits;
 use shaar_p2p::relay_server::{LiveKeys, Served, Server, State};
 
+use super::NodeBoard;
 use super::facade::SdkError;
 use crate::config::{ConfigError, OwnRelayNetwork, ServerConfig, ValidationKind};
 use crate::identity::{Identity, PeerKey};
@@ -116,7 +117,7 @@ impl RelayService {
     /// Runs the relay beside a `ServerRole` that the caller owns: start it after the role and stop
     /// it before the role. `None` when its port cannot be bound, which is reported once.
     pub async fn start_beside(self, defaults: &[PeerKey]) -> Result<Option<RelayHandle>, SdkError> {
-        let relay = Box::pin(self.start(defaults, None)).await?;
+        let relay = Box::pin(self.start(defaults, None, NodeBoard::default())).await?;
         Ok(relay.map(|relay| RelayHandle { relay }))
     }
 
@@ -146,6 +147,7 @@ impl RelayService {
         self,
         defaults: &[PeerKey],
         live: Option<&Allowlist>,
+        board: NodeBoard,
     ) -> Result<Option<Relay>, SdkError> {
         self.check(None, defaults)?;
         let own = PeerKey::of(&self.identity);
@@ -167,11 +169,12 @@ impl RelayService {
             self.bind,
             allowed,
             self.limits,
-            on_listener_ended(ended_log),
+            on_listener_ended(ended_log, board.clone()),
         )
         .await
         {
             Ok(server) => {
+                board.relay_started(true);
                 let address = server.address();
                 let server = Arc::new(Mutex::new(Some(server)));
                 let status = RelayStatus {
@@ -185,6 +188,7 @@ impl RelayService {
                 Err(SdkError::Setup("invalid relay limits"))
             }
             Err(_) => {
+                board.relay_started(false);
                 observe::emit("shaar-server: relay listener outcome=bind-failed".to_owned());
                 Ok(None)
             }
@@ -204,8 +208,12 @@ fn relay_peer(key: &PeerKey) -> libp2p_identity::PeerId {
         .expect("PeerKey derives a valid PeerId")
 }
 
-fn on_listener_ended(log: observe::SinkContext) -> impl FnOnce() + Send + 'static {
+fn on_listener_ended(
+    log: observe::SinkContext,
+    board: NodeBoard,
+) -> impl FnOnce() + Send + 'static {
     move || {
+        board.relay_ended();
         let _scope = log.enter();
         observe::emit_str("shaar-server: relay listener outcome=ended");
     }
@@ -215,11 +223,12 @@ fn on_listener_ended(log: observe::SinkContext) -> impl FnOnce() + Send + 'stati
 pub(super) async fn start(
     service: Option<RelayService>,
     live: &Allowlist,
+    board: NodeBoard,
 ) -> Result<Option<Relay>, SdkError> {
     match service {
         Some(service) => {
             let defaults: Vec<PeerKey> = live.keys().collect();
-            service.start(&defaults, Some(live)).await
+            service.start(&defaults, Some(live), board).await
         }
         None => Ok(None),
     }
@@ -321,7 +330,9 @@ mod tests {
         let log = observe::SinkContext::capture();
         observe::install_sink(None);
 
-        std::thread::spawn(on_listener_ended(log))
+        let board = NodeBoard::default();
+        let node = board.subscribe();
+        std::thread::spawn(on_listener_ended(log, board))
             .join()
             .expect("relay end callback completes");
 
@@ -329,5 +340,6 @@ mod tests {
             *lines.lock().unwrap(),
             ["shaar-server: relay listener outcome=ended"]
         );
+        assert_eq!(node.borrow().relay, crate::ListenerState::Ended);
     }
 }

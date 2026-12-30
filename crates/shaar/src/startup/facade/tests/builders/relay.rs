@@ -14,8 +14,8 @@ use crate::startup::facade::tests::composed::local_transit_listener_seed;
 use crate::startup::facade::tests::direct::{WAIT, exchange};
 use crate::startup::facade::tests::{Flake959Guard, sink};
 use crate::startup::facade::{
-    AllowList, Client, Network, NetworkSpec, PeerKey, RelayLimits, RelayService, SdkError, Server,
-    ServerBuilder,
+    AllowList, Client, ListenerState, Network, NetworkSpec, PeerKey, RelayLimits, RelayService,
+    SdkError, Server, ServerBuilder,
 };
 
 const LISTENING_FAILED: &str = "shaar-server: relay listener outcome=bind-failed";
@@ -163,6 +163,10 @@ async fn a_server_with_a_busy_relay_port_logs_once_and_serves_its_clients() {
         let server = net.compose(server, &logs).build().unwrap();
         let server = server.start().await.unwrap();
         assert!(server.relay().is_none());
+        assert_eq!(
+            server.control().node().borrow().relay,
+            ListenerState::BindFailed
+        );
         assert_eq!(relay_lines(&logs), [LISTENING_FAILED]);
         guard.mark("client_exchange");
         let port = server.local_addr().unwrap().port();
@@ -201,10 +205,14 @@ async fn a_relay_without_a_list_of_its_own_takes_the_allowlist_of_the_server() {
         let server = server.start().await.unwrap();
         let relay = server.relay().expect("the relay listens").clone();
         assert_eq!(relay.id, id);
+        let node = server.control().node();
+        assert_eq!(node.borrow().relay, ListenerState::Listening);
+        assert_eq!(node.borrow().yggdrasil, ListenerState::Off);
         assert!(relay.serves(allowed) && !relay.serves(PeerKey::of(&Identity::generate())));
         guard.mark("shutdown");
         server.shutdown().await.unwrap();
         assert!(!relay.running());
+        assert_eq!(node.borrow().relay, ListenerState::Ended);
         assert!(relay_lines(&logs).is_empty());
         net.transit.close().await.unwrap();
     })
@@ -260,7 +268,8 @@ async fn configured_own_relay_runs_with_its_named_keys() {
         let server_identity = Identity::generate();
         let relay_identity = Identity::generate();
         let listed = Identity::generate();
-        let target_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 9000));
+        let target_listener = TcpListener::bind(loopback()).await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
         let free = TcpListener::bind(loopback()).await.unwrap();
         let relay_listen = free.local_addr().unwrap();
         drop(free);
@@ -293,7 +302,56 @@ async fn configured_own_relay_runs_with_its_named_keys() {
         )
         .unwrap();
 
-        guard.mark("server_start");
+        guard.mark("config_load");
+        let loaded = crate::config::load_server(
+            &config,
+            &crate::config::ServerOverrides::default(),
+        )
+        .await
+        .unwrap();
+        let allow = AllowList::new([allowed_key]).unwrap();
+        let refused = Server::from_config(loaded.clone(), server_identity.clone(), allow.clone())
+            .expect_err("typed config requires an explicit relay service");
+        assert!(matches!(
+            refused,
+            SdkError::Config(ConfigError::Validation {
+                field: "network.own_relay",
+                kind: ValidationKind::NotApplicable,
+            })
+        ));
+
+        let own = RelayService::new(server_identity.clone(), relay_listen).keys([allowed_key]);
+        let conflict = Server::from_config_with_relay(
+            loaded.clone(),
+            server_identity.clone(),
+            allow.clone(),
+            own,
+        );
+        assert!(matches!(
+            conflict,
+            Err(SdkError::Setup("relay identity conflicts with Server or selected key"))
+        ));
+
+        guard.mark("custom_config_start");
+        let custom = RelayService::new(relay_identity.clone(), relay_listen).keys([allowed_key]);
+        let server = Server::from_config_with_relay(
+            loaded,
+            server_identity.clone(),
+            allow,
+            custom,
+        )
+        .unwrap();
+        assert_eq!(server.key(), PeerKey::of(&server_identity));
+        let running = server.start().await.unwrap();
+        let relay = running.relay().expect("custom relay runs").clone();
+        assert!(relay.running());
+        assert_eq!(relay.id, PeerKey::of(&relay_identity).peer_id());
+        assert!(relay.serves(allowed_key) && !relay.serves(named));
+        guard.mark("custom_config_shutdown");
+        running.shutdown().await.unwrap();
+        assert!(!relay.running());
+
+        guard.mark("file_config_start");
         let server = Server::from_config_file(&config).await.unwrap();
         assert_eq!(server.key(), PeerKey::of(&server_identity));
         let running = server.start().await.unwrap();
@@ -302,13 +360,37 @@ async fn configured_own_relay_runs_with_its_named_keys() {
         assert_eq!(relay.id, PeerKey::of(&relay_identity).peer_id());
         assert!(relay.serves(named) && !relay.serves(allowed_key));
         assert_eq!(relay.max_reservations(), Some(7));
-        guard.mark("shutdown");
+        guard.mark("file_config_shutdown");
         running.shutdown().await.unwrap();
         assert!(!relay.running());
+
+        let cost = crate::identity::KeyCost {
+            memory_kib: 19456,
+            passes: 2,
+            lanes: 1,
+        };
+        crate::identity::encrypt_key(&server_key, "pw", cost)
+            .await
+            .unwrap();
+        guard.mark("password_config_start");
+        let server = Server::from_config_file_with_password(&config, "pw")
+            .await
+            .unwrap();
+        assert_eq!(server.key(), PeerKey::of(&server_identity));
+        let running = server.start().await.unwrap();
+        let relay = running.relay().expect("password-loaded relay runs").clone();
+        assert!(relay.running());
+        assert_eq!(relay.id, PeerKey::of(&relay_identity).peer_id());
+        assert!(relay.serves(named) && !relay.serves(allowed_key));
+        assert_eq!(relay.max_reservations(), Some(7));
+        guard.mark("password_config_shutdown");
+        running.shutdown().await.unwrap();
+        assert!(!relay.running());
+        drop(target_listener);
         net.transit.close().await.unwrap();
     }))
     .await
-    .expect("configured own relay finishes");
+    .expect("typed, custom, file, and password relay paths finish");
 }
 
 #[tokio::test]

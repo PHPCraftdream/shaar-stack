@@ -17,6 +17,7 @@ use tokio::sync::{broadcast, watch};
 use crate::network::{Allowlist, RefusalReceiver};
 use crate::startup::resources::{PublicationControl, PublicationControlError};
 use crate::startup::role::server::dispatch::AdmissionGate;
+use crate::startup::{NodeBoard, NodeStatus};
 
 /// The most events one receiver may lag behind before it reports
 /// `Lagged`; the state watch is always current regardless.
@@ -186,6 +187,7 @@ pub(in crate::startup::facade) struct ControlCell {
     /// Whether the Server has a rotation confirmation hook.
     confirms: bool,
     publication: OnceLock<PublicationControl>,
+    node: NodeBoard,
 }
 
 impl ControlCell {
@@ -214,7 +216,13 @@ impl ControlCell {
             allowlist,
             confirms: false,
             publication: OnceLock::new(),
+            node: NodeBoard::default(),
         }
+    }
+
+    /// Where the parts of this Server write the states of its listeners.
+    pub(in crate::startup::facade) fn node(&self) -> NodeBoard {
+        self.node.clone()
     }
 
     /// Records whether rotations of this Server can be confirmed.
@@ -395,6 +403,7 @@ impl ControlCell {
     /// nothing. A role that ends without a stop request reaches `Stopped`
     /// from `Starting`, `Serving` or `Paused` with only `State(Stopped)`.
     pub(in crate::startup::facade) fn stopped(&self) {
+        self.node.ended();
         self.state.send_if_modified(|current| match *current {
             ServingState::Stopped => false,
             ServingState::Starting
@@ -464,6 +473,12 @@ impl ServerControl {
     /// The current lifecycle state; synchronous and never blocking.
     pub fn state(&self) -> ServingState {
         self.cell.state()
+    }
+
+    /// The states of the Yggdrasil listener and the relay of this Server, told as they change;
+    /// a new receiver sees the present ones. A Server without a node keeps both `Off`.
+    pub fn node(&self) -> watch::Receiver<NodeStatus> {
+        self.cell.node.subscribe()
     }
 
     /// A watch of the authoritative lifecycle state; a new receiver sees the

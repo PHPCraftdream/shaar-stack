@@ -501,22 +501,7 @@ impl Server {
     /// Loads a Server from a configuration file: the identity from `key_file`,
     /// the clients from `allowlist_path`, the TCP service from `target`.
     pub async fn from_config_file(path: impl AsRef<Path>) -> Result<Self, SdkError> {
-        let config = load_server(path.as_ref(), &ServerOverrides::default())
-            .await
-            .map_err(SdkError::Config)?;
-        let key = config
-            .identity_key_file()
-            .ok_or_else(|| missing("key_file"))?;
-        let identity = Identity::load(key).await.map_err(SdkError::Identity)?;
-        let path = config
-            .allowlist_file()
-            .ok_or_else(|| missing("allowlist_path"))?;
-        let allow = AllowList::read(path).await.map_err(SdkError::AllowList)?;
-        let relay =
-            RelayService::from_config(&config, PeerKey::of(&identity), allow.keys()).await?;
-        let mut server = Self::from_config(config, identity, allow)?;
-        server.relay = relay;
-        Ok(server)
+        Box::pin(Self::load_config_file(path.as_ref(), None)).await
     }
 
     /// [`Self::from_config_file`] for a key file that `key encrypt` made: `password` opens it.
@@ -524,38 +509,88 @@ impl Server {
         path: impl AsRef<Path>,
         password: &str,
     ) -> Result<Self, SdkError> {
-        let config = load_server(path.as_ref(), &ServerOverrides::default())
+        Box::pin(Self::load_config_file(path.as_ref(), Some(password))).await
+    }
+
+    async fn load_config_file(path: &Path, password: Option<&str>) -> Result<Self, SdkError> {
+        let config = load_server(path, &ServerOverrides::default())
             .await
             .map_err(SdkError::Config)?;
         let key = config
             .identity_key_file()
             .ok_or_else(|| missing("key_file"))?;
-        let identity = Identity::load_with_password(key, password)
-            .await
-            .map_err(SdkError::Identity)?;
+        let identity = match password {
+            Some(password) => Box::pin(Identity::load_with_password(key, password))
+                .await
+                .map_err(SdkError::Identity)?,
+            None => Box::pin(Identity::load(key))
+                .await
+                .map_err(SdkError::Identity)?,
+        };
         let path = config
             .allowlist_file()
             .ok_or_else(|| missing("allowlist_path"))?;
         let allow = AllowList::read(path).await.map_err(SdkError::AllowList)?;
-        let relay =
-            RelayService::from_config(&config, PeerKey::of(&identity), allow.keys()).await?;
-        let mut server = Self::from_config(config, identity, allow)?;
-        server.relay = relay;
-        Ok(server)
+        let relay = Box::pin(RelayService::from_config(
+            &config,
+            PeerKey::of(&identity),
+            allow.keys(),
+        ))
+        .await?;
+        Self::from_config_inner(config, identity, allow, relay)
     }
 
     /// A Server over an already validated configuration; the service is its
     /// fixed `target`. A configuration that holds its identity in memory (a
     /// built Server) stays silent without an explicit sink; one loaded from
-    /// files keeps the stderr fallback.
+    /// files keeps the stderr fallback. A configuration with `network.own_relay`
+    /// must use [`Self::from_config_with_relay`] instead.
     pub fn from_config(
         config: ServerConfig,
         identity: Identity,
         allow: AllowList,
     ) -> Result<Self, SdkError> {
+        Self::from_config_inner(config, identity, allow, None)
+    }
+
+    /// Builds from a validated configuration and an explicitly supplied own relay service.
+    /// This accepts a custom relay service for any composed configuration, and is required
+    /// when the configuration contains `network.own_relay`.
+    pub fn from_config_with_relay(
+        config: ServerConfig,
+        identity: Identity,
+        allow: AllowList,
+        relay: RelayService,
+    ) -> Result<Self, SdkError> {
+        Self::from_config_inner(config, identity, allow, Some(relay))
+    }
+
+    fn from_config_inner(
+        config: ServerConfig,
+        identity: Identity,
+        allow: AllowList,
+        relay: Option<RelayService>,
+    ) -> Result<Self, SdkError> {
+        if relay.is_none()
+            && config
+                .network()
+                .and_then(|network| network.own_relay())
+                .is_some()
+        {
+            return Err(SdkError::Config(ConfigError::validation(
+                "network.own_relay",
+                ValidationKind::NotApplicable,
+            )));
+        }
         let from_file = config.identity_key_file().is_some();
         let target = config.forward_target().ok_or_else(|| missing("target"))?;
         let service = Service::Target(target);
+        if let Some(relay) = &relay {
+            if config.network().is_none() {
+                return Err(SdkError::Setup("relay needs a network"));
+            }
+            relay.validate(PeerKey::of(&identity), allow.keys())?;
+        }
         // One attachment per built Server: the budget is installed and the
         // identity registered exactly once, here.
         let budget = attach_config_budget(&config, &identity)?;
@@ -583,7 +618,7 @@ impl Server {
             router_mapping: RouterMapping::Off,
             priority: Vec::new(),
             rotation: RotationSettings::default(),
-            relay: None,
+            relay,
         })
     }
 

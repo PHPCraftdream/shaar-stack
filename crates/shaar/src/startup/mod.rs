@@ -9,6 +9,8 @@
 //! zeroizing staging, joined cleanup) complements the preflight.
 
 pub mod facade;
+#[path = "resources/start/node.rs"]
+mod node;
 pub(crate) mod preflight;
 #[path = "resources/start/relay.rs"]
 mod relay;
@@ -18,6 +20,8 @@ pub(crate) mod ygg_start;
 
 pub(crate) use facade::layout_for_total as serving_thread_layout;
 pub(crate) use facade::{BudgetError, ServerBudget};
+pub(in crate::startup) use node::NodeBoard;
+pub use node::{ListenerState, NodeStatus};
 pub use relay::{RelayHandle, RelayLimits, RelayService, RelayStatus};
 
 /// With a total, command-line Server serving (direct or composed) runs on a

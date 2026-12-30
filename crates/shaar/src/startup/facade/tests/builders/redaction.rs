@@ -69,6 +69,10 @@ fn network_spec_debug_redacts_peer_credentials_but_keeps_counts() {
         ygg_listen: Some(vec!["tcp://sentinel-password".to_owned()]),
         ygg_listen_keys: Some(vec!["sentinel-password".to_owned()]),
         ygg_advertise: Some(vec!["tcp://sentinel-password".to_owned()]),
+        bootstrap_dns: Some("sentinel-bootstrap-mode".to_owned()),
+        pkarr_relays: Some(vec![
+            "https://user:sentinel-pkarr-secret@relay.invalid".to_owned(),
+        ]),
         relay: Some((
             "12D3KooWExamplePeerId".to_owned(),
             "192.0.2.20:4001".parse().unwrap(),
@@ -108,6 +112,14 @@ fn network_spec_debug_redacts_peer_credentials_but_keeps_counts() {
             !output.contains("192.0.2.20:4001"),
             "{label} reveals the relay address: {output}"
         );
+        assert!(
+            !output.contains("sentinel-pkarr-secret"),
+            "{label} reveals a PKARR relay URL: {output}"
+        );
+        assert!(
+            !output.contains("sentinel-bootstrap-mode"),
+            "{label} reveals the bootstrap mode text: {output}"
+        );
         // Useful nonsecret data is still exposed.
         assert!(
             output.contains("NetworkSpec"),
@@ -121,6 +133,11 @@ fn network_spec_debug_redacts_peer_credentials_but_keeps_counts() {
             "{label}: {output}"
         );
         assert!(output.contains("ygg_advertise_count"), "{label}: {output}");
+        assert!(
+            output.contains("bootstrap_dns_present"),
+            "{label}: {output}"
+        );
+        assert!(output.contains("pkarr_relay_count"), "{label}: {output}");
         assert!(output.contains("relay_present"), "{label}: {output}");
     }
     // A spec without a relay still reports its absence, not a placeholder leak.

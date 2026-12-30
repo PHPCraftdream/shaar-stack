@@ -14,8 +14,8 @@ use crate::config::{Fallback, PublishAddress};
 use crate::network::ServiceStream;
 use crate::startup::facade::tests::direct::{WAIT, exchange};
 use crate::startup::facade::{
-    AllowList, Client, KeyAccess, Network, NetworkSpec, PeerKey, RelayService, RunningServer,
-    Server, SessionClose,
+    AllowList, Client, KeyAccess, ListenerState, Network, NetworkSpec, PeerKey, RelayService,
+    RunningServer, Server, SessionClose,
 };
 
 /// Room for the pause of the core between two dials after a few refusals.
@@ -129,6 +129,9 @@ async fn the_node_links_a_key_that_is_added_and_drops_one_that_is_removed_or_ref
     let (first, second) = (seed(0x11), seed(0x12));
     let node = Node::start(&[key(first)], None, None).await;
     let control = node.server.control();
+    let states = control.node();
+    assert_eq!(states.borrow().yggdrasil, ListenerState::Listening);
+    assert_eq!(states.borrow().relay, ListenerState::Off);
     let (first_device, first_watch) = node.device(first).await;
     let up = links(&first_watch).await;
     let (second_device, second_watch) = node.device(second).await;
@@ -157,6 +160,7 @@ async fn the_node_links_a_key_that_is_added_and_drops_one_that_is_removed_or_ref
     first_device.close().await.unwrap();
     second_device.close().await.unwrap();
     node.stop().await;
+    assert_eq!(states.borrow().yggdrasil, ListenerState::Ended);
 }
 
 /// The session can run over the very link that the removal would end.

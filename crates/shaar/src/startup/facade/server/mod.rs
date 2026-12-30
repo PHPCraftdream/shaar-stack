@@ -44,7 +44,7 @@ use crate::startup::role::server::dispatch::{
     AdmissionGate, AdmittedSession, Dispatcher, ServicePlan, admit_bounded,
 };
 use crate::startup::role::server_close::reap_session;
-use crate::startup::{RoleOptions, ServerRole, StartupError, StreamHandler};
+use crate::startup::{NodeBoard, RoleOptions, ServerRole, StartupError, StreamHandler};
 use std::num::NonZeroU32;
 
 /// Most sessions a Server serves at once (the same bound as the binary).
@@ -136,7 +136,7 @@ impl Server {
             let live = self.live_allowlist()?;
             let mut shutdown = std::pin::pin!(shutdown);
             let sink = self.log_sink.sink();
-            let drive = self.drive(&mut shutdown, live, |_| {});
+            let drive = self.drive(&mut shutdown, live, NodeBoard::default(), |_| {});
             return if sink.is_some() {
                 SinkContext::from_sink_option(sink).wrap_scope(drive).await
             } else {
@@ -220,7 +220,7 @@ impl Server {
                         }
                     });
                     let outcome = server
-                        .drive(&mut stop, live, |ready_server| {
+                        .drive(&mut stop, live, cell.node(), |ready_server| {
                             if let Some(resources) = ready_server.resources.as_ref()
                                 && let Some(publication) = resources.publication_control()
                             {
@@ -264,6 +264,7 @@ impl Server {
         self,
         shutdown: &mut Pin<&mut impl Future<Output = ()>>,
         live: Allowlist,
+        node: NodeBoard,
         ready: impl FnOnce(ServerReady),
     ) -> Result<(), SdkError> {
         let Server {
@@ -308,7 +309,7 @@ impl Server {
                 budget,
                 (admission, desk),
                 publication_withheld,
-                (router_mapping, relay),
+                (router_mapping, relay, node),
                 shutdown,
                 ready,
             )
@@ -337,7 +338,7 @@ async fn composed(
     budget: Option<ServerBudget>,
     (admission, desk): Control,
     publication_withheld: bool,
-    (router_mapping, relay): (RouterMapping, Option<RelayService>),
+    (router_mapping, relay, node): (RouterMapping, Option<RelayService>, NodeBoard),
     shutdown: &mut Pin<&mut impl Future<Output = ()>>,
     ready: impl FnOnce(ServerReady),
 ) -> Result<(), SdkError> {
@@ -371,9 +372,15 @@ async fn composed(
         () = shutdown.as_mut() => None,
         result = role.start() => Some(result),
     };
+    if let (Some(Ok(())), Some(resources)) = (&started, role.shared_resources())
+        && let Some(ygg) = config.network().and_then(|network| network.ygg())
+        && !ygg.listen().is_empty()
+    {
+        node.yggdrasil_started(!resources.ygg_bound_listeners().is_empty());
+    }
     let primary = match started {
         // The relay opens last, when no check of the role can still fail, and closes first.
-        Some(Ok(())) => match Box::pin(relay::start(relay, &keys)).await {
+        Some(Ok(())) => match Box::pin(relay::start(relay, &keys, node)).await {
             Ok(relay) => {
                 ready(ServerReady {
                     bound: role.native_addr(),
@@ -645,27 +652,6 @@ impl RunningServer {
     /// this before registering a destination.
     pub(in crate::startup::facade) fn ended(&self) -> bool {
         self.running.stopping() || self.control.is_stopping()
-    }
-
-    /// Closes every live inbound link for one contact without changing admission. Reasons are
-    /// limited to 64 printable ASCII bytes and are sent as the QUIC application close reason.
-    /// Without a live link the answer is `NotConnected`.
-    pub async fn close(
-        &self,
-        key: PeerKey,
-        reason: &str,
-    ) -> Result<(), crate::ConnectionActionError> {
-        if reason.len() > 64 || !reason.bytes().all(|byte| (0x20..=0x7e).contains(&byte)) {
-            return Err(crate::ConnectionActionError::InvalidReason);
-        }
-        if self.ended() {
-            return Err(crate::ConnectionActionError::Ended);
-        }
-        if self.allowlist.close_sessions(key, reason.as_bytes()) {
-            Ok(())
-        } else {
-            Err(crate::ConnectionActionError::NotConnected)
-        }
     }
 
     /// Stops the Server and waits for its ordered shutdown.

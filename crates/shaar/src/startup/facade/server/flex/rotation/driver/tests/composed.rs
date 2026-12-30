@@ -88,6 +88,8 @@ fn composed(tag: u16, allowed: u16, dht: &Dht, transit_port: u16) -> ServerBuild
             ygg_listen: None,
             ygg_listen_keys: None,
             ygg_advertise: None,
+            bootstrap_dns: None,
+            pkarr_relays: None,
             relay: None,
         }))
         .fallback(Fallback::Signal)
