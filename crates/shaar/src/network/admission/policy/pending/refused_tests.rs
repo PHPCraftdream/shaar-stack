@@ -1,5 +1,9 @@
 //! A handshake that was completed and then refused is counted until its connection is gone.
 
+use std::collections::VecDeque;
+
+use tokio::time::Instant;
+
 use super::*;
 use crate::network::KeyAccess;
 
@@ -9,30 +13,35 @@ const DELAY: Duration = Duration::from_millis(250);
 /// Above the longest time that the engine keeps a closing connection.
 const GONE: Duration = Duration::from_secs(10);
 
-/// An address in front of `server` that forwards both ways after [`DELAY`].
+/// An address in front of `server` that forwards both ways after [`DELAY`], in order.
 async fn slow_path(server: SocketAddr) -> (SocketAddr, tokio::task::JoinHandle<()>) {
-    let near = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let near = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let address = near.local_addr().unwrap();
     let forward = tokio::spawn(async move {
         let mut packet = [0u8; 2048];
         let mut client = None;
+        let mut under_way = VecDeque::<(Instant, SocketAddr, Vec<u8>)>::new();
         loop {
-            // A closed peer socket is reported here on Windows; the path stays.
-            let Ok((size, from)) = near.recv_from(&mut packet).await else {
-                continue;
-            };
-            let target = if from == server {
-                client
-            } else {
-                client = Some(from);
-                Some(server)
-            };
-            let Some(target) = target else { continue };
-            let (near, datagram) = (Arc::clone(&near), packet[..size].to_vec());
-            tokio::spawn(async move {
-                tokio::time::sleep(DELAY).await;
-                let _ = near.send_to(&datagram, target).await;
-            });
+            let next = under_way.front().map_or_else(Instant::now, |sent| sent.0);
+            tokio::select! {
+                () = tokio::time::sleep_until(next), if !under_way.is_empty() => {
+                    if let Some((_, target, datagram)) = under_way.pop_front() {
+                        let _ = near.send_to(&datagram, target).await;
+                    }
+                }
+                received = near.recv_from(&mut packet) => {
+                    // A closed peer socket is reported here on Windows; the path stays.
+                    let Ok((size, from)) = received else { continue };
+                    let target = if from == server {
+                        client
+                    } else {
+                        client = Some(from);
+                        Some(server)
+                    };
+                    let Some(target) = target else { continue };
+                    under_way.push_back((Instant::now() + DELAY, target, packet[..size].to_vec()));
+                }
+            }
         }
     });
     (address, forward)
@@ -95,13 +104,15 @@ async fn refused_peers_of_one_source_leave_places_to_the_others() {
             let (through, path) = slow_path(address).await;
             paths.push(path);
             dials.spawn(async move {
-                let _ = client.connect(key(SERVER), through).await;
-                client
+                // Kept: a session dropped at once would close beside the end of its handshake, and
+                // the Server would see a broken handshake instead of a key to refuse.
+                let dialed = client.connect(key(SERVER), through).await;
+                (client, dialed)
             });
         }
         for _ in 0..CAP / 2 {
-            let accepted = server.accept_any().await;
-            assert!(matches!(accepted, Err(NetworkError::AccessDenied)));
+            let refused = server.accept_any().await.err();
+            assert_eq!(refused, Some(NetworkError::AccessDenied));
         }
         assert_eq!(server.pending.len(), CAP / 2);
         assert_eq!(server.pending.held.len(), CAP / 2);
