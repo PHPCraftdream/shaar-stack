@@ -3,7 +3,7 @@
 """Exact lifecycle hunks for crates/yggdrasil/src/core.rs (leaf 53.2)."""
 
 ORIGINAL_SHA256 = "9995d4e31105ab6d518c1f25e8869774e81d98beee4a51518f83b2b0d7dab7b5"
-PATCHED_SHA256 = "128dd275a3ab23c2d6db0e6dc2e7b4fe6b150305058b450a8d9559e79feb635a"
+PATCHED_SHA256 = "b1a5dfe7c590aab76f05402f98d7d2e36b0f3f9a2e9232e3be344c91318e7a2d"
 
 HUNKS = (
     # Hunk 1: old = lines 7..7
@@ -226,4 +226,24 @@ HUNKS = (
             b"            }\n",
         ),
     },
+)
+
+HUNKS += (
+    (
+        b'''    /// Handle a new peer connection (delegate to ironwood).
+    pub async fn handle_conn(&self, key: [u8; 32], conn: Box<dyn ironwood::types::AsyncConn>, priority: u8) -> Result<(), ironwood::Error> {
+        self.inner.handle_conn(Addr(key), conn, priority).await
+''',
+        b'''    /// Handle a new peer connection (delegate to ironwood). `admit` runs once the peer has
+    /// proven its key; `false` ends the connection.
+    pub async fn handle_conn(
+        &self,
+        key: [u8; 32],
+        conn: Box<dyn ironwood::types::AsyncConn>,
+        priority: u8,
+        admit: impl std::future::Future<Output = bool> + Send,
+    ) -> Result<(), ironwood::Error> {
+        self.inner.handle_proven_conn(Addr(key), conn, priority, admit).await
+''',
+    ),
 )

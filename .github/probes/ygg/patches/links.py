@@ -3,7 +3,7 @@
 """Exact lifecycle hunks for crates/yggdrasil/src/links.rs (leaf 53.2)."""
 
 ORIGINAL_SHA256 = "23d9d8f8418c853a9acb54d6ac71e5ac04fe21702beef11b27b8ca6fd1a55624"
-PATCHED_SHA256 = "a88bc65a7b33163862446f89cd0b6d6c7fedc471be484c66ecb940efccc07743"
+PATCHED_SHA256 = "88186dda86a36482251515dd362ae6aedf6b5d47b541ef1ab10a62b948014875"
 
 HUNKS = (
     # Hunk 1: old = lines 12..12
@@ -310,5 +310,92 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for InboundReader<T> {
         Box::new(counting_stream)
     };
     let result = core.handle_conn(remote_meta.public_key, conn, priority)''',
+    ),
+)
+
+HUNKS += (
+    (
+        b'''    async fn register(&self, uri: String, inbound: bool, key: [u8; 32], priority: u8) -> Option<(u64, Arc<AtomicUsize>, Arc<AtomicUsize>)> {
+''',
+        b'''    async fn register(&self, uri: String, inbound: bool, key: [u8; 32], priority: u8, rx: Arc<AtomicUsize>, tx: Arc<AtomicUsize>) -> Option<u64> {
+''',
+    ),
+    (
+        b'''        inner.next_id += 1;
+        let rx = Arc::new(AtomicUsize::new(0));
+        let tx = Arc::new(AtomicUsize::new(0));
+''',
+        b'''        inner.next_id += 1;
+''',
+    ),
+    (
+        b'''                rx: rx.clone(),
+                tx: tx.clone(),
+''',
+        b'''                rx,
+                tx,
+''',
+    ),
+    (
+        b'''        Some((id, rx, tx))
+''',
+        b'''        Some(id)
+''',
+    ),
+    (
+        b'''    // Register in active links (rejects duplicate key+direction)
+    let inbound = link_type == LinkType::Incoming;
+    let (conn_id, rx_counter, tx_counter) = match active
+        .register(uri.to_string(), inbound, remote_meta.public_key, priority)
+        .await
+    {
+        Some(r) => r,
+        None => return Err("duplicate connection".to_string()),
+    };
+
+''',
+        b'''    let inbound = link_type == LinkType::Incoming;
+    let rx_counter = Arc::new(AtomicUsize::new(0));
+    let tx_counter = Arc::new(AtomicUsize::new(0));
+
+''',
+    ),
+    (
+        b'''    let counting_stream = CountingStream::new(stream, rx_counter, tx_counter);
+''',
+        b'''    let counting_stream = CountingStream::new(stream, rx_counter.clone(), tx_counter.clone());
+''',
+    ),
+    (
+        b'''    let result = core.handle_conn(remote_meta.public_key, conn, priority)
+        .await
+        .map_err(|e| format!("ironwood: {}", e));
+
+    // Unregister when done
+    active.unregister(conn_id).await;
+''',
+        b'''    // The metadata can be a copy: a link takes the one place of its key and direction only
+    // after the peer has proven that it holds the key.
+    let mut conn_id = None;
+    let mut duplicate = false;
+    let admit = async {
+        conn_id = active
+            .register(uri.to_string(), inbound, remote_meta.public_key, priority, rx_counter, tx_counter)
+            .await;
+        duplicate = conn_id.is_none();
+        !duplicate
+    };
+    let result = core.handle_conn(remote_meta.public_key, conn, priority, admit)
+        .await
+        .map_err(|e| format!("ironwood: {}", e));
+    if duplicate {
+        return Err("duplicate connection".to_string());
+    }
+
+    // Unregister when done
+    if let Some(conn_id) = conn_id {
+        active.unregister(conn_id).await;
+    }
+''',
     ),
 )

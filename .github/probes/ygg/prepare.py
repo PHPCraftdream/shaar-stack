@@ -48,8 +48,8 @@ HEX = re.compile(r"[0-9a-f]{64}\Z")
 SOURCE = {"kind": "git-archive", "repository": "https://github.com/Revertron/Yggdrasil-ng",
           "revision": REVISION}
 RECIPE_FILES = ("prepare.py", "checks.py", MANIFEST_NAME, "lifecycle_patch.py",
-                "patches/core.py", "patches/ironwood_encrypted.py", "patches/ironwood_session.py",
-                "patches/links.py", "patches/proto.py")
+                "patches/core.py", "patches/ironwood_core.py", "patches/ironwood_encrypted.py",
+                "patches/ironwood_session.py", "patches/links.py", "patches/proto.py")
 
 
 def digest(data: bytes) -> str:

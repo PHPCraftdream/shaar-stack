@@ -32,6 +32,10 @@ dials public peers is an ordinary member of the public mesh and forwards for it,
 does; a node that dials none serves the owner's devices alone. The operator of the node sees keys,
 addresses, times and volume, never the content. The allowed keys are read at the start: a key added later
 reaches the Server at once, but the listener only after a restart (stated limit of the first leaf).
+A link counts as a device only after the device has signed a fresh number on that link (at most 6 s);
+until then nothing is routed over it and it does not take the place of the key. Stated limit: a party that
+stands between the two ends and passes everything on in both directions is on the path anyway and is not
+told apart by this.
 
 **A node that is down.** A listener that cannot bind is reported once and retried only at the next start;
 it never stops a Server or a Client. An own peer that does not answer is reported and retried; public peers

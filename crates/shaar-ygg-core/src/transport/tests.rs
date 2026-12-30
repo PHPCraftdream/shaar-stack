@@ -11,6 +11,7 @@ use crate::phases::Phase;
 
 mod first_flight;
 mod limits;
+mod proof;
 
 const STEP: Duration = Duration::from_millis(20);
 const BUDGET: Duration = Duration::from_secs(10);
@@ -514,6 +515,9 @@ async fn bulk_transfer(written: Arc<AtomicUsize>, counted: &AtomicUsize) {
     let started = tokio::time::Instant::now();
     let signed = Metadata::new(identity, 0).encode(&signing_key, b"");
     raw.write_all(&signed).await.expect("signed metadata write");
+    proof::prove(&mut raw, &signing_key, listener.public_key())
+        .await
+        .expect("the raw peer proves its key");
     wait_for_inbound(&listener, identity, 1).await;
 
     let mut batch = vec![0u8; BATCH];
