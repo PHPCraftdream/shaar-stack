@@ -244,11 +244,9 @@ async fn a_lane_refused_before_an_empty_lookup_leaves_when_it_answers() {
     assert!(!lane.is_unfound(), "the lookup still runs");
 
     answer.send(()).expect("the lookup waits");
-    timeout(PROMPT, task)
-        .await
-        .expect("the lane ends")
-        .expect("the lane task does not panic")
-        .expect("the lane joins its client");
+    let left = timeout(PROMPT, task).await.expect("the lane ends");
+    let left = left.expect("the lane task does not panic");
+    assert!(left.is_none(), "a lane that leaves joins its own client");
     assert!(lane.is_unfound());
     lanes.register(key(2)).expect("the place is free");
 }

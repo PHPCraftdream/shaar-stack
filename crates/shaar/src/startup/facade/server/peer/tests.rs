@@ -9,10 +9,10 @@ use tokio::sync::{Semaphore, mpsc, watch};
 use super::{ContactRetry, Peer, PeerTarget};
 use crate::identity::{Identity, PeerKey};
 use crate::network::ForwardError;
-use crate::startup::facade::SdkError;
 use crate::startup::facade::server::lane::{
     LANE_QUEUE, Lane, LaneActions, LaneEnd, LaneHandle, LaneOpenReply, Lanes,
 };
+use crate::startup::facade::{PeerError, SdkError};
 
 fn identity([first, second]: [u8; 2]) -> Identity {
     let mut seed = [0; 32];
@@ -302,6 +302,27 @@ async fn connect_keeps_a_typed_target_failure_despite_a_published_denial() {
     assert!(matches!(
         connect.await,
         Err(SdkError::Forward(ForwardError::TargetUnavailable))
+    ));
+}
+
+/// Turns red if an open whose lane is ending is answered while the queue of that lane still takes
+/// opens: the next one would be lost there too.
+#[tokio::test]
+async fn an_unanswered_open_ends_only_with_the_queue_of_its_lane() {
+    let target_key = key([0xE1, 0x0D]);
+    let (opens, mut commands) = mpsc::channel::<LaneOpenReply>(LANE_QUEUE);
+    let (stop, _stopped) = watch::channel(false);
+    let handle = LaneHandle::new(opens, stop, None, crate::ConnectionObserver::ended(), None);
+    let (peer, _lane) = peer_with_lane([0xE1, 0x0E], target_key, handle);
+    let target = PeerTarget::direct(target_key, SocketAddr::from(([127, 0, 0, 1], 1)));
+    let mut connect = pin!(peer.connect(target));
+    assert!(futures::poll!(connect.as_mut()).is_pending());
+    drop(commands.try_recv().expect("the open is queued"));
+    assert!(futures::poll!(connect.as_mut()).is_pending());
+    drop(commands);
+    assert!(matches!(
+        connect.await,
+        Err(SdkError::Peer(PeerError::PeerDown))
     ));
 }
 

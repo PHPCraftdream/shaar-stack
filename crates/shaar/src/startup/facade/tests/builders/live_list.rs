@@ -217,8 +217,10 @@ async fn named_listener_keys_do_not_follow_the_contact_list() {
 
 async fn carrier(identity: &Identity) -> (CarrierHandle, tokio::task::JoinHandle<()>) {
     let key = identity.signaling_key().unwrap();
-    let (owner, handle, _incoming) = Carrier::bind(key, loopback(), Vec::new()).unwrap();
+    let (owner, handle, incoming) = Carrier::bind(key, loopback(), Vec::new()).unwrap();
     let task = tokio::spawn(async move {
+        // The carrier ends with the receiver of its packets.
+        let _incoming = incoming;
         let _ = owner.run(std::future::pending()).await;
     });
     handle.local_addr().await.expect("the carrier listens");
@@ -238,6 +240,8 @@ async fn the_relay_of_a_server_serves_an_added_key_and_cuts_a_removed_one() {
     let (stranger, task) = carrier(&identity).await;
     let refused = timeout(WAIT, stranger.reserve(relay)).await.unwrap();
     assert!(refused.is_err(), "a stranger gets no place");
+    let alive = stranger.local_addr().await;
+    assert!(alive.is_ok(), "the relay refused, not a dead carrier");
     task.abort();
     let _ = task.await;
 

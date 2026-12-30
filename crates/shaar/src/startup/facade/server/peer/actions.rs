@@ -114,17 +114,18 @@ impl Peer {
                     return Ok(None);
                 };
                 let (reply, answer) = oneshot::channel();
-                let answered = match handle
-                    .opens
-                    .send(LaneOpenReply {
-                        closes: born,
-                        reply,
-                    })
-                    .await
-                {
+                let open = LaneOpenReply {
+                    closes: born,
+                    reply,
+                };
+                let answered = match handle.opens.send(open).await {
                     Ok(()) => answer.await.ok(),
                     Err(_) => None,
                 };
+                if answered.is_none() {
+                    // Its task is ending on another thread: the next open must not queue there.
+                    handle.opens.closed().await;
+                }
                 Ok::<_, SdkError>(Some((handle, answered)))
             };
             let served = tokio::select! {

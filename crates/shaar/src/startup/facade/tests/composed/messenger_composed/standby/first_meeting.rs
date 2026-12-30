@@ -7,8 +7,8 @@ use super::*;
 /// opens. Turns red when such an Offer goes out empty.
 #[tokio::test]
 async fn a_device_that_knows_only_its_home_address_is_still_met_directly() {
-    const A: u8 = 248;
-    const B: u8 = 249;
+    const A: u8 = 253;
+    const B: u8 = 254;
     let mut pair = unrecorded(A, B, 94).await;
     hidden_home::show(pair.a.local_addr().expect("a bound address").port());
     let payload: &[u8] = b"at home";

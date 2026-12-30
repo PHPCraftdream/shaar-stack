@@ -31,7 +31,9 @@ async fn start_recording(
     timeout(WAIT * 4, async {
         while started.is_none() || held.is_none() {
             tokio::select! {
-                result = &mut starting, if started.is_none() => started = Some(result),
+                result = &mut starting, if started.is_none() => {
+                    started = Some(result.expect("the composed Peer starts"));
+                }
                 record = &mut capture, if held.is_none() => held = Some(record),
             }
         }
@@ -40,9 +42,7 @@ async fn start_recording(
     .expect("the composed Peer start and its first publication are both observed");
     drop(starting);
     drop(capture);
-    let peer = started
-        .expect("the start result is retained")
-        .expect("the composed Peer starts");
+    let peer = started.expect("the start result is retained");
     let (source, transaction, signed, item) = held.expect("the first publication is captured");
     timeout(WAIT, bootstrap.acknowledge(source, &transaction))
         .await
