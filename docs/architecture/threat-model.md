@@ -248,7 +248,8 @@ that anyone can reach.
   owner's devices; a removed contact goes on using a link that is up; the operator or a
   peer of the node learns who talks to whom.
 - **Controls:** the recipe `.github/probes/ygg/patches/`, `shaar-ygg-core/src/transport.rs`,
-  `shaar-p2p/src/carrier/relay/server/`, `shaar/src/startup/ygg_start.rs`. Only named keys,
+  `shaar-p2p/src/carrier/relay/server/`, `shaar/src/startup/resources/start/ygg_start.rs`.
+  Only named keys,
   by default the living contact list of the Server; an empty list admits nobody. A
   Yggdrasil link counts as a device, and gets traffic for its key, only after it has signed
   a fresh number on that link within 6 s; this holds for dialed peers too. The relay learns
