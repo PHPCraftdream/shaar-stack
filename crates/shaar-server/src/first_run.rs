@@ -109,7 +109,9 @@ pub(super) async fn run_first_run_in(
     match first_run_state(&base, target, program).await? {
         FirstRunState::MissingTarget { block, error } => {
             for line in &block {
-                println!("{line}");
+                if super::cli::write_stdout_line(line).is_err() {
+                    return Err(super::STDOUT_WRITE_FAILED.to_owned());
+                }
             }
             Err(error)
         }

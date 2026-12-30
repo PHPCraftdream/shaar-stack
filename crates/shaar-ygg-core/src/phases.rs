@@ -5,8 +5,14 @@
 //! logs of two devices can be laid side by side), never a URI, key, address or error text. A node
 //! prints at most [`MAX_LINES`] lines, so a flapping link cannot flood stderr.
 
+use std::io::Write as _;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+/// Best-effort operator output, serialized with one stderr lock per line.
+fn write_stderr_line(line: &str) {
+    let _ = writeln!(std::io::stderr().lock(), "{line}");
+}
 
 /// Lines one node may print, links and one-shot phases together.
 pub(crate) const MAX_LINES: u8 = 16;
@@ -124,7 +130,7 @@ impl Phases {
     pub(crate) fn mark(&self, phase: Phase) {
         if self.fires(phase) && self.claim_line(MAX_LINES) {
             let (t_ms, unix_ms) = self.stamp();
-            eprintln!("{}", render(phase, None, t_ms, unix_ms));
+            write_stderr_line(&render(phase, None, t_ms, unix_ms));
         }
     }
 
@@ -144,7 +150,7 @@ impl Phases {
             for peer in (0..LinksUp::MAX).filter(|&peer| (bits >> peer) & 1 == 1) {
                 if self.claim_line(LINK_LINES) {
                     let (t_ms, unix_ms) = self.stamp();
-                    eprintln!("{}", render(phase, Some((peer, up)), t_ms, unix_ms));
+                    write_stderr_line(&render(phase, Some((peer, up)), t_ms, unix_ms));
                 }
             }
         }
@@ -181,6 +187,43 @@ impl LinksUp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closed_stderr_child_keeps_phase_line_best_effort() {
+        const CHILD: &str = "SHAAR_YGG_CORE_CLOSED_STDERR_CHILD";
+        const MARKER: &str = "YGG_CORE_PHASE_COMPLETED";
+        if std::env::var_os(CHILD).is_some() {
+            Phases::new().mark(Phase::CoreReady);
+            println!("{MARKER}");
+            return;
+        }
+
+        use std::process::{Command, Stdio};
+
+        let (reader, writer) = std::io::pipe().expect("make stderr pipe");
+        drop(reader);
+        let output = Command::new(std::env::current_exe().expect("locate test harness"))
+            .args([
+                "--exact",
+                "phases::tests::closed_stderr_child_keeps_phase_line_best_effort",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::from(writer))
+            .output()
+            .expect("run child with closed stderr");
+        assert!(
+            output.status.success(),
+            "best-effort stderr child failed: {}",
+            output.status
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains(MARKER),
+            "child did not complete the live phase operation"
+        );
+    }
 
     #[test]
     fn a_line_names_the_phase_the_link_the_count_and_the_time_only() {

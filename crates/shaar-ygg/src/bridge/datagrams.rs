@@ -11,6 +11,7 @@ use tokio::time::{Instant, timeout_at};
 
 use super::carrier_pump::reports;
 use super::codec::Channel;
+use super::write_stderr_line;
 use super::{Shared, codec};
 use crate::YggError;
 
@@ -170,7 +171,7 @@ impl PeerDatagrams {
     /// Counts one datagram that did not fit the receive buffer.
     pub(crate) fn note_dropped(&self) {
         if let Some(line) = count_drop(&self.sender.shared.dropped_datagrams) {
-            eprintln!("{line}");
+            write_stderr_line(&line);
         }
     }
 

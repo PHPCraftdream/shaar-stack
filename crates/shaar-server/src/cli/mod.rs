@@ -5,6 +5,7 @@
 //! answers when the first argument names a subcommand (or asks for help or the version).
 
 use std::ffi::OsString;
+use std::io::{self, Write as _};
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -39,6 +40,32 @@ const SUBCOMMANDS: [&str; 8] = [
 
 /// Loopback target that lets the path of a file be read before `target` is set.
 const PLACEHOLDER_TARGET: &str = "127.0.0.1:1";
+
+pub(super) const STDOUT_WRITE_FAILED: &str = "stdout write failed";
+
+pub(super) fn write_stdout_line(line: &str) -> io::Result<()> {
+    let mut stdout = io::stdout().lock();
+    writeln!(stdout, "{line}")
+}
+
+pub(super) fn write_stdout_lines(
+    lines: impl IntoIterator<Item = impl AsRef<str>>,
+) -> Result<(), String> {
+    for line in lines {
+        write_stdout_line(line.as_ref()).map_err(|_| STDOUT_WRITE_FAILED.to_owned())?;
+    }
+    Ok(())
+}
+
+pub(super) fn write_stderr_line(line: &str) {
+    let _ = writeln!(io::stderr().lock(), "{line}");
+}
+
+pub(super) fn report_error(program: &str, error: &str) {
+    if error != STDOUT_WRITE_FAILED {
+        write_stderr_line(&format!("{program}: {error}"));
+    }
+}
 
 /// Whether the arguments belong to the subcommand layer.
 pub(crate) fn is_cli_invocation(args: &[OsString]) -> bool {
@@ -526,7 +553,7 @@ fn finish(result: Result<(), String>, program: &'static str) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("{program}: {error}");
+            report_error(program, &error);
             ExitCode::FAILURE
         }
     }
@@ -609,9 +636,18 @@ pub(crate) async fn main_as(program: &'static str, args: Vec<OsString>) -> ExitC
     install_password_sources(password_sources_named(program, &args));
     let invocation = match parse_named(program, args) {
         Ok(invocation) => invocation,
-        Err(ParseError::Clap(error)) => error.exit(),
+        Err(ParseError::Clap(error)) => {
+            // A usage error goes to stderr and keeps its code; help and version are the output.
+            let code = u8::try_from(error.exit_code()).unwrap_or(1);
+            let lost = error.print().is_err() && !error.use_stderr();
+            return if lost {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::from(code)
+            };
+        }
         Err(ParseError::Value(message)) => {
-            eprintln!("{program}: {message}");
+            report_error(program, &message);
             return ExitCode::FAILURE;
         }
     };
@@ -621,20 +657,33 @@ pub(crate) async fn main_as(program: &'static str, args: Vec<OsString>) -> ExitC
             return crate::run_command(place, target, program).await;
         }
         measuring if diag::is_streaming(&measuring) => {
-            let result = diag::run_streaming(measuring, &mut |line| println!("{line}")).await;
+            // A measurement nobody reads ends at once: it would go on sending for minutes.
+            let unread = tokio::sync::Notify::new();
+            let mut emit = |line: String| {
+                if write_stdout_line(&line).is_err() {
+                    unread.notify_one();
+                }
+            };
+            let result = tokio::select! {
+                biased;
+                () = unread.notified() => return ExitCode::FAILURE,
+                result = diag::run_streaming(measuring, &mut emit) => result,
+            };
             return finish(result, program);
         }
         other => other,
     };
     match execute(invocation, program).await {
         Ok(lines) => {
-            for line in lines {
-                println!("{line}");
+            for line in &lines {
+                if write_stdout_line(line).is_err() {
+                    return ExitCode::FAILURE;
+                }
             }
             ExitCode::SUCCESS
         }
         Err(error) => {
-            eprintln!("{program}: {error}");
+            report_error(program, &error);
             ExitCode::FAILURE
         }
     }

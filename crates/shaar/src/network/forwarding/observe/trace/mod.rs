@@ -10,6 +10,7 @@ use std::{
     cell::RefCell,
     fmt,
     future::Future,
+    io::Write as _,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
@@ -343,22 +344,28 @@ struct GuardedJob<F> {
     lease: crate::network::cleanup::ActivityLease,
 }
 
+/// Best-effort line write to stderr. The lock keeps concurrent lines intact; a closed or
+/// otherwise failing stderr never turns telemetry into a panic.
+pub(crate) fn write_stderr_line(line: &str) {
+    let stderr = std::io::stderr();
+    let mut stderr = stderr.lock();
+    let _ = writeln!(stderr, "{line}");
+}
+
 pub fn emit(line: String) {
     emit_str(&line);
 }
 
 /// The single stderr fallback of the crate: no sink is installed on this thread.
-#[allow(clippy::print_stderr)]
 pub(crate) fn emit_str(line: &str) {
     emit_with(&current_sink(), line);
 }
 
-#[allow(clippy::print_stderr)]
 fn emit_with(sink: &Option<SinkHandle>, line: &str) {
     if let Some(sink) = sink {
         sink.0.line(line);
     } else {
-        eprintln!("{line}");
+        write_stderr_line(line);
     }
 }
 

@@ -12,6 +12,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+/// Best-effort operator output; keep each line under one stderr lock.
+pub(super) fn write_stderr_line(line: &str) {
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stderr().lock(), "{line}");
+}
+
 use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout, timeout_at};
@@ -127,7 +133,7 @@ impl Shared {
             let counter = match (registry.deliver_on(channel, &from, inner), channel) {
                 (false, _) => {
                     if let Some(line) = datagrams::count_drop(&self.dropped_datagrams) {
-                        eprintln!("{line}");
+                        write_stderr_line(&line);
                     }
                     return;
                 }

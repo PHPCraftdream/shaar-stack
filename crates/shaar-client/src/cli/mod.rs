@@ -453,9 +453,18 @@ pub(crate) async fn main_as(program: &'static str, args: Vec<String>) -> ExitCod
     install_password_sources(password_sources_named(program, &args));
     let invocation = match parse_named(program, args) {
         Ok(invocation) => invocation,
-        Err(ParseError::Clap(error)) => error.exit(),
+        Err(ParseError::Clap(error)) => {
+            // A usage error goes to stderr and keeps its code; help and version are the output.
+            let code = u8::try_from(error.exit_code()).unwrap_or(1);
+            let lost = error.print().is_err() && !error.use_stderr();
+            return if lost {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::from(code)
+            };
+        }
         Err(ParseError::Value(message)) => {
-            eprintln!("{program}: {message}");
+            crate::report_stderr(format_args!("{program}: {message}"));
             return ExitCode::FAILURE;
         }
     };
@@ -468,13 +477,14 @@ pub(crate) async fn main_as(program: &'static str, args: Vec<String>) -> ExitCod
     }
     match execute(invocation, program).await {
         Ok(lines) => {
-            for line in lines {
-                println!("{line}");
+            if crate::write_stdout_lines(lines.iter().map(String::as_str)).is_ok() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
             }
-            ExitCode::SUCCESS
         }
         Err(error) => {
-            eprintln!("{program}: {error}");
+            crate::report_stderr(format_args!("{program}: {error}"));
             ExitCode::FAILURE
         }
     }

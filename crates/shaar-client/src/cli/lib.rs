@@ -9,7 +9,7 @@ mod legacy;
 use coordinator::coordinate;
 use legacy::{Invocation, parse_invocation};
 
-use std::{error::Error, fmt::Write as _, path::PathBuf};
+use std::{error::Error, fmt::Write as _, io::Write as _, path::PathBuf};
 
 use shaar::{
     config::{
@@ -23,6 +23,39 @@ use shaar::{
     network::{Allowlist, Endpoint, Limits},
 };
 use tokio::net::TcpListener;
+
+/// Identifies a failed stdout write so command wrappers can fail quietly.
+#[derive(Debug)]
+struct StdoutFailure;
+
+impl std::fmt::Display for StdoutFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("stdout write failed")
+    }
+}
+
+impl Error for StdoutFailure {}
+
+/// Best-effort product diagnostics: a broken stderr must not panic or mask the
+/// command's real result.
+pub(crate) fn report_stderr(message: impl std::fmt::Display) {
+    let stderr = std::io::stderr();
+    let mut stderr = stderr.lock();
+    let _ = writeln!(stderr, "{message}");
+}
+
+/// Write operator-facing stdout lines and report failures to the caller.
+pub(crate) fn write_stdout_lines<'a>(
+    lines: impl IntoIterator<Item = &'a str>,
+) -> std::io::Result<()> {
+    let stdout = std::io::stdout();
+    let mut stdout = stdout.lock();
+    for line in lines {
+        stdout.write_all(line.as_bytes())?;
+        stdout.write_all(b"\n")?;
+    }
+    stdout.flush()
+}
 
 // What the tests of the crate root reach through `use super::*`.
 #[cfg(test)]
@@ -251,10 +284,10 @@ async fn run_configured(
             Some(address) => address.to_string(),
             None => "none".to_owned(),
         };
-        eprintln!(
+        report_stderr(format_args!(
             "{program}: {}",
             composed_banner(&identity, &key_hex, fallback, &hint)
-        );
+        ));
         let limits = Limits::new(1).map_err(|_| "client session limit out of range")?;
         // Truthful signal errors: a failed console handler is reported, not
         // swallowed, after the role future returns.
@@ -281,9 +314,10 @@ async fn run_configured(
         // the runtime-exit drop path.
         let (mut role, started) =
             retrying_start_until_shutdown(role, exit_without_path, &mut shutdown, |line| {
-                eprintln!("{line}")
+                report_stderr(line)
             })
             .await;
+        let mut stdout_failed = false;
         let mut primary: Option<shaar::startup::StartupError> = match started {
             Some(Ok(())) => {
                 // Announce the bound listener while the run loop serves.
@@ -296,8 +330,17 @@ async fn run_configured(
                         address = &mut listening, if !announced => {
                             announced = true;
                             if let Some(address) = address {
-                                println!("listening={address}");
-                                print_announce(announce);
+                                let listening = format!("listening={address}");
+                                if write_stdout_lines(
+                                    std::iter::once(listening.as_str()).chain(
+                                        announce.into_iter().flatten().map(String::as_str),
+                                    ),
+                                )
+                                .is_err()
+                                {
+                                    stdout_failed = true;
+                                    break None;
+                                }
                             }
                         }
                     }
@@ -316,20 +359,21 @@ async fn run_configured(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        match (role_result, signal_error) {
-            (Err(role_error), Some(signal_error)) => {
+        match (role_result, signal_error, stdout_failed) {
+            (Err(role_error), Some(signal_error), _) => {
                 return Err(format!(
                     "composed startup: {role_error}; console signal handler failed: {signal_error}"
                 )
                 .into());
             }
-            (Err(role_error), None) => {
+            (Err(role_error), None, _) => {
                 return Err(format!("composed startup: {role_error}").into());
             }
-            (Ok(()), Some(signal_error)) => {
+            (Ok(()), Some(signal_error), _) => {
                 return Err(format!("console signal handler failed: {signal_error}").into());
             }
-            (Ok(()), None) => return Ok(()),
+            (Ok(()), None, true) => return Err(StdoutFailure.into()),
+            (Ok(()), None, false) => return Ok(()),
         }
     }
     // Legacy direct-only path: no network settings configured.
@@ -337,12 +381,12 @@ async fn run_configured(
         .server_address()
         .ok_or("server_address is required for direct-only operation without network settings")?;
     match config.fallback() {
-        Fallback::Standby => eprintln!(
+        Fallback::Standby => report_stderr(format_args!(
             "{program}: no composed network settings; running direct-only; configured fallback standby is not active"
-        ),
-        Fallback::Signal => eprintln!(
+        )),
+        Fallback::Signal => report_stderr(format_args!(
             "{program}: no composed network settings; running direct-only; configured fallback signal is not active"
-        ),
+        )),
     }
     let listener = TcpListener::bind(config.listen().ok_or("missing listen address")?).await?;
     let bind = if address.is_ipv4() {
@@ -358,16 +402,18 @@ async fn run_configured(
         config.connection(),
     )
     .await?;
-    println!("listening={}", listener.local_addr()?);
-    print_announce(announce);
-    coordinate(listener, endpoint, key_hex, address, program).await
-}
-
-/// Print the first-run guidance block, one line per stdout line, in order.
-fn print_announce(announce: Option<&[String]>) {
-    for line in announce.into_iter().flatten() {
-        println!("{line}");
+    let listening = format!("listening={}", listener.local_addr()?);
+    if write_stdout_lines(
+        std::iter::once(listening.as_str())
+            .chain(announce.into_iter().flatten().map(String::as_str)),
+    )
+    .is_err()
+    {
+        drop(listener);
+        endpoint.close().await;
+        return Err(StdoutFailure.into());
     }
+    coordinate(listener, endpoint, key_hex, address, program).await
 }
 
 /// Preserves today's `./client.ktav` behavior; a stat error is reported,
@@ -495,8 +541,8 @@ async fn run_first_run(
         Err(error) => Err(error.into()),
         Ok(FirstRunState::MissingKey { block, error })
         | Ok(FirstRunState::MissingAddress { block, error }) => {
-            for line in block {
-                println!("{line}");
+            if write_stdout_lines(block.iter().map(String::as_str)).is_err() {
+                return Err(StdoutFailure.into());
             }
             Err(error.into())
         }
@@ -572,7 +618,9 @@ pub async fn run_as(program: &'static str, args: Vec<String>) -> std::process::E
     match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("{program}: {error}");
+            if error.downcast_ref::<StdoutFailure>().is_none() {
+                report_stderr(format_args!("{program}: {error}"));
+            }
             std::process::ExitCode::FAILURE
         }
     }
@@ -606,7 +654,9 @@ async fn connect_command(
     match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("{program}: {error}");
+            if error.downcast_ref::<StdoutFailure>().is_none() {
+                report_stderr(format_args!("{program}: {error}"));
+            }
             std::process::ExitCode::FAILURE
         }
     }

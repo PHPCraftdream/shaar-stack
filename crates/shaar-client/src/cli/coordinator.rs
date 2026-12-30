@@ -10,7 +10,7 @@ use tokio::{
     time::{Instant, sleep},
 };
 
-use super::shutdown_signal;
+use super::{report_stderr, shutdown_signal};
 
 const MAX_CLIENTS: usize = 16;
 const MAX_ATTEMPTS: u32 = 3;
@@ -63,7 +63,7 @@ impl AcceptPause {
                 Some(value)
             }
             Err(_) => {
-                eprintln!("shaar: local accept failed");
+                report_stderr("shaar: local accept failed");
                 let delay = Self::BASE
                     .saturating_mul(1_u32 << self.failures.min(16))
                     .min(Self::CAP);
@@ -241,7 +241,10 @@ pub(super) async fn coordinate_with_workers<
                         }
                         result = dial(&endpoint, &key_hex, address) => match result {
                             Ok(value) => Some(value),
-                            Err(error) => { eprintln!("{program}: dial failed: {error}"); None }
+                            Err(error) => {
+                                report_stderr(format_args!("{program}: dial failed: {error}"));
+                                None
+                            }
                         }
                     };
                     let Some(connected) = connected else { continue; };

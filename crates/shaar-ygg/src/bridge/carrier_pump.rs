@@ -8,6 +8,7 @@ use std::{
 use tokio::task::JoinHandle;
 
 use super::carrier_state::{Outgoing, Shared};
+use super::write_stderr_line;
 use crate::bridge::DatagramError;
 
 /// Longest one datagram may take to leave through the core.
@@ -78,7 +79,7 @@ impl YggPump {
                 #[cfg(not(test))]
                 let result = writer(Arc::clone(&shared)).await;
                 if let Err(error) = &result {
-                    eprintln!("{}", ended_line(error, shared.dropped()));
+                    write_stderr_line(&ended_line(error, shared.dropped()));
                 }
                 shared.close();
                 result
@@ -164,7 +165,7 @@ where
         };
         let total = shared.note_dropped();
         if reports(total) {
-            eprintln!("{}", dropped_line(reason, total));
+            write_stderr_line(&dropped_line(reason, total));
         }
     }
     Ok(())
@@ -304,6 +305,37 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn a_refused_or_late_datagram_is_dropped_and_the_writer_goes_on() {
+        const CHILD: &str = "SHAAR_YGG_CLOSED_STDERR_CHILD";
+        const MARKER: &str = "YGG_DROP_SCENARIO_COMPLETED";
+        if std::env::var_os(CHILD).is_none() {
+            use std::process::{Command, Stdio};
+
+            let (reader, writer) = std::io::pipe().expect("make stderr pipe");
+            drop(reader);
+            let output = Command::new(std::env::current_exe().expect("locate test harness"))
+                .args([
+                    "--exact",
+                    "bridge::carrier_pump::tests::a_refused_or_late_datagram_is_dropped_and_the_writer_goes_on",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::from(writer))
+                .output()
+                .expect("run child with closed stderr");
+            assert!(
+                output.status.success(),
+                "drop scenario child failed: {}",
+                output.status
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains(MARKER),
+                "child did not complete the live drop scenario"
+            );
+            return;
+        }
+
         let (bridge, shared) = queued(0xE4, 5).await;
         let mut script = std::collections::VecDeque::from([
             Err(DatagramError::Busy),
@@ -344,6 +376,9 @@ mod tests {
         );
         assert_eq!(shared.dropped(), 3);
         bridge.close().await.unwrap();
+        if std::env::var_os("SHAAR_YGG_CLOSED_STDERR_CHILD").is_some() {
+            println!("YGG_DROP_SCENARIO_COMPLETED");
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]

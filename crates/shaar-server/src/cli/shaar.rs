@@ -8,7 +8,11 @@
 //! usage is printed. The legacy `shaar-server` and `shaar-client` programs
 //! are untouched.
 
-use std::{ffi::OsString, process::ExitCode};
+use std::{
+    ffi::OsString,
+    io::{self, Write as _},
+    process::ExitCode,
+};
 
 /// First argument that selects the Server role.
 const SERVER_ROLE: &str = "server";
@@ -101,6 +105,16 @@ fn route(args: &[OsString]) -> Dispatch {
     }
 }
 
+/// Writes a product stdout line atomically with respect to other writers.
+fn stdout_line(text: &str) -> io::Result<()> {
+    writeln!(io::stdout().lock(), "{text}")
+}
+
+/// Product stderr is best-effort; a closed diagnostic pipe must not panic.
+fn stderr_text(text: &str) {
+    let _ = io::stderr().lock().write_all(text.as_bytes());
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().collect();
@@ -108,15 +122,21 @@ async fn main() -> ExitCode {
         Dispatch::Server(args) => shaar_server::run_as(SERVER_PROGRAM, args).await,
         Dispatch::Client(args) => shaar_client::run_as(CLIENT_PROGRAM, args).await,
         Dispatch::Help => {
-            println!("{USAGE}");
-            ExitCode::SUCCESS
+            if stdout_line(USAGE).is_ok() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
         }
         Dispatch::Version => {
-            println!("shaar {}", env!("CARGO_PKG_VERSION"));
-            ExitCode::SUCCESS
+            if stdout_line(&format!("shaar {}", env!("CARGO_PKG_VERSION"))).is_ok() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
         }
         Dispatch::Unknown => {
-            eprintln!("{USAGE}");
+            stderr_text(&format!("{USAGE}\n"));
             ExitCode::FAILURE
         }
     }

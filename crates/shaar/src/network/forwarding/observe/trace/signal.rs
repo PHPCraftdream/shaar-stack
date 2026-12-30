@@ -231,6 +231,42 @@ impl Drop for Sending<'_> {
 mod tests {
     use super::*;
     use crate::network::observe::{SinkHandle, install_sink};
+    use std::io::{Read as _, Write as _};
+
+    #[test]
+    fn a_closed_stderr_child_does_not_panic_when_emitting() {
+        const ENV: &str = "SHAAR_EMIT_CLOSED_STDERR_CHILD";
+        const DONE: &str = "CLOSED_STDERR_EMIT_COMPLETED";
+        const TEST: &str = "network::forwarding::observe::trace::signal::tests::a_closed_stderr_child_does_not_panic_when_emitting";
+        use std::process::{Command, Stdio};
+
+        if std::env::var_os(ENV).is_some() {
+            let mut stdin = std::io::stdin();
+            let mut marker = [0; 3];
+            stdin.read_exact(&mut marker).unwrap();
+            assert_eq!(&marker, b"go\n");
+            super::super::emit_str("closed-stderr regression marker");
+            println!("{DONE}");
+            return;
+        }
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env(ENV, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        drop(child.stderr.take().unwrap());
+        child.stdin.take().unwrap().write_all(b"go\n").unwrap();
+        let output = child.wait_with_output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{stdout}");
+        assert!(
+            stdout.contains(DONE),
+            "child omitted post-emit marker: {stdout}"
+        );
+    }
 
     fn punch_bytes(kind: punch::Kind, epoch: u32) -> Vec<u8> {
         punch::encode(&punch::PunchMessage {

@@ -23,6 +23,7 @@ use tokio::{
 
 #[path = "mod.rs"]
 mod cli;
+use cli::{STDOUT_WRITE_FAILED, report_error, write_stderr_line};
 
 #[path = "../first_run.rs"]
 mod first_run;
@@ -148,7 +149,7 @@ pub async fn run_as(program: &'static str, args: Vec<std::ffi::OsString>) -> Exi
     let invocation = match parse_invocation(program, args) {
         Ok(invocation) => invocation,
         Err(error) => {
-            eprintln!("{program}: {error}");
+            report_error(program, &error);
             return ExitCode::FAILURE;
         }
     };
@@ -159,7 +160,7 @@ pub async fn run_as(program: &'static str, args: Vec<std::ffi::OsString>) -> Exi
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("{program}: {error}");
+            report_error(program, &error);
             ExitCode::FAILURE
         }
     }
@@ -207,7 +208,7 @@ async fn run_command(place: cli::Place, target: Option<String>, program: &'stati
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("{program}: {error}");
+            report_error(program, &error);
             ExitCode::FAILURE
         }
     }
@@ -263,7 +264,9 @@ async fn run_configured_inner(
         let relay_service = shaar::RelayService::from_config(&config, own, defaults)
             .await
             .map_err(|error| format!("own relay: {error}"))?;
-        eprintln!("{program}: composed startup: public_key={key_hex} fallback={fallback}");
+        write_stderr_line(&format!(
+            "{program}: composed startup: public_key={key_hex} fallback={fallback}"
+        ));
         let limits =
             Limits::new(MAX_SESSIONS).map_err(|_| "session limit out of range".to_owned())?;
         // Truthful signal errors: a failed console handler is reported, not
@@ -296,9 +299,10 @@ async fn run_configured_inner(
         // Without internet the start is repeated until the bootstrap names resolve.
         let mut relay_error = None;
         let mut relay_handle = None;
+        let mut output_failed = false;
         let started = Box::pin(start_role_until_shutdown(
             &mut role,
-            |line| eprintln!("{line}"),
+            |line| write_stderr_line(&line),
             &mut shutdown,
         ))
         .await;
@@ -312,14 +316,18 @@ async fn run_configured_inner(
                 }
                 if relay_error.is_none() {
                     if let Some(address) = role.native_addr() {
-                        println!("bound={address} public_key={key_hex}");
-                        if let Some(announce) = announce {
-                            for line in announce {
-                                println!("{line}");
-                            }
-                        }
+                        let bound = format!("bound={address} public_key={key_hex}");
+                        output_failed = cli::write_stdout_lines(
+                            std::iter::once(bound.as_str())
+                                .chain(announce.into_iter().flatten().map(String::as_str)),
+                        )
+                        .is_err();
                     }
-                    Box::pin(role.run(&mut shutdown)).await.err()
+                    if output_failed {
+                        None
+                    } else {
+                        Box::pin(role.run(&mut shutdown)).await.err()
+                    }
                 } else {
                     None
                 }
@@ -343,6 +351,9 @@ async fn run_configured_inner(
             (Ok(()), Some(relay_error)) => Err(relay_error),
             (result, None) => result,
         };
+        if output_failed {
+            return Err(STDOUT_WRITE_FAILED.to_owned());
+        }
         let signal_error = signal_failure
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -362,17 +373,23 @@ async fn run_configured_inner(
     }
     // Legacy direct-only path: no network settings configured.
     let notice = shaar::startup::direct_only_notice(config.fallback());
-    eprintln!("{program}: warning: {notice}");
+    write_stderr_line(&format!("{program}: warning: {notice}"));
     let target = config.forward_target().ok_or("missing target")?;
     let bind = config.bind();
     if bind.ip().is_unspecified() {
-        eprintln!("{program}: warning: signal negotiation is unsupported; direct connections only");
-        eprintln!(
+        write_stderr_line(&format!(
+            "{program}: warning: signal negotiation is unsupported; direct connections only"
+        ));
+        write_stderr_line(&format!(
             "{program}: listening on wildcard bind {bind}; this is not a dialable destination"
-        );
-        eprintln!("{program}: provide clients a reachable host address and port for this listener");
+        ));
+        write_stderr_line(&format!(
+            "{program}: provide clients a reachable host address and port for this listener"
+        ));
     } else {
-        eprintln!("{program}: warning: signal negotiation is unsupported; direct connections only");
+        write_stderr_line(&format!(
+            "{program}: warning: signal negotiation is unsupported; direct connections only"
+        ));
     }
     // Attach the program budget registration once for the direct path; the
     // composed path attaches through `ServerRole::new` itself, so this runs
@@ -388,15 +405,16 @@ async fn run_configured_inner(
     )
     .await
     .map_err(|error| format!("endpoint bind failed: {error}"))?;
-    println!(
+    let bound = format!(
         "bound={} public_key={}",
         endpoint.local_addr(),
         endpoint.id()
     );
-    if let Some(announce) = announce {
-        for line in announce {
-            println!("{line}");
-        }
+    let lines =
+        std::iter::once(bound.as_str()).chain(announce.into_iter().flatten().map(String::as_str));
+    if cli::write_stdout_lines(lines).is_err() {
+        endpoint.close().await;
+        return Err(STDOUT_WRITE_FAILED.to_owned());
     }
 
     // Activate the budget registration once for the whole endpoint loop;
