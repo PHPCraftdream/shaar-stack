@@ -3,7 +3,7 @@
 
 use super::super::tests::{INTERNAL, LOCAL, fake, pcp_answer};
 use super::super::upnp::fake as igd;
-use super::tests::{controlled_gateway, gateway, grant, mapped_state};
+use super::tests::{ControlledGateway, controlled_gateway, gateway, grant, mapped_state};
 use super::*;
 use std::{
     net::{IpAddr, Ipv4Addr},
@@ -295,6 +295,103 @@ async fn a_pending_lookup_does_not_delay_udp_renewal() {
     assert_eq!(renewed.details.nonce, initial.details.nonce);
     assert!(renews(&router.requests(), 51_111));
     assert_eq!(kept.lookups.load(Ordering::SeqCst), 2);
+    kept.stop().await;
+}
+
+/// A keeper with a grant of a shifted port for `lease` seconds, at a router that says nothing
+/// more unless the case does, and when it was granted.
+async fn granted_once(timing: Timing) -> (ControlledGateway, Kept, Mapping, Instant) {
+    let mut router = controlled_gateway().await;
+    let first = gateway(router.address);
+    let mut kept = kept_on(
+        Source::Fixed(first),
+        first,
+        false,
+        Transport::Udp,
+        None,
+        timing,
+    );
+    let (request, answer, _) = router.request().await;
+    let began = Instant::now();
+    let lease = timing.lifetime.as_secs() as u32;
+    answer.send(grant(&request, 51_111, lease)).unwrap();
+    let mapping = mapped_state(&mut kept.state, 51_111).await;
+    (router, kept, mapping, began)
+}
+
+#[tokio::test]
+async fn a_silent_renewal_keeps_the_port_until_the_lease_ends_in_the_pause() {
+    let _flake = crate::startup::facade::tests::Flake959Guard::new("silent_renewal", || {
+        "a shifted PCP grant of 4 s, no answer to its renewal, a pause past its end".to_owned()
+    });
+    let (_router, mut kept, _, began) = granted_once(Timing {
+        lifetime: Duration::from_secs(4),
+        request_budget: Duration::from_millis(400),
+        min_renew: Duration::from_millis(50),
+        retry: Duration::from_secs(60),
+        silent_retry: Duration::from_secs(60),
+        recheck: Duration::from_secs(60),
+    })
+    .await;
+    // The renewal at half of the lease fails and changes nothing that others see.
+    timeout(Duration::from_secs(20), kept.state.changed())
+        .await
+        .expect("the lease ends")
+        .expect("keeper alive");
+    let after = began.elapsed();
+    assert_eq!(
+        *kept.state.borrow(),
+        State::Unavailable(MapError::Silent),
+        "after {after:?}"
+    );
+    assert!(after >= Duration::from_millis(3_900), "after {after:?}");
+    kept.stop().await;
+}
+
+#[tokio::test]
+async fn a_lease_that_ends_during_a_retry_is_withdrawn_before_the_retry_is_answered() {
+    let _flake = crate::startup::facade::tests::Flake959Guard::new("silent_retry", || {
+        "a shifted PCP grant of 7 s that ends while its second renewal is open".to_owned()
+    });
+    // Renewed at 3.5 s until 6.5 s and again from 6.7 s on; PCP has the first 1.2 s of it.
+    let (mut router, mut kept, granted, began) = granted_once(Timing {
+        lifetime: Duration::from_secs(7),
+        request_budget: Duration::from_secs(3),
+        min_renew: Duration::from_millis(50),
+        retry: Duration::from_millis(200),
+        silent_retry: Duration::from_secs(60),
+        recheck: Duration::from_secs(60),
+    })
+    .await;
+    let mut asked: Vec<(Vec<u8>, _, Instant)> = Vec::new();
+    timeout(Duration::from_secs(20), async {
+        loop {
+            tokio::select! {
+                biased;
+                changed = kept.state.changed() => return changed.expect("keeper alive"),
+                (request, answer, _) = router.request() => {
+                    if request[0..2] == [2, 1] {
+                        asked.push((request, answer, Instant::now()));
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("the lease ends");
+    assert_eq!(*kept.state.borrow(), State::Unavailable(MapError::Silent));
+    let first = asked.first().expect("a renewal").2;
+    let (request, answer, at) = asked.pop().expect("a retry");
+    assert!(at - first >= Duration::from_secs(2), "the short retry came");
+    assert_eq!(request[24..36], granted.details.nonce, "of the same grant");
+    // The open request is answered and counts. The clock of the router has gone on: one that
+    // stands still would tell of a restart.
+    let mut reply = grant(&request, 51_111, 7200);
+    let epoch = u32::from_be_bytes(reply[8..12].try_into().unwrap());
+    let now = epoch + began.elapsed().as_secs() as u32;
+    reply[8..12].copy_from_slice(&now.to_be_bytes());
+    answer.send(reply).unwrap();
+    mapped_state(&mut kept.state, 51_111).await;
     kept.stop().await;
 }
 

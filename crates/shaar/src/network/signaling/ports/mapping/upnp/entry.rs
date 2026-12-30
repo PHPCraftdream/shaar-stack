@@ -114,7 +114,13 @@ pub(super) async fn add(
             Ok((external, end))
         }
         Err(MapError::Refused(718)) if is_v2(igd) => {
-            add_any(igd, local, internal, transport, lifetime, deadline, made).await
+            // The router has refused this port: silence about another one does not undo that.
+            add_any(igd, local, internal, transport, lifetime, deadline, made)
+                .await
+                .map_err(|error| match error {
+                    MapError::Silent | MapError::Io => MapError::Refused(718),
+                    other => other,
+                })
         }
         Err(error) => Err(error),
     }

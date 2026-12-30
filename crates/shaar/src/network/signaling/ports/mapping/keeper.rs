@@ -316,6 +316,16 @@ fn publish_pending(pending: &mut bool, state: &watch::Sender<State>) {
     }
 }
 
+/// Publishes the expired mapping's transient failure, or the original pending state.
+fn publish_expiry(pending: &mut bool, state: &watch::Sender<State>, transient: Option<MapError>) {
+    if let Some(error) = transient {
+        state.send_replace(State::Unavailable(error));
+        *pending = false;
+    } else {
+        publish_pending(pending, state);
+    }
+}
+
 /// Waits until `due`, leaving `Mapped` at the original grant's deadline even when that deadline
 /// comes first.
 async fn wait_until_due(
@@ -323,10 +333,11 @@ async fn wait_until_due(
     due: Instant,
     state: &watch::Sender<State>,
     pending: &mut bool,
+    transient: Option<MapError>,
 ) {
     if let Some(deadline) = deadline.filter(|deadline| *deadline <= due) {
         sleep_until(deadline).await;
-        publish_pending(pending, state);
+        publish_expiry(pending, state, transient);
     }
     sleep_until(due).await;
 }
@@ -402,6 +413,8 @@ async fn keep<F, Fut>(
     // One outstanding periodic lookup at a time: a failed attempt leaves the job so that no
     // repeated blocking lookup is started while one is still in flight.
     let mut checking: Option<std::pin::Pin<Box<Fut>>> = None;
+    // Why the last renewal failed, while the grant that it was for is still published.
+    let mut transient: Option<MapError> = None;
     loop {
         // A home router is looked up until one is named; the mapping starts after that.
         let gateway = if let Some(found) = known {
@@ -443,6 +456,7 @@ async fn keep<F, Fut>(
         if let Some(old) = granted_at.filter(|old| *old != gateway)
             && let Some(mapping) = held.take()
         {
+            transient = None;
             publish_pending(&mut pending, &state);
             reported = None;
             // At the same router address the deletion could reach another network's router.
@@ -472,7 +486,9 @@ async fn keep<F, Fut>(
                         if let Some(deadline) = mapping.details.lease_deadline {
                             tokio::select! {
                                 biased;
-                                () = sleep_until(deadline) => publish_pending(&mut pending, &state),
+                                () = sleep_until(deadline) => {
+                                    publish_expiry(&mut pending, &state, transient)
+                                },
                                 result = &mut request => return result,
                             }
                         }
@@ -552,6 +568,7 @@ async fn keep<F, Fut>(
                 (Err(failure.error), latest)
             }
         };
+        transient = None;
         if let Some(latest) = observation {
             let now = Instant::now();
             let elapsed = now - responded.replace(now).unwrap_or(now);
@@ -567,7 +584,15 @@ async fn keep<F, Fut>(
         }
         announce(transport, &mut reported, &result);
         let (deadline, wait) = match result {
-            Ok(mapping) => {
+            Ok(mut mapping) => {
+                // NAT-PMP names the address in a second answer. When that one is lost, the one
+                // of the grant that this gateway has just renewed stands.
+                if mapping.external_ip.is_none()
+                    && mapping.protocol == Protocol::NatPmp
+                    && let Some(old) = held.as_ref().filter(|old| old.protocol == Protocol::NatPmp)
+                {
+                    mapping.external_ip = old.external_ip;
+                }
                 let wait = (mapping.lifetime / 2).max(timing.min_renew);
                 let live = is_live(&mapping);
                 if live {
@@ -587,31 +612,43 @@ async fn keep<F, Fut>(
                 if !held.as_ref().is_some_and(is_live) {
                     held = None;
                 }
+                // The port of a live lease still works when one answer is lost: it stays
+                // published until the lease ends. Without an end nothing would ever withdraw it.
+                let lease = held.as_ref().and_then(|m| m.details.lease_deadline);
+                if lease.is_some() && matches!(error, MapError::Silent | MapError::Io) {
+                    transient = Some(error);
+                }
                 // Silence or a socket error may mean that the home router or the local address
                 // changed; the next try looks the router up again. A named gateway stays.
                 if matches!(source, Source::Home)
                     && (elsewhere || matches!(error, MapError::Silent | MapError::Io))
                 {
-                    if held.as_ref().is_some_and(|m| m.protocol != Protocol::Upnp) {
+                    if transient.is_some()
+                        || held.as_ref().is_some_and(|m| m.protocol != Protocol::Upnp)
+                    {
                         check_at = Instant::now();
                     } else {
                         known = None;
                     }
                 }
-                state.send_replace(State::Unavailable(error));
-                pending = false;
-                let wait = if elsewhere {
-                    // Its own network may be back at any lookup.
-                    timing.silent_retry.min(timing.recheck)
-                } else if matches!(
-                    error,
-                    MapError::Silent | MapError::Unsupported | MapError::NoGateway
-                ) {
-                    timing.silent_retry
+                if transient.is_some() {
+                    (lease, timing.retry)
                 } else {
-                    timing.retry
-                };
-                (None, wait)
+                    state.send_replace(State::Unavailable(error));
+                    pending = false;
+                    let wait = if elsewhere {
+                        // Its own network may be back at any lookup.
+                        timing.silent_retry.min(timing.recheck)
+                    } else if matches!(
+                        error,
+                        MapError::Silent | MapError::Unsupported | MapError::NoGateway
+                    ) {
+                        timing.silent_retry
+                    } else {
+                        timing.retry
+                    };
+                    (None, wait)
+                }
             }
         };
         let watched = granted_at.filter(|_| matches!(source, Source::Home) && held.is_some());
@@ -633,7 +670,7 @@ async fn keep<F, Fut>(
                     seen.send_replace(Some(found));
                 }
             }
-            () = wait_until_due(deadline, due, &state, &mut pending) => {}
+            () = wait_until_due(deadline, due, &state, &mut pending, transient) => {}
         }
     }
     if let (Some(mapping), Some(gateway)) = (held, granted_at)

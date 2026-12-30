@@ -38,6 +38,78 @@ async fn pcp_announce_is_presence_and_epoch_only() {
     assert_eq!(gateway.requests().len(), 1);
 }
 
+#[tokio::test]
+async fn nat_pmp_keeper_retains_then_replaces_a_missing_external_address() {
+    let _flake = crate::startup::facade::tests::Flake959Guard::new(
+        "nat_pmp_external_address_retention",
+        || "live NAT-PMP keeper; silent address lookup then updated address".to_owned(),
+    );
+    let mut map_requests = 0;
+    let gateway = fake(move |index, request| {
+        if request.first() == Some(&0) && request.get(1) == Some(&1) {
+            if request.get(8..12) != Some(&[0; 4]) {
+                map_requests += 1;
+            }
+            let mut replies = super::natpmp_only(index, request);
+            for reply in &mut replies {
+                reply[12..16].copy_from_slice(&request[8..12]);
+            }
+            return replies;
+        }
+        if request.first() == Some(&0) && request.get(1) == Some(&0) {
+            return match map_requests {
+                1 => super::natpmp_only(index, request),
+                2 => Vec::new(),
+                _ => {
+                    let mut reply = vec![0; 12];
+                    reply[1] = 128;
+                    reply[8..12].copy_from_slice(&[203, 0, 113, 8]);
+                    vec![reply]
+                }
+            };
+        }
+        super::natpmp_only(index, request)
+    })
+    .await;
+    let keeper =
+        super::super::Keeper::start(super::gateway_of(&gateway), super::INTERNAL, super::FAST);
+    let mut state = keeper.watch();
+    let initial = super::mapped_matching(&mut state, |_| true).await;
+    assert_eq!(
+        initial.external_ip,
+        Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)))
+    );
+
+    tokio::time::timeout(Duration::from_secs(5), state.changed())
+        .await
+        .expect("renewal with silent address lookup arrives")
+        .expect("keeper remains alive");
+    let retained = match &*state.borrow_and_update() {
+        super::super::State::Mapped(mapping) => mapping.clone(),
+        other => panic!("expected retained live mapping, got {other:?}"),
+    };
+    assert_eq!(retained.external_ip, initial.external_ip);
+    assert_ne!(
+        retained.details.lease_deadline,
+        initial.details.lease_deadline
+    );
+
+    tokio::time::timeout(Duration::from_secs(5), state.changed())
+        .await
+        .expect("renewal with new address arrives")
+        .expect("keeper remains alive");
+    let replaced = match &*state.borrow_and_update() {
+        super::super::State::Mapped(mapping) => mapping.clone(),
+        other => panic!("expected renewed live mapping, got {other:?}"),
+    };
+    assert_eq!(
+        replaced.external_ip,
+        Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 8)))
+    );
+    assert_ne!(replaced.external_ip, initial.external_ip);
+    keeper.stop().await;
+}
+
 fn epoch_step(base: u32, next: u32, seconds: u64) -> EpochObservation {
     let mut epoch = PcpEpoch::new();
     assert_eq!(

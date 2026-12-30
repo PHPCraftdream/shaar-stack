@@ -449,3 +449,34 @@ async fn a_stop_before_the_nat_pmp_external_address_deletes_the_grant() {
         request.len() == 12 && request[..2] == [0, 1] && request[8..12] == [0; 4]
     }));
 }
+
+/// The router says that the port is somebody else's and nothing about another one: a renewal
+/// that ends so is a refusal and not a lost answer, which would keep the port published.
+#[tokio::test]
+async fn a_conflict_stays_a_refusal_when_the_question_for_another_port_is_not_answered() {
+    let pcp = silent_pcp().await;
+    let adds = std::sync::atomic::AtomicUsize::new(0);
+    let standard = Script::standard();
+    let upnp = fake::start(Script {
+        description: fake::description(&[(
+            "urn:schemas-upnp-org:service:WANIPConnection:2",
+            "/ctl/IP2",
+        )]),
+        soap: Box::new(move |action, body| {
+            let again = action == "AddPortMapping"
+                && adds.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0;
+            if again {
+                fake::fault(718)
+            } else {
+                (standard.soap)(action, body)
+            }
+        }),
+        held_action: Some("AddAnyPortMapping"),
+        ..Script::standard()
+    })
+    .await;
+    let gateway = gateway(&pcp, &upnp);
+    let mapping = map_any(gateway, INTERNAL, LIFETIME, SHORT).await.unwrap();
+    let renewed = renew(gateway.address, LOCAL, &mapping, LIFETIME, SHORT).await;
+    assert_eq!(renewed.unwrap_err(), MapError::Refused(718));
+}
