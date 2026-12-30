@@ -339,14 +339,15 @@ async fn duplicate_inbound_identity_is_rejected_then_allowed_after_release() {
         .write_all(&Metadata::new(identity, 0).encode(&signing_key, b""))
         .await
         .expect("send signed duplicate metadata");
-    let mut byte = [0u8; 1];
-    let closed = tokio::time::timeout(OBSERVATION_DEADLINE, duplicate.read(&mut byte))
+    // It holds the key, so only the live link of the same key refuses it.
+    proof::prove(&mut duplicate, &signing_key, listener.public_key())
         .await
-        .expect("duplicate rejection deadline");
-    assert!(
-        matches!(closed, Ok(0) | Err(_)),
-        "duplicate socket did not close"
-    );
+        .expect("the duplicate proves its key");
+    let mut rest = Vec::new();
+    // A reset ends it as well as an end of the stream.
+    let _ = tokio::time::timeout(Duration::from_secs(3), duplicate.read_to_end(&mut rest))
+        .await
+        .expect("the duplicate is closed at once, not when its proof is due");
 
     wait_for_path(&healthy, &listener).await;
 
