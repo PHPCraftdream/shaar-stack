@@ -66,15 +66,16 @@ impl Peer {
     }
 }
 
-/// A Peer whose one place is free again.
+/// A Peer of the shape with a network, where every retry value acts; its one place is free again.
 async fn peer_without_lane(caller: [u8; 2]) -> Peer {
     let target = key([0xE1, 0x40]);
     let (opens, _commands) = mpsc::channel::<LaneOpenReply>(LANE_QUEUE);
     let stop = watch::channel(false).0;
     let observer = crate::ConnectionObserver::ended();
     let handle = LaneHandle::new(opens, stop, None, observer, None);
-    let (peer, _lane) = peer_with_lane(caller, target, handle);
+    let (mut peer, _lane) = peer_with_lane(caller, target, handle);
     assert!(peer.forget(target).await.unwrap());
+    peer.direct = false;
     peer
 }
 
