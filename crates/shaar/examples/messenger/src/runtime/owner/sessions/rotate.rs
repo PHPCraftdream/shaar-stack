@@ -12,7 +12,7 @@ use super::limits::GREET_BOUND;
 use super::state::Dial;
 use super::{Env, OWN_NAME, Owner, StreamOf};
 use crate::core::DisplayName;
-use crate::core::contacts::ContactId;
+use crate::core::contacts::{Contact, ContactId};
 use crate::core::proto::{
     Conversation, ConversationEvent, Dialer, DriverCommand, Frame, MAX_FRAME_BYTES,
 };
@@ -68,6 +68,30 @@ impl<E: Env> Owner<E> {
         }
         if let Some(target) = self.offered_to_try(contact) {
             self.probe(contact, address, target, None);
+        }
+    }
+
+    /// A saved offer may have been accepted without us hearing it, and nobody says so again:
+    /// with no session, the offered key is asked once the contact is idle.
+    pub(in crate::runtime::owner) fn probe_saved_offer(&mut self, contact: ContactId) {
+        if self
+            .model
+            .contact(contact)
+            .and_then(Contact::offered)
+            .is_none()
+            || self.sessions.live(contact).is_some()
+        {
+            return;
+        }
+        let Some(talk) = self.sessions.talks.get(&contact) else {
+            return self.probe_offered(contact);
+        };
+        let idle = talk.session.is_none() && matches!(talk.dial, Dial::Idle);
+        if let Some(talk) = self.sessions.talks.get_mut(&contact) {
+            talk.untried = true;
+        }
+        if idle {
+            self.settle_talk(contact);
         }
     }
 

@@ -575,7 +575,7 @@ impl<E: Env> Owner<E> {
 
     /// Once nothing runs for a contact: forgets a removed one, or wakes one that was woken
     /// too early.
-    fn settle_talk(&mut self, contact: ContactId) {
+    pub(super) fn settle_talk(&mut self, contact: ContactId) {
         let Some(talk) = self.sessions.talks.get_mut(&contact) else {
             return;
         };

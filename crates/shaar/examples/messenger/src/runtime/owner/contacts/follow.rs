@@ -343,6 +343,12 @@ impl<E: Env> Owner<E> {
         }
         self.after_durable(self.revision, move |owner: &mut Self, saved| {
             if saved {
+                // The retry is asked by who asked before, unless a newer signal has come since:
+                // that one was for the present identity.
+                let follow = owner.follows.under_way.get_mut(&contact);
+                if let Some(follow) = follow.filter(|follow| !follow.again) {
+                    follow.via = Some(from);
+                }
                 owner.accept_offer(contact, old, from, offer);
             } else {
                 owner.follow_over(contact);
@@ -464,8 +470,12 @@ impl<E: Env> Owner<E> {
             Err(SdkError::Rotation(RotationFailure::TargetDenied)) => {
                 self.tell_once(contact, target, FollowResult::Failed);
                 self.follow_failed(contact);
+                self.probe_saved_offer(contact);
             }
-            Err(_) => self.follow_failed(contact),
+            Err(_) => {
+                self.follow_failed(contact);
+                self.probe_saved_offer(contact);
+            }
         }
     }
 

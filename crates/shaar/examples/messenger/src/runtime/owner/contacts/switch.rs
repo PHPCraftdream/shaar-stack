@@ -190,9 +190,12 @@ impl<E: Env> Owner<E> {
                 })
                 .map(|&(key, _)| key)
                 .collect();
-            for &key in spent.iter().filter(|key| !named.contains(key)) {
-                if let Err(error) = self.model.apply(Command::RemoveKey { contact, key }) {
-                    self.output.error((&error).into());
+            // A change that is starting may name the contact by one of them.
+            if self.changes.start.is_none() {
+                for &key in spent.iter().filter(|key| !named.contains(key)) {
+                    if let Err(error) = self.model.apply(Command::RemoveKey { contact, key }) {
+                        self.output.error((&error).into());
+                    }
                 }
             }
         }

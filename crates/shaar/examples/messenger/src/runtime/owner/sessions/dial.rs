@@ -11,7 +11,8 @@
 //! paused peer gives too, at `RETRY_MAX`; after a peer that broke the protocol with a delay
 //! that grows with each such end, Hello or not. A dial that could never work is not
 //! retried. A session that was lost is dialed once more, whether or not texts wait; one the
-//! peer ended with a goodbye was its own choice, and only waiting texts dial it again.
+//! peer ended with a goodbye was its own choice, and only waiting texts dial it again unless
+//! a saved offer can be probed.
 //!
 //! So both ends may be idle although a session was wanted, as when a peer's new stream was
 //! dropped for a dead one that then timed out. The side that held the dead one dials once
@@ -497,9 +498,10 @@ impl<E: Env> Owner<E> {
         self.ended(contact, RETRY_FIRST, !paused);
     }
 
-    /// The peer said goodbye: it chose to end the session, so only waiting texts dial again.
+    /// The peer said goodbye: only waiting texts dial again, unless a saved offer may be probed.
     pub(super) fn parted(&mut self, contact: ContactId) {
         self.ended(contact, RETRY_FIRST, false);
+        self.probe_saved_offer(contact);
     }
 
     /// The peer broke the protocol, perhaps after its Hello: the delay grows with each such
