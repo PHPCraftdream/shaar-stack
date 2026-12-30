@@ -155,7 +155,16 @@ impl RelayService {
                 .expect("PeerKey derives a valid PeerId")
         });
         let key = self.identity.signaling_key().map_err(SdkError::Io)?;
-        match Server::start(key, self.bind, allowed, self.limits).await {
+        let ended_log = observe::SinkContext::capture();
+        match Server::start(
+            key,
+            self.bind,
+            allowed,
+            self.limits,
+            on_listener_ended(ended_log),
+        )
+        .await
+        {
             Ok(server) => {
                 let address = server.address();
                 let server = Arc::new(Mutex::new(Some(server)));
@@ -180,6 +189,13 @@ impl RelayService {
 impl fmt::Debug for RelayService {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("RelayService(..)")
+    }
+}
+
+fn on_listener_ended(log: observe::SinkContext) -> impl FnOnce() + Send + 'static {
+    move || {
+        let _scope = log.enter();
+        observe::emit_str("shaar-server: relay listener outcome=ended");
     }
 }
 
@@ -276,5 +292,33 @@ impl RelayStatus {
                 .collect()
         })
         .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+    use crate::network::observe::SinkHandle;
+
+    #[test]
+    fn listener_end_is_written_to_the_captured_role_log() {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&lines);
+        observe::install_sink(Some(SinkHandle::new(move |line: &str| {
+            captured.lock().unwrap().push(line.to_owned());
+        })));
+        let log = observe::SinkContext::capture();
+        observe::install_sink(None);
+
+        std::thread::spawn(on_listener_ended(log))
+            .join()
+            .expect("relay end callback completes");
+
+        assert_eq!(
+            *lines.lock().unwrap(),
+            ["shaar-server: relay listener outcome=ended"]
+        );
     }
 }

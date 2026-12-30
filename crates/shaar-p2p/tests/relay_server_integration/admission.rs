@@ -103,7 +103,7 @@ async fn pending_raw_handshakes_and_authenticated_strangers_preserve_allowed_adm
     let b_key = Keypair::generate_ed25519();
     let a_peer = a_key.public().to_peer_id();
     let b_peer = b_key.public().to_peer_id();
-    let server = Server::start(relay_key, loopback(), [a_peer, b_peer], config())
+    let server = Server::start(relay_key, loopback(), [a_peer, b_peer], config(), || {})
         .await
         .expect("relay starts for admission flood test");
     let report = FailureReport {

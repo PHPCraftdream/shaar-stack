@@ -8,7 +8,7 @@ async fn joined_stop_closes_active_circuit_and_releases_listener_port() {
     let b_key = Keypair::generate_ed25519();
     let a_peer = a_key.public().to_peer_id();
     let b_peer = b_key.public().to_peer_id();
-    let server = Server::start(relay_key, loopback(), [a_peer, b_peer], config())
+    let server = Server::start(relay_key, loopback(), [a_peer, b_peer], config(), || {})
         .await
         .expect("relay start");
     let address = server.address();
@@ -57,6 +57,7 @@ async fn joined_stop_closes_active_circuit_and_releases_listener_port() {
         address,
         [a_peer, b_peer],
         config(),
+        || {},
     )
     .await;
     assert!(
@@ -88,6 +89,7 @@ async fn configured_circuit_duration_expires_without_a_paused_clock() {
             max_circuit_duration: Duration::from_secs(2),
             ..config()
         },
+        || {},
     )
     .await
     .expect("short-duration relay start");
@@ -177,6 +179,7 @@ async fn reservation_expiration_can_be_verified_with_real_time() {
             reservation_duration: Duration::from_secs(8),
             ..config()
         },
+        || {},
     )
     .await
     .expect("short reservation relay start");

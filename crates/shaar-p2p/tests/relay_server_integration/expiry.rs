@@ -124,6 +124,7 @@ async fn unrenewed_reservation_expires_and_releases_slot_while_original_socket_i
             reservation_duration: Duration::from_secs(5),
             ..config()
         },
+        || {},
     )
     .await
     .expect("production relay server starts");

@@ -20,6 +20,7 @@ async fn different_sources_share_destination_until_total_circuit_cap() {
             max_circuits_per_source: 1,
             ..config()
         },
+        || {},
     )
     .await
     .expect("relay starts with independent source and total caps");

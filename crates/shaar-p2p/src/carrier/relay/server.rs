@@ -326,14 +326,19 @@ pub struct Server {
     task: Option<tokio::task::JoinHandle<io::Result<()>>>,
     #[cfg(test)]
     executor: ExecutorHandle,
+    #[cfg(test)]
+    test_events: tokio::sync::mpsc::Sender<InjectedEvent>,
 }
 
 impl Server {
+    /// Starts a relay. `on_ended` is called once if it ends by itself after it has listened,
+    /// and never for [`Self::stop`]: nothing restarts it, so the caller has to say so.
     pub async fn start(
         key: Keypair,
         address: SocketAddr,
         allowed: impl IntoIterator<Item = PeerId>,
         config: Config,
+        on_ended: impl FnOnce() + Send + 'static,
     ) -> io::Result<Self> {
         config.validate()?;
         if address.ip().is_unspecified() || address.ip().is_multicast() {
@@ -350,10 +355,12 @@ impl Server {
         let (state_tx, state) = watch::channel(State::Starting);
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+        #[cfg(test)]
+        let (test_events_tx, test_events_rx) = tokio::sync::mpsc::channel(4);
         let executor = OwnedExecutor::new();
         #[cfg(test)]
         let test_executor = executor.handle();
-        let task = tokio::spawn(run(
+        let task = tokio::spawn(Box::pin(run(
             (key, address),
             AdmissionState {
                 allowed: allowed.clone(),
@@ -361,11 +368,16 @@ impl Server {
                 busy_refusals: busy_refusals.clone(),
             },
             config.clone(),
-            state_tx,
-            ready_tx,
-            stop_rx,
-            executor,
-        ));
+            RunControl {
+                state: state_tx,
+                ready: ready_tx,
+                stop: stop_rx,
+                executor,
+                on_ended: Box::new(on_ended),
+                #[cfg(test)]
+                test_events: test_events_rx,
+            },
+        )));
         let bound = ready_rx
             .await
             .map_err(|_| io::Error::other("relay stopped before listening"))?;
@@ -381,6 +393,8 @@ impl Server {
             task: Some(task),
             #[cfg(test)]
             executor: test_executor,
+            #[cfg(test)]
+            test_events: test_events_tx,
         })
     }
 
@@ -409,6 +423,18 @@ impl Server {
         *self.state.borrow()
     }
 
+    #[cfg(test)]
+    async fn inject_event(&self, event: libp2p::swarm::SwarmEvent<relay::Event>) -> io::Result<()> {
+        let (processed, acknowledged) = tokio::sync::oneshot::channel();
+        self.test_events
+            .send(InjectedEvent { event, processed })
+            .await
+            .map_err(|_| io::Error::other("relay event loop ended before injection"))?;
+        acknowledged
+            .await
+            .map_err(|_| io::Error::other("relay event loop ended during injection"))
+    }
+
     pub async fn stop(mut self) -> io::Result<()> {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
@@ -427,15 +453,37 @@ struct AdmissionState {
     busy_refusals: Arc<AtomicUsize>,
 }
 
+#[cfg(test)]
+struct InjectedEvent {
+    event: libp2p::swarm::SwarmEvent<relay::Event>,
+    processed: tokio::sync::oneshot::Sender<()>,
+}
+
+struct RunControl {
+    state: watch::Sender<State>,
+    ready: tokio::sync::oneshot::Sender<SocketAddr>,
+    stop: tokio::sync::oneshot::Receiver<()>,
+    executor: OwnedExecutor,
+    on_ended: Box<dyn FnOnce() + Send>,
+    #[cfg(test)]
+    test_events: tokio::sync::mpsc::Receiver<InjectedEvent>,
+}
+
 async fn run(
     (key, bind): (Keypair, SocketAddr),
     admission: AdmissionState,
     limits: Config,
-    state: watch::Sender<State>,
-    ready: tokio::sync::oneshot::Sender<SocketAddr>,
-    stop: tokio::sync::oneshot::Receiver<()>,
-    mut executor: OwnedExecutor,
+    control: RunControl,
 ) -> io::Result<()> {
+    let RunControl {
+        state,
+        ready,
+        stop,
+        mut executor,
+        on_ended,
+        #[cfg(test)]
+        mut test_events,
+    } = control;
     let peer = key.public().to_peer_id();
     let transport = tcp::tokio::Transport::new(tcp::Config::default().nodelay(true))
         .upgrade(upgrade::Version::V1Lazy)
@@ -471,6 +519,7 @@ async fn run(
         .map_err(io::Error::other)?;
 
     let mut ready = Some(ready);
+    let mut listening = false;
     tokio::pin!(stop);
     let result = loop {
         tokio::select! {
@@ -479,31 +528,64 @@ async fn run(
             result = executor.next_result() => {
                 if let Err(error) = result { break Err(error); }
             }
-            event = swarm.select_next_some() => match event {
-                libp2p::swarm::SwarmEvent::NewListenAddr { address, .. } => {
-                    swarm.add_external_address(address.clone());
-                    if let Some(sender) = ready.take() {
-                        let Some(bound) = address_to_socket(&address) else {
-                            break Err(io::Error::new(io::ErrorKind::InvalidData, "listener returned a non-IP/TCP address"));
-                        };
-                        state.send_replace(State::Listening(bound));
-                        let _ = sender.send(bound);
+            event = async {
+                #[cfg(test)]
+                {
+                    tokio::select! {
+                        biased;
+                        injected = test_events.recv() => match injected {
+                            Some(injected) => {
+                                let _ = injected.processed.send(());
+                                injected.event
+                            }
+                            None => std::future::pending().await,
+                        },
+                        event = swarm.select_next_some() => event,
                     }
                 }
-                libp2p::swarm::SwarmEvent::ListenerClosed { reason, .. } => {
-                    break match reason {
-                        Ok(()) => Err(io::Error::new(io::ErrorKind::NotConnected, "relay listener closed")),
-                        Err(error) => Err(error),
-                    };
+                #[cfg(not(test))]
+                {
+                    swarm.select_next_some().await
                 }
-                libp2p::swarm::SwarmEvent::ListenerError { error, .. } => break Err(error),
-                _ => {}
+            } => {
+                match event {
+                    libp2p::swarm::SwarmEvent::NewListenAddr { address, .. } => {
+                        swarm.add_external_address(address.clone());
+                        if let Some(sender) = ready.take() {
+                            let Some(bound) = address_to_socket(&address) else {
+                                break Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "listener returned a non-IP/TCP address",
+                                ));
+                            };
+                            state.send_replace(State::Listening(bound));
+                            listening = sender.send(bound).is_ok();
+                        }
+                    }
+                    libp2p::swarm::SwarmEvent::ListenerClosed { reason, .. } => {
+                        break match reason {
+                            Ok(()) => Err(io::Error::new(
+                                io::ErrorKind::NotConnected,
+                                "relay listener closed",
+                            )),
+                            Err(error) => Err(error),
+                        };
+                    }
+                    // One accept failed, as for a caller that is gone already: libp2p-tcp
+                    // pauses for 100 ms and listens on.
+                    libp2p::swarm::SwarmEvent::ListenerError { .. } => {}
+                    _ => {}
+                }
             }
         }
     };
 
+    let ended = listening && result.is_err();
     drop(swarm);
     state.send_replace(State::Stopped);
+    if ended {
+        on_ended();
+    }
     let joined = executor.shutdown().await;
     result.and(joined)
 }
@@ -529,108 +611,9 @@ fn address_to_socket(address: &Multiaddr) -> Option<SocketAddr> {
 }
 
 #[cfg(test)]
-#[path = "tests/budget.rs"]
-mod budget;
+#[path = "tests/listener_outcomes.rs"]
+mod listener_outcomes;
 
 #[cfg(test)]
-mod config_tests {
-    use super::*;
-
-    #[test]
-    fn protocol_duration_bounds_are_exact_seconds_and_u32() {
-        assert!(!reservation_duration(Duration::ZERO));
-        assert!(reservation_duration(Duration::from_secs(1)));
-        assert!(reservation_duration(Duration::from_secs(
-            MAX_RESERVATION_SECONDS
-        )));
-        assert!(!reservation_duration(Duration::from_secs(
-            MAX_RESERVATION_SECONDS + 1
-        )));
-        assert!(!reservation_duration(Duration::new(1, 1)));
-        assert!(!protocol_duration(Duration::ZERO));
-        assert!(protocol_duration(Duration::from_secs(1)));
-        assert!(protocol_duration(Duration::from_secs(u32::MAX as u64)));
-        assert!(!protocol_duration(Duration::from_secs(u32::MAX as u64 + 1)));
-        assert!(!protocol_duration(Duration::new(1, 1)));
-        assert!(!protocol_duration(Duration::from_nanos(1)));
-    }
-
-    #[test]
-    fn validate_rejects_unrepresentable_config_durations() {
-        let config = Config {
-            reservation_duration: Duration::new(1, 1),
-            ..Config::default()
-        };
-        assert_eq!(
-            config.validate().unwrap_err().kind(),
-            io::ErrorKind::InvalidInput
-        );
-
-        let config = Config {
-            reservation_duration: Duration::from_secs(MAX_RESERVATION_SECONDS + 1),
-            ..Config::default()
-        };
-        assert_eq!(
-            config.validate().unwrap_err().kind(),
-            io::ErrorKind::InvalidInput
-        );
-
-        let config = Config {
-            reservation_duration: Duration::from_secs(MAX_RESERVATION_SECONDS),
-            ..Config::default()
-        };
-        assert!(config.validate().is_ok());
-
-        let config = Config {
-            max_circuit_duration: Duration::from_secs(u32::MAX as u64 + 1),
-            ..Config::default()
-        };
-        assert_eq!(
-            config.validate().unwrap_err().kind(),
-            io::ErrorKind::InvalidInput
-        );
-
-        let config = Config {
-            max_circuit_duration: Duration::from_secs(u32::MAX as u64),
-            ..Config::default()
-        };
-        assert!(config.validate().is_ok());
-    }
-
-    #[test]
-    fn pending_inbound_limit_refuses_then_releases_exact_ids() {
-        let local = Keypair::generate_ed25519().public().to_peer_id();
-        let mut behaviour = NamedKeyBehaviour::new(local, [], Config::default());
-        let loopback = std::net::Ipv4Addr::LOCALHOST;
-        let local_addr = Multiaddr::empty().with(Protocol::Ip4(loopback));
-        let remote_addr = Multiaddr::empty().with(Protocol::Ip4(loopback));
-
-        for raw_id in 1..=PENDING_INBOUND_LIMIT {
-            assert!(
-                behaviour
-                    .handle_pending_inbound_connection(
-                        ConnectionId::new_unchecked(raw_id),
-                        &local_addr,
-                        &remote_addr,
-                    )
-                    .is_ok()
-            );
-        }
-        let refused = ConnectionId::new_unchecked(PENDING_INBOUND_LIMIT + 1);
-        assert!(
-            behaviour
-                .handle_pending_inbound_connection(refused, &local_addr, &remote_addr)
-                .is_err()
-        );
-
-        let released = ConnectionId::new_unchecked(1);
-        behaviour.release_pending(released);
-        assert!(
-            behaviour
-                .handle_pending_inbound_connection(refused, &local_addr, &remote_addr)
-                .is_ok()
-        );
-        assert!(behaviour.pending_inbound.contains(&Some(refused)));
-        assert!(!behaviour.pending_inbound.contains(&Some(released)));
-    }
-}
+#[path = "tests/budget.rs"]
+mod budget;

@@ -152,6 +152,7 @@ RULES = (
     ("crates/shaar-p2p/tests/relay_server_integration.rs", ("relay-server",)),
     ("crates/shaar-p2p/src/carrier/relay/server.rs", ("relay-server",)),
     ("crates/shaar-p2p/src/carrier/relay/tests/budget.rs", ("relay-server",)),
+    ("crates/shaar-p2p/src/carrier/relay/tests/listener_outcomes.rs", ("relay-server",)),
     ("crates/shaar-p2p/tests/relay_expiry/codec.rs", ("carrier-relay",)),
     ("crates/shaar/src/network/mod.rs", ("sdk-network",)),
     ("crates/shaar/src/network/session/observe.rs", ("sdk-network",)),

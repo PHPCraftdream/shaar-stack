@@ -630,12 +630,14 @@ Opt a composed Server into serving a libp2p relay by adding
 to its builder. The relay identity must be distinct from both the Server identity and the
 selected `peer_keys`. By default, the service uses the Server's initial allowlist snapshot;
 `.keys(peer_keys)` replaces that snapshot with the selected keys. The backend validates
-`RelayLimits`. Relay is opt-in: a bind failure is logged once while the Server keeps serving,
-and `RunningServer::relay()` returns `Option<&RelayStatus>` while its listener is running.
-`RelayStatus` exposes the public relay `id: String` (used for
-`network.signaling.relay`) and `address: SocketAddr`. Relay shutdown is joined with the
-Server. This does not add publication or router mapping. The own relay is supported by both
-the SDK and CLI.
+`RelayLimits`. Relay is opt-in: a bind failure is logged once while the Server keeps serving.
+A listener accept error is nonfatal and the relay continues serving. If the listener ends after
+startup, the SDK logs `shaar-server: relay listener outcome=ended`; the main Server keeps serving,
+but the relay is terminal and is not restarted. An ordinary shutdown logs nothing. For a configured relay, `RunningServer::relay()`
+returns `None` once its listener has ended. While present, `RelayStatus` exposes the public relay
+`id: String` (used for `network.signaling.relay`) and `address: SocketAddr`. Relay shutdown is
+joined with the Server. This does not add publication or router mapping. The own relay is supported
+by both the SDK and CLI.
 
 ### Framing messages
 

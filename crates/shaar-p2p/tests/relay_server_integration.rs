@@ -142,7 +142,7 @@ async fn allowed_carriers_exchange_exact_bytes_and_stranger_is_denied_in_both_ro
     let a_peer = a_key.public().to_peer_id();
     let b_peer = b_key.public().to_peer_id();
     let stranger_peer = stranger_key.public().to_peer_id();
-    let server = Server::start(relay_key, loopback(), [a_peer, b_peer], config())
+    let server = Server::start(relay_key, loopback(), [a_peer, b_peer], config(), || {})
         .await
         .expect("owned relay starts");
     assert_eq!(
@@ -251,9 +251,15 @@ async fn reservation_total_limit_is_released_and_retried_with_fresh_client() {
         max_reservations_per_peer: 1,
         ..config()
     };
-    let server = Server::start(relay_key, loopback(), [first_peer, second_peer], settings)
-        .await
-        .expect("relay start with reservation total bound");
+    let server = Server::start(
+        relay_key,
+        loopback(),
+        [first_peer, second_peer],
+        settings,
+        || {},
+    )
+    .await
+    .expect("relay start with reservation total bound");
     let relay = RelayAddr::new(relay_peer, server.address()).expect("relay address");
     let first = client(first_key.clone(), vec![]).await;
     let blocked = client(second_key.clone(), vec![]).await;
@@ -311,6 +317,7 @@ async fn reservation_per_peer_limit_applies_to_separate_carriers_and_recovers() 
             max_reservations_per_peer: 1,
             ..config()
         },
+        || {},
     )
     .await
     .expect("relay start with per-peer reservation bound");
@@ -364,6 +371,7 @@ async fn circuit_byte_limit_closes_a_real_pinned_link() {
             max_circuit_bytes: 2048,
             ..config()
         },
+        || {},
     )
     .await
     .expect("bounded relay start");
@@ -515,6 +523,7 @@ async fn circuit_total_limit_is_released_for_a_fresh_destination() {
             max_circuits_per_source: 1,
             ..config()
         },
+        || {},
     )
     .await
     .expect("relay start with circuit total bound");
@@ -612,6 +621,7 @@ async fn circuit_per_source_limit_is_independent_of_total_and_recovers_after_clo
             max_circuits_per_source: 1,
             ..config()
         },
+        || {},
     )
     .await
     .expect("relay start with per-source circuit bound");

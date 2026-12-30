@@ -153,6 +153,7 @@ async fn executor_budget_blocks_new_reservation_without_disrupting_existing_circ
             max_reservations_per_peer: 1,
             ..Config::default()
         },
+        || {},
     )
     .await
     .expect("real relay starts on an ephemeral loopback port");
