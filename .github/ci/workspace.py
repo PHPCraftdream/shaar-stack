@@ -47,9 +47,12 @@ def isolated(run):
     directory = run.ROOT / "target/ci-selected"
     directory.mkdir(parents=True, exist_ok=True)
     for index, name in enumerate(sorted(run.POLICY.ISOLATED_CASES)):
+        # With one thread the harness writes the name before the case runs and its result after,
+        # so a line that the product writes to stderr meanwhile must not land between them.
         output, status = run.capture(["cargo", "test", "--locked", "--workspace", "--lib", "--features", features(run),
                                       "--", "--exact", "--color", "never", "--test-threads=1", name],
-                                     directory / f"isolated-{index}.log")
+                                     directory / f"isolated-{index}.log",
+                                     stderr=directory / f"isolated-{index}.stderr.log")
         if status:
             raise ValueError("isolated case failed: " + name)
         if output.splitlines().count("test " + name + " ... ok") != 1:

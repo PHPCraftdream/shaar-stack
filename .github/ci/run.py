@@ -210,9 +210,9 @@ def tests(targets):
         cases, skipped = selected_cases(listing, ignored, spec["filters"])
         executed, unverified, first_failure = [], [], 0
         for batch_index, (batch, alone) in enumerate(planned_batches(cases)):
-            threads = ["--test-threads=1"] if alone else []
-            output, status = capture(arguments + ["--", "--exact", "--color", "never", *threads, *batch],
-                                     directory / f"{index}-run-{batch_index}.log")
+            output, status = capture(arguments + ["--", "--exact", "--color", "never", *["--test-threads=1"] * alone, *batch],
+                                     directory / f"{index}-run-{batch_index}.log",
+                                     stderr=directory / f"{index}-run-{batch_index}.stderr.log" if alone else None)
             if status:
                 unverified.extend(batch)
                 first_failure = first_failure or status

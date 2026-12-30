@@ -235,7 +235,7 @@ mod tests {
 
     #[test]
     fn a_closed_stderr_child_does_not_panic_when_emitting() {
-        const ENV: &str = "SHAAR_EMIT_CLOSED_STDERR_CHILD";
+        const ENV: &str = super::super::UNHELD;
         const DONE: &str = "CLOSED_STDERR_EMIT_COMPLETED";
         const TEST: &str = "network::forwarding::observe::trace::signal::tests::a_closed_stderr_child_does_not_panic_when_emitting";
         use std::process::{Command, Stdio};

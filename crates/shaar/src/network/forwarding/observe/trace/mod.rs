@@ -344,9 +344,23 @@ struct GuardedJob<F> {
     lease: crate::network::cleanup::ActivityLease,
 }
 
+/// Set in the environment of a test process whose lines go to stderr as those of a program.
+#[cfg(test)]
+pub(super) const UNHELD: &str = "SHAAR_EMIT_CLOSED_STDERR_CHILD";
+
 /// Best-effort line write to stderr. The lock keeps concurrent lines intact; a closed or
 /// otherwise failing stderr never turns telemetry into a panic.
 pub(crate) fn write_stderr_line(line: &str) {
+    // The macro's output belongs to the running case: the harness holds it and shows it when
+    // that case fails. The case of a closed stderr asks for the line below.
+    #[cfg(test)]
+    if std::env::var_os(UNHELD).is_none() {
+        #[allow(clippy::print_stderr)]
+        {
+            eprintln!("{line}");
+        }
+        return;
+    }
     let stderr = std::io::stderr();
     let mut stderr = stderr.lock();
     let _ = writeln!(stderr, "{line}");

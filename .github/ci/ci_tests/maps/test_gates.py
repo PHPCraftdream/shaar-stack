@@ -127,6 +127,7 @@ class WorkspaceRunTests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         WORKSPACE.isolated(RUN)
                 self.assertEqual(capture.call_args.args[0][-2:], ["--test-threads=1", name])
+                self.assertNotEqual(capture.call_args.kwargs["stderr"], capture.call_args.args[1])
         full = CI.split("      - name: cargo test\n", 1)[1].split("\n      - ", 1)[0]
         self.assertIn('--no-fail-fast -- "${skips[@]}" ', full)
         self.assertIn("workspace.py isolated || alone=$?", full)
