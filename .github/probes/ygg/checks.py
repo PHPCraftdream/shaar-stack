@@ -113,7 +113,7 @@ class YggPreparationChecks(unittest.TestCase):
             self.assertEqual(receipt["prepared_files"][name], manifest[name])
         self.assertNotEqual(patched["crates/yggdrasil/src/core.rs"], files["crates/yggdrasil/src/core.rs"])
         self.assertEqual(patched["LICENSE"], files["LICENSE"])
-        self.assertEqual(patched["crates/ironwood/src/core.rs"], files["crates/ironwood/src/core.rs"])
+        self.assertEqual(patched["crates/ironwood/src/router.rs"], files["crates/ironwood/src/router.rs"])
 
     def test_tampered_archive_is_rejected(self):
         data = ARCHIVE.read_bytes()
