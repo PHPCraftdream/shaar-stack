@@ -6,7 +6,7 @@
 //! asks for help or the version).
 
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::str::FromStr;
 
@@ -405,10 +405,27 @@ async fn init(
     lines.push(format!(
         "your public key for the server allowlist: public_key={own}"
     ));
-    lines.push(format!(
-        "pinned server: public_key={server} address={}",
-        address_text.as_deref().unwrap_or("none")
-    ));
+    let kept = provisioned.report.config == FileState::Kept;
+    // The kept file decides which Server is dialed, not the key of this call.
+    let place = Place { config: None, dir };
+    let pinned = !kept || pins_server(&config_path(&place)?, &server).await;
+    // The commands below name the folder when this call did.
+    let folder = place
+        .dir
+        .as_ref()
+        .map_or_else(String::new, |dir| format!(" --dir \"{}\"", dir.display()));
+    if !pinned {
+        lines.push(format!(
+            "the kept configuration does not name this server: run `{program} config set server {server}{folder}` before connecting"
+        ));
+    } else if kept {
+        lines.push(format!("pinned server: public_key={server}"));
+    } else {
+        lines.push(format!(
+            "pinned server: public_key={server} address={}",
+            address_text.as_deref().unwrap_or("none")
+        ));
+    }
     let server_program: &str = if program == "shaar client" {
         "shaar server"
     } else {
@@ -429,8 +446,17 @@ async fn init(
     lines.push(format!(
         "on the Server run: {server_program} allow add {own}"
     ));
-    lines.push(format!("then run: {program} connect"));
+    if pinned {
+        lines.push(format!("then run: {program} connect{folder}"));
+    }
     Ok(lines)
+}
+
+/// Whether the configuration at `path` can be read and names `server`.
+async fn pins_server(path: &Path, server: &PeerKey) -> bool {
+    load_client(path, &ClientOverrides::default())
+        .await
+        .is_ok_and(|config| config.server_key_bytes() == server.as_bytes())
 }
 
 /// The password sources the command line names under `program`.

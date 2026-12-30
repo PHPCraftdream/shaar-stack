@@ -264,27 +264,59 @@ async fn init_pins_the_server_and_prints_the_key_to_give_it() {
     )));
     assert!(lines.contains(&format!("pinned server: public_key={SERVER} address=none")));
     assert!(lines.contains(&format!("on the Server run: shaar-server allow add {own}")));
-    assert!(lines.contains(&"then run: shaar-client connect".to_owned()));
+    let connect = format!("then run: shaar-client connect --dir \"{}\"", fixture.dir());
+    assert!(lines.contains(&connect));
     let config = std::fs::read_to_string(fixture.client_dir().join("client.ktav")).unwrap();
     assert!(config.contains(SERVER));
     assert!(config.contains("network: {") && config.contains("tcp://ygg-pa.incognet.io:8883"));
 
-    // The same key is reported by `address`, and a second init keeps the files.
+    // The same key is reported by `address`; a second init keeps the files, and one for another
+    // server does not claim that server.
     let address = run(&["address", "--dir", fixture.dir()]).await.unwrap();
     assert_eq!(address[0], format!("public_key={own}"));
-    let again = run(&["init", SERVER, "--dir", fixture.dir()])
+    let same = run(&["init", SERVER, "--dir", fixture.dir()])
         .await
         .unwrap();
+    assert!(same.contains(&format!("pinned server: public_key={SERVER}")));
+    assert!(same.contains(&connect));
+    let other_server = PeerKey::of(&shaar::identity::Identity::generate()).to_string();
+    let again = run(&["init", &other_server, "--dir", fixture.dir()])
+        .await
+        .unwrap();
+    assert!(!again.iter().any(|line| line.starts_with("pinned server:")));
+    assert!(again.iter().any(|line| {
+        line == &format!(
+            "the kept configuration does not name this server: run `shaar-client config set server {other_server} --dir \"{}\"` before connecting",
+            fixture.dir()
+        )
+    }));
     assert!(again.iter().any(|line| line.starts_with("kept: ")));
     assert!(
         again
             .iter()
             .any(|line| line.contains("existing configuration was kept"))
     );
+    assert!(!again.iter().any(|line| line.starts_with("then run:")));
+    assert!(again.contains(&format!("on the Server run: shaar-server allow add {own}")));
     assert_eq!(
         std::fs::read_to_string(fixture.client_dir().join("client.ktav")).unwrap(),
         config
     );
+    // The command that it names changes the file that was kept.
+    run(&[
+        "config",
+        "set",
+        "server",
+        &other_server,
+        "--dir",
+        fixture.dir(),
+    ])
+    .await
+    .unwrap();
+    let repinned = run(&["init", &other_server, "--dir", fixture.dir()])
+        .await
+        .unwrap();
+    assert!(repinned.contains(&format!("pinned server: public_key={other_server}")));
 }
 
 #[tokio::test]
@@ -308,7 +340,8 @@ async fn init_guidance_lines_name_the_invocation_program_exactly() {
         assert!(lines.contains(&format!(
             "on the Server run: {server_prefix} allow add {own}"
         )));
-        assert!(lines.contains(&format!("then run: {prefix} connect")));
+        let folder = fixture.dir();
+        assert!(lines.contains(&format!("then run: {prefix} connect --dir \"{folder}\"")));
     }
 }
 

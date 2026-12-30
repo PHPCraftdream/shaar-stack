@@ -536,7 +536,7 @@ pub async fn config_command(
     }
     write_replacing(path, edited, true)
         .await
-        .map_err(|_| "could not write the configuration".to_owned())?;
+        .map_err(|error| format!("could not write the configuration: {:?}", error.kind()))?;
     Ok(vec![
         format!("updated: {shown}"),
         format!("previous content kept as {shown}.bak"),
@@ -648,4 +648,49 @@ async fn read_text(path: &Path) -> Result<String, String> {
         return Err("configuration exceeds size limit".to_owned());
     }
     Ok(text)
+}
+
+#[cfg(test)]
+mod write_failure_tests {
+    use super::{ConfigAction, Role, config_command};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn config_command_reports_the_safe_kind_when_replacement_fails() {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "shaar-config-write-failure-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("server.ktav");
+        let backup = dir.join("server.ktav.bak");
+        let original = format!(
+            "target: {}:8080\nkey_file:: key\nallowlist_path:: allowed\n",
+            std::net::Ipv4Addr::LOCALHOST
+        );
+        std::fs::write(&path, &original).unwrap();
+        std::fs::create_dir(&backup).unwrap();
+        let kind = super::write_replacing(&path, original.to_owned(), true)
+            .await
+            .unwrap_err()
+            .kind();
+        let error = config_command(
+            Role::Server,
+            &path,
+            ConfigAction::Set {
+                key: "target".to_owned(),
+                value: format!("{}:9000", std::net::Ipv4Addr::LOCALHOST),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error,
+            format!("could not write the configuration: {kind:?}")
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

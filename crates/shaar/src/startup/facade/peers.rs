@@ -228,11 +228,44 @@ pub async fn allowlist_command(path: &Path, action: AllowAction) -> Result<Vec<S
     if changed {
         crate::identity::write_replacing(path, text, true)
             .await
-            .map_err(|_| "could not write the allowlist".to_owned())?;
+            .map_err(|error| format!("could not write the allowlist: {:?}", error.kind()))?;
         lines.push(format!(
             "note: restart the server to apply; previous content kept as {}.bak",
             path.display()
         ));
     }
     Ok(lines)
+}
+
+#[cfg(test)]
+mod write_failure_tests {
+    use super::{AllowAction, PeerKey, allowlist_command};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn allowlist_command_reports_the_safe_kind_when_replacement_fails() {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "shaar-allowlist-write-failure-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("allowed.txt");
+        let backup = dir.join("allowed.txt.bak");
+        let original = "# clients\n";
+        std::fs::write(&path, original).unwrap();
+        std::fs::create_dir(&backup).unwrap();
+        let kind = crate::identity::write_replacing(&path, original.to_owned(), true)
+            .await
+            .unwrap_err()
+            .kind();
+        let key = PeerKey::of(&crate::identity::Identity::generate());
+        let error = allowlist_command(&path, AllowAction::Add(vec![key]))
+            .await
+            .unwrap_err();
+        assert_eq!(error, format!("could not write the allowlist: {kind:?}"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

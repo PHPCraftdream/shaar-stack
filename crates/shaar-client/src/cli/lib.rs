@@ -14,7 +14,7 @@ use std::{error::Error, fmt::Write as _, io::Write as _, path::PathBuf};
 use shaar::{
     config::{
         ClientConfig, ClientEndpointOverrides, ClientOverrides, ConfigError, Fallback,
-        MAX_CONFIG_BYTES, ValidationKind,
+        ValidationKind, load_client_with_endpoint_overrides,
     },
     identity::{
         Identity,
@@ -72,20 +72,7 @@ async fn read_config(
     over: &ClientOverrides,
     endpoint_over: &ClientEndpointOverrides,
 ) -> Result<ClientConfig, Box<dyn Error>> {
-    use tokio::io::AsyncReadExt;
-    let file = tokio::fs::File::open(path).await?;
-    let mut bytes = Vec::with_capacity(4096);
-    file.take((MAX_CONFIG_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)
-        .await?;
-    if bytes.len() > MAX_CONFIG_BYTES {
-        return Err("configuration exceeds size limit".into());
-    }
-    Ok(ClientConfig::from_text_with_endpoint_overrides(
-        std::str::from_utf8(&bytes)?,
-        over,
-        endpoint_over,
-    )?)
+    Ok(load_client_with_endpoint_overrides(path, over, endpoint_over).await?)
 }
 
 fn hex_bytes(bytes: &[u8]) -> String {
@@ -255,7 +242,8 @@ async fn run_from_config(
         &ClientOverrides::default(),
         &ClientEndpointOverrides::default(),
     )
-    .await?;
+    .await
+    .map_err(|error| format!("configuration: {error}"))?;
     let identity =
         shaar::identity::load_unlocked_default(config.key_file().to_path_buf(), "Key password: ")
             .await?;
@@ -388,7 +376,12 @@ async fn run_configured(
             "{program}: no composed network settings; running direct-only; configured fallback signal is not active"
         )),
     }
-    let listener = TcpListener::bind(config.listen().ok_or("missing listen address")?).await?;
+    let listener = TcpListener::bind(config.listen().ok_or("missing listen address")?)
+        .await
+        .map_err(|error| {
+            let kind = error.kind();
+            std::io::Error::new(kind, format!("listen bind failed ({kind:?})"))
+        })?;
     let bind = if address.is_ipv4() {
         "0.0.0.0:0".parse()?
     } else {
@@ -426,8 +419,14 @@ async fn run_auto(program: &'static str) -> Result<(), Box<dyn Error>> {
     match legacy_config_present(std::path::Path::new("client.ktav")).await {
         Ok(true) => run_from_config(PathBuf::from("client.ktav"), false, program).await,
         Ok(false) => run_first_run(None, None, program).await,
-        Err(error) => Err(error.into()),
+        Err(error) => Err(unreadable_config(&error).into()),
     }
+}
+
+/// A configuration whose presence cannot be told, in the words of the loader.
+fn unreadable_config(error: &std::io::Error) -> String {
+    let kind = error.kind();
+    format!("configuration: configuration file loading failed ({kind:?})")
 }
 
 /// First-run decision: ready to start, or a guided next step the operator
@@ -643,15 +642,7 @@ async fn connect_command(
     exit_without_path: bool,
     program: &'static str,
 ) -> std::process::ExitCode {
-    let result: Result<(), Box<dyn Error>> = match cli::config_path(&place) {
-        Ok(path) => match tokio::fs::try_exists(&path).await {
-            Ok(true) => run_from_config(path, exit_without_path, program).await,
-            Ok(false) => Err(missing_config_message(program, &path).into()),
-            Err(error) => Err(error.into()),
-        },
-        Err(error) => Err(error.into()),
-    };
-    match result {
+    match connect(&place, exit_without_path, program).await {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
             if error.downcast_ref::<StdoutFailure>().is_none() {
@@ -659,6 +650,19 @@ async fn connect_command(
             }
             std::process::ExitCode::FAILURE
         }
+    }
+}
+
+async fn connect(
+    place: &cli::Place,
+    exit_without_path: bool,
+    program: &'static str,
+) -> Result<(), Box<dyn Error>> {
+    let path = cli::config_path(place)?;
+    match tokio::fs::try_exists(&path).await {
+        Ok(true) => run_from_config(path, exit_without_path, program).await,
+        Ok(false) => Err(missing_config_message(program, &path).into()),
+        Err(error) => Err(unreadable_config(&error).into()),
     }
 }
 

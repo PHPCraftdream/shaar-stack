@@ -3,12 +3,154 @@
 use std::{
     cell::Cell,
     future::{Future, pending, poll_fn, ready},
+    net::{Ipv4Addr, SocketAddr},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicUsize, Ordering},
     task::Poll,
     time::Duration,
 };
 use tokio::sync::oneshot;
 
 use super::cli::Invocation;
+
+struct StartupFixture(PathBuf);
+
+impl StartupFixture {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "shaar-client-startup-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&path).expect("fresh startup fixture directory");
+        Self(path)
+    }
+
+    fn config_path(&self) -> PathBuf {
+        self.0.join("client.ktav")
+    }
+
+    async fn write_direct_config(&self, server_address: SocketAddr, listen: SocketAddr) -> PathBuf {
+        let key_path = self.0.join("identity.key");
+        let identity = shaar::Identity::create_new(&key_path)
+            .await
+            .expect("fixture identity is created");
+        let key_path_text = key_path.to_string_lossy().replace('\\', "/");
+        let config_path = self.config_path();
+        std::fs::write(
+            &config_path,
+            format!(
+                "server:: {}\nserver_address:: {server_address}\nlisten:: {listen}\nkey_file:: {key_path_text}\n",
+                shaar::PeerKey::of(&identity)
+            ),
+        )
+        .expect("fixture config is written");
+        config_path
+    }
+}
+
+impl Drop for StartupFixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+async fn dispatch_config(path: &Path) -> std::process::ExitCode {
+    let args = vec![
+        "shaar-client".to_owned(),
+        "--config".to_owned(),
+        path.to_string_lossy().into_owned(),
+    ];
+    Box::pin(super::run_as("shaar-client", args)).await
+}
+
+#[tokio::test]
+async fn missing_config_load_is_redacted_and_reaches_the_entry_dispatcher() {
+    let fixture = StartupFixture::new();
+    let path = fixture.config_path();
+    let error = Box::pin(super::run_from_config(path.clone(), false, "shaar-client"))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "configuration: configuration file loading failed (Io)"
+    );
+    assert_eq!(
+        dispatch_config(&path).await,
+        std::process::ExitCode::FAILURE
+    );
+}
+
+#[tokio::test]
+async fn utf16_config_load_is_redacted_and_reaches_the_entry_dispatcher() {
+    let fixture = StartupFixture::new();
+    let path = fixture.config_path();
+    std::fs::write(&path, [0xff, 0xfe, b'a', 0]).expect("UTF-16 fixture bytes are written");
+    let error = Box::pin(super::run_from_config(path.clone(), false, "shaar-client"))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "configuration: configuration file loading failed (InvalidUtf8)"
+    );
+    assert_eq!(
+        dispatch_config(&path).await,
+        std::process::ExitCode::FAILURE
+    );
+}
+
+#[tokio::test]
+async fn an_oversized_config_and_one_that_cannot_be_looked_up_are_named_alike() {
+    let fixture = StartupFixture::new();
+    let path = fixture.config_path();
+    let file = std::fs::File::create(&path).expect("the fixture file");
+    file.set_len(shaar::config::MAX_CONFIG_BYTES as u64 + 1)
+        .expect("the fixture file grows");
+    // No system looks up a name with a zero byte in it.
+    for (config, kind) in [(path, "TooLarge"), (PathBuf::from("a\0b"), "InvalidInput")] {
+        let place = super::cli::Place {
+            config: Some(config),
+            dir: None,
+        };
+        let error = Box::pin(super::connect(&place, false, "shaar-client"))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("configuration: configuration file loading failed ({kind})")
+        );
+    }
+}
+
+#[tokio::test]
+async fn occupied_loopback_port_is_labeled_and_reaches_the_entry_dispatcher() {
+    let occupied = tokio::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .expect("occupied loopback port is bound");
+    let address = occupied
+        .local_addr()
+        .expect("occupied address is available");
+    let fixture = StartupFixture::new();
+    let config_path = fixture.write_direct_config(address, address).await;
+    let error = Box::pin(super::run_from_config(
+        config_path.clone(),
+        false,
+        "shaar-client",
+    ))
+    .await
+    .unwrap_err();
+    let io_error = error
+        .downcast_ref::<std::io::Error>()
+        .expect("listen bind error remains an I/O error");
+    assert_eq!(io_error.kind(), std::io::ErrorKind::AddrInUse);
+    assert_eq!(error.to_string(), "listen bind failed (AddrInUse)");
+    assert!(!error.to_string().contains(&address.to_string()));
+    assert_eq!(
+        dispatch_config(&config_path).await,
+        std::process::ExitCode::FAILURE
+    );
+}
 
 #[tokio::test]
 async fn direct_client_cli_requires_a_listen_address_before_serving() {
