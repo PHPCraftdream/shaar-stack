@@ -1,6 +1,6 @@
 # Closed network with an authority, relays and signed files (design note, proposal v2 of 2026-11-18)
 
-**Status: proposal for the owner's approval.** No protocol, cryptographic or network code starts before the owner approves this note (the rule used for L3b). Written 2026-11-17 from the owner's decisions recorded in the [north-star decision log](north-star.md). Nothing here is implemented, compiled or run; items marked *verify* are assumptions about pinned dependencies that the first leaf must check against the prepared sources.
+**Status: proposal for the owner's approval.** The status covers the sections from "1. What the owner asked for" on; "A node of our own" below is a separate decision and is built. No protocol, cryptographic or network code of the closed network starts before the owner approves this note (the rule used for L3b). Written 2026-11-17 from the owner's decisions recorded in the [north-star decision log](north-star.md). Nothing of the closed network is implemented, compiled or run; items marked *verify* are assumptions about pinned dependencies that the first leaf must check against the prepared sources.
 
 ## A node of our own (design, 2026-12-28)
 
@@ -8,6 +8,10 @@
 the networks the product uses, for the keys of its owner. Off by default; strangers are not served; the
 product works as today without a node and when a node is down. A real server on the internet needs a
 separate word of the owner. This section does not approve the closed network proposal below.
+
+**State (2026-12-30).** Built and in the product: the Yggdrasil listener with its record, router port and
+limits, the outer address told by a peer, and the relay of a Server (see "Leaves"). Not built: a Mainline
+node. The finding and the table that follow are the reading of 2026-12-28, before that work.
 
 **Finding: most of it exists.** The Yggdrasil standby carries payload today, and a Client can already name
 its own Yggdrasil peers (`NetworkSpec::ygg_peers`, `network.ygg.peers`). The adapter can listen and takes a

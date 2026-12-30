@@ -1988,7 +1988,7 @@ The bounds an embedding program can meet, in this one table. "Setting" names wha
 | [Program totals](#program-wide-stream-budget) of streams and threads; weights; slowdown | no cap unless installed; a thread total is at least 4 | `ProgramBudget`, `budget`, `slow` | `ForwardError::LimitReached`; `BudgetError` |
 | Work accounts; work tasks | 64 Server keys and one Client class; 16,384 | — | refused |
 | Framed message | 1 MiB (`DEFAULT_MAX_FRAME`) | `Framed::with_max` | `FrameError::TooLarge` |
-| Composed network | 1 to 4 bootstrap entries, 1 to 4 Yggdrasil peers, 4 addresses per record, configuration file 1 MiB | `NetworkSpec`, configuration file | configuration error |
+| Composed network | 1 to 4 bootstrap entries, 1 to 4 Yggdrasil peers (none is valid for a Server that listens), 4 addresses per record, configuration file 1 MiB | `NetworkSpec`, configuration file | configuration error |
 
 ## Appendix: detached Direct consumer checkout
 

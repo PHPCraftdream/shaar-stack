@@ -79,6 +79,7 @@ own oracle (see I5).
 - public Amino DHT relays — metadata observation, drops, delays;
 - home routers and other devices on the local network, DNS resolvers, pkarr relays and
   the routers that answer a trace (see §3.1 to §3.4);
+- callers of the own node and the own relay, before their key is proven (see §3.9);
 - Yggdrasil peers — delays, drops, metadata, replay of records;
 - any DHT record **before** verification of signature, freshness, and size limits (the
   budget is a contract to be confirmed by P01; see I6);
@@ -235,6 +236,34 @@ Paths below are relative to `crates/`. "Messenger" means `shaar/examples/messeng
   Parsers check lengths before they allocate.
 - **Remaining risk:** an attacker with many real addresses can still hold the pending places
   until their deadline.
+
+### 3.9. Own node: the Yggdrasil listener and the relay of a Server
+
+Both are off unless the configuration or the program asks for them. Each opens a TCP port
+that anyone can reach.
+
+- **Assets:** A4, A5.
+- **Threats:** a stranger uses the node or the relay; a party that recorded the opening
+  message of a device shows it as its own; silent connections take the places of the
+  owner's devices; a removed contact goes on using a link that is up; the operator or a
+  peer of the node learns who talks to whom.
+- **Controls:** the recipe `.github/probes/ygg/patches/`, `shaar-ygg-core/src/transport.rs`,
+  `shaar-p2p/src/carrier/relay/server/`, `shaar/src/startup/ygg_start.rs`. Only named keys,
+  by default the living contact list of the Server; an empty list admits nobody. A
+  Yggdrasil link counts as a device, and gets traffic for its key, only after it has signed
+  a fresh number on that link within 6 s; this holds for dialed peers too. The relay learns
+  the key from the Noise handshake. 32 incoming connections for all listeners and 32 for the
+  relay; the handshakes of one IPv4 address or IPv6 /64 hold at most 8 of them. One link per
+  key and direction. A key that is removed or refused is refused at once and loses its link;
+  a session that its removal kept keeps the link to the node until it ends. The relay bounds
+  reservations, circuits, their time and their bytes. Both carry ciphertext between other
+  peers.
+- **Remaining risk:** a party that stands between two ends and passes everything on in both
+  directions is on the path and is not told apart. A flood from many addresses, or from
+  behind the address of the owner's device, can keep new devices out while it lasts; links
+  that are up stay. The node and the relay see keys, addresses, times and volume. A node that
+  also dials public peers forwards for the public mesh. An allowed device can use its whole
+  link budget.
 
 ## 4. Separation of responsibilities
 
