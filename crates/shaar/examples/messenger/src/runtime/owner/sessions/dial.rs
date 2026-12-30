@@ -316,6 +316,19 @@ impl<E: Env> Owner<E> {
         begun: u32,
         outcome: Option<Result<Connected<StreamOf<E>>, WalkError>>,
     ) {
+        self.trace(|| {
+            let outcome = match &outcome {
+                Some(Ok(_)) => "a stream".to_owned(),
+                Some(Err(WalkError::AllFailed(failed))) => {
+                    let errors: Vec<String> =
+                        failed.iter().map(|dial| dial.error.to_string()).collect();
+                    format!("every key failed: {errors:?}")
+                }
+                Some(Err(error)) => error.to_string(),
+                None => "a panic".to_owned(),
+            };
+            format!("{contact:?}: dialed from {address:?}: {outcome}")
+        });
         self.sessions.walk_over(address);
         let mut stale = false;
         if let Some(talk) = self.sessions.talks.get_mut(&contact) {
@@ -470,6 +483,7 @@ impl<E: Env> Owner<E> {
             Verdict::Refused => Some(RETRY_MAX),
             Verdict::Never => None,
         };
+        self.trace(|| format!("{contact:?}: no session ({verdict:?}), dialed again in {delay:?}"));
         self.sessions
             .set_due(contact, delay.map(|delay| now + delay));
     }
@@ -504,6 +518,9 @@ impl<E: Env> Owner<E> {
         if self.reachable(contact).is_none() {
             return;
         }
+        self.trace(|| {
+            format!("{contact:?}: session lost, without a text dialed again={wanted} in {delay:?}")
+        });
         let now = Instant::now();
         if let Some(talk) = self.sessions.talks.get_mut(&contact) {
             talk.not_before = Some(now + RETRY_FIRST);

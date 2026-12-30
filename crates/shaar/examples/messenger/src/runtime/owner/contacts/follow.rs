@@ -131,8 +131,10 @@ impl<E: Env> Owner<E> {
     pub(in crate::runtime::owner) fn follow(&mut self, contact: ContactId, asked: PeerKey) {
         let found = self.model.contact(contact);
         if found.is_none_or(|found| found.keys().current() != asked) {
+            self.trace(|| format!("{contact:?}: a move is signalled by a key that is not current"));
             return;
         }
+        self.trace(|| format!("{contact:?}: a move is signalled"));
         let follow = self
             .follows
             .under_way
@@ -271,8 +273,11 @@ impl<E: Env> Owner<E> {
         let (old, via) = (follow.old, follow.via);
         let from = match self.turn(contact, old, via) {
             Turn::Now(from) => from,
-            Turn::Later => return,
-            Turn::Never => return self.drop_follow(contact),
+            Turn::Later => return self.trace(|| format!("{contact:?}: the question waits")),
+            Turn::Never => {
+                self.trace(|| format!("{contact:?}: the question is given up"));
+                return self.drop_follow(contact);
+            }
         };
         let Some(host) = self.lifecycle.hosts.get(&from).cloned() else {
             return;
@@ -308,6 +313,14 @@ impl<E: Env> Owner<E> {
         from: AddressId,
         asked: Result<Option<VerifiedRotation>, SdkError>,
     ) {
+        self.trace(|| {
+            let answer = match &asked {
+                Ok(Some(_)) => "an offer".to_owned(),
+                Ok(None) => "no offer".to_owned(),
+                Err(error) => format!("error: {error}"),
+            };
+            format!("{contact:?}: asked from {from:?}, answer: {answer}")
+        });
         let offer = match asked {
             Ok(Some(offer)) => offer,
             Ok(None) => {
@@ -430,6 +443,10 @@ impl<E: Env> Owner<E> {
         target: PeerKey,
         accepted: Result<(), SdkError>,
     ) {
+        self.trace(|| match &accepted {
+            Ok(()) => format!("{contact:?}: the acceptance is confirmed"),
+            Err(error) => format!("{contact:?}: the acceptance failed: {error}"),
+        });
         match accepted {
             Ok(()) => {
                 self.promote(contact, target);
@@ -505,7 +522,14 @@ impl<E: Env> Owner<E> {
         {
             self.tell_once(contact, target, FollowResult::Failed);
         }
-        let Some(pause) = next_attempt(attempts, target.is_some()) else {
+        let pause = next_attempt(attempts, target.is_some());
+        self.trace(|| {
+            let saved = target.is_some();
+            format!(
+                "{contact:?}: attempt {attempts} failed, offer saved={saved}, next in {pause:?}"
+            )
+        });
+        let Some(pause) = pause else {
             return self.drop_follow(contact);
         };
         if let Some(follow) = self.follows.under_way.get_mut(&contact) {

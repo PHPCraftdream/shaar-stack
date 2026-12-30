@@ -36,6 +36,7 @@ impl<E: Env> Owner<E> {
     /// The contact's session was greeted: its key has proven itself, and an offered one
     /// that greets is the contact's from now on.
     pub(super) fn session_greeted(&mut self, contact: ContactId) {
+        self.trace(|| format!("{contact:?}: the session is greeted"));
         self.sessions.greeted(contact);
         if let Some(peer) = self.session_peer(contact) {
             self.take_offered(contact, peer);
@@ -136,6 +137,7 @@ impl<E: Env> Owner<E> {
             talk.dial = Dial::Idle;
             stale = talk.forgotten != begun;
         }
+        self.trace(|| format!("{contact:?}: the offered key was probed, greeted={greeted}"));
         self.sessions.free_lane(contact);
         for held in self.sessions.released(address, &[target]) {
             self.rouse(held);
@@ -173,6 +175,7 @@ impl<E: Env> Owner<E> {
         }
         if session.commands.try_send(DriverCommand::KeyChange).is_ok() {
             self.sessions.signalled.insert(contact, word);
+            self.trace(|| format!("{contact:?}: our offer is signalled"));
         } else {
             session.backlog = true;
         }

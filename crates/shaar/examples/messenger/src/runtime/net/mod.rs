@@ -6,6 +6,8 @@
 
 mod rotation;
 mod sdk;
+#[cfg(test)]
+pub(in crate::runtime) mod trace;
 
 pub use crate::core::rotation::{Progress, RotationId};
 pub use rotation::{KeyGroup, Rotation, Rotations, ViewChanges};

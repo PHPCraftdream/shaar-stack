@@ -613,6 +613,7 @@ impl<E: Env> Owner<E> {
             advance.running = false;
             std::mem::take(&mut advance.again)
         });
+        self.trace(|| format!("a key change was advanced: {done:?}"));
         self.read_rotations();
         self.note_admitted(served);
         // Also takes back what the advance admitted and the model does not allow.

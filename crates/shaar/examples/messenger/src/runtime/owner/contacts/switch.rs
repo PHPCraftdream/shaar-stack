@@ -91,6 +91,7 @@ impl<E: Env> Owner<E> {
         self.output.contacts.insert(address);
         self.output
             .followed(address, contact, FollowResult::Followed);
+        self.trace(|| format!("{contact:?}: goes by its offered key from now on"));
         // A move offered to this contact is offered anew, to its new key.
         self.rotations_changed();
         self.after_durable(self.revision, move |owner: &mut Self, saved| {

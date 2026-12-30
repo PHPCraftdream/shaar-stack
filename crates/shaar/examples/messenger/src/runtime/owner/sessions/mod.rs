@@ -71,6 +71,8 @@ impl<E: Env> Owner<E> {
                 path: None,
             };
             self.offer(contact, address, wired);
+        } else {
+            self.trace(|| format!("a stream to {address:?} is dropped: its key is no contact's"));
         }
     }
 
@@ -282,6 +284,10 @@ impl<E: Env> Owner<E> {
         };
         let new = shape(wired.peer, wired.dialed);
         if current.is_some_and(|current| !replaces(own, new, current)) {
+            self.trace(|| {
+                let (dialed, rank) = (new.dialed, new.rank);
+                format!("{contact:?}: a stream lost to the held one: dialed={dialed} rank={rank}")
+            });
             return self.discard(contact, address, wired);
         }
         // A walk could only bring a stream that loses to this one: it is called off.
@@ -392,6 +398,14 @@ impl<E: Env> Owner<E> {
             backlog,
         });
         *self.sessions.running.entry(address).or_default() += 1;
+        self.trace(|| {
+            let found = self.model.contact(contact);
+            let current = found.is_some_and(|found| found.keys().current() == wired.peer);
+            let dialed = wired.dialed;
+            format!(
+                "{contact:?}: session {epoch} on {address:?}: dialed={dialed} current_key={current}"
+            )
+        });
         let mark = session_mark(wired.path);
         self.output.set_path(address, contact, Some(mark));
         let id = SessionId { contact, epoch };
@@ -523,6 +537,12 @@ impl<E: Env> Owner<E> {
             talk.breaks = 0;
         }
         let (address, replaced) = (session.address, talk.offered.is_some());
+        self.trace(|| {
+            format!(
+                "{contact:?}: session {} ended: by_us={} replaced={replaced} broke={broke} goodbye={} greeted={}",
+                id.epoch, session.ending, session.parted, session.greeted
+            )
+        });
         if let Some(count) = self.sessions.running.get_mut(&address) {
             *count = count.saturating_sub(1);
         }

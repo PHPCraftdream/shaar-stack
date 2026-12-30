@@ -101,6 +101,8 @@ struct Owner<E: Env> {
     share: ShareState<E::Picker>,
     messages: MessagesState<E::Clock>,
     sessions: SessionsState<<E::Net as Net>::Stream>,
+    #[cfg(test)]
+    side: super::net::trace::Side,
 }
 
 /// Runs the owner until the window's side is dropped, then shuts down.
@@ -276,11 +278,21 @@ impl<N: Net, K: KeyStore, J: Journal, P: PicturePicker, C: Clock> Owner<(N, K, J
             share: ShareState::new(picker),
             messages: MessagesState::new(clock),
             sessions: SessionsState::new(notes),
+            #[cfg(test)]
+            side: super::net::trace::Side::next(),
         }
     }
 }
 
 impl<E: Env> Owner<E> {
+    /// Tells the report of a failed case what was decided; does nothing outside the tests.
+    fn trace(&self, what: impl FnOnce() -> String) {
+        #[cfg(test)]
+        self.side.note(what);
+        #[cfg(not(test))]
+        let _ = what;
+    }
+
     fn load(&mut self, saved: Result<Saved, StoreError>) {
         let (model, history) = match restored(saved) {
             Ok(restored) => restored,

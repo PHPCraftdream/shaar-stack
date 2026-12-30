@@ -6,6 +6,7 @@ use std::panic::Location;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use std::time::{Duration, Instant};
 
 use shaar::{JournalSeal, PeerKey};
 use tokio::time::timeout;
@@ -21,6 +22,7 @@ use crate::core::proto;
 use crate::core::state::{self, Model};
 use crate::runtime::Runtime;
 use crate::runtime::data::{Journal, MemoryClock, MemoryPicker, Record};
+use crate::runtime::net::trace::Report;
 use crate::runtime::net::{Directory, SdkNet};
 
 pub(super) fn address(id: u64) -> AddressId {
@@ -358,6 +360,7 @@ async fn shutdown(a: App, b: App) {
 
 #[tokio::test]
 async fn a_contact_goes_over_to_a_changed_key_without_a_command() {
+    let _report = Report::begin();
     let ((home_a, mut a), (home_b, mut b)) = connected().await;
     a.send(change());
     until(&mut a, is_moved).await;
@@ -375,6 +378,7 @@ async fn a_contact_goes_over_to_a_changed_key_without_a_command() {
 
 #[tokio::test]
 async fn a_contact_that_was_offline_follows_when_it_is_back() {
+    let _report = Report::begin();
     let ((home_a, mut a), (home_b, b)) = connected().await;
     within(b.handle.shutdown()).await;
     // It waits for the contact, on the old address first.
@@ -415,6 +419,7 @@ async fn a_contact_that_was_offline_follows_when_it_is_back() {
 /// after a crash or a lost answer: the offered key is saved beside the old one, which refuses.
 #[tokio::test]
 async fn a_restart_between_the_acceptance_and_the_switch_ends_on_the_new_key() {
+    let _report = Report::begin();
     let ((home_a, mut a), (home_b, mut b)) = connected().await;
     let (_, old) = home_b.keys_of_contact().await;
     a.send(change());
@@ -461,7 +466,8 @@ async fn a_restart_between_the_acceptance_and_the_switch_ends_on_the_new_key() {
 
 /// Waits until the contact of this side has moved and this side has followed the other. What
 /// it saw is given back either way: a late side is explained by the events of the other one.
-async fn changed(app: &mut App) -> (bool, bool, Vec<EventBody>) {
+async fn changed(app: &mut App) -> (bool, bool, Vec<(Duration, EventBody)>) {
+    let started = Instant::now();
     let (mut moved, mut followed, mut seen) = (false, false, Vec::new());
     let _ = timeout(WAIT, async {
         while !(moved && followed) {
@@ -471,7 +477,7 @@ async fn changed(app: &mut App) -> (bool, bool, Vec<EventBody>) {
             followed |= matches!(&body, EventBody::ContactFollowed(view)
                 if view.result == FollowResult::Followed);
             let failed = matches!(body, EventBody::Error(_));
-            seen.push(body);
+            seen.push((started.elapsed(), body));
             if failed {
                 return;
             }
@@ -483,6 +489,7 @@ async fn changed(app: &mut App) -> (bool, bool, Vec<EventBody>) {
 
 #[tokio::test]
 async fn two_sides_that_change_at_once_end_with_both_changes_made() {
+    let report = Report::begin();
     let ((home_a, mut a), (home_b, mut b)) = connected().await;
     a.send(change());
     b.send(change());
@@ -505,4 +512,18 @@ async fn two_sides_that_change_at_once_end_with_both_changes_made() {
     shutdown(a, b).await;
     assert_eq!(home_a.keys_of_contact().await.1, home_b.own_key(2).await);
     assert_eq!(home_b.keys_of_contact().await.1, home_a.own_key(2).await);
+    // What a failure of this case would tell is there, of both sides.
+    let told = report.text();
+    for owner in ["owner 1", "owner 2"] {
+        for step in [
+            "answer: an offer",
+            "goes by its offered key",
+            "ended: by_us=",
+        ] {
+            let found = told
+                .lines()
+                .any(|line| line.contains(owner) && line.contains(step));
+            assert!(found, "{owner} did not tell {step:?}: {told}");
+        }
+    }
 }
