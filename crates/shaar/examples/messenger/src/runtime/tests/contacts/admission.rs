@@ -233,11 +233,11 @@ async fn without_a_journal_keys_are_still_cut_and_none_is_admitted() {
     let host = stage.started(&[peer(1), peer(2)], false).await;
     stage.bench.host(HOME, host);
     stage.journal.lose();
-    let lost = Event::push_error(ErrorCode::Internal);
+    let lost = Event::push_error(ErrorCode::NotSaved);
     assert_eq!(decoded(stage.bench.settle()), std::slice::from_ref(&lost));
     for action in [accept(1, 3), add(1, peer(4), "Dan")] {
         let (request, events) = stage.send(action);
-        assert_eq!(events, [refused(request, ErrorCode::Internal)]);
+        assert_eq!(events, [refused(request, ErrorCode::NotSaved)]);
     }
     let (request, events) = stage.send(block(1, 1));
     let blocked = view(1, "Bob", peer(1), ContactState::Blocked);
@@ -265,7 +265,7 @@ async fn a_removal_that_is_lost_before_it_is_saved_is_reported() {
         decoded(stage.bench.settle()),
         [
             listed(request, 1, Vec::new()),
-            Event::push_error(ErrorCode::Internal),
+            Event::push_error(ErrorCode::NotSaved),
         ]
     );
 }

@@ -100,6 +100,8 @@ export const ERROR_KEYS = {
   'several_addresses': 'error.several_addresses',
   'picture_too_large': 'error.picture_too_large',
   'picture_not_saved': 'error.picture_not_saved',
+  'not_saved': 'error.not_saved',
+  'rotation_unavailable': 'error.rotation_unavailable',
   'rotation_refused': 'error.rotation_refused',
   'too_many_running': 'error.too_many_running',
   'contact_moved_away': 'error.contact_moved_away',

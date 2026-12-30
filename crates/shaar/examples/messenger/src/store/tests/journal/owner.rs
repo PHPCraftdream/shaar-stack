@@ -2,8 +2,8 @@
 
 use super::*;
 use crate::bridge::{
-    Action, AddressId as PageAddressId, Command as PageCommand, ErrorCode, Event, EventBody,
-    RequestId, decode_event, encode_command,
+    Action, AddressId as PageAddressId, AddressState, Command as PageCommand, ErrorCode, Event,
+    EventBody, RequestId, decode_event, encode_command,
 };
 use crate::runtime::data::{MemoryClock, MemoryPicker};
 use crate::runtime::net::{Directory, SdkNet};
@@ -121,11 +121,43 @@ async fn the_owner_reports_a_lost_journal_and_loses_no_key() {
         address_id: PageAddressId::new("1").unwrap(),
         name: name("Work"),
     });
-    let lost = Event::push_error(ErrorCode::Internal);
+    let lost = Event::push_error(ErrorCode::NotSaved);
     page.until(|event| *event == lost).await;
-    let refused = page.ask(add_address("Other")).await;
-    assert_eq!(refused, EventBody::Error(ErrorCode::Internal));
-    page.ask(remove_first()).await;
+    assert_eq!(
+        page.ask(add_address("Other")).await,
+        EventBody::Error(ErrorCode::NotSaved)
+    );
+
+    let renamed = page
+        .ask(Action::AddressRename {
+            address_id: PageAddressId::new("1").unwrap(),
+            name: name("Office"),
+        })
+        .await;
+    assert!(matches!(
+        renamed,
+        EventBody::Addresses(view)
+            if view.addresses.len() == 1 && view.addresses[0].name == name("Office")
+    ));
+    page.until(|event| *event == lost).await;
+
+    let stopped = page
+        .ask(Action::AddressStop {
+            address_id: PageAddressId::new("1").unwrap(),
+        })
+        .await;
+    assert!(matches!(
+        stopped,
+        EventBody::Addresses(view)
+            if view.addresses.len() == 1
+                && view.addresses[0].name == name("Office")
+                && view.addresses[0].state == AddressState::Stopped
+    ));
+
+    page.until(|event| *event == lost).await;
+    let removed = page.ask(remove_first()).await;
+    assert!(matches!(removed, EventBody::Addresses(view) if view.addresses.is_empty()));
+    page.until(|event| *event == lost).await;
     within(page.handle.shutdown()).await;
     assert!(!disk.keys_empty().unwrap(), "the removal is not saved");
 }

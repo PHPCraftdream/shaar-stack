@@ -591,6 +591,8 @@ fn round_trips_the_codes_of_the_runtime() {
         (ErrorCode::DuplicateContact, "duplicate_contact"),
         (ErrorCode::ContactNotAccepted, "contact_not_accepted"),
         (ErrorCode::StartFailed, "start_failed"),
+        (ErrorCode::NotSaved, "not_saved"),
+        (ErrorCode::RotationUnavailable, "rotation_unavailable"),
         (ErrorCode::TooManyRunning, "too_many_running"),
         (ErrorCode::ContactMovedAway, "contact_moved_away"),
         (ErrorCode::ContactHasMoved, "contact_has_moved"),

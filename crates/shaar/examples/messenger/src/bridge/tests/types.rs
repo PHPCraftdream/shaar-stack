@@ -172,7 +172,9 @@ fn touch_error_code(code: ErrorCode) -> &'static str {
         | ErrorCode::SeveralAddresses
         | ErrorCode::PictureTooLarge
         | ErrorCode::PictureNotSaved
+        | ErrorCode::NotSaved
         | ErrorCode::RotationRefused
+        | ErrorCode::RotationUnavailable
         | ErrorCode::TooManyRunning
         | ErrorCode::ContactMovedAway
         | ErrorCode::ContactHasMoved
@@ -368,7 +370,9 @@ fn public_types_have_no_secret_fields_by_construction() {
         ErrorCode::SeveralAddresses,
         ErrorCode::PictureTooLarge,
         ErrorCode::PictureNotSaved,
+        ErrorCode::NotSaved,
         ErrorCode::RotationRefused,
+        ErrorCode::RotationUnavailable,
         ErrorCode::TooManyRunning,
         ErrorCode::ContactMovedAway,
         ErrorCode::ContactHasMoved,

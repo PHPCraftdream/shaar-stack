@@ -150,7 +150,7 @@ impl<E: Env> Owner<E> {
         self.after_durable(revision, move |owner: &mut Self, saved| {
             owner.output.reply(ticket, Reply::Contacts(address));
             if !saved {
-                owner.output.error((&StoreError::Failed).into());
+                owner.output.error(ErrorCode::NotSaved);
             }
         });
     }
@@ -159,7 +159,7 @@ impl<E: Env> Owner<E> {
         if self.can_save() {
             Ok(())
         } else {
-            Err((&StoreError::Failed).into())
+            Err(ErrorCode::NotSaved)
         }
     }
 

@@ -185,11 +185,23 @@ async fn a_lost_journal_is_not_waited_for_as_one_that_falls_behind_is() {
     assert_eq!(app.keys.created.load(SeqCst), 1);
 
     app.journal.lose();
-    assert_eq!(app.quiet().await, [Event::push_error(ErrorCode::Internal)]);
+    assert_eq!(app.quiet().await, [Event::push_error(ErrorCode::NotSaved)]);
     let (id, events) = app.ask(rename("1", "late")).await;
-    assert_eq!(events, [listed(id, vec![stopped("1", "late")])]);
+    assert_eq!(
+        events,
+        [
+            listed(id, vec![stopped("1", "late")]),
+            Event::push_error(ErrorCode::NotSaved),
+        ]
+    );
     let (id, events) = app.ask(remove("1")).await;
-    assert_eq!(events, [listed(id, Vec::new())]);
+    assert_eq!(
+        events,
+        [
+            listed(id, Vec::new()),
+            Event::push_error(ErrorCode::NotSaved)
+        ]
+    );
 }
 
 #[tokio::test(start_paused = true)]

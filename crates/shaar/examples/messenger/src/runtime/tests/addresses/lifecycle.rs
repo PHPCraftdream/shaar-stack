@@ -14,7 +14,7 @@ use super::super::scripted::Call;
 use super::super::{App, TestJournal, TestKeys, key, settle, within};
 use super::{contacts_of, create, listed, named, page_id, refused, save, saved_addresses};
 use crate::bridge::{
-    Action, AddressState, AddressView, AddressesView, ErrorCode, Event, EventBody,
+    Action, AddressState, AddressView, AddressesView, ErrorCode, Event, EventBody, Language,
 };
 use crate::core::contacts::{ContactId, ConversationId, TrustState};
 use crate::core::state::{self, Command, Model, RunState, Snapshot};
@@ -567,9 +567,44 @@ async fn a_start_waits_until_the_wish_is_saved() {
 
     app.ask(stop("1")).await;
     app.journal.lose();
-    assert_eq!(app.quiet().await, [Event::push_error(ErrorCode::Internal)]);
+    assert_eq!(app.quiet().await, [Event::push_error(ErrorCode::NotSaved)]);
     let (id, events) = app.ask(start("1")).await;
-    assert_eq!(events, [refused(id, ErrorCode::Internal)]);
+    assert_eq!(events, [refused(id, ErrorCode::NotSaved)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_runs_without_a_journal_is_answered_and_told_not_to_be_saved() {
+    let net = GatedNet::default();
+    let mut app = with_addresses(&net, &["Home"]).await;
+    app.ask(start("1")).await;
+    app.journal.lose();
+    app.quiet().await;
+    let language = Action::LanguageSet {
+        language: Language::He,
+    };
+    let mapping = Action::RouterMappingSet { enabled: true };
+    // A page that is loaded again is told as well.
+    for action in [
+        pause("1"),
+        resume("1"),
+        stop("1"),
+        mapping,
+        language,
+        Action::PageReady,
+    ] {
+        let name = format!("{action:?}");
+        let (id, events) = app.ask(action).await;
+        let answer = events
+            .iter()
+            .find(|event| event.request_id.as_ref() == Some(&id));
+        let refused = matches!(
+            answer.map(|event| &event.body),
+            None | Some(EventBody::Error(_))
+        );
+        assert!(!refused, "{name}: {events:?}");
+        let told = events.contains(&Event::push_error(ErrorCode::NotSaved));
+        assert!(told, "{name}: {events:?}");
+    }
 }
 
 #[tokio::test(start_paused = true)]

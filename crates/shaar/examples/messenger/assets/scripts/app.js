@@ -183,6 +183,10 @@ function renderBanner(notice) {
   }
   banner.hidden = false;
   banner.appendChild(el('p', { class: 'banner-text', text: describeError(notice.code) }));
+  if (notice.code === 'not_saved') {
+    if (held) focusTitle();
+    return;
+  }
   const dismiss = button(t('common.dismiss'), {
     variant: 'ghost',
     focus: 'banner:dismiss',

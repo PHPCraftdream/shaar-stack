@@ -222,7 +222,7 @@ async fn an_unconfirmed_save_names_the_key_that_may_come_back() {
     };
     assert!(!answer.accepting);
     assert_eq!(answer.may_be_accepted_on_restart, vec![key_hex(key)]);
-    assert_eq!(events[1], Event::push_error(ErrorCode::Internal));
+    assert_eq!(events[1], Event::push_error(ErrorCode::NotSaved));
     // Nothing was admitted: the acceptance is not known to be durable.
     let (_, events) = app
         .ask(Action::RequestsRead {

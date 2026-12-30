@@ -14,7 +14,7 @@ use crate::bridge::{self, ErrorCode, EventBody};
 use crate::core::contacts::{Contact, ContactId, ConversationId, TrustState};
 use crate::core::proto::{self, MessageId};
 use crate::core::state::{AddressId, Model};
-use crate::runtime::data::{Clock, DeliveryState, Entry, StoreError};
+use crate::runtime::data::{Clock, DeliveryState, Entry};
 
 /// What the owner keeps about messages beside the history.
 pub(super) struct MessagesState<C: Clock> {
@@ -121,7 +121,7 @@ impl<E: Env> Owner<E> {
             Err(code) => return self.output.fail(ticket, code),
         };
         if !self.can_save() {
-            return self.output.fail(ticket, (&StoreError::Failed).into());
+            return self.output.fail(ticket, ErrorCode::NotSaved);
         }
         let time = self.messages.clock.unix_seconds();
         let text = proto::MessageText::from(&text);
@@ -152,7 +152,7 @@ impl<E: Env> Owner<E> {
                         owner.output.states.insert((chat, id));
                     }
                 }
-                return owner.output.fail(ticket, (&StoreError::Failed).into());
+                return owner.output.fail(ticket, ErrorCode::NotSaved);
             }
             owner.output.reply(ticket, Reply::Conversation(chat));
             if new {

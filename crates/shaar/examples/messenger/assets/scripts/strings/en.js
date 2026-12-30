@@ -243,6 +243,8 @@ export const en = {
   'error.several_addresses': 'The picture shows more than one address.',
   'error.picture_too_large': 'The picture is too large.',
   'error.picture_not_saved': 'The picture could not be saved.',
+  'error.not_saved': 'Changes are no longer being saved. Free disk space and restart the messenger.',
+  'error.rotation_unavailable': 'Key changes are unavailable because the journal could not be opened. Restart the messenger.',
   'error.rotation_refused': 'The key change plan was refused.',
   'error.too_many_running': 'Too many addresses are running. Stop one or group the contacts.',
   'error.contact_moved_away': 'This contact moved to another of your addresses. Add them there.',

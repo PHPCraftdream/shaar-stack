@@ -110,8 +110,12 @@ pub enum ErrorCode {
     PictureTooLarge,
     /// The picture could not be written to the chosen place.
     PictureNotSaved,
+    /// A change could not be saved to the journal.
+    NotSaved,
     /// The rotation planner refused the choice or the grouping.
     RotationRefused,
+    /// The rotation journal is unavailable or was lost.
+    RotationUnavailable,
     /// A key change needs more running addresses than there may be.
     TooManyRunning,
     /// The contact has moved away from this address to another own one.
@@ -155,7 +159,9 @@ impl ErrorCode {
             Self::SeveralAddresses => "several_addresses",
             Self::PictureTooLarge => "picture_too_large",
             Self::PictureNotSaved => "picture_not_saved",
+            Self::NotSaved => "not_saved",
             Self::RotationRefused => "rotation_refused",
+            Self::RotationUnavailable => "rotation_unavailable",
             Self::TooManyRunning => "too_many_running",
             Self::ContactMovedAway => "contact_moved_away",
             Self::ContactHasMoved => "contact_has_moved",
@@ -192,7 +198,9 @@ impl ErrorCode {
             "several_addresses" => Some(Self::SeveralAddresses),
             "picture_too_large" => Some(Self::PictureTooLarge),
             "picture_not_saved" => Some(Self::PictureNotSaved),
+            "not_saved" => Some(Self::NotSaved),
             "rotation_refused" => Some(Self::RotationRefused),
+            "rotation_unavailable" => Some(Self::RotationUnavailable),
             "too_many_running" => Some(Self::TooManyRunning),
             "contact_moved_away" => Some(Self::ContactMovedAway),
             "contact_has_moved" => Some(Self::ContactHasMoved),

@@ -308,16 +308,22 @@ async fn a_lost_journal_is_reported_and_no_key_is_lost_with_it() {
     app.ask(Action::PageReady).await;
     app.ask(create("Home")).await;
     app.journal.lose();
-    assert_eq!(app.quiet().await, [Event::push_error(ErrorCode::Internal)]);
+    assert_eq!(app.quiet().await, [Event::push_error(ErrorCode::NotSaved)]);
 
     let (id, events) = app.ask(remove("1")).await;
-    assert_eq!(events, [listed(id, Vec::new())]);
+    assert_eq!(
+        events,
+        [
+            listed(id, Vec::new()),
+            Event::push_error(ErrorCode::NotSaved),
+        ]
+    );
     assert!(
         lock(&app.keys.deleted).is_empty(),
         "the removal is not saved, so the key stays"
     );
     let (id, events) = app.ask(create("Work")).await;
-    assert_eq!(events, [refused(id, ErrorCode::Internal)]);
+    assert_eq!(events, [refused(id, ErrorCode::NotSaved)]);
     assert_eq!(app.keys.created.load(SeqCst), 1);
     within(app.handle.shutdown()).await;
 }

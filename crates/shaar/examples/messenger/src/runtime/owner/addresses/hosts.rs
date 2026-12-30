@@ -46,7 +46,7 @@ impl<E: Env> Owner<E> {
             }
         };
         if !self.can_save() {
-            return self.output.fail(ticket, (&StoreError::Failed).into());
+            return self.output.fail(ticket, ErrorCode::NotSaved);
         }
         let admission = if waits {
             self.admitted_list(address).map(drop)
@@ -99,6 +99,7 @@ impl<E: Env> Owner<E> {
             Some(Stage::Stopping { .. } | Stage::Waiting { .. }) | None => {}
         }
         self.output.reply(ticket, Reply::Addresses);
+        self.tell_unsaved();
     }
 
     /// Starts what the loaded model was left running, a paused address as paused.
@@ -409,6 +410,7 @@ impl<E: Env> Owner<E> {
             self.wake_address(address);
         }
         self.output.reply(ticket, Reply::Addresses);
+        self.tell_unsaved();
     }
 
     /// Spawns the pause or resume of an up host; `false` when none can run now.

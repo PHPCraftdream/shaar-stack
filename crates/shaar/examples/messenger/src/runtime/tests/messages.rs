@@ -339,15 +339,15 @@ async fn a_lost_journal_fails_what_is_not_saved() {
     assert_eq!(
         app.quiet().await,
         [
-            refused(lost, ErrorCode::Internal),
-            refused(again, ErrorCode::Internal),
+            refused(lost, ErrorCode::NotSaved),
+            refused(again, ErrorCode::NotSaved),
             state_push(2, MessageState::Failed),
-            Event::push_error(ErrorCode::Internal),
+            Event::push_error(ErrorCode::NotSaved),
         ]
     );
     for action in [send(2, "lost"), send(3, "new")] {
         let (id, events) = app.ask(action).await;
-        assert_eq!(events, [refused(id, ErrorCode::Internal)]);
+        assert_eq!(events, [refused(id, ErrorCode::NotSaved)]);
     }
     let failed = MessageView {
         state: MessageState::Failed,

@@ -151,6 +151,7 @@ export function screenIdentity(value) {
 }
 
 export function dismissNotice() {
+  if (state.notice && state.notice.code === 'not_saved') return;
   state.notice = null;
   notify();
 }
@@ -428,6 +429,7 @@ export function applyEvent(event) {
     case 'error':
       // Closing a file dialog is a choice, not a failure.
       if (event.code === 'dialog_cancelled') return true;
+      if (state.notice && state.notice.code === 'not_saved') return true;
       state.notice = { code: event.code };
       notify();
       return true;

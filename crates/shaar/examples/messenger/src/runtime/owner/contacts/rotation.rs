@@ -88,7 +88,7 @@ impl KeyChanges {
     /// Why a command on a key change is refused when there is no journal.
     pub(super) fn refusal(&self) -> ErrorCode {
         if self.lost {
-            ErrorCode::RotationRefused
+            ErrorCode::RotationUnavailable
         } else {
             ErrorCode::Unsupported
         }
@@ -290,7 +290,7 @@ impl<E: Env> Owner<E> {
             None => return,
         }
         self.changes.lost = true;
-        self.output.error(ErrorCode::Internal);
+        self.output.error(ErrorCode::RotationUnavailable);
     }
 
     /// The journal changed, or the model did in a way it cares about.

@@ -487,6 +487,7 @@ impl<E: Env> Owner<E> {
                 }
                 let body = EventBody::Language(language);
                 self.output.reply(ticket, Reply::Body(body));
+                self.tell_unsaved();
             }
             Err(error) => self.output.fail(ticket, (&error).into()),
         }
@@ -500,6 +501,14 @@ impl<E: Env> Owner<E> {
         self.output.contacts.extend(addresses);
         self.output.rotations = self.changes.open();
         self.output.reply(ticket, Reply::Addresses);
+        self.tell_unsaved();
+    }
+
+    /// Says beside an answer, and to a page that is loaded again, that nothing is saved.
+    fn tell_unsaved(&mut self) {
+        if !self.can_save() {
+            self.output.error(ErrorCode::NotSaved);
+        }
     }
 
     /// False once a change could no longer be saved.
@@ -589,7 +598,7 @@ impl<E: Env> Owner<E> {
     fn lose_journal(&mut self) {
         self.journal_lost = true;
         self.sessions.free_places();
-        self.output.error(ErrorCode::Internal);
+        self.output.error(ErrorCode::NotSaved);
     }
 
     fn finish(&mut self, done: Result<Apply<E>, JoinError>) {

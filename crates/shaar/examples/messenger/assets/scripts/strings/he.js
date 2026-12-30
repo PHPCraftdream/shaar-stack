@@ -243,6 +243,8 @@ export const he = {
   'error.several_addresses': 'בתמונה יש יותר מכתובת אחת.',
   'error.picture_too_large': 'התמונה גדולה מדי.',
   'error.picture_not_saved': 'לא ניתן היה לשמור את התמונה.',
+  'error.not_saved': 'השינויים אינם נשמרים עוד. פנו מקום בדיסק והפעילו מחדש את המסנג׳ר.',
+  'error.rotation_unavailable': 'החלפת מפתחות אינה זמינה כי לא ניתן היה לפתוח את היומן. הפעילו מחדש את המסנג׳ר.',
   'error.rotation_refused': 'תוכנית החלפת המפתחות נדחתה.',
   'error.too_many_running': 'יותר מדי כתובות פעילות. עצרו אחת או קבצו את אנשי הקשר.',
   'error.contact_moved_away': 'איש הקשר הזה עבר לכתובת אחרת שלכם. הוסיפו אותו שם.',

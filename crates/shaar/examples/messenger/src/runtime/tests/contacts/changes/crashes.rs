@@ -271,7 +271,11 @@ async fn without_a_journal(case: u8, damaged: Option<&[u8]>) {
     app.send(Action::PageReady);
     let mut seen = upto(&mut app, serving).await;
     seen.extend(app.quiet().await.into_iter().map(|event| event.body));
-    assert_eq!(errors(&seen), [ErrorCode::Internal], "reported once");
+    assert_eq!(
+        errors(&seen),
+        [ErrorCode::RotationUnavailable],
+        "reported once"
+    );
 
     let allowed = raw_peer(case, 11, source).await;
     drop(served_by(&allowed, dialed(&directory, source)).await);
@@ -287,7 +291,10 @@ async fn without_a_journal(case: u8, damaged: Option<&[u8]>) {
         .iter()
         .find(|event| event.request_id.as_ref() == Some(&request));
     let body = answer.map(|event| &event.body);
-    assert_eq!(body, Some(&EventBody::Error(ErrorCode::RotationRefused)));
+    assert_eq!(
+        body,
+        Some(&EventBody::Error(ErrorCode::RotationUnavailable))
+    );
     let model = journal.saved().await.model.expect("a model is saved");
     let held = (model.addresses.len(), model.cuts.len());
     assert_eq!(held, (1, 1), "nothing changed");

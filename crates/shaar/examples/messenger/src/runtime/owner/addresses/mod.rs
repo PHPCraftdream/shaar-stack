@@ -19,7 +19,7 @@ use tokio::time::Instant;
 
 use super::output::{Reply, Ticket};
 use super::{Env, Owner};
-use crate::bridge;
+use crate::bridge::{self, ErrorCode};
 use crate::core::DisplayName;
 use crate::core::contacts::{ContactId, ConversationId, KeyLabel};
 use crate::core::state::{AddressId, Command, MAX_ADDRESSES, Model, ModelError};
@@ -106,7 +106,7 @@ impl<E: Env> Owner<E> {
     /// The key is stored first, then the address that names it.
     pub(super) fn create_address(&mut self, ticket: Ticket, name: DisplayName) {
         if !self.can_save() {
-            return self.output.fail(ticket, (&StoreError::Failed).into());
+            return self.output.fail(ticket, ErrorCode::NotSaved);
         }
         // Checked before a key is made: the model would refuse the address after it.
         if self.model.addresses().count() + self.lifecycle.creating >= MAX_ADDRESSES {
@@ -178,6 +178,7 @@ impl<E: Env> Owner<E> {
                     self.commit();
                 }
                 self.output.reply(ticket, Reply::Addresses);
+                self.tell_unsaved();
             }
             Err(error) => self.output.fail(ticket, (&error).into()),
         }
@@ -191,6 +192,7 @@ impl<E: Env> Owner<E> {
                     self.commit();
                 }
                 self.output.reply(ticket, Reply::Addresses);
+                self.tell_unsaved();
             }
             Err(error) => self.output.fail(ticket, (&error).into()),
         }
@@ -231,6 +233,7 @@ impl<E: Env> Owner<E> {
             self.forget_talk(contact);
         }
         self.output.reply(ticket, Reply::Addresses);
+        self.tell_unsaved();
         // Its rotations end, and its keys leave the hosts that were to take its contacts.
         self.rotations_changed();
         if let Some(key_label) = key_label {

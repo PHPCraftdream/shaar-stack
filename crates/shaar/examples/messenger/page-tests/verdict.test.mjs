@@ -5,6 +5,9 @@ import { declared, failure, tooOld } from './verdict.mjs';
 import { answer, body, lastSent, sentCount } from './standin.mjs';
 import * as state from '../assets/scripts/state.js';
 import * as strings from '../assets/scripts/strings/index.js';
+import { en } from '../assets/scripts/strings/en.js';
+import { he } from '../assets/scripts/strings/he.js';
+import { ru } from '../assets/scripts/strings/ru.js';
 import { createConversationScreen } from '../assets/scripts/screens/conversation.js';
 
 const { t } = strings;
@@ -156,3 +159,20 @@ test('UTF-8 byte limit keeps 256 of 257 full-sized messages', () => {
   assert.equal(retained.reduce((sum, message) => sum + new TextEncoder().encode(message.text).length, 0), 2 * 1024 * 1024);
 });
 
+test('not-saved stays live through errors, dismissal and language changes', () => {
+  const localeTables = { en, ru, he };
+  state.dismissNotice();
+  state.applyEvent({ type: 'error', code: 'not_saved' });
+  assert.deepEqual(state.getState().notice, { code: 'not_saved' });
+  state.dismissNotice();
+  state.applyEvent({ type: 'error', code: 'internal' });
+  assert.deepEqual(state.getState().notice, { code: 'not_saved' });
+  for (const language of ['en', 'ru', 'he']) {
+    strings.setLanguage(language);
+    state.setUiLanguage(language);
+    assert.equal(strings.describeError('not_saved'), localeTables[language]['error.not_saved'], language);
+    assert.equal(strings.describeError('rotation_unavailable'), localeTables[language]['error.rotation_unavailable'], language);
+  }
+  strings.setLanguage('en');
+  state.setUiLanguage('en');
+});

@@ -446,7 +446,7 @@ async fn a_damaged_rotation_file_is_reported_once_and_addresses_start_as_before(
     let mut app = app_of(handle);
 
     let seen = served(&mut app).await;
-    assert_eq!(errors(&seen), [ErrorCode::Internal]);
+    assert_eq!(errors(&seen), [ErrorCode::RotationUnavailable]);
     within(app.handle.shutdown()).await;
     assert_eq!(fs::read(&file).expect("the file stays"), damaged);
 
