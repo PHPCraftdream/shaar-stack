@@ -81,8 +81,13 @@ impl Home {
     }
 
     pub(super) fn boot(&self) -> App {
+        self.boot_sealed(Plain)
+    }
+
+    /// With `seal` on the rotation journal.
+    pub(super) fn boot_sealed(&self, seal: impl JournalSeal) -> App {
         let file = self.folder.join("rotations");
-        let net = self.net.clone().with_rotations(file, Plain);
+        let net = self.net.clone().with_rotations(file, seal);
         let handle = Runtime::start(
             net,
             Arc::clone(&self.keys),
@@ -185,6 +190,17 @@ pub(super) async fn followed(app: &mut App) -> ContactFollowedView {
     found.expect("the notice was waited for")
 }
 
+/// The runtime has nothing to say about a key change.
+pub(super) async fn no_word(app: &mut App) {
+    for event in app.quiet().await {
+        let body = event.body;
+        assert!(
+            !matches!(body, EventBody::ContactFollowed(_) | EventBody::Error(_)),
+            "{body:?}"
+        );
+    }
+}
+
 /// The one contact of address "1" was followed.
 pub(super) fn followed_first() -> ContactFollowedView {
     ContactFollowedView {
@@ -196,7 +212,10 @@ pub(super) fn followed_first() -> ContactFollowedView {
 
 /// A runtime with one serving address, "1", and its share code.
 pub(super) async fn served(home: &Home) -> (App, ShareCodeText) {
-    let mut app = home.boot();
+    serving(home.boot()).await
+}
+
+pub(super) async fn serving(mut app: App) -> (App, ShareCodeText) {
     app.send(Action::PageReady);
     app.send(Action::AddressCreate {
         name: DisplayName::new("Home").expect("the name is valid"),

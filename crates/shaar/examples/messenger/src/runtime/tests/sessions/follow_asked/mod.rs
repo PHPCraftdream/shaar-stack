@@ -1,5 +1,8 @@
 //! The changing side driven by hand: a raw SDK Server under each of its keys, which the
 //! runtime dials, and a conversation of the case on the stream it admits.
+
+mod crossing;
+
 use std::net::{Ipv4Addr, SocketAddr};
 use std::panic::Location;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -12,7 +15,9 @@ use shaar::{
 use tokio::sync::{mpsc, watch};
 
 use super::super::{App, identity, key, within};
-use super::follow::{Home, accept, add, address, contact, followed, followed_first, served, until};
+use super::follow::{
+    Home, accept, add, address, contact, followed, followed_first, no_word, serving, until,
+};
 use crate::bridge::{
     Action, AddressState, ContactFollowedView, ContactState, EventBody, FollowResult, ShareCodeText,
 };
@@ -180,7 +185,7 @@ impl Talk {
 /// A runtime with a serving address, and the key of it.
 async fn asked(directory: &Directory) -> (Home, App, PeerKey) {
     let home = Home::new(directory);
-    let (app, code) = served(&home).await;
+    let (app, code) = serving(home.boot()).await;
     let own = PeerKey::from_share_code(code.as_str()).expect("a share code");
     (home, app, own)
 }
@@ -193,17 +198,6 @@ fn code(key: PeerKey) -> ShareCodeText {
 async fn befriend(app: &mut App, key: PeerKey) {
     add(app, 1, code(key)).await;
     accept(app, 1).await;
-}
-
-/// The runtime has nothing to say about a key change.
-async fn no_word(app: &mut App) {
-    for event in app.quiet().await {
-        let body = event.body;
-        assert!(
-            !matches!(body, EventBody::ContactFollowed(_) | EventBody::Error(_)),
-            "{body:?}"
-        );
-    }
 }
 
 #[tokio::test]
