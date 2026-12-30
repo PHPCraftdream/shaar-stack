@@ -1,5 +1,12 @@
 # Native Mainline runtime implementation plan
 
+**Carried out; kept as the record of the plan** (noted on 2026-12-30). The runtime
+exists in `crates/shaar/src/native_discovery/runtime/`, publishes and looks up on the
+live network, and has changed since. What it does is described in the
+[operations guide](../guide/operations.md) and in the
+[contract](native-mainline-contract.md). "Does not exist yet", line numbers and
+versions below are those of the day the plan was written.
+
 **Task #245 — source-only plan.** This document orders #246 specification/tests and #247 narrowly scoped code; it is not runtime evidence or a readiness claim. Parent owns review, handoff, commit, cleanup, and future GitHub CI. No new SDK public signer/config/API, DHT or crypto rewrite, or general runtime framework is proposed.
 
 ## Evidence and boundaries

@@ -1,6 +1,16 @@
 # Sha’ar Stack External Contracts (P01)
 
-Date: 2026-10-22. Status: foundation/configuration CI passed; identity baseline
+**A record of the choices of 2026-10-22, not the present state** (noted on
+2026-12-30). It stays as the evidence of what was read before the first code.
+Since then iroh moved to 1.7.0 and ktav to 0.9; Yggdrasil-ng became a
+dependency, at the revision named below and with the reviewed patches of
+`.github/probes/ygg`; and the networking gates that this text calls open were
+passed in CI. The versions in force are those of the manifests and locks, the
+format is described in the [configuration guide](../guide/configuration.md),
+and what was accepted, and how, in the [v1 focus](../plans/v1-focus.md). Words
+such as "remains", "not yet" and "gate" below are of October.
+
+Status on 2026-10-22: foundation/configuration CI passed; identity baseline
 passed with open security cases. Networking/transport gates remain unpassed.
 No local builds/tests were run.
 
