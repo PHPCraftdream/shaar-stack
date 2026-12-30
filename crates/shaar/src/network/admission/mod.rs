@@ -286,7 +286,7 @@ impl Endpoint {
         settings: crate::ConnectionSettings,
     ) -> Result<Self, NetworkError> {
         settings
-            .validate(false)
+            .validate_timing()
             .map_err(|field| NetworkError::InvalidConnectionSetting {
                 field: field.rsplit('.').next().unwrap_or(field),
             })?;

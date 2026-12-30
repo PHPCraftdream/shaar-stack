@@ -100,7 +100,10 @@ async fn coordinator_reports_worker_failure_after_joining_other_workers() {
             listener,
             endpoint,
             String::new(),
-            "127.0.0.1:9".parse().unwrap(),
+            (
+                "127.0.0.1:9".parse().unwrap(),
+                shaar::ConnectionSettings::default(),
+            ),
             std::future::pending(),
             workers,
             "shaar-client",

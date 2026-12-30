@@ -61,6 +61,42 @@ pub(crate) async fn client_of(seed: u8, server: &RunningServer) -> Result<Runnin
         .await
 }
 
+/// Settings whose handshake with a silent address ends after 1.2 s.
+pub(crate) fn quick_settings() -> crate::ConnectionSettings {
+    crate::ConnectionSettings::default()
+        .with_check_interval_ms(500)
+        .with_path_idle_ms(1_100)
+        .with_idle_ms(1_200)
+        .with_retry_base_ms(100)
+        .with_retry_cap_ms(100)
+}
+
+/// The outcome of `call` and how many connections it tried at `silent`, which answers nothing:
+/// each attempt is a QUIC connection with a destination id of its own.
+pub(crate) async fn attempts_at<T>(
+    silent: &tokio::net::UdpSocket,
+    call: impl std::future::Future<Output = T>,
+) -> (T, usize) {
+    let mut ids = std::collections::HashSet::new();
+    let mut packet = [0; 2048];
+    let mut note = |packet: &[u8]| {
+        assert!(packet.len() > 6 && packet[0] & 0x80 != 0, "a long header");
+        ids.insert(packet[6..6 + usize::from(packet[5])].to_vec());
+    };
+    let mut call = std::pin::pin!(call);
+    let outcome = loop {
+        tokio::select! {
+            biased;
+            received = silent.recv_from(&mut packet) => note(&packet[..received.unwrap().0]),
+            outcome = &mut call => break outcome,
+        }
+    };
+    while let Ok((length, _)) = silent.try_recv_from(&mut packet) {
+        note(&packet[..length]);
+    }
+    (outcome, ids.len())
+}
+
 /// One request/response on a fresh stream: write and finish while reading to the end,
 /// so a reply larger than the flow-control window cannot deadlock the exchange.
 pub(crate) async fn exchange(client: &RunningClient, request: &[u8]) -> Vec<u8> {

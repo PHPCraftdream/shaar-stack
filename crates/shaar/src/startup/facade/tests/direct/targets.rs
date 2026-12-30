@@ -318,3 +318,29 @@ async fn the_direct_loop_reports_the_route_and_end_of_admitted_sessions_only() {
     assert_eq!(count(ENDED), 2, "{:?}", lines.lock().unwrap());
     drop(client);
 }
+
+/// Turns red if the attempts of the settings do not reach the dial of a started Client.
+#[tokio::test]
+async fn a_silent_address_is_dialed_as_often_as_the_settings_say() {
+    use super::{attempts_at, quick_settings};
+    let _flake = crate::startup::facade::tests::Flake959Guard::new("dials", || "silent".into());
+    for expected in [1, 2] {
+        let silent = tokio::net::UdpSocket::bind(super::loopback())
+            .await
+            .unwrap();
+        let client = crate::Client::builder(super::fresh_identity(), super::key(9))
+            .server_address(silent.local_addr().unwrap())
+            .connection(quick_settings().with_max_attempts(expected as u64))
+            .build()
+            .unwrap();
+        let started = timeout(WAIT, attempts_at(&silent, client.start()));
+        let (started, attempts) = started.await.expect("the start ends in time");
+        let error = started.expect_err("nobody answers");
+        let deadline = matches!(
+            error,
+            SdkError::Network(crate::network::NetworkError::Deadline)
+        );
+        assert!(deadline, "{error}");
+        assert_eq!(attempts, expected);
+    }
+}

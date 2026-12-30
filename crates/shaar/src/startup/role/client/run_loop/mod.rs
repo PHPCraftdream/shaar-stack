@@ -31,7 +31,7 @@ impl AcceptBackoff {
     }
 }
 
-pub(in crate::startup) use direct::PacedAccept;
+pub use direct::{PacedAccept, dial_direct};
 
 /// One admitted ingress event: an accepted local TCP connection or one
 /// tracked SDK open request (`None` = the tracked receiver closed).

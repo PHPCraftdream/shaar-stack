@@ -358,7 +358,7 @@ pub(super) async fn start_client(
     let mut client = Client::builder(identity.clone(), key)
         .server_address(address)
         .network(Network::Direct)
-        .connection(connection)
+        .connection(connection.for_direct())
         .build()?;
     client.history = history;
     unless_stopped(server_stopped, client.start()).await?

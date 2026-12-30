@@ -309,9 +309,13 @@ impl ClientConfig {
         }
         let network = super::network::parse(parts.network)?;
         let connection = parts.connection;
-        connection
-            .validate(network.is_some() && parts.fallback == Fallback::Standby)
-            .map_err(|field| ConfigError::validation(field, ValidationKind::OutOfRange))?;
+        if network.is_some() {
+            connection
+                .validate(parts.fallback == Fallback::Standby)
+                .map_err(|field| ConfigError::validation(field, ValidationKind::OutOfRange))?;
+        } else {
+            connection.validate_direct()?;
+        }
         let address_key_file = parts.address_key_file;
         if let Some(path) = &address_key_file {
             require_nonempty_path("address_key_file", path)?;

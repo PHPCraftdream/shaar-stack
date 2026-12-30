@@ -43,7 +43,7 @@ fn connection_settings_parse_and_reject_bad_integers() {
             .unwrap()
             .connection()
             .retry_base_ms,
-        700
+        Some(700)
     );
 
     for (value, expected_kind) in [

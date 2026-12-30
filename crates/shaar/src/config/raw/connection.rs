@@ -39,21 +39,12 @@ impl ConnectionFile {
         if let Some(value) = parse("connection.idle_ms", self.idle_ms)? {
             settings.idle_ms = value;
         }
-        if let Some(value) = parse("connection.loss_grace_ms", self.loss_grace_ms)? {
-            settings.loss_grace_ms = value;
-        }
-        if let Some(value) = parse("connection.retry_base_ms", self.retry_base_ms)? {
-            settings.retry_base_ms = value;
-        }
-        if let Some(value) = parse("connection.retry_cap_ms", self.retry_cap_ms)? {
-            settings.retry_cap_ms = value;
-        }
-        if let Some(value) = parse("connection.maintenance_cap_ms", self.maintenance_cap_ms)? {
-            settings.maintenance_cap_ms = value;
-        }
-        if let Some(value) = parse("connection.max_attempts", self.max_attempts)? {
-            settings.max_attempts = value;
-        }
+        settings.loss_grace_ms = parse("connection.loss_grace_ms", self.loss_grace_ms)?;
+        settings.retry_base_ms = parse("connection.retry_base_ms", self.retry_base_ms)?;
+        settings.retry_cap_ms = parse("connection.retry_cap_ms", self.retry_cap_ms)?;
+        settings.maintenance_cap_ms =
+            parse("connection.maintenance_cap_ms", self.maintenance_cap_ms)?;
+        settings.max_attempts = parse("connection.max_attempts", self.max_attempts)?;
         if let Some(value) = parse_boolean("connection.slow_failover", self.slow_failover)? {
             settings.slow_failover = value;
         }

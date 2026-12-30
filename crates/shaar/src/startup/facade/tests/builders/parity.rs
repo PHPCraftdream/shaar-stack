@@ -272,9 +272,9 @@ fn connection_settings_match_file_validation_for_both_builders() {
     let invalid = settings.with_check_interval_ms(5_001);
     let composed = settings.with_loss_grace_ms(2_501);
     let network = spec(&[BOOT], &[PEER], None);
-    let connection_text = |check, loss| {
-        format!("connection: {{\n    check_interval_ms: {check}\n    loss_grace_ms: {loss}\n}}\n")
-    };
+    let connection_text =
+        |check, more: &str| format!("connection: {{\n    check_interval_ms: {check}\n{more}}}\n");
+    let grace = "    loss_grace_ms: 2501\n";
     let server_text = |extra: &str| format!("target:: {OK}\n{extra}");
     let client_text = |extra: &str| {
         format!(
@@ -283,9 +283,9 @@ fn connection_settings_match_file_validation_for_both_builders() {
         )
     };
     let server_rows = [
-        (server_text(&connection_text(1_000, 2_000)), settings, None),
+        (server_text(&connection_text(1_000, "")), settings, None),
         (
-            server_text(&connection_text(5_001, 2_000)),
+            server_text(&connection_text(5_001, "")),
             invalid,
             Some("connection.check_interval_ms"),
         ),
@@ -293,7 +293,7 @@ fn connection_settings_match_file_validation_for_both_builders() {
             server_text(&format!(
                 "fallback:: standby\n{}{}",
                 network_text(&network),
-                connection_text(1_000, 2_501)
+                connection_text(1_000, grace)
             )),
             composed,
             Some("connection.slow_failover"),
@@ -332,9 +332,9 @@ fn connection_settings_match_file_validation_for_both_builders() {
     }
 
     let client_rows = [
-        (client_text(&connection_text(1_000, 2_000)), settings, None),
+        (client_text(&connection_text(1_000, "")), settings, None),
         (
-            client_text(&connection_text(5_001, 2_000)),
+            client_text(&connection_text(5_001, "")),
             invalid,
             Some("connection.check_interval_ms"),
         ),
@@ -342,7 +342,7 @@ fn connection_settings_match_file_validation_for_both_builders() {
             client_text(&format!(
                 "fallback:: standby\n{}{}",
                 network_text(&network),
-                connection_text(1_000, 2_501)
+                connection_text(1_000, grace)
             )),
             composed,
             Some("connection.slow_failover"),
@@ -379,6 +379,31 @@ fn connection_settings_match_file_validation_for_both_builders() {
         if let Some(field) = expected_field {
             assert!(file_error.as_ref().unwrap().contains(field), "{text}");
         }
+    }
+
+    let base = ConnectionSettings::default();
+    for (line, value, refused) in [
+        ("loss_grace_ms: 2000", base.with_loss_grace_ms(2_000), true),
+        (
+            "maintenance_cap_ms: 60000",
+            base.with_maintenance_cap_ms(60_000),
+            true,
+        ),
+        ("max_attempts: 6", base.with_max_attempts(6), false),
+        ("retry_cap_ms: 300", base.with_retry_cap_ms(300), false),
+    ] {
+        let text = client_text(&format!("connection: {{\n    {line}\n}}\n"));
+        let file = crate::config::ClientConfig::from_text(&text, &ClientOverrides::default());
+        let built = Client::builder(identity(2), key(1))
+            .server_address(REMOTE.parse().unwrap())
+            .connection(value)
+            .build();
+        assert_eq!(file.is_err(), refused, "{line}");
+        if let (Ok(file), Ok(built)) = (&file, &built) {
+            assert_eq!(file.connection(), value, "{line}");
+            assert_eq!(built.config().connection(), value, "{line}");
+        }
+        assert_eq!(file.err().map(|error| error.to_string()), verdict(built));
     }
 }
 

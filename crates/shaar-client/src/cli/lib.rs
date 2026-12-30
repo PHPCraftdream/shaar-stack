@@ -406,7 +406,8 @@ async fn run_configured(
         endpoint.close().await;
         return Err(StdoutFailure.into());
     }
-    coordinate(listener, endpoint, key_hex, address, program).await
+    let settings = config.connection();
+    coordinate(listener, endpoint, key_hex, address, settings, program).await
 }
 
 /// Preserves today's `./client.ktav` behavior; a stat error is reported,

@@ -45,7 +45,10 @@ fn server_constructor_resolves_policy_over_composed_config() {
     )
     .expect("explicit default policy accepted");
     assert_eq!(role.policy, PolicyConfig::default());
-    assert_ne!(role.policy.loss_grace, config.connection().loss_grace_ms);
+    assert_ne!(
+        role.policy.loss_grace,
+        config.connection().policy().loss_grace
+    );
 
     let custom = PolicyConfig {
         attempt_timeout: 1_234,

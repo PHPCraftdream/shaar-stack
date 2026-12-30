@@ -23,6 +23,8 @@ pub(crate) use facade::{BudgetError, ServerBudget};
 pub(in crate::startup) use node::NodeBoard;
 pub use node::{ListenerState, NodeStatus};
 pub use relay::{RelayHandle, RelayLimits, RelayService, RelayStatus};
+#[doc(hidden)]
+pub use role::client::run_loop::{PacedAccept, dial_direct};
 
 /// With a total, command-line Server serving (direct or composed) runs on a
 /// dedicated multi-thread runtime while this entry blocks the caller's bootstrap

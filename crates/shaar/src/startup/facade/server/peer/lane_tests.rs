@@ -154,3 +154,46 @@ async fn the_actions_reach_a_direct_lane_and_name_a_missing_connection() {
         .expect("the Peer stops in time")
         .expect("its last role is joined cleanly");
 }
+
+/// Turns red if the retry values of a contact end before the dial of its Direct lane, or if a
+/// Direct Peer takes a value that cannot act there.
+#[tokio::test]
+async fn a_direct_lane_dials_with_the_values_of_its_contact() {
+    use crate::config::{ConfigError, ValidationKind};
+    use crate::startup::facade::tests::direct::{attempts_at, quick_settings};
+    let _flake = Flake959Guard::new("dials", || "retry values of a Direct lane".into());
+    let inapplicable = |error: SdkError, name: &str| {
+        let kind = ValidationKind::NotApplicable;
+        matches!(error, SdkError::Config(ConfigError::Validation { field, kind: got }) if field == name && got == kind)
+    };
+    let server = |settings| {
+        let server = server_builder_for(fresh_identity()).connection(settings);
+        let handler = pong_handler(Arc::new(AtomicUsize::new(0)));
+        server.handler(handler).build().unwrap()
+    };
+    let refused = Peer::start(server(quick_settings().with_loss_grace_ms(700))).await;
+    let refused = refused.expect_err("a Direct Peer has no grace");
+    assert!(inapplicable(refused, "connection.loss_grace_ms"));
+
+    let start = Peer::start(server(quick_settings().with_max_attempts(2)));
+    let peer = timeout(WAIT, start).await.unwrap().unwrap();
+    let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let target = PeerTarget::direct(key(9), silent.local_addr().unwrap());
+    let retry = crate::ContactRetry::default();
+    let refused = peer.set_contact_retry(key(9), Some(retry.with_maintenance_cap_ms(60_000)));
+    let refused = refused.expect_err("nothing to maintain");
+    assert!(inapplicable(refused, "connection.maintenance_cap_ms"));
+    for (own, expected) in [
+        (None, 2),
+        (Some(retry.with_max_attempts(1)), 1),
+        (Some(retry), 2),
+    ] {
+        peer.set_contact_retry(key(9), own).unwrap();
+        let opened = timeout(WAIT, attempts_at(&silent, peer.connect(target)));
+        let (opened, attempts) = opened.await.expect("the open ends in time");
+        let down = matches!(opened, Err(SdkError::Peer(PeerError::PeerDown)));
+        assert!(down, "nobody answers");
+        assert_eq!(attempts, expected, "{own:?}");
+    }
+    timeout(WAIT, peer.shutdown()).await.unwrap().unwrap();
+}

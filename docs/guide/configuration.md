@@ -93,6 +93,8 @@ An optional top-level `connection` object applies to either role. In ktav, use a
 | `max_attempts` | 6 | 1..=32 |
 | `slow_failover` | false | Boolean opt-in for a nominal payload-standby budget above 8500 |
 
+A Client without `network` dials one address, and the retry values have defaults of their own there: `max_attempts` 3, `retry_base_ms` 250 and `retry_cap_ms` 500 (or the base, if that is longer). Each attempt has 12 s, and each pause is twice the one before it, up to the cap. `loss_grace_ms` and `maintenance_cap_ms` cannot act there and are refused by name. A Server dials nobody, so its retry values have an effect only when it runs as a `Peer` of the SDK.
+
 See the complete direct-server ktav example, [`server-direct.ktav`](examples/server-direct.ktav). Existing files that omit `connection` retain current defaults.
 
 ## The `network` object (both roles)

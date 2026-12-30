@@ -7,7 +7,7 @@ use std::time::Duration;
 use tokio::sync::watch;
 
 use super::actions::ClientAction;
-use crate::config::ClientConfig;
+use crate::config::{ClientConfig, DirectDial};
 use crate::identity::{Identity, PeerKey};
 use crate::network::{Allowlist, Endpoint, History, Limits, NetworkError, Session};
 use crate::path::PathKind;
@@ -19,6 +19,7 @@ pub(in crate::startup) struct Direct {
     endpoint: Endpoint,
     server: PeerKey,
     address: SocketAddr,
+    settings: crate::ConnectionSettings,
     budget: crate::path::ActionState,
     current: Option<Arc<Session>>,
     view: watch::Sender<Option<ConnectionObserver>>,
@@ -56,6 +57,7 @@ impl Direct {
             endpoint,
             server: PeerKey::from_bytes(*config.server_key_bytes()).expect("validated key"),
             address,
+            settings: config.connection(),
             budget: crate::path::ActionState::default(),
             current: None,
             view: watch::channel(None).0,
@@ -100,7 +102,8 @@ impl Direct {
         if let Some(session) = &self.current {
             return Ok(Arc::clone(session));
         }
-        let session = Arc::new(dial(&self.endpoint, self.server, self.address).await?);
+        let dialed = dial_direct(&self.endpoint, self.server, self.address, self.settings);
+        let session = Arc::new(dialed.await?);
         let observer = session.connection_observer();
         observer.bind_logical_history(self.history.clone());
         self.view.send_replace(Some(observer));
@@ -182,36 +185,53 @@ impl Direct {
     }
 }
 
-const MAX_ATTEMPTS: u32 = 3;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
-const BACKOFF: Duration = Duration::from_millis(250);
 
-/// Dials with a few paced attempts; a refusal by the Server is final.
-async fn dial(
+/// Dials with the paced attempts of `settings`; a refusal by the Server is final. For the
+/// command-line Client too.
+/// cancel-safe: NO — a dropped attempt can leave a handshake at the Server.
+pub async fn dial_direct(
     endpoint: &Endpoint,
     key: PeerKey,
     address: SocketAddr,
+    settings: crate::ConnectionSettings,
 ) -> Result<Session, NetworkError> {
-    let mut retry = 0u32;
-    loop {
+    paced(settings.direct_dial(), |attempt| {
         #[cfg(feature = "peer-probe")]
         crate::network::refusal_probe::record(
             endpoint.id(),
             key,
-            format_args!("direct attempt {}", retry + 1),
+            format_args!("direct attempt {attempt}"),
         );
-        match tokio::time::timeout(CONNECT_TIMEOUT, endpoint.connect(key, address)).await {
-            Ok(Ok(session)) => return Ok(session),
-            Ok(Err(error @ (NetworkError::AccessDenied | NetworkError::PeerMismatch))) => {
-                return Err(error);
-            }
-            Ok(Err(error)) if retry + 1 >= MAX_ATTEMPTS => return Err(error),
-            Err(_) if retry + 1 >= MAX_ATTEMPTS => return Err(NetworkError::Deadline),
-            _ => {
-                retry += 1;
-                tokio::time::sleep(BACKOFF * retry).await;
-            }
+        #[cfg(not(feature = "peer-probe"))]
+        let _ = attempt;
+        endpoint.connect(key, address)
+    })
+    .await
+}
+
+async fn paced<T, F>(dial: DirectDial, mut connect: impl FnMut(u32) -> F) -> Result<T, NetworkError>
+where
+    F: std::future::Future<Output = Result<T, NetworkError>>,
+{
+    let mut attempt = 1;
+    let mut pause = dial.base;
+    loop {
+        let error = match tokio::time::timeout(CONNECT_TIMEOUT, connect(attempt)).await {
+            Ok(Ok(connected)) => return Ok(connected),
+            Ok(Err(error)) => error,
+            Err(_) => NetworkError::Deadline,
+        };
+        let refused = matches!(
+            error,
+            NetworkError::AccessDenied | NetworkError::PeerMismatch
+        );
+        if refused || attempt >= dial.attempts {
+            return Err(error);
         }
+        attempt += 1;
+        tokio::time::sleep(pause).await;
+        pause = pause.saturating_mul(2).min(dial.cap);
     }
 }
 
@@ -220,14 +240,14 @@ use super::AcceptBackoff;
 /// [`AcceptBackoff`] for a loop that keeps serving other events during the pause:
 /// the pause is part of the next accept, not of the loop.
 #[derive(Default)]
-pub(in crate::startup) struct PacedAccept {
+pub struct PacedAccept {
     backoff: AcceptBackoff,
     resume: Option<tokio::time::Instant>,
 }
 
 impl PacedAccept {
     /// cancel-safe: YES if `accept` is; the end of the pause is kept.
-    pub(in crate::startup) async fn wait<T>(
+    pub async fn wait<T>(
         &self,
         accept: impl std::future::Future<Output = std::io::Result<T>>,
     ) -> std::io::Result<T> {
@@ -238,7 +258,7 @@ impl PacedAccept {
     }
 
     /// The accepted value, or `None` after a failure, which starts the next pause.
-    pub(in crate::startup) fn settle<T>(&mut self, accepted: std::io::Result<T>) -> Option<T> {
+    pub fn settle<T>(&mut self, accepted: std::io::Result<T>) -> Option<T> {
         match accepted {
             Ok(value) => {
                 self.backoff.succeeded();
@@ -252,6 +272,43 @@ impl PacedAccept {
             }
         }
     }
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn attempts_and_pauses_follow_the_settings() {
+    use tokio::time::Instant;
+    let settings = crate::ConnectionSettings::default();
+    let slow = settings
+        .with_max_attempts(5)
+        .with_retry_base_ms(100)
+        .with_retry_cap_ms(250);
+    for (settings, pauses) in [
+        (settings, vec![250, 500]),
+        (settings.with_max_attempts(1), vec![]),
+        (slow, vec![100, 200, 250, 250]),
+    ] {
+        let mut starts = Vec::new();
+        let ended = paced(settings.direct_dial(), |attempt| {
+            starts.push(Instant::now());
+            assert_eq!(starts.len(), attempt as usize);
+            std::future::pending::<Result<(), NetworkError>>()
+        })
+        .await;
+        assert_eq!(ended, Err(NetworkError::Deadline));
+        let between = starts.windows(2).map(|pair| pair[1] - pair[0]);
+        let expected = pauses
+            .into_iter()
+            .map(|pause| CONNECT_TIMEOUT + Duration::from_millis(pause));
+        assert!(between.eq(expected), "{starts:?}");
+    }
+    let mut calls = 0;
+    let refused = paced(settings.direct_dial(), |_| {
+        calls += 1;
+        std::future::ready(Err::<(), _>(NetworkError::AccessDenied))
+    });
+    assert_eq!(refused.await, Err(NetworkError::AccessDenied));
+    assert_eq!(calls, 1, "a refusal is final");
 }
 
 #[cfg(test)]

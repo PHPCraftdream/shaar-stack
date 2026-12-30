@@ -202,6 +202,9 @@ impl Peer {
         let identity = server.identity.clone();
         let direct = server.config().network().is_none();
         let connection = server.config().connection();
+        if direct {
+            connection.validate_direct().map_err(SdkError::Config)?;
+        }
         let sink = server.log_sink.sink();
         let server = server.start().await?;
         let lookup_turn = Arc::new(Semaphore::new(1));

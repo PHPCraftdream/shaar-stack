@@ -92,18 +92,22 @@ async fn the_retry_values_of_a_contact_are_checked_kept_cleared_and_forgotten() 
         .with_maintenance_cap_ms(50_000)
         .with_max_attempts(8);
     let own = role
-        .with_loss_grace_ms(retry.loss_grace_ms)
-        .with_retry_base_ms(retry.retry_base_ms)
-        .with_retry_cap_ms(retry.retry_cap_ms)
-        .with_maintenance_cap_ms(retry.maintenance_cap_ms)
-        .with_max_attempts(retry.max_attempts);
+        .with_loss_grace_ms(1_200)
+        .with_retry_base_ms(700)
+        .with_retry_cap_ms(5_000)
+        .with_maintenance_cap_ms(50_000)
+        .with_max_attempts(8);
     peer.set_contact_retry(target, Some(retry)).unwrap();
     assert_eq!(peer.connection_of(target), own);
     let other = key([0xE1, 0x43]);
     assert_eq!(peer.connection_of(other), role, "no other");
     let default = ContactRetry::default();
     peer.set_contact_retry(other, Some(default)).unwrap();
-    assert_eq!(peer.connection_of(other), role, "of a Peer with defaults");
+    assert_eq!(
+        peer.connection_of(other),
+        role,
+        "an empty value set keeps the values of the Peer"
+    );
 
     let refused = retry.with_retry_cap_ms(100);
     let error = peer.set_contact_retry(target, Some(refused)).unwrap_err();
@@ -141,7 +145,7 @@ async fn retry_values_take_no_place_outlive_a_failed_lane_and_are_bounded() {
     assert_eq!(peer.destination_count(), 0);
     drop(peer.claim(target).expect("the one place is free"));
     assert_eq!(peer.destination_count(), 0, "a first dial that failed");
-    assert_eq!(peer.connection_of(target).max_attempts, 8);
+    assert_eq!(peer.connection_of(target).max_attempts, Some(8));
     for other in 1..super::HARD_PEER_LIMIT {
         let other = key([0xE2, u8::try_from(other).unwrap()]);
         peer.set_contact_retry(other, Some(retry)).unwrap();
