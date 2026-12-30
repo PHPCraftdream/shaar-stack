@@ -213,7 +213,7 @@ impl Controls {
                 self.closing = Some((reason, reply));
                 return true;
             }
-            (_, None) => Err(crate::ConnectionActionError::Ended),
+            (_, None) => Err(crate::ConnectionActionError::NotConnected),
             (Action::TryDirect, Some(live)) => live.try_direct(),
             (Action::Prefer(kind), Some(live)) => {
                 let result = live.prefer(kind);

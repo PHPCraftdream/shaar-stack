@@ -53,18 +53,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::{Semaphore, mpsc, watch};
-use tokio::task::JoinHandle;
 
 use super::Server;
 use super::attached::{AttachedClient, Search};
 pub use super::lane::PeerError;
 use super::lane::{
-    Claim, LANE_QUEUE, Lane, LaneClient, LaneHandle, LaneOpenReply, Lanes, peer_down,
-    record_addresses, run_lane, start_client,
+    Claim, LANE_QUEUE, Lane, LaneActions, LaneClient, LaneEnd, LaneHandle, LaneOpenReply, Lanes,
+    peer_down, record_addresses, run_lane, start_client,
 };
 use crate::identity::Identity;
 use crate::network::ForwardError;
-use crate::startup::facade::{PeerKey, RunningServer, SdkError, ServerControl};
+use crate::startup::facade::{PeerKey, RunningServer, SdkError, ServerControl, ServingState};
 use crate::startup::role::LaneAddresses;
 use crate::startup::role::server::dispatch::attached::AttachedStack;
 
@@ -127,10 +126,11 @@ impl From<(PeerKey, SocketAddr)> for PeerTarget {
 
 /// One started Server acting as a messenger peer.
 ///
-/// `connect` takes `&self`, so distinct destinations may be opened concurrently.
-/// `request_stop` and `wait` take `&mut self`, so they never race a shared open.
-/// The lane control tasks are spawned on the caller's Tokio runtime; the Server
-/// and every destination Client run through the shared generation as usual.
+/// `connect` and `request_stop` take `&self`, so distinct destinations may be opened concurrently
+/// and a stop can be requested without exclusive access. `wait` takes `&mut self` to retain its
+/// cancellation-safe join cursor; it observes completion without initiating shutdown. Destination
+/// lane tasks are spawned on the shared runtime captured by the started Server; the Server and
+/// every destination Client run through the shared generation as usual.
 pub struct Peer {
     address: PeerKey,
     identity: Identity,
@@ -147,7 +147,7 @@ pub struct Peer {
     server_stop: watch::Receiver<bool>,
     /// The lane join currently awaited by `wait`, kept across cancellation so a
     /// resumed wait continues instead of losing the handle.
-    cursor: Option<JoinHandle<Result<(), SdkError>>>,
+    cursor: Option<LaneEnd>,
     /// The first lane-join failure `wait` observed, kept across cancellation so
     /// a resumed wait still reports it.
     failure: Option<SdkError>,
@@ -170,6 +170,8 @@ impl fmt::Debug for Peer {
 mod actions;
 mod retry_api;
 pub use retry_api::ContactRetry;
+#[cfg(test)]
+mod lane_tests;
 #[path = "watch.rs"]
 mod observation;
 #[cfg(test)]
@@ -202,7 +204,6 @@ impl Peer {
         let connection = server.config().connection();
         let sink = server.log_sink.sink();
         let server = server.start().await?;
-        // The attached roles print through the Server's sink and look up in the Peer's turn.
         let lookup_turn = Arc::new(Semaphore::new(1));
         let turn = Arc::clone(&lookup_turn);
         let stack = server.attached_stack().map(|stack| AttachedStack {
@@ -304,6 +305,7 @@ impl Peer {
         let lane = claim.lane();
         if !lane.is_retired()
             && let Some(handle) = lane.current()
+            && !handle.opens.is_closed()
         {
             return Ok(Some(handle));
         }
@@ -313,22 +315,34 @@ impl Peer {
             let _ = self.discard(claim).await;
             return Ok(None);
         }
-        if let Some(handle) = lane.current() {
+        if let Some(handle) = lane.current()
+            && !handle.opens.is_closed()
+        {
             return Ok(Some(handle));
         }
         // A lane that ended is joined before its replacement starts.
         let _ = lane.joined().await;
         let (client, search) = self.build_lane_client(target).await?;
+        let direct_denial = client.direct_denial();
         let paths = client.paths();
         let (opens, commands) = mpsc::channel::<LaneOpenReply>(LANE_QUEUE);
         let (stop, stopped) = watch::channel(false);
         let server_stop = self.server_stop.clone();
         let weak = Arc::downgrade(lane);
         let observer = client.observer();
-        let mut handle = LaneHandle::new(opens, stop, paths, observer, client.direct_denial());
+        let mut handle = LaneHandle::new(opens, stop, paths, observer, direct_denial);
+        handle.actions = match &client {
+            LaneClient::Direct(client) => {
+                let (sender, disconnected) = client.direct_action_target();
+                Some(LaneActions::Direct {
+                    sender,
+                    disconnected,
+                })
+            }
+            LaneClient::Attached(attached) => Some(LaneActions::Attached(attached.actions.clone())),
+        };
+        #[cfg(test)]
         if let LaneClient::Attached(attached) = &client {
-            handle.actions = Some(attached.actions.clone());
-            #[cfg(test)]
             lane.policy
                 .lock()
                 .expect("the peer lane policy lock")
@@ -338,11 +352,16 @@ impl Peer {
         #[cfg(feature = "peer-probe")]
         lane.note_probe_keys(self.key(), target.key());
         let lane_task = run_lane(client, search, commands, stopped, server_stop, weak, denial);
-        let join = tokio::spawn(lane_task);
+        let join = self
+            .server
+            .as_ref()
+            .ok_or(SdkError::Closed)?
+            .lane_runtime()
+            .spawn(lane_task);
         lane.join
             .lock()
             .expect("the peer lane join lock")
-            .replace(join);
+            .replace(LaneEnd::Task(join));
         lane.install(handle.clone());
         #[cfg(test)]
         lane.builds.fetch_add(1, Ordering::SeqCst);
@@ -438,7 +457,7 @@ impl Peer {
     /// not started its Client has nothing to stop. Queued and in-progress
     /// opens of a stopped lane end with [`SdkError::Closed`].
     /// cancel-safe: not applicable — this never awaits.
-    pub fn request_stop(&mut self) {
+    pub fn request_stop(&self) {
         if self.stopping.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -447,23 +466,24 @@ impl Peer {
             lane.stop();
         }
         drop(lanes);
-        if let Some(server) = self.server.as_mut() {
+        if let Some(server) = self.server.as_ref() {
             server.request_stop();
         }
     }
 
-    /// Resolves when the stopped Server and every destination Client are
-    /// joined, exactly once. It sends the stop request first (idempotent), so
-    /// a wait on a started Peer is itself a joined stop.
-    ///
-    /// The Server's outcome is returned (a later call yields
-    /// [`SdkError::Closed`], as for [`RunningServer::wait`]). Destination
+    /// Waits for the end of the Server, by a stop request or by itself, then joins it and every
+    /// destination Client; a Server that ended by itself takes its lanes with it.
+    /// Until then nothing is touched: waiting asks nothing to stop, and a dropped wait leaves
+    /// the Peer as it was. The Server's outcome is returned (a later call
+    /// yields [`SdkError::Closed`], as for [`RunningServer::wait`]). Destination
     /// Client outcomes are joined but not surfaced: a destination going away
     /// is not a failure of this Peer's own shutdown. A destination control
     /// task that panicked is reported as [`ForwardError::TaskFailure`].
-    /// The pending join handle and any lane-join failure are retained across
+    /// The pending join and any lane-join failure are retained across
     /// cancellation, so a cancelled wait can be resumed. cancel-safe: YES.
     pub async fn wait(&mut self) -> Result<(), SdkError> {
+        self.over().await;
+        // The lanes of a Server that ended by itself have nothing to serve either.
         self.request_stop();
         loop {
             if self.cursor.is_none() {
@@ -477,7 +497,7 @@ impl Peer {
                 self.cursor = Some(join);
             }
             let cursor = self.cursor.as_mut().expect("a lane cursor was set");
-            let joined = cursor.await;
+            let joined = cursor.joined().await;
             self.cursor = None;
             if joined.is_err() && self.failure.is_none() {
                 self.failure = Some(SdkError::Forward(ForwardError::TaskFailure));
@@ -498,9 +518,24 @@ impl Peer {
     }
 
     /// Stops and joins the Server and all destination Clients as in [`Peer::wait`].
-    /// cancel-safe: NO — this consumes the Peer; use `wait` to resume after cancellation.
+    /// cancel-safe: NO — this consumes the Peer. Prefer `request_stop()` followed by
+    /// `wait()` when a cancellation-safe joined stop is needed.
     pub async fn shutdown(mut self) -> Result<(), SdkError> {
+        self.request_stop();
         self.wait().await
+    }
+
+    /// Resolves once this Peer or its Server was asked to stop, or the Server has ended.
+    /// Changes nothing. cancel-safe: YES.
+    async fn over(&self) {
+        let Some(server) = self.server.as_ref().filter(|_| !self.stop_asked()) else {
+            return;
+        };
+        let mut state = server.control().status();
+        // An error is a Server that is gone.
+        let _ = state
+            .wait_for(|state| matches!(state, ServingState::Stopping | ServingState::Stopped))
+            .await;
     }
 
     /// Whether this Peer or its Server was asked to stop.

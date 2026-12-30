@@ -470,12 +470,15 @@ async fn direct(
             () = shutdown.as_mut() => break Ok(()),
             closed = link.closed() => break Err(SdkError::from(closed)),
             Some(action) = actions.recv() => {
+                let mut interrupted = false;
                 if action.interrupt_opens() {
-                    while open_rx.try_recv().is_ok() {}
+                    while open_rx.try_recv().is_ok() {
+                        interrupted = true;
+                    }
                     workers.abort_all();
                     while workers.join_next().await.is_some() {}
                 }
-                if !link.command(action) {
+                if !link.command(action, interrupted) {
                     continue;
                 }
                 None
@@ -496,7 +499,7 @@ async fn direct(
                     close.interrupt_opens();
                     drop(demand);
                     while open_rx.try_recv().is_ok() {}
-                    link.command(close);
+                    link.command(close, true);
                     continue;
                 }
                 Ok(Ok(session)) => session,
@@ -635,6 +638,16 @@ impl RunningClient {
 
     pub(super) fn denial_evidence(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.running.ready.denied)
+    }
+
+    /// The action sender of a live Direct lane and the signal that interrupts its open calls.
+    pub(in crate::startup) fn direct_action_target(
+        &self,
+    ) -> (mpsc::Sender<ClientAction>, watch::Sender<()>) {
+        (
+            self.running.ready.actions.clone(),
+            self.disconnected.clone(),
+        )
     }
 
     pub(in crate::startup) fn action_sender(

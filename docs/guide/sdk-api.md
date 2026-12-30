@@ -430,7 +430,7 @@ fn pending(rotator: &Rotator) -> Vec<[u8; 16]> {
 }
 ```
 
-The `stop(peer)` helper calls `peer.shutdown().await?`. `Peer::shutdown` consumes the handle and joins the lanes and Server. For a resumable stop, use `request_stop()` and `wait()` instead.
+The `stop(peer)` helper calls `peer.shutdown().await?`. `Peer::shutdown` consumes the handle, explicitly requests stop, and joins the lanes and Server. For a resumable stop, call `request_stop()` and then `wait()`; `wait()` alone only observes the Peer and does not stop it.
 
 It stops the source first, then ends the journal, then stops the Servers the `Rotator` was given:
 
@@ -490,7 +490,7 @@ From the prepared workspace, use separate terminals and keep each program's work
 
 ## SDK shutdown and thread footprint
 
-A cancelled `start()` future is not proof that its role has stopped or been joined. For a running handle, use `request_stop()` then `wait()` when you need a resumable, joined stop; `shutdown().await` is also available as documented for each handle. Roles do NOT each own a dedicated thread or runtime: every started role runs through ONE process-wide shared generation — a single supervisor thread, a single host thread and one shared serving runtime whose configured-total layout comes from the SDK generation sizing function and defaults to the machine's parallelism when unset. The bootstrap/control runtime which calls into a configured CLI serving run remains alive but idle while that call joins the dedicated serving thread; it is not absent during the wait. This separate CLI runtime is not the SDK shared generation's default serving pool. One small process-wide supervisor thread remains parked even after all roles end; it does not mean a role is still running. A sinkless `Server::run` serves on the caller's runtime, and a declared `program_threads` total makes it fail typed before anything starts.
+A cancelled `start()` future is not proof that its role has stopped or been joined. For a running handle, use `request_stop()` then `wait()` when you need a resumable, joined stop; `wait()` only observes role completion and never initiates a stop. `shutdown().await` explicitly requests stop and joins, but consumes the handle. Roles do NOT each own a dedicated thread or runtime: every started role runs through ONE process-wide shared generation — a single supervisor thread, a single host thread and one shared serving runtime whose configured-total layout comes from the SDK generation sizing function and defaults to the machine's parallelism when unset. The bootstrap/control runtime which calls into a configured CLI serving run remains alive but idle while that call joins the dedicated serving thread; it is not absent during the wait. This separate CLI runtime is not the SDK shared generation's default serving pool. One small process-wide supervisor thread remains parked even after all roles end; it does not mean a role is still running. A sinkless `Server::run` serves on the caller's runtime, and a declared `program_threads` total makes it fail typed before anything starts.
 
 Cancellation: unless an item says otherwise, **dropping a future is not a clean shutdown**. Await the explicit `close`/`shutdown`/`stop` operations. Many futures are documented `cancel-safe: NO` in their doc comments.
 
@@ -529,7 +529,7 @@ let mut stream = running_client.connect().await?;      // AsyncRead + AsyncWrite
 | `AddressRegistry` | The Servers of one program, one per key, under one budget. It listens only. See [Several addresses in one program](#several-addresses-in-one-program). |
 | `Rotator` / `RotationHost` / `JournalSeal` | Moves chosen contacts of an address to new keys from a journal file, plain or sealed by the program. See [the rotation driver](#the-rotation-driver-rotator). |
 | `ProgramBudget` | Program-wide totals of streams and threads, shared by key weights. See [Program-wide stream budget](#program-wide-stream-budget). |
-| `Peer::start(server)` / `Peer::start_with_limit(server, destinations)` / `Peer` | Starts the supplied `Server` through the shared generation and keeps its identity privately (the second form sets the [destination limit](#bounds)); returns a `Peer` with `key()`, `local_addr()` (same meaning and `Option<SocketAddr>` shape as `RunningServer::local_addr`), `server_control()`, `resolve(&self, PeerKey) -> Result<Vec<PeerTarget>, SdkError>`, `connect(&self, PeerTarget) -> Result<OpenedStream, SdkError>` (use the returned stream directly), `watch_path(&self, PeerKey)` (see [Messenger](#messenger-peer)), `forget(&self, PeerKey)`, `ask_rotation(&self, PeerTarget)` and `accept_rotation(&self, &VerifiedRotation, old, target)` (see [Rotating the contacts of an address](#rotating-the-contacts-of-an-address)), synchronous idempotent `request_stop()`, resumable `wait()` and consuming `shutdown().await`. It dials and listens: how it opens, fails and stops is in [Messenger](#messenger-peer). |
+| `Peer::start(server)` / `Peer::start_with_limit(server, destinations)` / `Peer` | Starts the supplied `Server` through the shared generation and keeps its identity privately (the second form sets the [destination limit](#bounds)); returns a `Peer` with `key()`, `local_addr()` (same meaning and `Option<SocketAddr>` shape as `RunningServer::local_addr`), `server_control()`, `resolve(&self, PeerKey) -> Result<Vec<PeerTarget>, SdkError>`, `connect(&self, PeerTarget) -> Result<OpenedStream, SdkError>` (use the returned stream directly), `watch_path(&self, PeerKey)` (see [Messenger](#messenger-peer)), `forget(&self, PeerKey)`, `ask_rotation(&self, PeerTarget)` and `accept_rotation(&self, &VerifiedRotation, old, target)` (see [Rotating the contacts of an address](#rotating-the-contacts-of-an-address)), synchronous idempotent `request_stop(&self)`, observing `wait(&mut self)` (does not stop), and consuming `shutdown().await` (requests stop and joins). It dials and listens: how it opens, fails and stops is in [Messenger](#messenger-peer). |
 | `PeerTarget` | One destination: `PeerTarget::direct(PeerKey, SocketAddr)` or `From<(PeerKey, SocketAddr)>` (a Direct target with a stored address), or `PeerTarget::by_key(PeerKey)` (a key-only target accepted only by a composed Peer), with `key()` and `address() -> Option<SocketAddr>` (`None` for a key-only target). The same key reuses the existing lane; the first registered target wins. |
 | `PeerError` | The one typed carrier for Peer outcomes: `PeerError::LimitReached { limit }`, `PeerError::NotComposed` (a Direct Peer has no Mainline lookup), `PeerError::NotFound` (the key has no published address record), `PeerError::LookupFailed` (the lookup ended without an answer) and `PeerError::PeerDown` (a Direct destination could not be reached; Display `the destination peer could not be reached`; when: [Messenger](#messenger-peer)). The destination limit is produced before a destination Client is built or started. |
 | `SdkError::Peer(PeerError)` | The facade variant that carries a `PeerError`, so a Peer precondition refusal or a Direct destination that went away is told apart from a failed open. Its Display is `peer: ...`, and the typed error is available as `source()`. |
@@ -1547,7 +1547,7 @@ missing attach stack, or an attached lane whose role ended answers `SdkError::Cl
 role's operator lines go to the Server's `LogSink`, labelled `shaar-client`. While the attached role
 lives it holds one attach guard on
 the live Server, and the Server's joined close waits (bounded, 2 s) for that guard to be released;
-`Peer::wait` stops and joins every lane before the Server.
+`Peer::wait` first waits until the Server is asked to stop or ends; then it joins every lane and the Server. It does not request a stop.
 
 Each destination's lane queues at most `LANE_QUEUE = 8` pending opens; an open that
 finds the queue full waits for room and ends with `SdkError::Closed` only when a stop
@@ -1585,7 +1585,7 @@ lane that can stand by is built at once: a first open given up before its lane h
 no record is known, ends that lane too, and its place is taken back when another destination needs
 it.
 
-`Peer::wait` is cancel-safe to resume and returns the Server outcome; destination Client outcomes
+`Peer::wait` waits for the end of the Server, joins the lanes and it, and returns the Server outcome; it does not request a stop, and while the Peer serves a dropped wait leaves it as it was. Use `Peer::request_stop` (which takes `&self`) before it for a resumable joined stop, or `Peer::shutdown` to request stop and join while consuming the handle. Destination Client outcomes
 are joined but not surfaced, except that a destination control task that panicked is reported as
 `SdkError::Forward(ForwardError::TaskFailure)` and replaces the Server outcome.
 
@@ -1632,7 +1632,7 @@ tokio::signal::ctrl_c().await?; // the `tokio` feature `signal`
 peer.shutdown().await?;
 ```
 
-To share a `Peer` between tasks, put it in an `Arc` (`connect` takes `&self`, `request_stop` and `wait` take `&mut self`): take `peer.server_control()` first, and to stop call `request_stop()` on it, join your tasks, then get the `Peer` back with `Arc::into_inner` and call `wait()`.
+To share a `Peer` between tasks, put it in an `Arc` (`connect` and `request_stop` take `&self`; `wait` takes `&mut self`): take `peer.server_control()` first, and to stop call `request_stop()` on it, join your tasks, then get the `Peer` back with `Arc::into_inner` and call `wait()` to observe completion.
 
 Network defaults: bootstrap entries of `network.mainline.bootstrap` may be `host:port`; the composed
 roles resolve host names concurrently at start (at most four at once); the encrypted stage has a
@@ -1924,10 +1924,10 @@ A view keeps no connection alive. Reading it costs no traffic and starts no task
 
 ### Connection actions
 
-The connection actions on a `RunningClient` and the outbound route actions on a `Peer` are async and return `Result<(), shaar::ConnectionActionError>`. On a `Peer`, pass the contact's `PeerKey` first. Route actions require an existing outbound key-only lane with a live route owner; they do not create a lane or control a separate Direct dial, even if the connection view shows an inbound session.
+The action methods on a `Peer` are async and return `Result<(), shaar::ConnectionActionError>`. They route to an existing outbound destination lane (Direct or key-only) and never create one. A missing or ended lane gives `NotConnected`; `Ended` means that this Peer or its Server was asked to stop or has ended. `RunningClient` exposes the same actions without the leading key.
 
-- `try_direct()` requests a new native attempt. It starts the search over: a configured `server_address` that an earlier failure or loss set aside is dialed again. Success means the request was accepted, not that the link came up. Watch the connection for the result. An existing native link gives `AlreadyDirect`. Each Client role (Direct or composed) and each key-only Peer lane accepts at most four requests in a rolling 60 seconds, at least one second apart (`RateLimited`).
-- `prefer(path)` favors `StreamPath::Native` or `StreamPath::YggdrasilStandby` for future streams. Until that path is usable, automatic selection still applies. Existing streams do not move. `prefer_automatic()` clears the preference. `GenericBackup` and standby without standby support give `UnsupportedPath`. A Direct Client accepts native and automatic selection as no-ops.
+- `try_direct(key)` requests a new native attempt. It starts the search over: a configured `server_address` that an earlier failure or loss set aside is dialed again. Success means the request was accepted, not that the link came up. Watch the connection for the result. An existing native link gives `AlreadyDirect`. Each Client role (Direct or composed) and each Peer destination lane accepts at most four requests in a rolling 60 seconds, at least one second apart (`RateLimited`).
+- `prefer(key, path)` favors `StreamPath::Native` or `StreamPath::YggdrasilStandby` for future streams; `prefer_automatic(key)` clears the preference. Existing streams do not move. `GenericBackup` and standby without standby support give `UnsupportedPath`. Native and automatic preference on a Direct lane are accepted as no-ops.
 
 `pause_contact(key)`, `resume_contact(key)` and `is_contact_paused(key)` on a `RunningServer`, a `ServerControl` and a `Peer` are synchronous and pause one contact:
 
@@ -1936,20 +1936,20 @@ The connection actions on a `RunningClient` and the outbound route actions on a 
 - A `Peer` does not dial the contact either. `connect` answers `SdkError::Peer(PeerError::ContactPaused)` at once and builds no lane, and an open that still waits ends the same way. A key-only lane whose link ends in the pause dials again after the resume.
 - Pausing twice is a success. A key that is not in the allowlist gives `AccessError::UnknownKey`; the query answers `false` for it.
 
-`close(reason: &str)` on a Client and `close(key, reason)` on a Server or Peer have different effects:
+`close(key, reason)` on a Peer attempts to close its live inbound session and, when a destination lane exists, sends the same action to that lane. On a Direct lane this closes the live Direct session; on a key-only lane it closes its outbound route owner. If one side has no connection but the other closes successfully, the Peer action succeeds. With neither live, it returns `NotConnected`. A dial under way on that lane ends too, which is a success. This is not `forget` or a ban; a later open can reconnect.
 
 | Handle | What closes and what can reconnect |
 |---|---|
-| Direct `RunningClient` | Closes the session but keeps the Client and observer alive (`Waiting`). The next stream open or accepted local TCP connection triggers a redial. `try_direct()` requests one immediately. A failed redial ends the Client. |
+| Direct `RunningClient` | Closes the session, or ends a dial under way, but keeps the Client and observer alive (`Waiting`); with neither the answer is `NotConnected`. The next stream open or accepted local TCP connection triggers a redial. `try_direct()` requests one immediately. A failed redial ends the Client. |
 | Composed `RunningClient` | Releases the current routes but keeps the dialers. It can reconnect automatically, without another open. Use `request_stop()` to stop it. |
-| `RunningServer` | Closes registered inbound sessions for that key only. Admission is unchanged, so the contact can reconnect. |
-| `Peer` | Attempts the Server close and drops the outbound key-only route owner. Either side alone can suffice. The next open can rebuild the owner. This is not `forget` or a ban. |
+| `RunningServer` | Closes registered inbound sessions for that key only. Admission is unchanged, so the contact can reconnect. A key without a registered inbound session gives `NotConnected`. |
+| `Peer` | Attempts the Server close and, when a destination lane exists, closes its outbound Direct session or key-only route owner. Either side alone can suffice. The next open can rebuild the owner. This is not `forget` or a ban. |
 
 The reason must be 0–64 printable ASCII bytes (space through `~`), otherwise `InvalidReason`. Connected paths, including composed outbound paths, send it as a QUIC application close reason. Over a punched path the socket stays open for the close for at most one second, and a Client or Server that stops waits for that. Success does not confirm remote delivery. A local `close()` does not set your own `last_close_reason`.
 
 A Client `close()` interrupts pending `connect()` and `connect_with_path()` calls with `SdkError::Closed`. A key-only lane handles actions even while waiting for a route or stream setup. Preference changes and `try_direct` do not restart that open. A Peer `close()` ends every open of that key that still waits, for its lane, its route or its record, with `SdkError::Closed`, and none of them is tried again; a later open is served as usual. The lane keeps its preference and `try_direct` request history across owner replacement, including after `close()`.
 
-`Busy` can mean a full action queue or a native attempt in progress. `Ended` can mean there is no applicable session or route owner, not just that the role stopped.
+`Busy` can mean a full action queue or a native attempt in progress. `NotConnected` means that the role runs and there is no connection to act on; a later open can bring one. `Ended` means that the role has ended or was asked to stop.
 
 ## Bounds
 
@@ -1972,7 +1972,7 @@ The bounds an embedding program can meet, in this one table. "Setting" names wha
 | QUIC windows | receive 768 KiB per stream and 1 MiB per connection; send 1 MiB | — | backpressure; [stopped readers](#stream-and-connection-windows) |
 | Native idle timeout; keepalive; handshake; stream setup | 5 s; 1.5 s; 10 s; 10 s | — | the session or the open fails |
 | Control connections | 4 per Server, 1 per contact | — | closed for capacity; a Client asks up to 4 times |
-| Queued connection actions | 8 per Client role or key-only Peer lane, separate from opens | — | `Busy` |
+| Queued connection actions | 8 per Client role or Peer destination lane, separate from opens | — | `Busy` |
 | Accepted `try_direct` requests | 4 per rolling 60 s per Client role or key-only Peer lane, at least 1 s apart | — | `RateLimited` |
 | `close` reason | 0–64 printable ASCII bytes | — | `InvalidReason` |
 | Queued opens of one `Peer` lane | 8 | — | the open waits |

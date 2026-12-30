@@ -278,11 +278,13 @@ impl Host for SdkHost {
     }
 
     async fn join_observed(mut self) -> (Result<(), SdkError>, Refusals) {
+        self.peer.request_stop();
         let joined = self.peer.wait().await;
         (joined, self.refusals())
     }
 
     async fn join(mut self) -> Result<(), SdkError> {
+        self.peer.request_stop();
         self.peer.wait().await
     }
 }

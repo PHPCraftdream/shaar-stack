@@ -380,6 +380,7 @@ async fn composed(
                     resources: role.shared_resources(),
                     stack: role.attached_stack(),
                     relay: relay.as_ref().map(|relay| relay.status.clone()),
+                    runtime: tokio::runtime::Handle::current(),
                 });
                 let served = role.run(shutdown).await.map_err(SdkError::from);
                 match relay {
@@ -454,6 +455,7 @@ async fn direct(
         resources: None,
         stack: None,
         relay: None,
+        runtime: tokio::runtime::Handle::current(),
     });
     let outcome = accept_loop(&mut endpoint, &dispatcher, shutdown).await;
     drop(activation);
@@ -585,6 +587,8 @@ struct ServerReady {
     resources: Option<SharedResources>,
     stack: Option<AttachedStack>,
     relay: Option<RelayStatus>,
+    /// The shared runtime that owns the live role and its facade lane tasks.
+    runtime: tokio::runtime::Handle,
 }
 
 impl RunningServer {
@@ -620,6 +624,11 @@ impl RunningServer {
         self.stop_requests.clone()
     }
 
+    /// The runtime that owns tasks associated with this Server's live role.
+    pub(in crate::startup::facade) fn lane_runtime(&self) -> &tokio::runtime::Handle {
+        &self.running.ready.runtime
+    }
+
     /// Crate-internal handle to the Server's composition resources for the
     /// facade's lookup; `None` for a Direct Server.
     pub(in crate::startup::facade) fn resources(&self) -> Option<&SharedResources> {
@@ -640,6 +649,7 @@ impl RunningServer {
 
     /// Closes every live inbound link for one contact without changing admission. Reasons are
     /// limited to 64 printable ASCII bytes and are sent as the QUIC application close reason.
+    /// Without a live link the answer is `NotConnected`.
     pub async fn close(
         &self,
         key: PeerKey,
@@ -654,7 +664,7 @@ impl RunningServer {
         if self.allowlist.close_sessions(key, reason.as_bytes()) {
             Ok(())
         } else {
-            Err(crate::ConnectionActionError::Ended)
+            Err(crate::ConnectionActionError::NotConnected)
         }
     }
 
@@ -670,7 +680,7 @@ impl RunningServer {
 
     /// Asks the Server to stop without waiting; synchronous and idempotent.
     /// Combine with [`RunningServer::wait`] to observe the outcome. cancel-safe: N/A.
-    pub fn request_stop(&mut self) {
+    pub fn request_stop(&self) {
         self.control.request_stop();
         self.running.request_stop();
     }

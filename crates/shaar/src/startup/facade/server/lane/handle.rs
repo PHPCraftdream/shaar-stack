@@ -5,12 +5,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::task::Poll;
 
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, mpsc::error::TrySendError, oneshot, watch};
 
+use super::super::attached::Action;
 use super::{Claim, Lane, LaneOpenReply, Lanes, PeerError};
+use crate::ConnectionActionError as Error;
 use crate::identity::PeerKey;
 use crate::network::{ForwardError, NetworkError};
 use crate::startup::facade::{OpenedStream, SdkError, StreamPath};
+use crate::startup::role::client::run_loop::actions::ClientAction;
 
 /// Ends a lane that is to hold no place (`gone`) once no caller waits for it.
 pub(super) fn leave(
@@ -79,12 +82,57 @@ impl super::LaneClient {
     }
 }
 
+#[derive(Clone)]
+pub(in crate::startup::facade::server) enum LaneActions {
+    Direct {
+        sender: mpsc::Sender<ClientAction>,
+        disconnected: watch::Sender<()>,
+    },
+    Attached(mpsc::Sender<super::super::attached::Request>),
+}
+
+impl LaneActions {
+    /// Hands `action` to the role of the lane without waiting for room.
+    pub(in crate::startup::facade::server) fn send(
+        &self,
+        action: Action,
+        reply: oneshot::Sender<Result<(), Error>>,
+    ) -> Result<(), Error> {
+        let refused = |full| {
+            if full {
+                Error::Busy
+            } else {
+                Error::NotConnected
+            }
+        };
+        match self {
+            Self::Direct {
+                sender,
+                disconnected,
+            } => {
+                let action = match action {
+                    Action::TryDirect => ClientAction::TryDirect(reply),
+                    Action::Prefer(kind) => ClientAction::Prefer(kind, reply),
+                    Action::Disconnect(reason) => {
+                        ClientAction::Disconnect(reason, disconnected.clone(), reply)
+                    }
+                };
+                let sent = sender.try_send(action);
+                sent.map_err(|error| refused(matches!(error, TrySendError::Full(_))))
+            }
+            Self::Attached(sender) => {
+                let sent = sender.try_send((action, reply));
+                sent.map_err(|error| refused(matches!(error, TrySendError::Full(_))))
+            }
+        }
+    }
+}
+
 /// The two per-lane signals of one started destination: the bounded open queue
 /// and the stop signal that never travels through that queue.
 #[derive(Clone)]
 pub(in crate::startup::facade::server) struct LaneHandle {
-    pub(in crate::startup::facade::server) actions:
-        Option<mpsc::Sender<super::super::attached::Request>>,
+    pub(in crate::startup::facade::server) actions: Option<LaneActions>,
     pub(in crate::startup::facade::server) opens: mpsc::Sender<super::LaneOpenReply>,
     pub(in crate::startup::facade::server) stop: watch::Sender<bool>,
     /// The path watch of a key-only lane.

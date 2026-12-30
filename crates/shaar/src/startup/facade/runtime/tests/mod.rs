@@ -395,7 +395,7 @@ fn caller_runtime_destruction_and_entered_single_thread_caller_child() {
         .build()
         .expect("the first caller runtime builds");
     let target = echo_target();
-    let mut server = first
+    let server = first
         .block_on(server_of(target, 0xD6).start())
         .expect("the Server starts inside the caller runtime");
     drop(first);

@@ -388,6 +388,7 @@ fn assert_holds(peer: &Peer, limit: usize) {
 }
 
 async fn joined(mut peer: Peer) {
+    peer.request_stop();
     timeout(WAIT, peer.wait())
         .await
         .expect("the Peer stops in time")

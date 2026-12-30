@@ -8,7 +8,7 @@ use crate::identity::PeerKey;
 use crate::network::KeyPause;
 use crate::path::PathKind;
 use crate::startup::facade::{OpenedStream, RunningServer, SdkError, StreamPath};
-use tokio::sync::{mpsc::error::TrySendError, oneshot, watch};
+use tokio::sync::{oneshot, watch};
 
 impl Lane {
     /// The number of closes so far: an open that began under another number leaves.
@@ -181,12 +181,13 @@ impl Peer {
             .is_some_and(|server| server.is_contact_paused(key))
     }
 
-    /// Request a direct attempt on an existing key-only lane.
+    /// Request a direct attempt on an existing destination lane, Direct or key-only.
     pub async fn try_direct(&self, key: PeerKey) -> Result<(), crate::ConnectionActionError> {
         self.action(key, Action::TryDirect).await
     }
 
-    /// Prefer a path for future streams without moving existing streams.
+    /// Prefer a path for future streams without moving existing streams; the
+    /// destination lane must already exist.
     pub async fn prefer(
         &self,
         key: PeerKey,
@@ -208,8 +209,10 @@ impl Peer {
         self.action(key, Action::Prefer(None)).await
     }
 
-    /// Disconnect the key-only lane and any inbound sessions for this key.
+    /// Disconnects the destination lane and any inbound sessions for this key.
     /// The reason may contain up to 64 printable ASCII bytes, including spaces.
+    /// With no pending open, a missing lane and no inbound session answers `NotConnected`.
+    /// A live Direct lane closes its Direct connection; a key-only lane closes its attached route owner.
     ///
     /// An open of this key that still waits, for its lane, its route or its record, ends with
     /// [`SdkError::Closed`](crate::SdkError::Closed) and is not tried again; a later open is
@@ -242,8 +245,8 @@ impl Peer {
         let outbound = self.queue_action(key, action, release).await;
         release();
         match (outbound, inbound) {
-            (Err(Error::Ended), Err(Error::Ended)) if waiting => Ok(()),
-            (Err(Error::Ended), result) | (result, Err(Error::Ended)) => result,
+            (Err(Error::NotConnected), Err(Error::NotConnected)) if waiting => Ok(()),
+            (Err(Error::NotConnected), other) | (other, Err(Error::NotConnected)) => other,
             (outbound, inbound) => outbound.and(inbound),
         }
     }
@@ -252,44 +255,55 @@ impl Peer {
         self.queue_action(key, action, || {}).await
     }
 
-    /// `queued` runs once the lane has the action and before its answer is awaited.
+    /// The request travels through the lane's bounded action queue and never creates a lane.
+    /// `Ended` is this Peer: a lane that is gone, or goes meanwhile, is no connection.
     async fn queue_action(
         &self,
         key: PeerKey,
         action: Action,
         queued: impl FnOnce(),
     ) -> Result<(), Error> {
-        let mut stopped = self.server_stop.clone();
-        if self.stop_asked() || self.server.as_ref().ok_or(Error::Ended)?.ended() {
+        let result = self.lane_action(key, action, queued).await;
+        let over = self.stop_asked() || self.server.as_ref().is_none_or(RunningServer::ended);
+        match result {
+            _ if over => Err(Error::Ended),
+            Err(Error::Ended) => Err(Error::NotConnected),
+            result => result,
+        }
+    }
+
+    async fn lane_action(
+        &self,
+        key: PeerKey,
+        action: Action,
+        queued: impl FnOnce(),
+    ) -> Result<(), Error> {
+        if self.stop_asked() {
             return Err(Error::Ended);
         }
         let handle = {
             let lanes = self.lanes.lock().expect("the peer lane map lock");
-            lanes
-                .by_key
-                .get(&key)
-                .filter(|lane| !lane.is_retired())
-                .and_then(|lane| lane.current())
-                .ok_or(Error::Ended)?
+            let lane = lanes.by_key.get(&key).filter(|lane| !lane.is_retired());
+            lane.and_then(|lane| lane.current())
+                .ok_or(Error::NotConnected)?
         };
-        let actions = handle.actions.ok_or(Error::Ended)?;
         let mut retired = handle.stop.subscribe();
         if *retired.borrow() || handle.opens.is_closed() {
-            return Err(Error::Ended);
+            return Err(Error::NotConnected);
         }
         let (reply, answer) = oneshot::channel();
-        actions
-            .try_send((action, reply))
-            .map_err(|error| match error {
-                TrySendError::Full(_) => Error::Busy,
-                TrySendError::Closed(_) => Error::Ended,
-            })?;
+        handle
+            .actions
+            .as_ref()
+            .ok_or(Error::NotConnected)?
+            .send(action, reply)?;
         queued();
+        let mut stopped = self.server_stop.clone();
         tokio::select! {
-            result = answer => result.unwrap_or(Err(Error::Ended)),
+            result = answer => result.unwrap_or(Err(Error::NotConnected)),
             _ = stopped.wait_for(|stop| *stop) => Err(Error::Ended),
-            _ = retired.changed() => Err(Error::Ended),
-            () = handle.opens.closed() => Err(Error::Ended),
+            _ = retired.changed() => Err(Error::NotConnected),
+            () = handle.opens.closed() => Err(Error::NotConnected),
         }
     }
 }

@@ -11,15 +11,12 @@ use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
 use std::net::SocketAddr;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use std::task::Poll;
 use std::time::Duration;
 
 use iroh_base::EndpointId;
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
-use tokio::task::{JoinError, JoinHandle};
 use tokio::time::Instant;
 
 use super::attached::{AttachedClient, Search, no_route, unanswered, unfound_answer};
@@ -34,8 +31,10 @@ use crate::startup::facade::{
 };
 use crate::startup::resources::SharedResources;
 
+mod end;
 mod handle;
-pub(super) use handle::LaneHandle;
+pub(super) use end::LaneEnd;
+pub(super) use handle::{LaneActions, LaneHandle};
 use handle::{close_signal, gone_error, leave, wanted_while_open};
 
 /// The first and the longest pause before a held resolver is asked again.
@@ -152,7 +151,7 @@ pub(super) struct Claim<'a> {
 
 /// One destination: its built lane handle, the lock serializing builds and
 /// retirement, the join of the lane task that owns the mutable Client handle,
-/// the retirement mark and the test-only successful-build counter.
+/// the retirement mark and the test-only seams.
 pub(super) struct Lane {
     handle: Mutex<Option<LaneHandle>>,
     pub(super) starting: tokio::sync::Mutex<()>,
@@ -161,13 +160,16 @@ pub(super) struct Lane {
     pub(super) closes: watch::Sender<u64>,
     /// Retired by its own task: it found no record and no route.
     unfound: AtomicBool,
-    pub(super) join: Mutex<Option<JoinHandle<Result<(), SdkError>>>>,
+    pub(super) join: Mutex<Option<LaneEnd>>,
     /// The dialing Peer's key and this lane's destination key, for the probe
     /// only; the events carry redacted categories, never an address or cause.
     #[cfg(feature = "peer-probe")]
     probe: OnceLock<(PeerKey, PeerKey)>,
     #[cfg(test)]
     pub(super) builds: std::sync::atomic::AtomicUsize,
+    /// The task panics at its next open.
+    #[cfg(test)]
+    pub(super) panics: AtomicBool,
     /// The path policy that the last attached client was started with.
     #[cfg(test)]
     pub(super) policy: Mutex<Option<crate::path::PolicyConfig>>,
@@ -241,6 +243,8 @@ impl Lane {
             #[cfg(test)]
             builds: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
+            panics: AtomicBool::new(false),
+            #[cfg(test)]
             policy: Mutex::new(None),
         }
     }
@@ -302,29 +306,12 @@ impl Lane {
     /// Whether an unfound lane's task has ended, so that nothing is left to join.
     fn has_gone(&self) -> bool {
         let join = self.join.lock().expect("the peer lane join lock");
-        self.is_unfound() && join.as_ref().is_none_or(JoinHandle::is_finished)
+        self.is_unfound() && join.as_ref().is_none_or(LaneEnd::is_finished)
     }
 
     /// Whether the lane has neither a handle nor a task.
     fn unused(&self) -> bool {
         self.current().is_none() && self.join.lock().expect("the peer lane join lock").is_none()
-    }
-
-    /// Joins the lane task, if any, in place: the join handle leaves the lane
-    /// only once the task has ended, so a cancelled caller leaves it for the
-    /// next one. A join handle keeps one waker: call this only while holding
-    /// `starting`. cancel-safe: YES.
-    pub(super) async fn joined(&self) -> Result<(), JoinError> {
-        std::future::poll_fn(|cx| {
-            let mut slot = self.join.lock().expect("the peer lane join lock");
-            let Some(join) = slot.as_mut() else {
-                return Poll::Ready(Ok(()));
-            };
-            let ended = std::task::ready!(Pin::new(join).poll(cx));
-            *slot = None;
-            Poll::Ready(ended.map(drop))
-        })
-        .await
     }
 }
 
@@ -518,6 +505,10 @@ async fn open_beside(
 /// Server, clears the lane handle when the client role ended on its own, ends a
 /// lane that found neither a record nor a route, and joins the client. A denial
 /// that ends the lane is kept in `denial` for the opens it no longer takes.
+///
+/// A lane that was asked to stop gives its client back, asked to stop too, for whoever joins
+/// the lane: the task runs on the shared runtime, and the client can be the last role there,
+/// whose join waits until that runtime is gone.
 pub(super) async fn run_lane(
     mut client: LaneClient,
     mut search: Option<Search>,
@@ -526,12 +517,12 @@ pub(super) async fn run_lane(
     mut server_stopped: watch::Receiver<bool>,
     lane: Weak<Lane>,
     denial: Arc<OnceLock<NetworkError>>,
-) -> Result<(), SdkError> {
+) -> Option<Box<LaneClient>> {
     let direct = matches!(&client, LaneClient::Direct(_));
-    loop {
+    let stopped_from_outside = loop {
         let command = tokio::select! {
             biased;
-            () = either_stop(&mut stopped, &mut server_stopped) => break,
+            () = either_stop(&mut stopped, &mut server_stopped) => break true,
             command = commands.recv() => command,
             () = async {
                 match &mut search {
@@ -542,12 +533,19 @@ pub(super) async fn run_lane(
                 // An open was answered before the lookup found no record.
                 let gone = search.as_ref().is_some_and(Search::failed_without_record);
                 if leave(gone, &commands, &lane) {
-                    break;
+                    break false;
                 }
                 continue;
             }
         };
-        let Some(command) = command else { break };
+        let Some(command) = command else { break false };
+        #[cfg(test)]
+        if lane
+            .upgrade()
+            .is_some_and(|lane| lane.panics.swap(false, Ordering::SeqCst))
+        {
+            panic!("the scripted failure of a lane");
+        }
         // The caller's generation was fixed before enqueueing.
         let LaneOpenReply {
             closes: born,
@@ -561,7 +559,7 @@ pub(super) async fn run_lane(
                 &commands,
                 &lane,
             ) {
-                break;
+                break false;
             }
             continue;
         }
@@ -569,7 +567,7 @@ pub(super) async fn run_lane(
         if reply.is_closed() {
             let gone = search.as_ref().is_some_and(Search::forsaken);
             if leave(gone, &commands, &lane) {
-                break;
+                break false;
             }
             continue;
         }
@@ -580,12 +578,12 @@ pub(super) async fn run_lane(
             biased;
             () = either_stop(&mut stopped, &mut server_stopped) => {
                 let _ = reply.send(Err(SdkError::Closed));
-                break;
+                break true;
             }
             () = close_signal => {
                 let _ = reply.send(Err(SdkError::Closed));
                 if leave(search.as_ref().is_some_and(Search::forsaken), &commands, &lane) {
-                    break;
+                    break false;
                 }
                 continue;
             }
@@ -600,7 +598,7 @@ pub(super) async fn run_lane(
                 }
                 let gone = search.as_ref().is_some_and(Search::forsaken);
                 if leave(gone, &commands, &lane) {
-                    break;
+                    break false;
                 }
                 continue;
             }
@@ -657,7 +655,7 @@ pub(super) async fn run_lane(
                 while let Ok(queued) = commands.try_recv() {
                     let _ = queued.reply.send(Err(gone_error(direct, &error, &joined)));
                 }
-                return joined;
+                return None;
             }
             Err(error) => {
                 // A route that came up beside the failed open is one, before any stream used it.
@@ -678,18 +676,22 @@ pub(super) async fn run_lane(
                     lane.unfound();
                 }
                 client.request_stop();
-                let joined = client.wait().await;
+                let _ = client.wait().await;
                 commands.close();
                 let _ = reply.send(Err(unfound_answer(&error, missed)));
                 while let Ok(queued) = commands.try_recv() {
                     let _ = queued.reply.send(Err(unfound_answer(&error, missed)));
                 }
-                return joined;
+                return None;
             }
         }
-    }
+    };
     client.request_stop();
-    client.wait().await
+    if stopped_from_outside {
+        return Some(Box::new(client));
+    }
+    let _ = client.wait().await;
+    None
 }
 
 #[cfg(test)]

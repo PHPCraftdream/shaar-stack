@@ -11,9 +11,12 @@ use crate::StreamPath;
 
 /// Failure to perform an explicit connection action.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ConnectionActionError {
-    /// The owning connection has ended.
+    /// The role that owns the connection has ended or was asked to stop.
     Ended,
+    /// The role runs, and there is no connection to act on.
+    NotConnected,
     /// The owner is currently performing another action.
     Busy,
     /// A native link is already connected.

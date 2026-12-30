@@ -146,8 +146,9 @@ impl Direct {
         }
     }
 
-    /// True requests a dial now, rather than waiting for stream demand.
-    pub(in crate::startup) fn command(&mut self, action: ClientAction) -> bool {
+    /// True requests a dial now, rather than waiting for stream demand. `interrupted` is whether
+    /// a disconnect has ended a dial or a waiting open already.
+    pub(in crate::startup) fn command(&mut self, action: ClientAction, interrupted: bool) -> bool {
         let (reply, result) = match action {
             ClientAction::TryDirect(reply) if self.current.is_none() => {
                 let result = self.budget.request();
@@ -159,13 +160,15 @@ impl Direct {
             ClientAction::Prefer(None | Some(PathKind::Native), reply) => (reply, Ok(())),
             ClientAction::Prefer(_, reply) => (reply, Err(Error::UnsupportedPath)),
             ClientAction::Disconnect(reason, _, reply) => {
+                let live = self.current.is_some();
                 if let Some(session) = self.current.take() {
                     session.close_handle().close(0u32.into(), reason.as_bytes());
                     self.view.send_replace(None);
                     self.status
                         .send_replace(ClientStatus::Running { path: None });
                 }
-                (reply, Ok(()))
+                let ended = live || interrupted;
+                (reply, ended.then_some(()).ok_or(Error::NotConnected))
             }
         };
         let _ = reply.send(result);
@@ -295,6 +298,7 @@ async fn direct_close_preserves_the_observer_and_redials_on_demand() {
         flake.mark("disconnect");
         let reason = "x".repeat(64);
         client.close(&reason).await.unwrap();
+        assert_eq!(client.close("again").await, Err(Error::NotConnected));
         flake.mark("remote_reason");
         while remote.snapshot().last_close_reason.is_none() {
             tokio::time::sleep(Duration::from_millis(20)).await;

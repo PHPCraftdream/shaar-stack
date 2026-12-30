@@ -400,7 +400,7 @@ async fn an_offer_is_bound_to_the_keys_it_was_verified_for() {
     let hook = counted(Arc::clone(&calls), true);
     let old = started(echo_server(OLD, &[ME, SECOND]).rotation_confirm(hook)).await;
     let target = started(echo_server(TARGET, &[ME, SECOND])).await;
-    let mut me = peer_of(ME, OLD).await;
+    let me = peer_of(ME, OLD).await;
     let second = peer_of(SECOND, OLD).await;
     old.control()
         .offer_rotation(cl_key(ME), offer(1, TARGET))

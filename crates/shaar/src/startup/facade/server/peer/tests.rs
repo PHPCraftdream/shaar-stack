@@ -10,7 +10,9 @@ use super::{ContactRetry, Peer, PeerTarget};
 use crate::identity::{Identity, PeerKey};
 use crate::network::ForwardError;
 use crate::startup::facade::SdkError;
-use crate::startup::facade::server::lane::{LANE_QUEUE, Lane, LaneHandle, LaneOpenReply, Lanes};
+use crate::startup::facade::server::lane::{
+    LANE_QUEUE, Lane, LaneActions, LaneEnd, LaneHandle, LaneOpenReply, Lanes,
+};
 
 fn identity([first, second]: [u8; 2]) -> Identity {
     let mut seed = [0; 32];
@@ -304,7 +306,26 @@ async fn connect_keeps_a_typed_target_failure_despite_a_published_denial() {
 }
 
 #[tokio::test]
-async fn all_actions_end_promptly_after_peer_wait_even_with_an_open_action_queue() {
+async fn wait_reports_a_panicked_lane_task() {
+    let target = key([0xE1, 0x0B]);
+    let (opens, _commands) = mpsc::channel::<LaneOpenReply>(LANE_QUEUE);
+    let (stop, _stopped) = watch::channel(false);
+    let handle = LaneHandle::new(opens, stop, None, crate::ConnectionObserver::ended(), None);
+    let (mut peer, lane) = peer_with_lane([0xE1, 0x0C], target, handle);
+    let lane_task = tokio::spawn(async { panic!("lane task regression seam") });
+    lane.join
+        .lock()
+        .expect("the lane join lock")
+        .replace(LaneEnd::Task(lane_task));
+
+    assert!(matches!(
+        peer.wait().await,
+        Err(SdkError::Forward(ForwardError::TaskFailure))
+    ));
+}
+
+#[tokio::test]
+async fn all_actions_end_promptly_after_peer_stop_even_with_an_open_action_queue() {
     use crate::ConnectionActionError::{Ended, InvalidReason};
     use crate::startup::facade::StreamPath;
     use std::time::Duration;
@@ -315,9 +336,9 @@ async fn all_actions_end_promptly_after_peer_wait_even_with_an_open_action_queue
     let (stop, _stopped) = watch::channel(false);
     let (actions, mut inbox) = mpsc::channel(1);
     let mut handle = LaneHandle::new(opens, stop, None, crate::ConnectionObserver::ended(), None);
-    handle.actions = Some(actions);
+    handle.actions = Some(LaneActions::Attached(actions));
     let (mut peer, _lane) = peer_with_lane([0xE1, 0x08], target, handle);
-    // The offline fixture has no Server to join, but wait still stops every lane.
+    // The offline fixture has no Server, so it is over.
     assert!(matches!(peer.wait().await, Err(SdkError::Closed)));
 
     timeout(Duration::from_secs(1), async {

@@ -62,8 +62,12 @@ async fn two_key_only_lanes_that_look_up_at_once_both_connect() {
     }
     let held = a.hold_close().expect("a composed Peer has the gate");
     assert!(a.stack.as_ref().expect("the composed stack").sink.is_some());
-    // A cancelled wait retains the lane join and its waker. Only after every
+    // A wait on a Peer that serves changes nothing, not even the sink of its next lanes.
+    assert!(futures::poll!(std::pin::pin!(a.wait())).is_pending());
+    assert!(a.stack.as_ref().expect("the composed stack").sink.is_some());
+    // A cancelled wait of a stopping one retains the lane join and its waker. Only after every
     // lane joins does wait clear the sink and poll the Server's join.
+    a.request_stop();
     timeout(
         WAIT,
         poll_fn(|cx| {

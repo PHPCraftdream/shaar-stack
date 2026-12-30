@@ -431,7 +431,7 @@ async fn inbound_close_ends_one_contact_and_keeps_the_other_live() {
     assert_eq!(view.snapshot().state, ConnectionState::Waiting);
     assert_eq!(
         timeout(WAIT, server.close(first, "again")).await.unwrap(),
-        Err(ConnectionActionError::Ended)
+        Err(ConnectionActionError::NotConnected)
     );
 
     flake.mark("existing_second_stream");
