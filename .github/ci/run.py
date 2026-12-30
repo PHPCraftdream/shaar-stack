@@ -212,7 +212,7 @@ def tests(targets):
         for batch_index, (batch, alone) in enumerate(planned_batches(cases)):
             output, status = capture(arguments + ["--", "--exact", "--color", "never", *["--test-threads=1"] * alone, *batch],
                                      directory / f"{index}-run-{batch_index}.log",
-                                     stderr=directory / f"{index}-run-{batch_index}.stderr.log" if alone else None)
+                                     stderr=directory / f"{index}-run-{batch_index}.stderr.log")
             if status:
                 unverified.extend(batch)
                 first_failure = first_failure or status
