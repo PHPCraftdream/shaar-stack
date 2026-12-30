@@ -116,7 +116,7 @@ mod tests {
         let error = AddressError::KeyInUse;
         assert_eq!(
             error.to_string(),
-            "another live Server in this process holds this key"
+            "another live Server or composed Client in this process holds this key"
         );
         assert_eq!(format!("{error:?}"), "KeyInUse");
         assert!(std::error::Error::source(&error).is_none());

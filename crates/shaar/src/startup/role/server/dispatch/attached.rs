@@ -220,6 +220,7 @@ mod tests {
     use crate::network::{Allowlist, Limits, NetworkError, ServiceStream};
     use crate::startup::StartupError;
     use crate::startup::role::{RoleOptions, ServerRole, StreamHandler};
+    use crate::startup::tests::resources;
 
     /// The MES-1a seed cohort: the byte 0x15 is used by no other identity or
     /// transit seed in this test binary, and every derived seed starts with
@@ -256,17 +257,13 @@ mod tests {
         (socket, address)
     }
 
+    // Below the ports the system hands out: after the close no parallel case is given one of them.
     fn reserved_udp_bind() -> SocketAddrV4 {
-        let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("the mainline bind reserves");
-        let address = socket.local_addr().expect("the mainline bind address");
-        drop(socket);
-        SocketAddrV4::new(Ipv4Addr::LOCALHOST, address.port())
+        SocketAddrV4::new(Ipv4Addr::LOCALHOST, resources::reserve_udp_port())
     }
 
     fn reserved_tcp_bind() -> SocketAddr {
-        let listener =
-            std::net::TcpListener::bind("127.0.0.1:0").expect("the signaling bind reserves");
-        listener.local_addr().expect("the signaling bind address")
+        SocketAddr::from((Ipv4Addr::LOCALHOST, resources::reserve_tcp_port()))
     }
 
     fn loopback_of(address: SocketAddr) -> SocketAddr {
